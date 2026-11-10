@@ -28,11 +28,12 @@ def function(name, text=source):
     return text[start:end] + '\n'
 
 
-defines = '\n'.join(re.findall(r'^#define (?:WINE_NX_STOP_\w+|NX_PROF_MAX_THREADS) .*', source, re.M))
+defines = '\n'.join(re.findall(r'^#define (?:WINE_NX_STOP_\w+|NX_END_\w+|NX_PROF_MAX_THREADS) .*', source, re.M))
 names = ('wine_nx_thread_stop_request', 'stop_state', 'stop_signal', 'wait_while_held', 'take_changed',
          'wine_nx_kernel_enter', 'wine_nx_kernel_leave', 'wine_nx_suspend_requested', 'registered_locked',
          'wine_nx_thread_state', 'wine_nx_thread_hold', 'wine_nx_thread_signal', 'wine_nx_thread_release',
-         'wine_nx_thread_wait_change', 'wine_nx_stop_sleep', 'wine_nx_thread_pause')
+         'wine_nx_thread_wait_change', 'wine_nx_stop_sleep', 'wine_nx_thread_pause',
+         'wine_nx_threads_report_ending')
 
 fixture = r'''
 #define _GNU_SOURCE
@@ -85,6 +86,8 @@ struct nx_prof_thread
     volatile int stop[2];
     const void * volatile frame;
     const void * volatile changed_contexts;
+    uint64_t end_since;
+    unsigned int end_reports;
 };
 @DEFINES@
 static pthread_mutex_t registry_mutex = PTHREAD_MUTEX_INITIALIZER;
@@ -123,6 +126,18 @@ static Result svcGetThreadContext3( ThreadContext *context, Handle handle )
     return 0;
 }
 static int wine_nx_in_runtime_code( uint64_t address ) { return address >= 0x1000 && address < 0x2000; }
+
+/* The clock (one tick a nanosecond here) and the log, for the [TERMINATE] lines. */
+static uint64_t ticks;
+static int traces;
+static char last_trace[128];
+static uint64_t armGetSystemTick( void ) { return __atomic_load_n( &ticks, __ATOMIC_SEQ_CST ); }
+static uint64_t armTicksToNs( uint64_t tick ) { return tick; }
+static void wine_nx_runtime_trace( const char *msg )
+{
+    traces++;
+    snprintf( last_trace, sizeof(last_trace), "%s", msg );
+}
 
 @FUNCTIONS@
 
@@ -294,6 +309,41 @@ int main( void )
         check( "paused-leaving-a-call", handle == 7 && frame == frame_of_call && unpauses == 1 );
         check( "no-pause-of-an-unknown-thread", !wine_nx_thread_pause( &teb_of_worker, 0x11, &kernel, &frame ) &&
                pauses == 3 );
+    }
+
+    /* 6: a thread asked to end that still runs (counting in a loop) is named
+     * in the log every 5 s, at most 6 times. */
+    {
+        int i;
+
+        ticks = 1000;
+        registry[1].stop[0] = 0;
+        wine_nx_thread_stop_request( &teb_of_worker, 0x10, WINE_NX_STOP_END, 0, 9, NULL );
+        ticks += 3000000000ull;
+        wine_nx_threads_report_ending();
+        check( "ending-thread-not-named-at-once", !traces );
+        ticks += 2500000000ull;
+        wine_nx_threads_report_ending();
+        check( "ending-thread-named-after-5-s",
+               traces == 1 && !strcmp( last_trace, "[TERMINATE] tid=0010 still running after 5 s" ) );
+        wine_nx_threads_report_ending();
+        check( "named-once-a-period", traces == 1 );
+        wine_nx_thread_stop_request( &teb_of_worker, 0x10, WINE_NX_STOP_END, 0, 9, NULL );
+        ticks += 5000000000ull;
+        wine_nx_threads_report_ending();
+        check( "asking-again-keeps-the-clock", traces == 2 && strstr( last_trace, "after 10 s" ) );
+        for (i = 0; i < 40; i++)
+        {
+            ticks += 2000000000ull;
+            wine_nx_threads_report_ending();
+        }
+        check( "named-at-most-6-times", traces == 6 && strstr( last_trace, "after 30 s" ) );
+        registry[2] = registry[1];
+        registry[2].tid = 0x14;
+        registry[2].end_reports = 0;
+        registry[2].handle = 0;
+        wine_nx_threads_report_ending();
+        check( "an-ended-thread-is-not-named", traces == 6 );
     }
     printf( "stop word: %d failures\n", failures );
     return failures != 0;

@@ -77,6 +77,8 @@ struct nx_prof_thread
     volatile int stop[2];
     const void * volatile frame;
     const void * volatile changed_contexts;
+    uint64_t end_since;         /* system tick when it was asked to end */
+    unsigned int end_reports;   /* [TERMINATE] still running lines given for it */
 };
 
 /* horizon.c: a moved Wine thread's server connection thread follows it. */
@@ -431,6 +433,11 @@ int wine_nx_thread_stop_request( const void *teb, unsigned int tid, int set, int
         struct nx_prof_thread *thread = &registry[i];
 
         if (!thread->handle || thread->teb != (uintptr_t)teb || thread->tid != tid) continue;
+        if ((set & WINE_NX_STOP_END) && !(__atomic_load_n( &thread->stop[0], __ATOMIC_SEQ_CST ) & WINE_NX_STOP_END))
+        {
+            thread->end_since = armGetSystemTick();
+            thread->end_reports = 0;
+        }
         if (set & WINE_NX_STOP_END) thread->stop[1] = code;
         if (set) __atomic_fetch_or( &thread->stop[0], set, __ATOMIC_SEQ_CST );
         if (clear) __atomic_fetch_and( &thread->stop[0], ~clear, __ATOMIC_SEQ_CST );
@@ -633,6 +640,37 @@ void wine_nx_stop_sleep( s64 ns )
      * no program frame and does not end the thread, so it sleeps on: returning
      * at once would turn its loop into a spin. */
     else if (!wine_nx_kernel_frame) svcSleepThread( ns );
+}
+
+/* A thread asked to end goes on until its next system call, sleep, wait or
+ * exception in the program's code: one counting in a loop never gets there,
+ * and whoever waits for its handle waits on. Said in the log every 5 s or so,
+ * at most 6 times a thread, so a hang of that kind can be seen. */
+#define NX_END_REPORT_NS 5000000000ull
+#define NX_END_REPORTS   6
+
+void wine_nx_threads_report_ending( void )
+{
+    char lines[4][80];
+    unsigned int i, count = 0;
+    uint64_t now = armGetSystemTick();
+
+    pthread_mutex_lock( &registry_mutex );
+    for (i = 0; i < NX_PROF_MAX_THREADS && count < 4; i++)
+    {
+        struct nx_prof_thread *thread = &registry[i];
+        uint64_t ns;
+
+        if (!thread->handle || !(stop_state( thread ) & WINE_NX_STOP_END) || thread->end_reports >= NX_END_REPORTS)
+            continue;
+        ns = armTicksToNs( now - thread->end_since );
+        if (ns < (thread->end_reports + 1) * NX_END_REPORT_NS) continue;
+        thread->end_reports++;
+        snprintf( lines[count++], sizeof(lines[0]), "[TERMINATE] tid=%04x still running after %llu s", thread->tid,
+                  (unsigned long long)(ns / 1000000000ull) );
+    }
+    pthread_mutex_unlock( &registry_mutex );
+    for (i = 0; i < count; i++) wine_nx_runtime_trace( lines[i] );
 }
 
 int wine_nx_in_runtime_code( uint64_t address )

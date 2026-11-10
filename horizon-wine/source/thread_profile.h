@@ -63,6 +63,8 @@ void wine_nx_thread_affinity_fixed( void );
  * ([BALANCE]). Cleared by sdmc:/switch/wine/no-balance.txt. */
 void wine_nx_thread_balance( void );
 extern int wine_nx_balance_enabled;
+/* Every two seconds: names a thread asked to end that still runs ([TERMINATE]). */
+void wine_nx_threads_report_ending( void );
 
 /* The balancer's view of a thread: load in thousandths of a core, core an index
  * into the process's cores or -1 where the thread may run on any of them. */

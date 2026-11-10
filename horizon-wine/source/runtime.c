@@ -310,7 +310,11 @@ static void *log_flusher( void *arg )
             extern int horizon_registry_flush(void);
             horizon_registry_flush();
         }
-        if (ticks % 10 == 0) wine_nx_thread_balance();
+        if (ticks % 10 == 0)
+        {
+            wine_nx_thread_balance();
+            wine_nx_threads_report_ending();
+        }
         runtime_alternate_clean();
         /* The game's own log too: a run that hangs or ends the console loses
          * what is still in its buffer, the last lines before it stopped. */
