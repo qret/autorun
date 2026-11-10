@@ -454,6 +454,7 @@ struct horizon_fd_message
 {
     int fd;
     unsigned int handle;
+    const struct horizon_pipe *owner;
     struct horizon_fd_message *next;
 };
 
@@ -4661,7 +4662,18 @@ int horizon_poll_pipe_write( int fd, size_t size, int timeout )
     return horizon_poll_pipe( &pfd, timeout, size );
 }
 
-static void horizon_fd_queue_push( struct horizon_fd_queue *queue, int fd, unsigned int handle )
+static const struct horizon_pipe *horizon_fd_client_owner(void)
+{
+    return horizon_pipe_from_fd( get_thread_data()->request_fd );
+}
+
+static const struct horizon_pipe *horizon_fd_server_owner(void)
+{
+    return horizon_server_current ? horizon_server_current->request_pipe : NULL;
+}
+
+static void horizon_fd_queue_push( struct horizon_fd_queue *queue, int fd, unsigned int handle,
+                                   const struct horizon_pipe *owner )
 {
     struct horizon_fd_message *message = malloc( sizeof(*message) );
 
@@ -4674,6 +4686,7 @@ static void horizon_fd_queue_push( struct horizon_fd_queue *queue, int fd, unsig
 
     message->fd = fd;
     message->handle = handle;
+    message->owner = owner;
     message->next = NULL;
 
     pthread_mutex_lock( &queue->mutex );
@@ -4684,7 +4697,8 @@ static void horizon_fd_queue_push( struct horizon_fd_queue *queue, int fd, unsig
     pthread_mutex_unlock( &queue->mutex );
 }
 
-static void horizon_fd_queue_push_dup( struct horizon_fd_queue *queue, int fd, unsigned int handle )
+static void horizon_fd_queue_push_dup( struct horizon_fd_queue *queue, int fd, unsigned int handle,
+                                       const struct horizon_pipe *owner )
 {
     int passed_fd = dup( fd );
 
@@ -4694,23 +4708,48 @@ static void horizon_fd_queue_push_dup( struct horizon_fd_queue *queue, int fd, u
         exit(1);
     }
 
-    horizon_fd_queue_push( queue, passed_fd, handle );
+    horizon_fd_queue_push( queue, passed_fd, handle, owner );
 }
 
-static int horizon_fd_queue_pop( struct horizon_fd_queue *queue, unsigned int *handle )
+static void horizon_fd_queue_report( const char *queue_name, unsigned int skipped, int matched )
 {
-    struct horizon_fd_message *message;
+    extern void wine_nx_runtime_trace( const char *msg );
+    static unsigned int reports;
+    char message[160];
+
+    if (__atomic_fetch_add( &reports, 1, __ATOMIC_RELAXED ) >= 16) return;
+    if (matched)
+        snprintf( message, sizeof(message), "[FDQUEUE] %s fd: own fd taken past %u of other threads",
+                  queue_name, skipped );
+    else
+        snprintf( message, sizeof(message), "[FDQUEUE] %s fd: none from this thread, took the oldest of %u",
+                  queue_name, skipped );
+    wine_nx_runtime_trace( message );
+}
+
+static int horizon_fd_queue_pop( struct horizon_fd_queue *queue, const struct horizon_pipe *owner,
+                                 unsigned int *handle, const char *queue_name )
+{
+    struct horizon_fd_message *message, **link;
+    unsigned int skipped = 0;
     int fd;
 
     pthread_mutex_lock( &queue->mutex );
     while (!queue->head)
         horizon_cond_wait_quit( &queue->cond, &queue->mutex );
 
-    message = queue->head;
-    queue->head = message->next;
-    if (!queue->head) queue->tail = NULL;
+    for (link = &queue->head; *link && (*link)->owner != owner; link = &(*link)->next) skipped++;
+    if (!*link) link = &queue->head;
+    message = *link;
+    *link = message->next;
+    if (queue->tail == message)
+    {
+        queue->tail = NULL;
+        for (link = &queue->head; *link; link = &(*link)->next) queue->tail = *link;
+    }
     pthread_mutex_unlock( &queue->mutex );
 
+    if (skipped) horizon_fd_queue_report( queue_name, skipped, message->owner == owner );
     fd = message->fd;
     if (handle) *handle = message->handle;
     free( message );
@@ -4719,12 +4758,12 @@ static int horizon_fd_queue_pop( struct horizon_fd_queue *queue, unsigned int *h
 
 void horizon_server_queue_fd( int fd, unsigned int handle )
 {
-    horizon_fd_queue_push_dup( &horizon_server_to_client_fds, fd, handle );
+    horizon_fd_queue_push_dup( &horizon_server_to_client_fds, fd, handle, horizon_fd_server_owner() );
 }
 
 int horizon_server_take_client_fd( unsigned int *handle )
 {
-    return horizon_fd_queue_pop( &horizon_client_to_server_fds, handle );
+    return horizon_fd_queue_pop( &horizon_client_to_server_fds, horizon_fd_server_owner(), handle, "client" );
 }
 
 static int horizon_read_exact( int fd, void *buffer, size_t size )
@@ -17324,12 +17363,12 @@ int horizon_server_connect(void)
 
 void horizon_server_send_fd( int fd )
 {
-    horizon_fd_queue_push_dup( &horizon_client_to_server_fds, fd, 0 );
+    horizon_fd_queue_push_dup( &horizon_client_to_server_fds, fd, 0, horizon_fd_client_owner() );
 }
 
 int horizon_server_receive_fd( unsigned int *handle )
 {
-    return horizon_fd_queue_pop( &horizon_server_to_client_fds, handle );
+    return horizon_fd_queue_pop( &horizon_server_to_client_fds, horizon_fd_client_owner(), handle, "server" );
 }
 
 #ifndef HORIZON_NO_LIBNX_EXCEPTION_HANDLER
