@@ -143,6 +143,19 @@ static BOOL nx_uses_32bit_address_space(void)
     is_32bit = (ULONG_PTR)limit <= 0x100000000;
     return is_32bit;
 }
+
+/* For the runtime's [PROGRESS], in ns: the time inside the driver's
+ * vkQueuePresentKHR and vkAcquireNextImage(2)KHR. A present waiting for the
+ * display (FIFO) or an acquire waiting for a free image shows here; what the
+ * program does between frames is the rest of the frame. Added up atomically,
+ * never logged per frame. */
+unsigned long long wine_nx_vk_present_ns, wine_nx_vk_acquire_ns;
+extern unsigned long long horizon_interrupt_time(void);  /* 100 ns */
+
+static void nx_vk_add_time( unsigned long long *total, unsigned long long start )
+{
+    __atomic_add_fetch( total, (horizon_interrupt_time() - start) * 100, __ATOMIC_RELAXED );
+}
 #endif
 
 WINE_DECLARE_DEBUG_CHANNEL(fps);
@@ -3032,6 +3045,63 @@ static BOOL swapchain_fshack_changed( struct swapchain *swapchain, struct surfac
 #endif
 }
 
+#ifdef __SWITCH__
+static const char *nx_present_mode_name( VkPresentModeKHR mode )
+{
+    switch (mode)
+    {
+    case VK_PRESENT_MODE_IMMEDIATE_KHR: return "immediate";
+    case VK_PRESENT_MODE_MAILBOX_KHR: return "mailbox";
+    case VK_PRESENT_MODE_FIFO_KHR: return "fifo";
+    case VK_PRESENT_MODE_FIFO_RELAXED_KHR: return "fifo_relaxed";
+    default: return "other";
+    }
+}
+
+static const char *nx_format_name( VkFormat format )
+{
+    switch (format)
+    {
+    case VK_FORMAT_B8G8R8A8_UNORM: return "B8G8R8A8_UNORM";
+    case VK_FORMAT_B8G8R8A8_SRGB: return "B8G8R8A8_SRGB";
+    case VK_FORMAT_R8G8B8A8_UNORM: return "R8G8B8A8_UNORM";
+    case VK_FORMAT_R8G8B8A8_SRGB: return "R8G8B8A8_SRGB";
+    case VK_FORMAT_A2B10G10R10_UNORM_PACK32: return "A2B10G10R10_UNORM";
+    case VK_FORMAT_A2R10G10B10_UNORM_PACK32: return "A2R10G10B10_UNORM";
+    case VK_FORMAT_R16G16B16A16_SFLOAT: return "R16G16B16A16_SFLOAT";
+    default: return "other";
+    }
+}
+
+static LONG nx_swapchain_logs;
+
+/* One [VKSWAP] line for each of the first swapchains: what the screen really
+ * gets (present mode, image count, size and format, after this driver's
+ * changes) and what the program asked for. A game that remakes its swapchain on
+ * every resize stops being logged after a few. */
+static void nx_vk_note_swapchain( struct vulkan_device *device, VkSwapchainKHR host_swapchain,
+                                  const VkSwapchainCreateInfoKHR *asked, const VkSwapchainCreateInfoKHR *host,
+                                  BOOL scaled )
+{
+    const LONG count = __atomic_add_fetch( &nx_swapchain_logs, 1, __ATOMIC_RELAXED );
+    uint32_t images = 0;
+
+    if (count > 6)
+    {
+        if (count == 7) nx_vk_trace( "[VKSWAP] more swapchains are made; they are not logged" );
+        return;
+    }
+    if (device->p_vkGetSwapchainImagesKHR( device->host.device, host_swapchain, &images, NULL )) images = 0;
+    nx_vk_trace( "[VKSWAP] present mode=%s images=%u extent=%ux%u format=%s(%d); asked mode=%s images=%u "
+                 "extent=%ux%u format=%s(%d)%s",
+                 nx_present_mode_name( host->presentMode ), images, host->imageExtent.width,
+                 host->imageExtent.height, nx_format_name( host->imageFormat ), host->imageFormat,
+                 nx_present_mode_name( asked->presentMode ), asked->minImageCount, asked->imageExtent.width,
+                 asked->imageExtent.height, nx_format_name( asked->imageFormat ), asked->imageFormat,
+                 scaled ? " scaled" : "" );
+}
+#endif
+
 static VkResult win32u_vkCreateSwapchainKHR( VkDevice client_device, const VkSwapchainCreateInfoKHR *create_info,
                                              const VkAllocationCallbacks *allocator, VkSwapchainKHR *ret )
 {
@@ -3172,6 +3242,9 @@ static VkResult win32u_vkCreateSwapchainKHR( VkDevice client_device, const VkSwa
         free( swapchain );
         return res;
     }
+#ifdef __SWITCH__
+    nx_vk_note_swapchain( device, host_swapchain, create_info, &create_info_host, swapchain->fshack_dpi );
+#endif
 
     vulkan_object_init( &swapchain->obj.obj, host_swapchain );
     swapchain->surface = surface;
@@ -3273,6 +3346,9 @@ static VkResult win32u_vkAcquireNextImage2KHR( VkDevice client_device, const VkA
     struct surface *surface = swapchain->surface;
     RECT client_rect;
     VkResult res;
+#ifdef __SWITCH__
+    unsigned long long start;
+#endif
 
     acquire_info_host.swapchain = swapchain->obj.host.swapchain;
     acquire_info_host.semaphore = semaphore ? semaphore->host.semaphore : 0;
@@ -3285,7 +3361,13 @@ static VkResult win32u_vkAcquireNextImage2KHR( VkDevice client_device, const VkA
         pthread_mutex_unlock( &present_lock );
     }
 #endif
+#ifdef __SWITCH__
+    start = horizon_interrupt_time();
+#endif
     res = device->p_vkAcquireNextImage2KHR( device->host.device, &acquire_info_host, image_index );
+#ifdef __SWITCH__
+    nx_vk_add_time( &wine_nx_vk_acquire_ns, start );
+#endif
 #ifdef WINE_NX_LSFG
     if (swapchain->lsfg)
     {
@@ -3322,6 +3404,9 @@ static VkResult win32u_vkAcquireNextImageKHR( VkDevice client_device, VkSwapchai
     struct surface *surface = swapchain->surface;
     RECT client_rect;
     VkResult res;
+#ifdef __SWITCH__
+    unsigned long long start;
+#endif
 
 #ifdef WINE_NX_LSFG
     if (swapchain->lsfg)
@@ -3331,9 +3416,15 @@ static VkResult win32u_vkAcquireNextImageKHR( VkDevice client_device, VkSwapchai
         pthread_mutex_unlock( &present_lock );
     }
 #endif
+#ifdef __SWITCH__
+    start = horizon_interrupt_time();
+#endif
     res = device->p_vkAcquireNextImageKHR( device->host.device, swapchain->obj.host.swapchain, timeout,
                                               semaphore ? semaphore->host.semaphore : 0, fence ? fence->host.fence : 0,
                                               image_index );
+#ifdef __SWITCH__
+    nx_vk_add_time( &wine_nx_vk_acquire_ns, start );
+#endif
 #ifdef WINE_NX_LSFG
     if (swapchain->lsfg)
     {
@@ -3979,6 +4070,7 @@ static VkResult win32u_vkQueuePresentKHR( VkQueue client_queue, const VkPresentI
 #ifdef __SWITCH__
     struct swapchain *blit_swapchain = NULL;
     struct fs_hack_image *blit_hack = NULL;
+    unsigned long long present_start;
 #endif
 
     TRACE( "queue %p, present_info %p\n", queue, present_info );
@@ -4090,6 +4182,10 @@ static VkResult win32u_vkQueuePresentKHR( VkQueue client_queue, const VkPresentI
         }
     }
 #endif
+#ifdef __SWITCH__
+    /* After the frame limit's own sleep (nx_pace_present): only the driver's time. */
+    present_start = horizon_interrupt_time();
+#endif
 #ifdef WINE_NX_LSFG
     if (!present_info->swapchainCount ||
         !wine_nx_lsfg_present( swapchain_from_handle( client_swapchains[0] )->lsfg,
@@ -4097,6 +4193,9 @@ static VkResult win32u_vkQueuePresentKHR( VkQueue client_queue, const VkPresentI
                                !swapchain_from_handle( client_swapchains[0] )->lsfg_acquires, present_info, &res ))
 #endif
     res = device->p_vkQueuePresentKHR( queue->host.queue, present_info );
+#ifdef __SWITCH__
+    nx_vk_add_time( &wine_nx_vk_present_ns, present_start );
+#endif
     pthread_mutex_unlock( &present_lock );
 
     for (uint32_t i = 0; i < present_info->swapchainCount; i++)

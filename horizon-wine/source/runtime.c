@@ -1148,6 +1148,30 @@ void wine_nx_runtime_dump_std_streams(void)
 extern ULONGLONG wine_nx_box64_executed_total __attribute__((weak));
 extern ULONGLONG wine_nx_box64_runs_total __attribute__((weak));
 
+/* Vulkan since the previous [PROGRESS] line (dlls/win32u/vulkan.c): frames
+ * presented and the time in the driver's present and acquire. Only when there
+ * were frames, so a game on a loading screen made with GDI says nothing. */
+struct runtime_vk_counts
+{
+    unsigned int presents;
+    unsigned long long present_ns, acquire_ns;
+};
+
+static int runtime_format_vk( char *buffer, size_t size, const struct runtime_vk_counts *now,
+                              struct runtime_vk_counts *last )
+{
+    unsigned int presents = now->presents - last->presents;
+    int len = 0;
+
+    buffer[0] = 0;
+    if (presents)
+        len = snprintf( buffer, size, " vk_presents=%u vk_present_ms=%llu vk_acquire_ms=%llu", presents,
+                        (now->present_ns - last->present_ns) / 1000000,
+                        (now->acquire_ns - last->acquire_ns) / 1000000 );
+    *last = *now;
+    return len;
+}
+
 /* Guest instruction throughput since the previous report. */
 static void runtime_report_interpreter(void)
 {
@@ -1179,6 +1203,10 @@ static void runtime_report_interpreter(void)
         extern unsigned long long wine_nx_usb_read_ns __attribute__((weak));
         extern unsigned int wine_nx_gl_swaps __attribute__((weak)), wine_nx_gl_calls __attribute__((weak));
         extern unsigned int wine_nx_vk_presents __attribute__((weak));
+        extern unsigned long long wine_nx_vk_present_ns __attribute__((weak));
+        extern unsigned long long wine_nx_vk_acquire_ns __attribute__((weak));
+        static struct runtime_vk_counts last_vk;
+        struct runtime_vk_counts vk_now = {0};
         extern unsigned int wine_nx_gl_persistent_failures __attribute__((weak));
         extern unsigned long long wine_nx_gl_swap_time __attribute__((weak)), wine_nx_gl_call_time __attribute__((weak));
         extern unsigned long long wine_nx_gl_copy_bytes __attribute__((weak));
@@ -1212,7 +1240,7 @@ static void runtime_report_interpreter(void)
         unsigned long long read_ms = &wine_nx_file_read_100ns
                                      ? __atomic_load_n( &wine_nx_file_read_100ns, __ATOMIC_RELAXED ) / 10000 : 0;
         unsigned int syscalls = &wine_nx_syscalls ? __atomic_load_n( &wine_nx_syscalls, __ATOMIC_RELAXED ) : 0;
-        char native[384] = "", gl[512] = "", audio[32] = "", systop[64] = "", usb[128] = "";
+        char native[384] = "", gl[512] = "", vk[192] = "", audio[32] = "", systop[64] = "", usb[128] = "";
 
         if (!start) start = now;
         if (++calls % 2) return;
@@ -1331,6 +1359,12 @@ static void runtime_report_interpreter(void)
                                  &wine_nx_gl_explicit_flushes ? wine_nx_gl_explicit_flushes : 0 );
             if (&wine_nx_gl_profile && len > 0 && len < (int)sizeof(gl)) wine_nx_gl_profile( gl + len, sizeof(gl) - len );
         }
+        if (&wine_nx_vk_presents) vk_now.presents = __atomic_load_n( &wine_nx_vk_presents, __ATOMIC_RELAXED );
+        if (&wine_nx_vk_present_ns)
+            vk_now.present_ns = __atomic_load_n( &wine_nx_vk_present_ns, __ATOMIC_RELAXED );
+        if (&wine_nx_vk_acquire_ns)
+            vk_now.acquire_ns = __atomic_load_n( &wine_nx_vk_acquire_ns, __ATOMIC_RELAXED );
+        runtime_format_vk( vk, sizeof(vk), &vk_now, &last_vk );
         /* Gaps in playback: audout ran out of queued frames. */
         if (&wine_nx_audio_underruns && wine_nx_audio_underruns)
             snprintf( audio, sizeof(audio), " audio_under=%u",
@@ -1360,7 +1394,7 @@ static void runtime_report_interpreter(void)
         log_line( "[PROGRESS] %llus reads=%u read_ms=%llu read_mb=%llu sd_reads=%u sd_ms=%llu sd_mb=%llu "
                   "sd_writes=%u sd_write_ms=%llu writes_held=%u sd_stats=%u stat_hits=%u flushes=%u/%u/%u/%u/%u "
                   "cache_hits=%u cache_mb=%u syscalls=%u "
-                  "frames=%u heap_used_mb=%llu heap_free_mb=%llu%s%s%s%s%s",
+                  "frames=%u heap_used_mb=%llu heap_free_mb=%llu%s%s%s%s%s%s",
                   (unsigned long long)(armTicksToNs( now - start ) / 1000000000ull), reads, read_ms,
                   &wine_nx_file_read_bytes
                       ? __atomic_load_n( &wine_nx_file_read_bytes, __ATOMIC_RELAXED ) >> 20 : 0,
@@ -1375,7 +1409,7 @@ static void runtime_report_interpreter(void)
                   wine_nx_sd_flush_jump, wine_nx_sd_flush_path, wine_nx_sd_flush_end,
                   wine_nx_sd_flush_close, wine_nx_sd_flush_timer,
                   __atomic_load_n( &wine_nx_sd_hits, __ATOMIC_RELAXED ), wine_nx_sd_cache_mb(), syscalls, frames,
-                  (unsigned long long)heap.uordblks >> 20, heap_free >> 20, systop, native, gl, audio, usb );
+                  (unsigned long long)heap.uordblks >> 20, heap_free >> 20, systop, native, gl, vk, audio, usb );
         {
             extern void wine_nx_thread_report( void );
             extern void horizon_memory_pool_stats( char *buffer, size_t size );
