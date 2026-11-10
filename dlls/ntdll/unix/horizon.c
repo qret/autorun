@@ -3832,6 +3832,16 @@ static struct horizon_mapping mapping_slots[8192];
 static struct horizon_object_pool backing_pool = { backing_slots, NULL, sizeof(backing_slots[0]), 4096, 0 };
 static struct horizon_object_pool mapping_pool = { mapping_slots, NULL, sizeof(mapping_slots[0]), 8192, 0 };
 static struct horizon_page_pool backing_pages;
+/* Backing pages the kernel refused as an alias source, kept until it would
+ * take them (keep_refused_source_locked). Under mapping_mutex. */
+#define HORIZON_REFUSED_SOURCES 64
+static struct
+{
+    void *addr;
+    size_t size;
+} refused_sources[HORIZON_REFUSED_SOURCES];
+static unsigned int refused_source_count;
+static unsigned long long refused_source_total;
 #ifdef WINE_NX_SWAP_POC
 #include "horizon_swap_index.h"
 static struct horizon_swap_storage swap_storage;
@@ -3992,7 +4002,8 @@ void horizon_memory_pool_stats( char *buffer, size_t size )
     pthread_mutex_lock( &section_pages_mutex );
     snprintf( buffer, size, "[MEMPOOL] arena_mb=%u arena_peak_mb=%u arena_reclaims=%llu pooled_allocs=%llu"
               " block_allocs=%llu shared_allocs=%llu backing_slots=%zu mapping_slots=%zu section_views=%llu"
-              " anchors=%u anchor_mb=%llu section_failures=%u file_views_on_demand=%u file_chunks_read=%u",
+              " anchors=%u anchor_mb=%llu section_failures=%u file_views_on_demand=%u file_chunks_read=%u"
+              " refused_sources=%llu refused_held=%u",
               (backing_pages.active_arenas + section_pages.active_arenas) * 2,
               (backing_pages.peak_arenas + section_pages.peak_arenas) * 2,
               backing_pages.reclaims + section_pages.reclaims,
@@ -4000,7 +4011,8 @@ void horizon_memory_pool_stats( char *buffer, size_t size )
               backing_pages.blocks + section_pages.blocks,
               backing_pages.shared + section_pages.shared,
               backing_pool.used, mapping_pool.used, section_view_maps, section_anchors,
-              section_anchor_bytes >> 20, section_failures, horizon_lazy_file_views, horizon_lazy_file_chunks );
+              section_anchor_bytes >> 20, section_failures, horizon_lazy_file_views, horizon_lazy_file_chunks,
+              refused_source_total, refused_source_count );
     pthread_mutex_unlock( &section_pages_mutex );
     pthread_mutex_unlock( &mapping_mutex );
 }
@@ -20111,6 +20123,75 @@ void horizon_swap_get_memory_info( unsigned long long *total, unsigned long long
 }
 #endif
 
+/*
+ * Heap pages the kernel would not take as the source of an alias.
+ *
+ * svcMapProcessCodeMemory wants a source of plain read-write heap. The graphics
+ * driver's buffers are heap too, lent to the GPU (MemAttr_IsDeviceMapped), and
+ * nvservices lets them go on its own, so malloc can hand on pages that are
+ * still lent. Megabonk asked for 3.75 MB as a Vulkan surface took the screen
+ * over from OpenGL; malloc gave a block whose first 256 KB the kernel still had
+ * as device memory, it refused the alias, and freeing the backing put the same
+ * block in the way of every later try, at any address.
+ * Pages refused that way are kept here, out of malloc's reach, and given back
+ * once the kernel says they are plain again (refused_sources, by backing_pages);
+ * the map takes other pages.
+ */
+#define HORIZON_SOURCE_TRIES 8
+
+/* Whether the kernel would take the range as an alias source as it stands. */
+static BOOL backing_source_usable( const void *addr, size_t size )
+{
+    u64 at = (u64)(uintptr_t)addr, end = at + size;
+
+    while (at < end)
+    {
+        MemoryInfo info;
+        u32 page_info;
+
+        if (R_FAILED( svcQueryMemory( &info, &page_info, at ) )) return FALSE;
+        if (info.type != MemType_Heap || info.perm != Perm_Rw || info.attr) return FALSE;
+        if (!info.size || info.addr + info.size <= at) return FALSE;
+        at = info.addr + info.size;
+    }
+    return TRUE;
+}
+
+static void free_backing_pages( void *addr, size_t size )
+{
+    if (!horizon_pages_free( &backing_pages, addr, size )) free( addr );
+}
+
+/* Gives back the refused pages the kernel would now take. */
+static void release_refused_sources_locked(void)
+{
+    unsigned int i = 0;
+
+    while (i < refused_source_count)
+    {
+        if (!backing_source_usable( refused_sources[i].addr, refused_sources[i].size ))
+        {
+            i++;
+            continue;
+        }
+        free_backing_pages( refused_sources[i].addr, refused_sources[i].size );
+        refused_sources[i] = refused_sources[--refused_source_count];
+    }
+}
+
+/* Takes the backing's pages, which the kernel refused, out of circulation;
+ * FALSE when there is no room to keep them. */
+static BOOL keep_refused_source_locked( struct horizon_backing *backing )
+{
+    if (refused_source_count == HORIZON_REFUSED_SOURCES) return FALSE;
+    refused_sources[refused_source_count].addr = backing->heap_addr;
+    refused_sources[refused_source_count].size = backing->size;
+    refused_source_count++;
+    refused_source_total++;
+    backing->heap_addr = NULL;
+    return TRUE;
+}
+
 static struct horizon_backing *create_backing_locked( size_t size, int prot, int fd, off_t offset, int flags )
 {
     struct horizon_backing *backing;
@@ -20178,7 +20259,10 @@ static int map_backing_at_locked( void *addr, size_t size, int prot, int fd, off
     struct horizon_backing *backing;
     struct horizon_mapping *mapping;
     VirtmemReservation *reservation;
+    unsigned int tries = 0;
 
+    if (refused_source_count) release_refused_sources_locked();
+again:
     if (!(backing = create_backing_locked( size, prot, fd, offset, flags )))
     {
         horizon_trace( "[HMAP] create_backing failed addr=%p size=0x%lx prot=0x%x errno=%d",
@@ -20199,11 +20283,29 @@ static int map_backing_at_locked( void *addr, size_t size, int prot, int fd, off
 
     if (map_code_memory_range( addr, backing->heap_addr, size, prot, map_errno ))
     {
-        horizon_trace( "[HMAP] map_backing failed addr=%p source=%p size=0x%lx prot=0x%x errno=%d",
-                       addr, backing->heap_addr, (unsigned long)size, prot, errno );
+        int saved_errno = errno;
+        /* The kernel says the memory state is wrong, and the source is what is
+         * wrong with it: another address would be refused just the same. */
+        BOOL refused = saved_errno == EEXIST && !backing_source_usable( backing->heap_addr, size );
+
+        horizon_trace( "[HMAP] map_backing failed addr=%p source=%p size=0x%lx prot=0x%x errno=%d%s",
+                       addr, backing->heap_addr, (unsigned long)size, prot, saved_errno,
+                       refused ? " (the source is not plain heap)" : "" );
         backing->code_reservation = NULL;
         remove_reservation_locked( reservation );
+        if (refused)
+        {
+            /* Out of memory, not in the way: the caller tries elsewhere or
+             * in smaller pieces, never this address with the same pages. */
+            saved_errno = ENOMEM;
+            if (keep_refused_source_locked( backing ) && ++tries < HORIZON_SOURCE_TRIES)
+            {
+                destroy_backing( backing );
+                goto again;
+            }
+        }
         destroy_backing( backing );
+        errno = saved_errno;
         return -1;
     }
 
