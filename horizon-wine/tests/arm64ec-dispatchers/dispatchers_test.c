@@ -23,6 +23,12 @@ void *wine_nx_arm64ec_dispatch_ret;
 
 static uint64_t recorded_args[8], recorded_stack_args[8], recorded_stack_ptr;
 static uint64_t recorded_unix[3];
+/* The 416-byte frame both dispatchers keep, read the way wine_nx_kernel_context
+ * (signal_arm64.c) reads it: x29, x30, x19-x22, x18, q8-q15, q6-q7, x23-x28,
+ * pc, x0-x8, fpcr, fpsr; sp is just above it. */
+enum { FRAME_WORDS = 416 / 8 };
+static uint64_t recorded_frame[FRAME_WORDS], recorded_unix_frame[FRAME_WORDS];
+static uint64_t recorded_unix_frame_end;
 static unsigned int recorded_syscall_id;
 static unsigned int failures;
 
@@ -44,12 +50,15 @@ uint64_t wine_nx_do_syscall( uint64_t *stack_args,
     memcpy( recorded_args, args, sizeof(args) );
     memcpy( recorded_stack_args, stack_args, sizeof(recorded_stack_args) );
     recorded_syscall_id = syscall_id;
+    memcpy( recorded_frame, stack_args - FRAME_WORDS, sizeof(recorded_frame) );
     clobber_vectors();
     return SYSCALL_RESULT;
 }
 
-int32_t __wine_unix_call_dispatcher_impl( uint64_t handle, unsigned int index, void *args )
+int32_t __wine_unix_call_dispatcher_impl( uint64_t handle, unsigned int index, void *args, const uint64_t *frame )
 {
+    memcpy( recorded_unix_frame, frame, sizeof(recorded_unix_frame) );
+    recorded_unix_frame_end = (uint64_t)(frame + FRAME_WORDS);
     recorded_unix[0] = handle;
     recorded_unix[1] = index;
     recorded_unix[2] = (uint64_t)args;
@@ -121,11 +130,29 @@ static void run_syscall(void)
             observed_state[2] == saved_host[0] - 128 );
 }
 
+/* The caller's registers at the call, as GetThreadContext gives them for a
+ * thread held in it: x19-x29 and q6-q15 as the caller had them, the
+ * arguments in x0-x7. */
+static int frame_holds_caller( const uint64_t *frame, const uint64_t *args, unsigned int count )
+{
+    unsigned int i;
+
+    for (i = 0; i < 4; i++) if (frame[2 + i] != input_nonvolatile[i]) return 0;
+    for (i = 0; i < 6; i++) if (frame[32 + i] != input_nonvolatile[4 + i]) return 0;
+    if (frame[0] != input_nonvolatile[10]) return 0;
+    if (memcmp( frame + 12, input_vec[2], 8 * 16 ) || memcmp( frame + 28, input_vec[0], 2 * 16 )) return 0;
+    for (i = 0; i < count; i++) if (frame[40 + i] != args[i]) return 0;
+    return 1;
+}
+
 static void test_syscall(void)
 {
     uint64_t target = (uint64_t)&syscall_return_target;
 
     run_syscall();
+    report( "syscall-frame-caller-registers", frame_holds_caller( recorded_frame, input_args, 8 ) &&
+            recorded_frame[48] == input_syscall_id && recorded_frame[1] == (uint64_t)&syscall_return_target &&
+            recorded_frame[6] == (uint64_t)stale_teb );
     report( "syscall-guest-return", observed_state[0] == SYSCALL_RESULT && syscall_x9_returned &&
             dispatch_ret_called && observed_state[3] == target );
 
@@ -141,6 +168,8 @@ static void test_unix(void)
     wine_nx_arm64ec_dispatch_ret = NULL;
     invoke_unix_dispatcher();
     report( "unix-call-args", !memcmp( recorded_unix, unix_inputs, sizeof(unix_inputs) ) );
+    report( "unix-frame-caller-registers", frame_holds_caller( recorded_unix_frame, unix_inputs, 3 ) &&
+            recorded_unix_frame[6] == (uint64_t)stale_teb && recorded_unix_frame_end == saved_host[0] );
     report( "unix-status-lr", observed_state[0] == UNIX_STATUS && unix_lr_returned );
     report( "unix-nonvolatile-gpr", !memcmp( observed_nonvolatile, input_nonvolatile,
                                               sizeof(input_nonvolatile) ) );
