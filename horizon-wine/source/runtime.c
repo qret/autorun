@@ -312,8 +312,11 @@ static void *log_flusher( void *arg )
         }
         if (ticks % 10 == 0) wine_nx_thread_balance();
         runtime_alternate_clean();
+        /* The game's own log too: a run that hangs or ends the console loses
+         * what is still in its buffer, the last lines before it stopped. */
         pthread_mutex_lock( &log_mutex );
         fflush( log_file );
+        if (game_log_file) fflush( game_log_file );
         pthread_mutex_unlock( &log_mutex );
         /* Writes held back from the card, the log's own among them: they
          * reach it as soon as they did when every write went straight out. */
