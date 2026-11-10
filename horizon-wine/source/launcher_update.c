@@ -14,6 +14,7 @@
 #else
 #define AUTORUN_BUILD_TAG ""
 #define AUTORUN_BUILD_EPOCH 0
+#define AUTORUN_RELEASE_NUMBER 0
 #endif
 
 struct launcher_update
@@ -34,30 +35,27 @@ struct launcher_update
 
 struct note_line { unsigned int offset, length; };
 
-static uint64_t published_time( const char *date )
+/* This fork's releases are tagged autorun_release_V<n>_<date>; any other tag is
+ * not one of them, so it is never offered over this runtime. */
+static unsigned int release_number( const char *tag )
 {
-    static const unsigned int days_before[] = {0,31,59,90,120,151,181,212,243,273,304,334};
-    unsigned int y, m, d, h, min, s;
+    unsigned int number = 0;
     int end = 0;
-    uint64_t days;
-    unsigned int leap;
 
-    if (strlen( date ) != 20 || sscanf( date, "%4u-%2u-%2uT%2u:%2u:%2uZ%n", &y, &m, &d, &h, &min, &s, &end ) != 6 ||
-        end != 20 || y < 1970 || y > 9999 || m < 1 || m > 12 || d < 1 || d > 31 || h > 23 || min > 59 || s > 59) return 0;
-    leap = !(y % 4) && ((y % 100) || !(y % 400));
-    if (d > (m == 2 ? 28 + leap : (m == 4 || m == 6 || m == 9 || m == 11) ? 30 : 31)) return 0;
-    days = (uint64_t)(y - 1970) * 365 + (y - 1) / 4 - (y - 1) / 100 + (y - 1) / 400 - 477;
-    days += days_before[m - 1] + d - 1 + (m > 2 && leap);
-    return ((days * 24 + h) * 60 + min) * 60 + s;
+    if (sscanf( tag, "autorun_release_V%u_%n", &number, &end ) != 1 || !end) return 0;
+    return number;
 }
 
+/* A release is new when its number is above this build's -- the release it is,
+ * or the last one it was built after -- and above the one an update installed.
+ * A build that knows no number of its own (one made away from the fork's
+ * history) is offered nothing: its user put it there on purpose. */
 static int new_release( const struct launcher_update *u )
 {
-    uint64_t published = published_time( u->release.published );
-    if (!strcmp( u->release.tag, AUTORUN_BUILD_TAG ) || !strcmp( u->release.tag, u->installed )) return 0;
-    const uint64_t built = AUTORUN_BUILD_EPOCH;
-    if (!built) return 0;
-    return published > built;
+    unsigned int offered = release_number( u->release.tag ), have = AUTORUN_RELEASE_NUMBER;
+
+    if (release_number( u->installed ) > have) have = release_number( u->installed );
+    return offered && have && offered > have;
 }
 
 static int download_progress( void *opaque, unsigned long long current, unsigned long long total )

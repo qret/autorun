@@ -14,8 +14,10 @@
 #include "autorun_update.h"
 #include "json_reader.h"
 
-#define RELEASE_API "https://api.github.com/repos/danfromtico/autorun/releases/latest"
-#define DOWNLOAD_PREFIX "https://github.com/danfromtico/autorun/releases/download/"
+/* This fork's releases (qret/autorun), not the authors': their runtime would
+ * replace the alias window and the rest of this one. */
+#define RELEASE_API "https://api.github.com/repos/qret/autorun/releases/latest"
+#define DOWNLOAD_PREFIX "https://github.com/qret/autorun/releases/download/"
 #define METADATA_MAX (1024u * 1024u)
 #define ARCHIVE_MAX (1024u * 1024u * 1024u)
 

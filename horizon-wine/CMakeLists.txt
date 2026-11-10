@@ -738,7 +738,16 @@ target_include_directories(wine-nx-runtime PRIVATE "${WINE_NX_PE_BUILD_DIR}/incl
 find_package(Git QUIET)
 set(AUTORUN_BUILD_TAG "")
 set(AUTORUN_BUILD_EPOCH 0)
+# The fork release this build is, or the last one it was built after: its
+# updater offers only a release with a higher number (launcher_update.c).
+set(AUTORUN_RELEASE_NUMBER 0)
 if(GIT_FOUND)
+    execute_process(COMMAND "${GIT_EXECUTABLE}" describe --tags --abbrev=0 --match "autorun_release_V*" HEAD
+        WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}/.." OUTPUT_VARIABLE AUTORUN_RELEASE_TAG
+        OUTPUT_STRIP_TRAILING_WHITESPACE ERROR_QUIET)
+    if(AUTORUN_RELEASE_TAG MATCHES "^autorun_release_V([0-9]+)_")
+        set(AUTORUN_RELEASE_NUMBER "${CMAKE_MATCH_1}")
+    endif()
     execute_process(COMMAND "${GIT_EXECUTABLE}" describe --tags --exact-match HEAD
         WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}/.." OUTPUT_VARIABLE AUTORUN_BUILD_TAG
         OUTPUT_STRIP_TRAILING_WHITESPACE ERROR_QUIET)

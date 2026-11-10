@@ -41,6 +41,29 @@ with tempfile.TemporaryDirectory(prefix='autorun-runtime-update-') as temporary:
     with ZipFile(archive_path, 'w', ZIP_DEFLATED) as archive:
         for name in managed + preserved:
             archive.writestr('switch/wine/' + name, data(name, b'new'))
+        archive.writestr('switch/wine/autorun-fork-qret.txt', b'qret/autorun')
+    # The fork's runtime-only archive (no Windows modules: the DLL repository
+    # brings them) and the authors' archive, which has no fork marker.
+    runtime_only = temporary / 'runtime-only.zip'
+    with ZipFile(runtime_only, 'w', ZIP_DEFLATED) as archive:
+        archive.writestr('switch/wine/wine-nx-runtime.nro', data('wine-nx-runtime.nro', b'new'))
+        archive.writestr('switch/wine/autorun-fork-qret.txt', b'qret/autorun')
+    foreign = temporary / 'authors.zip'
+    with ZipFile(foreign, 'w', ZIP_DEFLATED) as archive:
+        for name in managed:
+            archive.writestr('switch/wine/' + name, data(name, b'new'))
+    for archive, mode, expect in ((runtime_only, 0, b'new'), (foreign, 2, b'old')):
+        root = temporary / ('runtime-only' if mode == 0 else 'authors')
+        for name in managed + preserved:
+            path = root / name
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_bytes(data(name, b'old'))
+        subprocess.run([str(executable), str(root), str(archive), str(mode)], check=True, env=environment)
+        nro = 'wine-nx-runtime.nro'
+        assert (root / nro).read_bytes() == data(nro, expect), archive.name
+        for name in managed[1:] + preserved:
+            assert (root / name).read_bytes() == data(name, b'old'), (archive.name, name)
+        assert not (root / 'updates/transaction/journal').exists()
     for failure in (0, 1):
         root = temporary / ('rollback' if failure else 'install')
         for name in managed + preserved:
@@ -53,4 +76,5 @@ with tempfile.TemporaryDirectory(prefix='autorun-runtime-update-') as temporary:
         for name in preserved:
             assert (root / name).read_bytes() == data(name, b'old'), name
         assert not (root / 'updates/transaction/journal').exists()
-    print('app update: NRO and DLLs refreshed; settings, registry and saves preserved; rollback restored originals')
+    print('app update: NRO and DLLs refreshed; settings, registry and saves preserved; rollback restored originals; '
+          'a runtime-only fork archive installs; an archive without the fork marker is refused')

@@ -62,9 +62,15 @@ int main(int argc, char **argv)
     test_plan_limits();
     if (argc == 1) return 0;
     assert(argc == 4);
-    fail_publish = atoi(argv[3]);
+    fail_publish = atoi(argv[3]) == 1;
     enum autorun_install_result result = autorun_install_archive(argv[1], argv[2], "bundle-test", 1, NULL, NULL);
-    if (atoi(argv[3]))
+    if (atoi(argv[3]) == 2)
+    {
+        /* No fork marker: not this fork's runtime, nothing is touched. */
+        assert(result == AUTORUN_INSTALL_INVALID);
+        assert(autorun_install_recover(argv[1], 0) == 0);
+    }
+    else if (atoi(argv[3]))
     {
         assert(result == AUTORUN_INSTALL_IO);
         assert(autorun_install_recover(argv[1], 0) == 0);

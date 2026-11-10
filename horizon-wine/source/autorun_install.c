@@ -23,6 +23,9 @@
 #define INSTALL_FILE_LIMIT (512ull * 1024 * 1024)
 #define INSTALL_MAGIC 0x31555241
 #define INSTALL_NRO "wine-nx-runtime.nro"
+/* In every archive of this fork (tools/package-autorun.py): an archive without
+ * it is the authors' or someone else's, and is not put over this runtime. */
+#define FORK_MARKER "autorun-fork-qret.txt"
 
 struct install_entry
 {
@@ -484,7 +487,7 @@ enum autorun_install_result autorun_install_archive( const char *root, const cha
     char path[768], dest[768], name[512];
     uint64_t total = 0, backup_total = 0, current = 0;
     unsigned int i, j, nro_index = 0;
-    int r, transaction = 0, prepared = 0;
+    int r, transaction = 0, prepared = 0, fork_marker = 0;
     enum autorun_install_result result = AUTORUN_INSTALL_INVALID;
 
     if (!p) return AUTORUN_INSTALL_IO;
@@ -517,6 +520,7 @@ enum autorun_install_result autorun_install_archive( const char *root, const cha
         else
         {
             if (strncmp( name, "switch/wine/", 12 ) || !allowed( name + 12 )) goto done;
+            if (!strcmp( name + 12, FORK_MARKER )) fork_marker = 1;
             if (p->header.count >= INSTALL_MAX_FILES || strlen( name + 12 ) >= sizeof(e->path) ||
                 info.uncompressed_size > INSTALL_FILE_LIMIT ||
                 (info.external_fa & 0x10)) goto done;
@@ -541,13 +545,11 @@ enum autorun_install_result autorun_install_archive( const char *root, const cha
 next_entry:
         if (i + 1 < global.number_entry && unzGoToNextFile( zip ) != UNZ_OK) goto done;
     }
-    if (!has_file( p, INSTALL_NRO ) || !has_file( p, "drive_c/windows/system32/ntdll.dll" ) ||
-        !has_file( p, "drive_c/windows/syswow64/ntdll.dll" ) ||
-        !has_file( p, "drive_c/windows/syswow64/kernel32.dll" ) ||
-        !has_file( p, "drive_c/windows/syswow64/kernelbase.dll" )) goto done;
-    if (require_amd64 && (!has_file( p, "drive_c/windows/system32/winebox64ec.dll" ) ||
-        !has_file( p, "drive_c/windows/system32/kernel32.dll" ) ||
-        !has_file( p, "drive_c/windows/system32/kernelbase.dll" ))) goto done;
+    /* The Windows modules come from the DLL repository and its own updater
+     * (horizon_dlls.h): a runtime archive need not carry them. Those it
+     * carries are replaced like the runtime. */
+    (void)require_amd64;
+    if (!has_file( p, INSTALL_NRO ) || !fork_marker) goto done;
     if (!p->entries[nro_index].existed) goto done;
     {
         struct install_entry last = p->entries[nro_index];

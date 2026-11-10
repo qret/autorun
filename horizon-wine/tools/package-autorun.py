@@ -402,6 +402,12 @@ else:
         print(f'{fex_window.name} staged')
     else:
         print(f'{fex_window.name} not built; fixed-low games in the alias window will use Box64')
+# The in-app updater installs only an archive with this file in it
+# (FORK_MARKER, source/autorun_install.c): the authors' runtime has no alias
+# window and would undo this fork's.
+(stage / 'autorun-fork-qret.txt').write_text('''This runtime is the qret/autorun fork of Autorun: https://github.com/qret/autorun
+Settings, System, Check for update installs only the fork's own releases.
+''')
 subprocess.run([sys.executable, str(tools / 'verify-package.py'), str(stage), '--dlls', str(args.dlls)],
                check=True)
 
