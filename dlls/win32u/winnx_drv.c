@@ -943,6 +943,122 @@ BOOL wine_nx_drv_CreateWindowSurface( HWND hwnd, BOOL layered, const RECT *surfa
     return TRUE;
 }
 
+/* [DIALOG]: a dialog box (class #32770, as MessageBox makes) shown by the
+ * program, with its title and the text of its Static controls. Under a Vulkan
+ * or OpenGL surface such a box is not on the screen, and a game stopped on
+ * "Fatal error" looks hung; the log says what it asked. At most
+ * NX_DIALOG_LOGS a run, each text cut short. */
+#define NX_DIALOG_LOGS 16
+extern int wine_nx_screen_has_surface( void ) __attribute__((weak));
+
+/* UTF-8 text into a log line, kept on one line: quotes and backslashes
+ * escaped, line breaks as \n, other control characters as spaces. Text that
+ * does not fit ends in "..." and is never cut inside a character. */
+static size_t nx_dialog_quote( char *out, size_t size, const char *text )
+{
+    size_t len = 0;
+
+    if (size < 4)
+    {
+        if (size) out[0] = 0;
+        return 0;
+    }
+    for (; *text; text++)
+    {
+        unsigned char c = *text;
+        int escape = c == '\n' || c == '"' || c == '\\';
+
+        if (c == '\r') continue;
+        if (len + (escape ? 2 : 1) > size - 4)
+        {
+            while (len && ((unsigned char)out[len - 1] & 0xc0) == 0x80) len--;
+            if (len && (unsigned char)out[len - 1] >= 0xc0) len--;
+            memcpy( out + len, "...", 3 );
+            len += 3;
+            break;
+        }
+        if (escape)
+        {
+            out[len++] = '\\';
+            out[len++] = c == '\n' ? 'n' : c;
+        }
+        else out[len++] = c < 0x20 ? ' ' : c;
+    }
+    out[len] = 0;
+    return len;
+}
+
+/* Whether the window's class is the one named (ASCII, any case). */
+static BOOL nx_class_is( HWND hwnd, const char *want )
+{
+    WCHAR buffer[32];
+    UNICODE_STRING name = { 0, sizeof(buffer), buffer };
+    INT len = NtUserGetClassName( hwnd, FALSE, &name ), i;
+
+    for (i = 0; i < len && want[i]; i++)
+        if (buffer[i] > 0x7f || (buffer[i] | 0x20) != (want[i] | 0x20)) return FALSE;
+    return len > 0 && i == len && !want[i];
+}
+
+static void nx_window_text_utf8( HWND hwnd, char *out, size_t size )
+{
+    WCHAR text[256];
+    DWORD bytes = 0;
+    INT len = NtUserInternalGetWindowText( hwnd, text, ARRAY_SIZE(text) );
+
+    out[0] = 0;
+    if (len <= 0) return;
+    if (RtlUnicodeToUTF8N( out, size - 1, &bytes, text, len * sizeof(WCHAR) ) && !bytes) return;
+    out[bytes < size - 1 ? bytes : size - 1] = 0;
+}
+
+static void nx_note_dialog( HWND hwnd )
+{
+    /* Kept free at the end of the line for its closing quote and note. */
+    static const size_t tail = 72;
+    static LONG logs;
+    char line[1000], text[800], quoted[400];
+    HWND *children;
+    size_t len;
+    LONG count;
+    int i;
+
+    if (!&wine_nx_runtime_trace) return;
+    if (get_window_long( hwnd, GWL_STYLE ) & WS_CHILD) return;  /* a property sheet's page */
+    if (get_class_long( hwnd, GCW_ATOM, FALSE ) != 32770 && !nx_class_is( hwnd, "#32770" )) return;
+    if ((count = __atomic_add_fetch( &logs, 1, __ATOMIC_RELAXED )) > NX_DIALOG_LOGS)
+    {
+        if (count == NX_DIALOG_LOGS + 1) wine_nx_runtime_trace( "[DIALOG] more dialog boxes; they are not logged" );
+        return;
+    }
+
+    nx_window_text_utf8( hwnd, text, sizeof(text) );
+    nx_dialog_quote( quoted, 160, text );
+    len = snprintf( line, sizeof(line), "[DIALOG] title=\"%s\" text=\"", quoted );
+    if ((children = list_window_children( hwnd )))
+    {
+        int first = 1;
+
+        for (i = 0; children[i] && len + 8 < sizeof(line) - tail; i++)
+        {
+            size_t room;
+
+            if (!nx_class_is( children[i], "Static" )) continue;
+            nx_window_text_utf8( children[i], text, sizeof(text) );
+            if (!text[0]) continue;
+            if (!first) len += snprintf( line + len, sizeof(line) - len, " | " );
+            room = sizeof(line) - tail - len;
+            nx_dialog_quote( quoted, room < sizeof(quoted) ? room : sizeof(quoted), text );
+            len += snprintf( line + len, sizeof(line) - len, "%s", quoted );
+            first = 0;
+        }
+        free( children );
+    }
+    snprintf( line + len, sizeof(line) - len, "\"%s", &wine_nx_screen_has_surface && wine_nx_screen_has_surface()
+              ? " (not on the screen: an OpenGL or Vulkan surface has it)" : "" );
+    wine_nx_runtime_trace( line );
+}
+
 /**********************************************************************
  *           wine_nx_drv_WindowPosChanged
  *
@@ -956,6 +1072,7 @@ void wine_nx_drv_WindowPosChanged( HWND hwnd, HWND insert_after, HWND owner_hint
     BOOL has_old_screen_rect = wine_nx_get_cached_screen_rect( hwnd, &old_screen_rect );
 
     nxdrv_trace( "[NXDRV] WindowPosChanged surface=%d swp=%x", surface ? 1 : 0, swp_flags, 0, 0 );
+    if (swp_flags & SWP_SHOWWINDOW) nx_note_dialog( hwnd );
     if (swp_flags & SWP_HIDEWINDOW)
     {
         wine_nx_note_surface_hidden( hwnd );

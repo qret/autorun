@@ -724,6 +724,13 @@ void *wine_nx_gl_acquire_window(void)
     return window;
 }
 
+/* Whether an OpenGL or Vulkan surface has the screen, so that windows drawn
+ * with GDI are not shown ([DIALOG] in dlls/win32u/winnx_drv.c says so). */
+int wine_nx_screen_has_surface(void)
+{
+    return __atomic_load_n( &wine_nx_gl_window, __ATOMIC_RELAXED );
+}
+
 /* The OpenGL surface is destroyed; the framebuffer or the compositor may take
  * the screen back. */
 void wine_nx_gl_release_window(void)
