@@ -4465,8 +4465,43 @@ static int horizon_pipe_open_r( struct _reent *r, void *fdptr, const char *path,
     return -1;
 }
 
+/* Queued fds wait for their thread under the address of its request pipe. A
+ * thread that ended before it took its own (or its connection thread before
+ * taking the client's) leaves them there, and a later thread whose pipe came
+ * at the same address would take one for its own, its fds and handles off by
+ * one for its whole life. They go with the pipe, closed. */
+static void horizon_fd_queue_forget( struct horizon_fd_queue *queue, const struct horizon_pipe *owner )
+{
+    struct horizon_fd_message *message, **link, *gone = NULL;
+
+    pthread_mutex_lock( &queue->mutex );
+    queue->tail = NULL;
+    for (link = &queue->head; (message = *link);)
+    {
+        if (message->owner == owner)
+        {
+            *link = message->next;
+            message->next = gone;
+            gone = message;
+            continue;
+        }
+        queue->tail = message;
+        link = &message->next;
+    }
+    pthread_mutex_unlock( &queue->mutex );
+    /* Outside the lock: closing one may end another pipe, which comes here too. */
+    while ((message = gone))
+    {
+        gone = message->next;
+        close( message->fd );
+        free( message );
+    }
+}
+
 static void horizon_pipe_destroy( struct horizon_pipe *pipe )
 {
+    horizon_fd_queue_forget( &horizon_server_to_client_fds, pipe );
+    horizon_fd_queue_forget( &horizon_client_to_server_fds, pipe );
     pthread_cond_destroy( &pipe->can_write );
     pthread_cond_destroy( &pipe->can_read );
     pthread_mutex_destroy( &pipe->mutex );
