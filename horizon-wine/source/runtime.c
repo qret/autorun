@@ -4065,6 +4065,14 @@ int main( int argc, char **argv )
     mkdir( WINE_USER_DIR "/AppData/LocalLow", 0777 );
     mkdir( WINE_USER_DIR "/AppData/Local/Autorun", 0777 );
     mkdir( WINE_USER_DIR "/AppData/Roaming", 0777 );
+    /* Mesa keeps its compiled shaders in $HOME/.cache/mesa_shader_cache, and
+     * there is no $HOME here: named beside the program's own data, after the
+     * folders above are made and before Mesa starts, they can outlive the run
+     * instead of being compiled again on the next one. Capped, so a long game
+     * cannot fill the card with them. */
+    mkdir( WINE_USER_DIR "/AppData/Local/mesa-shader-cache", 0777 );
+    setenv( "MESA_SHADER_CACHE_DIR", WINE_USER_DIR "/AppData/Local/mesa-shader-cache", 1 );
+    setenv( "MESA_SHADER_CACHE_MAX_SIZE", "256M", 1 );
     /* SHGetFolderPath refuses a folder that is not there unless the caller
      * asked for it to be created, and a game that ignores that failure reads
      * its settings from the drive root instead. These are the per-user folders
