@@ -9340,8 +9340,8 @@ static int horizon_server_handle_send_hardware_message( struct horizon_server_co
         flags = mouse->flags;
         raw_device = horizon_rawinput_find( horizon_rawinput_devices, horizon_rawinput_device_count,
                                             HORIZON_RAWINPUT_USAGE_MOUSE );
-        /* A program that asked for the mouse alone gets no mouse messages and
-         * leaves the cursor where it is, as RIDEV_NOLEGACY says. */
+        /* A program that asked for the mouse alone gets no mouse messages, as
+         * RIDEV_NOLEGACY says. */
         legacy = !raw_device || !(raw_device->flags & HORIZON_RIDEV_NOLEGACY);
         if (flags & HORIZON_MOUSEEVENTF_MOVE)
         {
@@ -9377,16 +9377,14 @@ static int horizon_server_handle_send_hardware_message( struct horizon_server_co
             if (y < desktop->cursor.clip.top) y = desktop->cursor.clip.top;
             if (x >= desktop->cursor.clip.right) x = desktop->cursor.clip.right - 1;
             if (y >= desktop->cursor.clip.bottom) y = desktop->cursor.clip.bottom - 1;
-            if (legacy)
-            {
-                desktop->cursor.x = x;
-                desktop->cursor.y = y;
-            }
-            else
-            {
-                x = desktop->cursor.x;
-                y = desktop->cursor.y;
-            }
+            /* The cursor follows the mouse with NOLEGACY too, as Wine's server
+             * moves it before it drops the message. Held where it was, it is
+             * the point windows are hit-tested at and the position handed back
+             * with the raw event, (0,0) until something else moves it: DKII-DX
+             * took that for its origin and could not go up or left. Only the
+             * mouse messages, below, stay with legacy devices. */
+            desktop->cursor.x = x;
+            desktop->cursor.y = y;
         }
         else
         {

@@ -38,9 +38,11 @@ assert send.index('horizon_server_queue_raw_mouse_locked') < send.index('HORIZON
 assert 'legacy = !raw_device || !(raw_device->flags & HORIZON_RIDEV_NOLEGACY)' in send
 assert 'if (legacy && (flags & HORIZON_MOUSEEVENTF_MOVE)' in send
 assert 'if (!legacy) continue;' in send
-# And the cursor stays where it is for one.
+# But the cursor follows the mouse for one too, as Wine's server moves it:
+# held still, it is the point hit-tested and handed back with the raw event,
+# and DKII-DX took (0,0) for its origin.
 cursor = send.index('desktop->cursor.x = x;')
-assert send.rindex('if (legacy)', 0, cursor) > send.index('mouse->x - horizon_pointed_at_x')
+assert 'if (legacy)' not in send[send.index('if (x < desktop->cursor.clip.left)'):cursor]
 
 message = function(horizon, 'static int horizon_server_handle_get_message(')
 assert 'HORIZON_RIM_TYPEMOUSE' in message and 'queued->raw_m' in message
