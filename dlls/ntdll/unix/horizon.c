@@ -16962,6 +16962,56 @@ int horizon_server_sync_call( unsigned int tid, const void *message, const void 
     return 1;
 }
 
+/* How the process's threads are spent against the kernel's limit (96 for an
+ * application): [BUDGET] gives the threads in use, the limit and the peak, the
+ * Windows threads, the server's connection threads, the creations refused and
+ * the waits for a place (lost/all) with the time spent in them. Every 30 s
+ * while the server works, and at the first, second, fourth... refusal while a
+ * program runs. */
+#define HORIZON_BUDGET_REPORT_NS 30000000000ull
+
+static unsigned int horizon_threads_refused;
+static unsigned int horizon_threads_waits, horizon_threads_waits_lost;
+static unsigned long long horizon_threads_waited_ns;
+static unsigned long long horizon_budget_reported;
+
+static void horizon_thread_budget_report( void )
+{
+    s64 used = -1, limit = -1, peak = -1;
+    u64 resource = 0;
+    char line[256];
+
+    if (R_SUCCEEDED(svcGetInfo( &resource, InfoType_ResourceLimit, INVALID_HANDLE, 0 )))
+    {
+        svcGetResourceLimitCurrentValue( &used, resource, LimitableResource_Threads );
+        svcGetResourceLimitLimitValue( &limit, resource, LimitableResource_Threads );
+        svcGetResourceLimitPeakValue( &peak, resource, LimitableResource_Threads );
+        svcCloseHandle( resource );
+    }
+    snprintf( line, sizeof(line),
+              "[BUDGET] threads=%lld/%lld peak=%lld windows=%d servers=%d refused=%u waits=%u/%u waited_ms=%llu",
+              (long long)used, (long long)limit, (long long)peak,
+              (int)__atomic_load_n( &horizon_lifecycle.tebs, __ATOMIC_RELAXED ),
+              (int)__atomic_load_n( &horizon_lifecycle.connections, __ATOMIC_RELAXED ),
+              __atomic_load_n( &horizon_threads_refused, __ATOMIC_RELAXED ),
+              __atomic_load_n( &horizon_threads_waits_lost, __ATOMIC_RELAXED ),
+              __atomic_load_n( &horizon_threads_waits, __ATOMIC_RELAXED ),
+              __atomic_load_n( &horizon_threads_waited_ns, __ATOMIC_RELAXED ) / 1000000ull );
+    wine_nx_runtime_trace( line );
+}
+
+/* After each request a connection thread serves: one clock read. */
+static void horizon_thread_budget_tick( void )
+{
+    unsigned long long now = armTicksToNs( armGetSystemTick() );
+    unsigned long long last = __atomic_load_n( &horizon_budget_reported, __ATOMIC_RELAXED );
+
+    if (last && now - last < HORIZON_BUDGET_REPORT_NS) return;
+    if (!__atomic_compare_exchange_n( &horizon_budget_reported, &last, now, 0, __ATOMIC_RELAXED, __ATOMIC_RELAXED ))
+        return;
+    if (last) horizon_thread_budget_report();
+}
+
 static void *horizon_server_thread( void *param )
 {
     struct horizon_server_connection *connection = param;
@@ -17564,6 +17614,7 @@ static void *horizon_server_thread( void *param )
         }
 
         free( request_data );
+        horizon_thread_budget_tick();
         if (status) goto done;
     }
 
@@ -20998,7 +21049,144 @@ static Result check_thread_local_reservations( u64 *conflict )
 
 extern Result __real_svcCreateThread( Handle *handle, ThreadFunc entry, void *arg, void *stack, s32 priority, s32 core );
 
-Result __wrap_svcCreateThread( Handle *handle, ThreadFunc entry, void *arg, void *stack, s32 priority, s32 core )
+/* A thread creation that finds no free place among the process's threads
+ * (96) waits for one while a program runs, instead of being refused: games
+ * start short loading and shader threads in bursts, and DXVK ends the process
+ * when it is refused a thread. The runtime sets this once its start-up, which
+ * fills the limit on purpose (hold_thread_local_pages), is over; a program
+ * being closed is refused at once again. */
+int wine_nx_thread_waits_for_place;
+
+#define HORIZON_THREAD_WAIT_NS            20000000000ull
+#define HORIZON_THREAD_WAIT_STEP_NS       2000000ll
+#define HORIZON_THREAD_WAIT_SLOW_AFTER_NS 100000000ull
+#define HORIZON_THREAD_WAIT_SLOW_STEP_NS  20000000ll
+#define HORIZON_THREAD_WAIT_NOTE_NS       5000000000ull
+
+static int horizon_thread_may_wait( void )
+{
+    extern volatile int wine_nx_quit_requested __attribute__((weak));
+
+    if (&wine_nx_quit_requested && wine_nx_quit_requested) return 0;
+    return __atomic_load_n( &wine_nx_thread_waits_for_place, __ATOMIC_RELAXED ) &&
+           __atomic_load_n( &horizon_lifecycle.tebs, __ATOMIC_RELAXED ) > 0;
+}
+
+static void horizon_thread_refused( void )
+{
+    unsigned int refused;
+
+    if (!__atomic_load_n( &horizon_lifecycle.tebs, __ATOMIC_RELAXED )) return;
+    refused = __atomic_add_fetch( &horizon_threads_refused, 1, __ATOMIC_RELAXED );
+    if (!(refused & (refused - 1))) horizon_thread_budget_report();
+}
+
+static void horizon_thread_waited( unsigned long long ns, int placed )
+{
+    unsigned int waits = __atomic_add_fetch( &horizon_threads_waits, 1, __ATOMIC_RELAXED );
+    char line[128];
+
+    __atomic_add_fetch( &horizon_threads_waited_ns, ns, __ATOMIC_RELAXED );
+    if (!placed) __atomic_add_fetch( &horizon_threads_waits_lost, 1, __ATOMIC_RELAXED );
+    if (waits > 8 && (waits & (waits - 1))) return;
+    snprintf( line, sizeof(line), "[THREAD] limit reached; waited %llu ms, %s (wait %u)", ns / 1000000ull,
+              placed ? "a place came free" : "no place came free", waits );
+    wine_nx_runtime_trace( line );
+}
+
+/* At the first note of a long wait: where the waiting thread was called from. */
+static void horizon_thread_still_waiting( unsigned long long ns, int first )
+{
+    Thread *self = threadGetSelf();
+    uintptr_t low = self ? (uintptr_t)self->stack_mirror : 0;
+    uintptr_t high = self ? low + self->stack_sz : 0;
+    uintptr_t *frame = __builtin_frame_address( 0 );
+    char line[256];
+    int len, depth;
+
+    snprintf( line, sizeof(line), "[THREAD] limit reached; still waiting for a place after %llu s",
+              ns / 1000000000ull );
+    wine_nx_runtime_trace( line );
+    if (!first) return;
+    len = snprintf( line, sizeof(line), "[THREAD] the thread waiting for a place: h=%#x, called from",
+                    threadGetCurHandle() );
+    for (depth = 0; depth < 12 && len > 0 && len < (int)sizeof(line) - 20; depth++)
+    {
+        uintptr_t *next;
+
+        if ((uintptr_t)frame < low || (uintptr_t)frame + 16 > high || ((uintptr_t)frame & 15)) break;
+        len += snprintf( line + len, sizeof(line) - len, " %#lx", (unsigned long)frame[1] );
+        next = (uintptr_t *)frame[0];
+        if (next <= frame) break;
+        frame = next;
+    }
+    wine_nx_runtime_trace( line );
+}
+
+int horizon_pthread_ended( pthread_t thread )
+{
+    return R_SUCCEEDED( svcWaitSynchronizationSingle( *(Handle *)thread, 0 ) );
+}
+
+/* Joins the connection threads that have ended, and no other: the caller
+ * never waits. */
+static unsigned int horizon_zombie_reap_ended( struct horizon_zombie_list *list )
+{
+    struct horizon_zombie **link, *node, *ended = NULL;
+    unsigned int joined = 0;
+
+    pthread_mutex_lock( &list->lock );
+    for (link = &list->head; (node = *link);)
+    {
+        if (!horizon_pthread_ended( node->thread ))
+        {
+            link = &node->next;
+            continue;
+        }
+        *link = node->next;
+        node->next = ended;
+        ended = node;
+    }
+    pthread_mutex_unlock( &list->lock );
+    for (; (node = ended); joined++)
+    {
+        ended = node->next;
+        pthread_join( node->thread, NULL );
+        free( node );
+    }
+    if (!joined) return 0;
+    pthread_mutex_lock( &list->lock );
+    list->pending -= joined;
+    list->reaped += joined;
+    pthread_mutex_unlock( &list->lock );
+    return joined;
+}
+
+static unsigned int horizon_reap_ended_threads( void )
+{
+    extern unsigned int horizon_join_ended_thread(void);  /* thread.c */
+
+    return horizon_zombie_reap_ended( &horizon_server_zombies ) + horizon_join_ended_thread();
+}
+
+static int horizon_threads_at_limit( void )
+{
+    s64 used = 0, limit = 0;
+    u64 resource = 0;
+    Result rc;
+
+    if (R_FAILED( svcGetInfo( &resource, InfoType_ResourceLimit, INVALID_HANDLE, 0 ) ) || !resource) return 0;
+    rc = svcGetResourceLimitCurrentValue( &used, resource, LimitableResource_Threads );
+    if (R_SUCCEEDED(rc)) rc = svcGetResourceLimitLimitValue( &limit, resource, LimitableResource_Threads );
+    svcCloseHandle( resource );
+    return R_SUCCEEDED(rc) && limit > 0 && used >= limit;
+}
+
+/* At the limit the kernel waits up to 10 s for an ended thread nobody has
+ * joined yet, and the creation held mapping_mutex all that time: a creation
+ * that may wait returns at once instead and waits outside. */
+static Result horizon_create_thread_once( Handle *handle, ThreadFunc entry, void *arg, void *stack, s32 priority,
+                                          s32 core, int may_wait, unsigned int *tls_retries )
 {
     Result rc = 0;
     unsigned int retries = 0;
@@ -21011,6 +21199,11 @@ Result __wrap_svcCreateThread( Handle *handle, ThreadFunc entry, void *arg, void
         Handle created;
         Result close_rc;
 
+        if (may_wait && horizon_threads_at_limit())
+        {
+            rc = MAKERESULT( Module_Kernel, KernelError_OutOfResource );
+            break;
+        }
         rc = __real_svcCreateThread( &created, entry, arg, stack, priority, core );
         if (R_FAILED(rc)) break;
         rc = check_thread_local_reservations( &conflict );
@@ -21029,6 +21222,35 @@ Result __wrap_svcCreateThread( Handle *handle, ThreadFunc entry, void *arg, void
         }
     }
     pthread_mutex_unlock( &mapping_mutex );
+    *tls_retries += retries;
+    return rc;
+}
+
+Result __wrap_svcCreateThread( Handle *handle, ThreadFunc entry, void *arg, void *stack, s32 priority, s32 core )
+{
+    unsigned long long waited_from = 0, noted = 0, now = 0;
+    unsigned int retries = 0;
+    Result rc;
+
+    for (;;)
+    {
+        int may_wait = horizon_thread_may_wait();
+
+        rc = horizon_create_thread_once( handle, entry, arg, stack, priority, core, may_wait, &retries );
+        if (rc != MAKERESULT( Module_Kernel, KernelError_OutOfResource ) || !may_wait) break;
+        if (horizon_reap_ended_threads()) continue;
+        now = armTicksToNs( armGetSystemTick() );
+        if (!waited_from) waited_from = noted = now;
+        else if (now - waited_from >= HORIZON_THREAD_WAIT_NS) break;
+        if (now - noted >= HORIZON_THREAD_WAIT_NOTE_NS)
+        {
+            horizon_thread_still_waiting( now - waited_from, noted == waited_from );
+            noted = now;
+        }
+        svcSleepThread( now - waited_from < HORIZON_THREAD_WAIT_SLOW_AFTER_NS ? HORIZON_THREAD_WAIT_STEP_NS
+                                                                              : HORIZON_THREAD_WAIT_SLOW_STEP_NS );
+    }
+    if (waited_from) horizon_thread_waited( armTicksToNs( armGetSystemTick() ) - waited_from, R_SUCCEEDED(rc) );
     if (R_FAILED(rc))
     {
         u64 resource = 0;
@@ -21044,6 +21266,7 @@ Result __wrap_svcCreateThread( Handle *handle, ThreadFunc entry, void *arg, void
         snprintf( message, sizeof(message), "[THREAD] create failed rc=%#x threads=%lld/%lld tls_retries=%u",
                   rc, (long long)used, (long long)limit, retries );
         wine_nx_runtime_trace( message );
+        horizon_thread_refused();
     }
     return rc;
 }

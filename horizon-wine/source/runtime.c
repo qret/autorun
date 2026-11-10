@@ -4700,6 +4700,14 @@ int main( int argc, char **argv )
      * to go, and before the program runs or makes a thread of its own. */
     if (!low_window_available) hold_thread_local_pages( target_machine == IMAGE_FILE_MACHINE_AMD64 );
     else log_line( "[TLS] kernel TLS stays above 4 GiB; placeholder threads not needed" );
+    /* The placeholders fill the thread limit on purpose and are refused at
+     * once; from here a creation at the limit waits for a place (horizon.c,
+     * __wrap_svcCreateThread). */
+    {
+        extern int wine_nx_thread_waits_for_place;
+
+        wine_nx_thread_waits_for_place = 1;
+    }
     {
         params = runtime_create_process_params( target, &main_nt_name, dos_path, sizeof(dos_path) );
         if (!params)
