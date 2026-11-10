@@ -39,9 +39,12 @@ struct note_line { unsigned int offset, length; };
  * not one of them, so it is never offered over this runtime. */
 static unsigned int release_number( const char *tag )
 {
+    static const char prefix[] = "autorun_release_V";
     unsigned int number = 0;
     int end = 0;
 
+    /* %u alone would take "-1" (as UINT_MAX), "+1" or " 1". */
+    if (strncmp( tag, prefix, sizeof(prefix) - 1 ) || !isdigit( (unsigned char)tag[sizeof(prefix) - 1] )) return 0;
     if (sscanf( tag, "autorun_release_V%u_%n", &number, &end ) != 1 || !end) return 0;
     return number;
 }
