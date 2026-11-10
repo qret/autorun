@@ -79,6 +79,8 @@ struct stat;
 extern int horizon_stat_open_file( const char *path, struct stat *st );
 extern const char *horizon_null_path(void);
 extern int horizon_is_null_fd( int fd );
+extern const char *horizon_cdrom_root(void);
+extern const char *horizon_cdrom_label( unsigned int *serial );
 
 /* Live resources that each Wine thread owns; updated atomically. */
 struct horizon_lifecycle_counters

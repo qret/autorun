@@ -50,6 +50,7 @@
 # include <sys/iosupport.h>
 # include <sys/statvfs.h>
 # include "horizon_runtime_paths.h"
+# include "horizon_cdrom.h"
 #endif
 #ifdef HAVE_SYS_SYSCALL_H
 # include <sys/syscall.h>
@@ -2247,6 +2248,134 @@ static unsigned int server_get_unix_name( HANDLE handle, char **unix_name )
     return ret;
 }
 
+#ifdef __SWITCH__
+/* The disc drive (horizon_cdrom.h), looked at once a process: the player
+ * puts the disc's folder on the card before starting the game. */
+static struct
+{
+    int present;
+    char label[HORIZON_CDROM_LABEL_SIZE];
+    unsigned int serial;
+} horizon_cdrom;
+static pthread_once_t horizon_cdrom_once = PTHREAD_ONCE_INIT;
+
+static size_t horizon_cdrom_read_file( const char *name, char *data, size_t size )
+{
+    char path[sizeof(WINE_NX_RUNTIME_DRIVE_D) + 32];
+    ssize_t got;
+    int fd;
+
+    snprintf( path, sizeof(path), "%s/%s", WINE_NX_RUNTIME_DRIVE_D, name );
+    if ((fd = open( path, O_RDONLY )) == -1) return 0;
+    got = read( fd, data, size );
+    close( fd );
+    return got > 0 ? got : 0;
+}
+
+static void horizon_cdrom_init(void)
+{
+    char data[512];
+    struct stat st;
+    size_t size;
+
+    if (stat( WINE_NX_RUNTIME_DRIVE_D, &st ) || !S_ISDIR( st.st_mode )) return;
+    size = horizon_cdrom_read_file( ".windows-label", data, sizeof(data) );
+    horizon_cdrom_parse_label( data, size, horizon_cdrom.label, sizeof(horizon_cdrom.label) );
+    size = horizon_cdrom_read_file( ".windows-serial", data, sizeof(data) );
+    horizon_cdrom.serial = horizon_cdrom_parse_serial( data, size );
+    horizon_cdrom.present = 1;
+}
+
+/* The disc's folder, or NULL when there is none. */
+const char *horizon_cdrom_root(void)
+{
+    pthread_once( &horizon_cdrom_once, horizon_cdrom_init );
+    return horizon_cdrom.present ? WINE_NX_RUNTIME_DRIVE_D : NULL;
+}
+
+/* The disc's label in UTF-8 and its serial number. */
+const char *horizon_cdrom_label( unsigned int *serial )
+{
+    pthread_once( &horizon_cdrom_once, horizon_cdrom_init );
+    if (serial) *serial = horizon_cdrom.serial;
+    return horizon_cdrom.label;
+}
+
+static BOOL horizon_cdrom_holds( const char *unix_name )
+{
+    const char *root = horizon_cdrom_root();
+
+    return root && horizon_cdrom_path_on( root, unix_name );
+}
+
+/* Whether a handle's file or directory is on the disc. Asks the server for
+ * its name only when there is a disc. */
+static BOOL horizon_cdrom_handle( HANDLE handle )
+{
+    char *unix_name;
+    BOOL ret;
+
+    if (!horizon_cdrom_root() || server_get_unix_name( handle, &unix_name )) return FALSE;
+    ret = horizon_cdrom_holds( unix_name );
+    free( unix_name );
+    return ret;
+}
+
+/* What NtQueryVolumeInformationFile tells of the disc: a CD-ROM file system,
+ * read only, CDFS -- what Wine gives a mounted ISO 9660 disc -- with the
+ * label and serial number of the files in its root. */
+static NTSTATUS horizon_cdrom_volume_info( FS_INFORMATION_CLASS info_class, void *buffer, ULONG length,
+                                           ULONG_PTR *size )
+{
+    static const WCHAR cdfsW[] = {'C','D','F','S'};
+
+    switch (info_class)
+    {
+    case FileFsDeviceInformation:
+    {
+        FILE_FS_DEVICE_INFORMATION *info = buffer;
+
+        if (length < sizeof(*info)) return STATUS_BUFFER_TOO_SMALL;
+        info->DeviceType = FILE_DEVICE_CD_ROM_FILE_SYSTEM;
+        info->Characteristics = FILE_REMOVABLE_MEDIA | FILE_READ_ONLY_DEVICE | FILE_DEVICE_IS_MOUNTED;
+        *size = sizeof(*info);
+        return STATUS_SUCCESS;
+    }
+    case FileFsAttributeInformation:
+    {
+        FILE_FS_ATTRIBUTE_INFORMATION *info = buffer;
+
+        if (length < sizeof(*info)) return STATUS_INFO_LENGTH_MISMATCH;
+        info->FileSystemAttributes = FILE_READ_ONLY_VOLUME;
+        info->MaximumComponentNameLength = 221;
+        info->FileSystemNameLength = min( sizeof(cdfsW), length - offsetof( FILE_FS_ATTRIBUTE_INFORMATION, FileSystemName ) );
+        memcpy( info->FileSystemName, cdfsW, info->FileSystemNameLength );
+        *size = offsetof( FILE_FS_ATTRIBUTE_INFORMATION, FileSystemName ) + info->FileSystemNameLength;
+        return STATUS_SUCCESS;
+    }
+    case FileFsVolumeInformation:
+    {
+        FILE_FS_VOLUME_INFORMATION *info = buffer;
+        WCHAR label[HORIZON_CDROM_LABEL_SIZE];
+        unsigned int serial, len;
+        const char *labelA = horizon_cdrom_label( &serial );
+
+        if (length < sizeof(*info)) return STATUS_INFO_LENGTH_MISMATCH;
+        len = ntdll_umbstowcs( labelA, strlen( labelA ), label, ARRAY_SIZE(label) );
+        info->VolumeCreationTime.QuadPart = 0;
+        info->VolumeSerialNumber = serial;
+        info->VolumeLabelLength = min( len * sizeof(WCHAR), length - offsetof( FILE_FS_VOLUME_INFORMATION, VolumeLabel ) );
+        info->SupportsObjects = FALSE;
+        memcpy( info->VolumeLabel, label, info->VolumeLabelLength );
+        *size = offsetof( FILE_FS_VOLUME_INFORMATION, VolumeLabel ) + info->VolumeLabelLength;
+        return STATUS_SUCCESS;
+    }
+    default:
+        return STATUS_NOT_SUPPORTED;
+    }
+}
+#endif
+
 static NTSTATUS server_get_name_info( HANDLE handle, FILE_NAME_INFORMATION *info, LONG *name_len )
 {
 #ifdef __SWITCH__
@@ -4067,6 +4196,9 @@ static NTSTATUS nt_to_unix_file_name_no_root( OBJECT_ATTRIBUTES *attr, UNICODE_S
 
         if (prefix[0] == 'c') drive_root = WINE_NX_RUNTIME_DRIVE_C;
         else if (prefix[0] == 'z') drive_root = "sdmc:";
+        /* The disc's folder, when there is one, is D: before a USB volume. */
+        else if (prefix[0] == HORIZON_CDROM_LETTER - 'A' + 'a' && horizon_cdrom_root())
+            drive_root = horizon_cdrom_root();
         else if (prefix[0] >= 'd' && prefix[0] <= 'h')
         {
             /* USB volumes as the runtime mounts them: D: is ums0:, E: is ums1:. */
@@ -5068,6 +5200,13 @@ NTSTATUS WINAPI NtCreateFile( HANDLE *handle, ACCESS_MASK access, OBJECT_ATTRIBU
         status = STATUS_SUCCESS;
     }
 
+#ifdef __SWITCH__
+    /* The disc is read only, whichever name reaches it. */
+    if (!status && horizon_cdrom_holds( unix_name ) &&
+        (status = horizon_cdrom_open_status( access, disposition, options, ea_length, !created )))
+        goto done;
+#endif
+
     if (status == STATUS_SUCCESS)
     {
         name_hidden = is_hidden_file( unix_name );
@@ -5842,6 +5981,12 @@ NTSTATUS WINAPI NtSetInformationFile( HANDLE handle, IO_STATUS_BLOCK *io,
             status = get_nt_and_unix_names( &attr, &nt_name, &unix_name, FILE_OPEN_IF, TRUE );
             if (status == STATUS_SUCCESS || status == STATUS_NO_SUCH_FILE)
             {
+#ifdef __SWITCH__
+                /* Nothing moves onto the disc or off it. */
+                if (horizon_cdrom_holds( unix_name ) || horizon_cdrom_handle( handle ))
+                    status = STATUS_ACCESS_DENIED;
+                else
+#endif
                 SERVER_START_REQ( set_fd_name_info )
                 {
                     req->handle   = wine_server_obj_handle( handle );
@@ -8018,6 +8163,16 @@ NTSTATUS WINAPI NtQueryVolumeInformationFile( HANDLE handle, IO_STATUS_BLOCK *io
     else if (status) return io->Status = status;
 
     io->Information = 0;
+
+#ifdef __SWITCH__
+    if ((info_class == FileFsDeviceInformation || info_class == FileFsAttributeInformation ||
+         info_class == FileFsVolumeInformation) && fd_type != FD_TYPE_SOCKET && horizon_cdrom_handle( handle ))
+    {
+        status = horizon_cdrom_volume_info( info_class, buffer, length, &io->Information );
+        if (needs_close) close( fd );
+        return io->Status = status;
+    }
+#endif
 
     switch( info_class )
     {

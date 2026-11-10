@@ -66,6 +66,7 @@
 #include "horizon_read_redirect.h"
 #include "horizon_window_redirect.h"
 #include "horizon_object_dirs.h"
+#include "horizon_cdrom.h"
 #include "horizon_nsi.h"
 #include "horizon_keyboard.h"
 #include "horizon_mouse.h"
@@ -7883,6 +7884,8 @@ static int horizon_server_handle_get_directory_entries( struct horizon_server_co
                 root[3] = '0' + i;
                 if (FindDevice( root ) >= 0) drive_mask |= 1u << ('D' - 'A' + i);
             }
+            /* The disc's folder is D: whether or not a USB volume is. */
+            if (horizon_cdrom_root()) drive_mask |= 1u << (HORIZON_CDROM_LETTER - 'A');
         }
         reply.header.error = horizon_object_dir_entries( dir, drive_mask, request->index, request->max_count,
                                                          max < sizeof(data) ? max : sizeof(data), data,
