@@ -53,6 +53,7 @@
 #include "dxvk_releases.h"
 #include "horizon_dlls.h"
 #include "horizon_dll_features.h"
+#include "autorun_version.h"
 #ifdef WINE_NX_SWAP_POC
 #include "swap_file.h"
 #include "horizon_swap.h"
@@ -1148,6 +1149,94 @@ void wine_nx_runtime_dump_std_streams(void)
 extern ULONGLONG wine_nx_box64_executed_total __attribute__((weak));
 extern ULONGLONG wine_nx_box64_runs_total __attribute__((weak));
 
+/* The clock rates the console runs at, in MHz: CPU, GPU and memory (EMC),
+ * read through clkrst (system 8.0.0 and later) and never set. A log
+ * then says whether the run was docked, handheld or overclocked (sys-clk).
+ * Reading is a few requests to pcv, made from the log flusher. */
+static int runtime_clocks_off;
+
+static Result runtime_read_clocks( unsigned int mhz[3] )
+{
+    static const PcvModuleId modules[3] = { PcvModuleId_CpuBus, PcvModuleId_GPU, PcvModuleId_EMC };
+    Result rc = clkrstInitialize();
+    unsigned int i;
+
+    if (R_FAILED( rc )) return rc;
+    for (i = 0; i < 3; i++)
+    {
+        ClkrstSession session;
+        u32 hz = 0;
+
+        if (R_FAILED( rc = clkrstOpenSession( &session, modules[i], 3 ) )) break;
+        rc = clkrstGetClockRate( &session, &hz );
+        clkrstCloseSession( &session );
+        if (R_FAILED( rc )) break;
+        mhz[i] = hz / 1000000;
+    }
+    clkrstExit();
+    return rc;
+}
+
+/* [CLOCKS] once, as a program starts, with how long the reading took; a
+ * refusal is said once and the clocks are left alone from then on. */
+static void runtime_log_clocks(void)
+{
+    unsigned int mhz[3] = {0};
+    u64 start = armGetSystemTick();
+    Result rc = runtime_read_clocks( mhz );
+    unsigned long long us = armTicksToNs( armGetSystemTick() - start ) / 1000;
+
+    if (R_FAILED( rc ))
+    {
+        runtime_clocks_off = 1;
+        log_line( "[CLOCKS] not read: clkrst rc=%#x; this log has no clock rates", rc );
+        return;
+    }
+    log_line( "[CLOCKS] cpu=%u MHz gpu=%u MHz mem=%u MHz (read in %llu us)", mhz[0], mhz[1], mhz[2], us );
+}
+
+/* " clk_mhz=cpu/gpu/mem" for a [PROGRESS] line, or nothing. */
+static void runtime_format_clocks( char *buffer, size_t size )
+{
+    unsigned int mhz[3] = {0};
+    Result rc;
+
+    buffer[0] = 0;
+    if (runtime_clocks_off) return;
+    if (R_FAILED( rc = runtime_read_clocks( mhz ) ))
+    {
+        runtime_clocks_off = 1;
+        log_line( "[CLOCKS] not read: clkrst rc=%#x; no more clock rates in [PROGRESS]", rc );
+        return;
+    }
+    snprintf( buffer, size, " clk_mhz=%u/%u/%u", mhz[0], mhz[1], mhz[2] );
+}
+
+/* Which parts this build is made of, all from CMake (autorun_version.h): a log
+ * from a log then says what it was run with without asking. */
+static void runtime_log_versions(void)
+{
+    char release[96];
+
+    /* A release's own tag, or V<n>+ for a build made after release n. */
+    if (AUTORUN_BUILD_TAG[0]) snprintf( release, sizeof(release), "%s", AUTORUN_BUILD_TAG );
+    else snprintf( release, sizeof(release), "V%u+", AUTORUN_RELEASE_NUMBER );
+    log_line( "[VERSIONS] autorun=%s commit=%s runtime=%s wine=%s fex=%s box64=%s mesa=%s libnx=%s switch-dev=%s",
+              release, AUTORUN_COMMIT[0] ? AUTORUN_COMMIT : "unknown", WINE_NX_RUNTIME_BUILD, AUTORUN_WINE_VERSION,
+#ifdef WINE_NX_FEX
+              AUTORUN_FEX_VERSION,
+#else
+              "none",
+#endif
+              AUTORUN_BOX64_VERSION,
+#ifdef WINE_NX_MESA_SWITCH
+              AUTORUN_MESA_REVISION,
+#else
+              "devkitPro",
+#endif
+              AUTORUN_LIBNX_REVISION, AUTORUN_SWITCH_DEV );
+}
+
 /* Vulkan since the previous [PROGRESS] line (dlls/win32u/vulkan.c): frames
  * presented and the time in the driver's present and acquire, only when there
  * were frames, so a game on a loading screen made with GDI says nothing. Then,
@@ -1258,7 +1347,7 @@ static void runtime_report_interpreter(void)
         unsigned long long read_ms = &wine_nx_file_read_100ns
                                      ? __atomic_load_n( &wine_nx_file_read_100ns, __ATOMIC_RELAXED ) / 10000 : 0;
         unsigned int syscalls = &wine_nx_syscalls ? __atomic_load_n( &wine_nx_syscalls, __ATOMIC_RELAXED ) : 0;
-        char native[384] = "", gl[512] = "", vk[256] = "", audio[32] = "", systop[64] = "", usb[128] = "";
+        char native[384] = "", gl[512] = "", vk[256] = "", clk[48] = "", audio[32] = "", systop[64] = "", usb[128] = "";
 
         if (!start) start = now;
         if (++calls % 2) return;
@@ -1395,6 +1484,7 @@ static void runtime_report_interpreter(void)
             vk_now.shader_ns = __atomic_load_n( &wine_nx_nak_shader_ns, __ATOMIC_RELAXED );
         }
         runtime_format_vk( vk, sizeof(vk), &vk_now, &last_vk );
+        runtime_format_clocks( clk, sizeof(clk) );
         /* Gaps in playback: audout ran out of queued frames. */
         if (&wine_nx_audio_underruns && wine_nx_audio_underruns)
             snprintf( audio, sizeof(audio), " audio_under=%u",
@@ -1424,7 +1514,7 @@ static void runtime_report_interpreter(void)
         log_line( "[PROGRESS] %llus reads=%u read_ms=%llu read_mb=%llu sd_reads=%u sd_ms=%llu sd_mb=%llu "
                   "sd_writes=%u sd_write_ms=%llu writes_held=%u sd_stats=%u stat_hits=%u flushes=%u/%u/%u/%u/%u "
                   "cache_hits=%u cache_mb=%u syscalls=%u "
-                  "frames=%u heap_used_mb=%llu heap_free_mb=%llu%s%s%s%s%s%s",
+                  "frames=%u heap_used_mb=%llu heap_free_mb=%llu%s%s%s%s%s%s%s",
                   (unsigned long long)(armTicksToNs( now - start ) / 1000000000ull), reads, read_ms,
                   &wine_nx_file_read_bytes
                       ? __atomic_load_n( &wine_nx_file_read_bytes, __ATOMIC_RELAXED ) >> 20 : 0,
@@ -1439,7 +1529,7 @@ static void runtime_report_interpreter(void)
                   wine_nx_sd_flush_jump, wine_nx_sd_flush_path, wine_nx_sd_flush_end,
                   wine_nx_sd_flush_close, wine_nx_sd_flush_timer,
                   __atomic_load_n( &wine_nx_sd_hits, __ATOMIC_RELAXED ), wine_nx_sd_cache_mb(), syscalls, frames,
-                  (unsigned long long)heap.uordblks >> 20, heap_free >> 20, systop, native, gl, vk, audio, usb );
+                  (unsigned long long)heap.uordblks >> 20, heap_free >> 20, clk, systop, native, gl, vk, audio, usb );
         {
             extern void wine_nx_thread_report( void );
             extern void horizon_memory_pool_stats( char *buffer, size_t size );
@@ -4565,6 +4655,8 @@ int main( int argc, char **argv )
     open_game_log( target );
     log_line( "wine-nx-runtime: generic Wine ntdll PE loader path" );
     log_line( "[BUILD] %s", WINE_NX_RUNTIME_BUILD );
+    runtime_log_versions();
+    runtime_log_clocks();
     /* Auto with a fixed-low header, and room for the window: Box64 reaches it,
      * and FEX through our build of it when that is on the card. */
     if (alias_window_available && !low_window_available && runtime_address_space_bits() == 39 &&
