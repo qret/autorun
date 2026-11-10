@@ -73,6 +73,28 @@ static void wine_nx_runtime_trace(const char *message) {
   if (resource_info) assert(strstr(message, "threads=96/96"));
 }
 static void check_locked(void) { assert(pthread_mutex_trylock(&mapping_mutex) == EBUSY); }
+/* A creation at the limit while a program runs waits outside mapping_mutex. */
+#define KernelError_OutOfResource 103
+static int may_wait, at_limit, reaped, sleeps, waited_calls, waited_placed, refused_calls;
+static int horizon_thread_may_wait(void) { return may_wait; }
+static int horizon_threads_at_limit(void) { check_locked(); return at_limit > 0 ? (at_limit--, 1) : 0; }
+static unsigned int horizon_reap_ended_threads(void) {
+  assert(!pthread_mutex_trylock(&mapping_mutex));
+  pthread_mutex_unlock(&mapping_mutex);
+  return reaped > 0 ? (reaped--, 1) : 0;
+}
+static unsigned long long clock_ns = 1000;
+static unsigned long long armGetSystemTick(void) { return clock_ns; }
+static unsigned long long armTicksToNs(unsigned long long ticks) { return ticks; }
+static void svcSleepThread(long long ns) {
+  assert(!pthread_mutex_trylock(&mapping_mutex));
+  pthread_mutex_unlock(&mapping_mutex);
+  ++sleeps;
+  clock_ns += ns;
+}
+static void horizon_thread_waited(unsigned long long ns, int placed) { (void)ns; ++waited_calls; waited_placed = placed; }
+static void horizon_thread_still_waiting(unsigned long long ns, int first) { (void)ns; (void)first; }
+static void horizon_thread_refused(void) { ++refused_calls; }
 static void entry(void *arg) { (void)arg; assert(0); }
 Result __real_svcCreateThread(Handle *handle, ThreadFunc fn, void *arg, void *stack, s32 priority, s32 core) {
   check_locked();
@@ -201,9 +223,25 @@ int main(void) {
   assert(create(&handle) == 99 && creates == before + 1 && live == 1 && handle == 0xfeed);
   close_error = 0;
   close_thread(creates);
+  /* At the limit: refused at once while nothing may wait, with no kernel call... */
+  refused_calls = 0;
+  before = creates;
+  may_wait = 0; at_limit = 1;
+  assert(!create(&handle) && creates == before + 1 && at_limit == 1);
+  close_thread(handle);
+  /* ...a creation that may wait joins ended threads first, then waits, outside the lock. */
+  may_wait = 1; at_limit = 3; reaped = 1; sleeps = 0; waited_calls = 0; before = creates;
+  assert(!create(&handle) && creates == before + 1 && !at_limit && !reaped && sleeps == 2);
+  assert(waited_calls == 1 && waited_placed && !refused_calls);
+  close_thread(handle);
+  /* ...and gives up after 20 s, refused. */
+  at_limit = 1 << 30; sleeps = 0; waited_calls = 0; before = creates;
+  assert(create(&handle) == MAKERESULT(Module_Kernel, KernelError_OutOfResource) && creates == before);
+  assert(waited_calls == 1 && !waited_placed && refused_calls == 1 && sleeps > 50 && sleeps < 2000);
+  may_wait = 0; at_limit = 0;
   assert(!pthread_mutex_trylock(&mapping_mutex));
   assert(!pthread_mutex_unlock(&mapping_mutex));
-  puts("Horizon thread TLS: guest reservations, unused anchor arenas, section holes, 64-bit addresses and failure cleanup passed");
+  puts("Horizon thread TLS: guest reservations, unused anchor arenas, section holes, 64-bit addresses, failure cleanup and the wait for a place at the limit passed");
 }
 '''
 with tempfile.TemporaryDirectory(prefix='horizon-thread-tls-') as directory:

@@ -37,6 +37,9 @@ static PEB peb = { table };
 static TEB teb = { &peb };
 static TEB *NtCurrentTeb(void) { return &teb; }
 static int is_arm64ec(void) { return 0; }
+/* A callback is a return to the program (signal_arm64.c); no thread is suspended here. */
+static const void *enter_program(void) { return NULL; }
+static void return_to_kernel(const void *frame) { (void)frame; }
 /* Stack binding is exercised separately by check_native_stack.py. */
 void horizon_bind_native_stack(TEB *t) { assert(t == &teb); }
 static ULONG_PTR wine_nx_call_pe_callback(void *func, const void *args, ULONG len, void *t) {
