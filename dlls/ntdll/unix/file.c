@@ -4705,6 +4705,29 @@ NTSTATUS get_nt_and_unix_names( OBJECT_ATTRIBUTES *attr, UNICODE_STRING *nt_name
     nt_name->Buffer = NULL;
     *unix_name_ret = NULL;
 
+#ifdef __SWITCH__
+    /* NUL, which Wine finds in dosdevices and this prefix has none of: it is
+     * the runtime's own character device, like /dev/null. */
+    if (!attr->RootDirectory)
+    {
+        static const WCHAR nulW[] = {'\\','?','?','\\','N','U','L'};
+        static const WCHAR dos_nulW[] = {'\\','D','o','s','D','e','v','i','c','e','s','\\','N','U','L'};
+        static const WCHAR device_nullW[] = {'\\','D','e','v','i','c','e','\\','N','u','l','l'};
+        const UNICODE_STRING *name = attr->ObjectName;
+
+        if ((name->Length == sizeof(nulW) && !wcsnicmp( name->Buffer, nulW, ARRAY_SIZE(nulW) )) ||
+            (name->Length == sizeof(dos_nulW) && !wcsnicmp( name->Buffer, dos_nulW, ARRAY_SIZE(dos_nulW) )) ||
+            (name->Length == sizeof(device_nullW) && !wcsnicmp( name->Buffer, device_nullW, ARRAY_SIZE(device_nullW) )))
+        {
+            const char *path = horizon_null_path();
+
+            if (!path) return errno_to_status( errno );
+            if (!(*unix_name_ret = strdup( path ))) return STATUS_NO_MEMORY;
+            return STATUS_SUCCESS;
+        }
+    }
+#endif
+
     if (!attr->RootDirectory && lenW > ARRAY_SIZE(unix_prefixW) &&
         !wcsncmp( attr->ObjectName->Buffer, unix_prefixW, ARRAY_SIZE(unix_prefixW) ))
     {
@@ -7783,6 +7806,9 @@ NTSTATUS get_device_info( int fd, FILE_FS_DEVICE_INFORMATION *info )
     if (S_ISCHR( st.st_mode ))
     {
         info->DeviceType = FILE_DEVICE_UNKNOWN;
+#ifdef __SWITCH__
+        if (horizon_is_null_fd( fd )) info->DeviceType = FILE_DEVICE_NULL;
+#endif
 #ifdef linux
         switch(major(st.st_rdev))
         {
