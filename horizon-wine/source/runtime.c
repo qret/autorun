@@ -24,6 +24,7 @@
 #include "unix_private.h"
 #include "horizon_private.h"
 #include "horizon_runtime_paths.h"
+#include "horizon_cdrom.h"
 #include "launcher.h"
 #include "low_window.h"
 #include "autorun_install.h"
@@ -4697,6 +4698,14 @@ int main( int argc, char **argv )
     log_line( "[INIT] verbose traces %s (verbose.txt)", wine_nx_runtime_verbose ? "on" : "off" );
     log_line( "[INIT] profiler %s (profile.txt)", runtime_profile ? "on" : "off" );
     log_line( "[INIT] windows shown by %s", wine_nx_compositor_mode ? "the OpenGL compositor" : "the framebuffer" );
+    if (horizon_cdrom_root())
+    {
+        unsigned int serial;
+        const char *label = horizon_cdrom_label( &serial );
+
+        log_line( "[CDROM] %c: = %s, label \"%s\", serial %04X-%04X", HORIZON_CDROM_LETTER, horizon_cdrom_root(),
+                  label, serial >> 16, serial & 0xffff );
+    }
     log_line( "[TARGET] %s", target );
 
     status = runtime_target_machine( target, &target_machine );
