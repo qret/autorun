@@ -164,6 +164,7 @@ static int unmap_range_locked( void *addr, size_t size )
 '''
 
 fixture += function('static int protect_range_locked(')
+fixture += ''.join(line + '\n' for line in s.splitlines() if line.startswith('#define HORIZON_ANONYMOUS_BACKING_'))
 fixture += function('static int map_anonymous_backings(')
 
 fixture += r'''

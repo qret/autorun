@@ -115,6 +115,9 @@ for name in ['static struct horizon_file_source *file_source_ref(', 'static void
              'static void inherit_file_source(', 'static void free_mapping(']:
     fixture += function(name)
 fixture += 'static int map_backing_at(void *, size_t, int, int, off_t, int, int);\n'
+fixture += 'static int map_anonymous_backings(void *, size_t, int, int, int);\n'
+fixture += '#define HORIZON_POOL_PAGE 4096\n'
+fixture += ''.join(line + '\n' for line in s.splitlines() if line.startswith('#define HORIZON_ANONYMOUS_BACKING_'))
 fixture += function('static int replace_reservation_mapping(')
 fixture += function('static int change_reservation_mapping(')
 fixture += function('static int split_reservation_mapping(')

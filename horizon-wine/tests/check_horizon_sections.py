@@ -208,6 +208,8 @@ static int protect_reservation_mapping( struct horizon_mapping *m, char *start, 
 { (void)m; (void)start; (void)size; (void)prot; abort(); }
 static int map_backing_at( void *addr, size_t size, int prot, int fd, off_t offset, int flags, int map_errno )
 { (void)addr; (void)size; (void)prot; (void)fd; (void)offset; (void)flags; (void)map_errno; abort(); }
+static int map_anonymous_backings( void *addr, size_t size, int prot, int flags, int map_errno )
+{ (void)addr; (void)size; (void)prot; (void)flags; (void)map_errno; abort(); }
 '''
 for name in ['static void list_add_mapping(', 'static void list_remove_mapping(',
              'static struct horizon_mapping *find_overlap_mapping(', 'static struct horizon_mapping *alloc_mapping(',
