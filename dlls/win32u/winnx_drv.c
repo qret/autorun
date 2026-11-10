@@ -971,8 +971,12 @@ static size_t nx_dialog_quote( char *out, size_t size, const char *text )
         if (c == '\r') continue;
         if (len + (escape ? 2 : 1) > size - 4)
         {
-            while (len && ((unsigned char)out[len - 1] & 0xc0) == 0x80) len--;
-            if (len && (unsigned char)out[len - 1] >= 0xc0) len--;
+            /* Inside a character: back to before its first byte. */
+            if ((c & 0xc0) == 0x80)
+            {
+                while (len && ((unsigned char)out[len - 1] & 0xc0) == 0x80) len--;
+                if (len) len--;
+            }
             memcpy( out + len, "...", 3 );
             len += 3;
             break;
