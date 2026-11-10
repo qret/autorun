@@ -32,7 +32,7 @@ defines = '\n'.join(re.findall(r'^#define (?:WINE_NX_STOP_\w+|NX_PROF_MAX_THREAD
 names = ('wine_nx_thread_stop_request', 'stop_state', 'stop_signal', 'wait_while_held', 'take_changed',
          'wine_nx_kernel_enter', 'wine_nx_kernel_leave', 'wine_nx_suspend_requested', 'registered_locked',
          'wine_nx_thread_state', 'wine_nx_thread_hold', 'wine_nx_thread_signal', 'wine_nx_thread_release',
-         'wine_nx_thread_wait_change', 'wine_nx_stop_sleep')
+         'wine_nx_thread_wait_change', 'wine_nx_stop_sleep', 'wine_nx_thread_pause')
 
 fixture = r'''
 #define _GNU_SOURCE
@@ -92,6 +92,37 @@ static struct nx_prof_thread registry[NX_PROF_MAX_THREADS];
 __thread volatile int *wine_nx_stop_word;
 __thread const void *wine_nx_kernel_frame;
 static __thread struct nx_prof_thread *self_thread;
+
+/* The kernel's pause, for wine_nx_thread_pause: whether the registry's lock
+ * was held at each pause and at each letting go. */
+typedef unsigned int Result;
+#define R_SUCCEEDED(r) ((r) == 0)
+#define R_FAILED(r) ((r) != 0)
+enum { ThreadActivity_Runnable, ThreadActivity_Paused };
+typedef struct { struct { uint64_t x; } pc; } ThreadContext;
+static uint64_t paused_pc;
+static int pauses, unpauses, locked_pauses, locked_unpauses;
+
+static int registry_locked( void )
+{
+    if (pthread_mutex_trylock( &registry_mutex )) return 1;
+    pthread_mutex_unlock( &registry_mutex );
+    return 0;
+}
+static Result svcSetThreadActivity( Handle handle, int activity )
+{
+    (void)handle;
+    if (activity == ThreadActivity_Paused) pauses++, locked_pauses += registry_locked();
+    else unpauses++, locked_unpauses += registry_locked();
+    return 0;
+}
+static Result svcGetThreadContext3( ThreadContext *context, Handle handle )
+{
+    (void)handle;
+    context->pc.x = paused_pc;
+    return 0;
+}
+static int wine_nx_in_runtime_code( uint64_t address ) { return address >= 0x1000 && address < 0x2000; }
 
 @FUNCTIONS@
 
@@ -240,6 +271,30 @@ int main( void )
     check( "and-goes-on-when-resumed", left == 4 );
 
     pthread_join( thread, NULL );
+
+    /* 5: the server pauses a thread through the kernel: the registry's lock is
+     * taken before the pause, and a thread in the runtime's code is let go
+     * before the lock is. */
+    {
+        ThreadContext kernel;
+        Handle handle;
+
+        paused_pc = 0x40000000;
+        handle = wine_nx_thread_pause( &teb_of_worker, 0x10, &kernel, &frame );
+        check( "paused-in-the-programs-code", handle == 7 && !frame && pauses == 1 && !unpauses );
+        check( "registry-locked-before-the-pause", locked_pauses == 1 );
+        registry[1].stop[0] = WINE_NX_STOP_KERNEL;  /* inside a call, not leaving one */
+        paused_pc = 0x1800;
+        handle = wine_nx_thread_pause( &teb_of_worker, 0x10, &kernel, &frame );
+        check( "let-go-in-the-runtimes-code", !handle && !frame && pauses == 2 && unpauses == 1 );
+        check( "let-go-before-the-registry-is", locked_pauses == 2 && locked_unpauses == 1 );
+        registry[1].stop[0] = WINE_NX_STOP_LEAVING;
+        registry[1].frame = frame_of_call;
+        handle = wine_nx_thread_pause( &teb_of_worker, 0x10, &kernel, &frame );
+        check( "paused-leaving-a-call", handle == 7 && frame == frame_of_call && unpauses == 1 );
+        check( "no-pause-of-an-unknown-thread", !wine_nx_thread_pause( &teb_of_worker, 0x11, &kernel, &frame ) &&
+               pauses == 3 );
+    }
     printf( "stop word: %d failures\n", failures );
     return failures != 0;
 }
@@ -402,6 +457,13 @@ source_check('system-call-ends-only-with-the-programs-frame',
              dispatch.count('end_point( program )') == 2 and 'end_point()' not in dispatch and
              re.search(r'enter_kernel\( frame \);\s*BOOL program = wine_nx_kernel_frame != NULL;', dispatch)
              is not None)
+# Nothing that takes a lock after the pause in the server (malloc, the registry).
+freeze = function('horizon_server_freeze_locked', horizon)
+pause_at = freeze.find('wine_nx_thread_pause(')
+source_check('freeze-allocates-and-locks-before-the-pause',
+             0 < freeze.find('malloc(') < pause_at and 0 < freeze.find('calloc(') < pause_at and
+             not any(f in freeze[pause_at:] for f in ('alloc(', 'horizon_server_stop_request_locked(',
+                                                      'wine_nx_thread_state(', 'svcSetThreadActivity(')))
 # A 32-bit thread is neither paused nor held (FEX's own calls come under its
 # locks), so it is not ended from outside either: TerminateThread refuses it.
 terminate = function('horizon_server_handle_terminate_thread', horizon)

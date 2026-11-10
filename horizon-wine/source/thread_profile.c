@@ -654,6 +654,42 @@ int wine_nx_thread_pause_granted( void )
     return envIsSyscallHinted( 0x32 ) && envIsSyscallHinted( 0x33 );
 }
 
+/* The server pauses a thread through the kernel (SuspendThread of a 64-bit
+ * thread without a doorbell, outside a system call). The registry's lock is
+ * taken before the pause, not after it: a thread paused while it held the lock
+ * (registering, unregistering) would stop the server for good at its next look
+ * at the registry. A thread found in the runtime's code may also be waiting
+ * for the lock, which the kernel would hand to it paused, so unless it is
+ * leaving a call with its frame known it is let go before the lock is.
+ * Returns the paused thread's handle, its kernel context and, for one leaving
+ * a call, the call's frame (NULL otherwise); 0 when it was not paused. */
+Handle wine_nx_thread_pause( const void *teb, unsigned int tid, ThreadContext *kernel, const void **frame )
+{
+    struct nx_prof_thread *thread;
+    Handle handle = 0;
+    int state;
+
+    *frame = NULL;
+    if (!teb) return 0;
+    pthread_mutex_lock( &registry_mutex );
+    if ((thread = registered_locked( teb, tid )) &&
+        R_SUCCEEDED( svcSetThreadActivity( thread->handle, ThreadActivity_Paused ) ))
+    {
+        handle = thread->handle;
+        state = stop_state( thread );
+        if (R_FAILED( svcGetThreadContext3( kernel, handle ) ) ||
+            (wine_nx_in_runtime_code( kernel->pc.x ) &&
+             (!(state & WINE_NX_STOP_LEAVING) || (state & WINE_NX_STOP_KERNEL) || !(*frame = thread->frame))))
+        {
+            svcSetThreadActivity( handle, ThreadActivity_Runnable );
+            *frame = NULL;
+            handle = 0;
+        }
+    }
+    pthread_mutex_unlock( &registry_mutex );
+    return handle;
+}
+
 static uint64_t read_word( uint64_t address )
 {
     return *(const uint64_t *)(uintptr_t)address;

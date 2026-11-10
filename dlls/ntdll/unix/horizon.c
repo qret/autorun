@@ -12602,6 +12602,8 @@ extern void wine_nx_thread_release( const void *teb, unsigned int tid, const voi
 extern int wine_nx_thread_state( const void *teb, unsigned int tid, const void **frame ) __attribute__((weak));
 extern void wine_nx_thread_wait_change( const void *teb, unsigned int tid, int observed ) __attribute__((weak));
 extern void wine_nx_thread_signal( const void *teb, unsigned int tid ) __attribute__((weak));
+extern Handle wine_nx_thread_pause( const void *teb, unsigned int tid, ThreadContext *kernel, const void **frame )
+    __attribute__((weak));
 extern void wine_nx_kernel_context( const void *frame, CONTEXT *context );
 extern unsigned int horizon_contexts_to_server( struct context_data server_contexts[2], CONTEXT *context );
 
@@ -12648,57 +12650,42 @@ static void horizon_server_context_from_kernel( struct context_data *to, const T
     to->exec_space.space.space = EXEC_SPACE_USERMODE;
 }
 
-static int horizon_server_freeze_leaving_locked( struct horizon_server_object *object )
-{
-    const void *frame = NULL;
-    CONTEXT context;
-    int state;
-
-    if (!wine_nx_thread_state) return 0;
-    state = wine_nx_thread_state( (const void *)(ULONG_PTR)object->thread.teb, object->thread.tid, &frame );
-    if (state < 0 || !(state & HORIZON_STOP_LEAVING) || (state & HORIZON_STOP_KERNEL) || !frame) return 0;
-    if (!object->held_contexts && !(object->held_contexts = calloc( 2, sizeof(*object->held_contexts) ))) return 0;
-    wine_nx_kernel_context( frame, &context );
-    object->held_count = horizon_contexts_to_server( object->held_contexts, &context );
-    object->thread_contexts = object->held_contexts;
-    object->thread_context_count = object->held_count;
-    return 1;
-}
-
 static int horizon_server_freeze_locked( struct horizon_server_object *object )
 {
+    const void *teb = (const void *)(ULONG_PTR)object->thread.teb;
+    const void *frame = NULL;
     ThreadContext kernel;
-    Handle handle = 0, again = 0;
+    CONTEXT context;
+    Handle handle;
 
     if (object->frozen) return 1;
-    if (!horizon_server_can_pause() || !object->thread.started || object->thread.terminated || object->ending ||
-        horizon_server_has_doorbell_locked( object ) || horizon_server_wow64_locked( object ))
+    if (!horizon_server_can_pause() || !wine_nx_thread_pause || !object->thread.started ||
+        object->thread.terminated || object->ending || horizon_server_has_doorbell_locked( object ) ||
+        horizon_server_wow64_locked( object ))
         return 0;
-    if (!horizon_server_stop_request_locked( object, 0, 0, 0, &handle ) || !handle) return 0;
+    /* Both before the pause: the thread may be stopped inside malloc. The
+     * registry's lock is taken before it too (wine_nx_thread_pause). */
     if (!object->frozen_context && !(object->frozen_context = malloc( sizeof(*object->frozen_context) ))) return 0;
-    if (R_FAILED( svcSetThreadActivity( handle, ThreadActivity_Paused ) )) return 0;
-    if (R_FAILED( svcGetThreadContext3( &kernel, handle ) ) ||
-        !horizon_server_stop_request_locked( object, 0, 0, 0, &again ) || again != handle)
-    {
-        svcSetThreadActivity( handle, ThreadActivity_Runnable );
-        return 0;
-    }
-    if (!wine_nx_in_runtime_code( kernel.pc.x ))
+    if (!object->held_contexts && !(object->held_contexts = calloc( 2, sizeof(*object->held_contexts) ))) return 0;
+    if (!(handle = wine_nx_thread_pause( teb, object->thread.tid, &kernel, &frame ))) return 0;
+    if (!frame)
     {
         horizon_server_context_from_kernel( object->frozen_context, &kernel );
         object->thread_contexts = object->frozen_context;
         object->thread_context_count = 1;
     }
-    else if (!horizon_server_freeze_leaving_locked( object ))
+    else
     {
-        svcSetThreadActivity( handle, ThreadActivity_Runnable );
-        return 0;
+        /* Leaving a call in the runtime's code: the registers it made the call with. */
+        wine_nx_kernel_context( frame, &context );
+        object->held_count = horizon_contexts_to_server( object->held_contexts, &context );
+        object->thread_contexts = object->held_contexts;
+        object->thread_context_count = object->held_count;
     }
     object->frozen = handle;
     object->thread_context_valid = 1;
     horizon_suspend_report( "[SUSPEND] tid=%04x paused by the kernel at pc=%llx%s", object->thread.tid,
-                            (unsigned long long)kernel.pc.x,
-                            object->thread_contexts == object->frozen_context ? "" : " (leaving a call)" );
+                            (unsigned long long)kernel.pc.x, frame ? " (leaving a call)" : "" );
     return 1;
 }
 
