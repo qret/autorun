@@ -628,6 +628,11 @@ void wine_nx_stop_sleep( s64 ns )
     if (!word) svcSleepThread( ns );
     else if (!((value = __atomic_load_n( word, __ATOMIC_ACQUIRE )) & WINE_NX_STOP_END))
         svcWaitForAddress( (void *)word, ArbitrationType_WaitIfEqual, value, ns );
+    /* Asked to end, a sleep the program asked for returns at once and the
+     * thread ends after it (wine_nx_stop_point). The emulator's own sleep has
+     * no program frame and does not end the thread, so it sleeps on: returning
+     * at once would turn its loop into a spin. */
+    else if (!wine_nx_kernel_frame) svcSleepThread( ns );
 }
 
 int wine_nx_in_runtime_code( uint64_t address )

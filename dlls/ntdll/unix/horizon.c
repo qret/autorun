@@ -18717,6 +18717,18 @@ static BOOL horizon_swap_fault( unsigned long long address, unsigned int esr );
 extern __thread volatile int *wine_nx_stop_word;
 extern void wine_nx_stop_end( void );
 extern const void *wine_nx_kernel_enter( const void *frame );
+extern int wine_nx_in_runtime_code( uint64_t address ) __attribute__((weak));
+
+/* A thread asked to end (TerminateThread) ends at an exception only in the
+ * program's code (a translated block's suspend doorbell among them). In the
+ * runtime's own code (Wine's Unix side, Box64, malloc, a lazy commit under
+ * virtual_mutex) it may hold locks: there, and for the faults the handlers
+ * resolve before this is asked, it ends at its next system call instead. */
+static BOOL horizon_exception_ends_thread( const ThreadExceptionDump *ctx )
+{
+    return wine_nx_stop_word && (__atomic_load_n( wine_nx_stop_word, __ATOMIC_ACQUIRE ) & HORIZON_STOP_END) &&
+           wine_nx_in_runtime_code && !wine_nx_in_runtime_code( ctx->pc.x );
+}
 
 void __libnx_exception_handler( ThreadExceptionDump *ctx )
 {
@@ -18727,14 +18739,6 @@ void __libnx_exception_handler( ThreadExceptionDump *ctx )
 
 #if defined(__aarch64__)
     wine_nx_kernel_enter( NULL );
-    if (wine_nx_stop_word && (__atomic_load_n( wine_nx_stop_word, __ATOMIC_ACQUIRE ) & HORIZON_STOP_END))
-    {
-        ctx->sp.x = (ctx->sp.x - 0x400) & ~(u64)15;
-        ctx->fp.x = 0;
-        ctx->lr.x = 0;
-        ctx->pc.x = (ULONG_PTR)wine_nx_stop_end;
-        horizon_resume_exception( ctx );
-    }
 #ifdef WINE_NX_SWAP_POC
     if (((const unsigned int *)ctx)[3] == 0xfec0 && horizon_swap_fault( ctx->far.x, ctx->esr ))
         horizon_resume_exception( ctx );
@@ -18776,6 +18780,14 @@ void __libnx_exception_handler( ThreadExceptionDump *ctx )
                       (ctx->esr & 0x40) ? "write" : "read", count );
             wine_nx_runtime_trace( buf );
         }
+        horizon_resume_exception( ctx );
+    }
+    if (horizon_exception_ends_thread( ctx ))
+    {
+        ctx->sp.x = (ctx->sp.x - 0x400) & ~(u64)15;
+        ctx->fp.x = 0;
+        ctx->lr.x = 0;
+        ctx->pc.x = (ULONG_PTR)wine_nx_stop_end;
         horizon_resume_exception( ctx );
     }
 #endif

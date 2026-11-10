@@ -5,7 +5,8 @@ SuspendThread of a thread asleep inside a system call (a worker in
 NtWaitForAlertByThreadId, Megabonk's hang) must give its registers at once,
 and the thread, woken meanwhile, must stay stopped until it is resumed. The
 functions are taken from the source as they are; Horizon's address
-arbitration is Linux futexes here."""
+arbitration is Linux futexes here. Also where a thread asked to end may
+end (end_point, wine_nx_stop_point and the exception handler's check)."""
 from pathlib import Path
 import os
 import re
@@ -16,15 +17,15 @@ root = Path(__file__).resolve().parents[2]
 source = (root / 'horizon-wine/source/thread_profile.c').read_text()
 
 
-def function(name):
-    match = re.search(r'^(?!\s)[^\n;{}=]*\b' + re.escape(name) + r'\(', source, re.M)
+def function(name, text=source):
+    match = re.search(r'^(?!\s)[^\n;{}=]*\b' + re.escape(name) + r'\(', text, re.M)
     start = match.start()
-    end = source.index('{', match.end()) + 1
+    end = text.index('{', match.end()) + 1
     depth = 1
     while depth:
-        depth += (source[end] == '{') - (source[end] == '}')
+        depth += (text[end] == '{') - (text[end] == '}')
         end += 1
-    return source[start:end] + '\n'
+    return text[start:end] + '\n'
 
 
 defines = '\n'.join(re.findall(r'^#define (?:WINE_NX_STOP_\w+|NX_PROF_MAX_THREADS) .*', source, re.M))
@@ -89,6 +90,7 @@ struct nx_prof_thread
 static pthread_mutex_t registry_mutex = PTHREAD_MUTEX_INITIALIZER;
 static struct nx_prof_thread registry[NX_PROF_MAX_THREADS];
 __thread volatile int *wine_nx_stop_word;
+__thread const void *wine_nx_kernel_frame;
 static __thread struct nx_prof_thread *self_thread;
 
 @FUNCTIONS@
@@ -243,13 +245,179 @@ int main( void )
 }
 '''
 
+# Where a thread asked to end (TerminateThread) may end: only where the program
+# itself made the system call (it has a frame), or at an exception in the
+# program's code; never in the emulator's own calls or in the runtime's code,
+# where it may hold locks.
+signal = (root / 'dlls/ntdll/unix/signal_arm64.c').read_text()
+horizon = (root / 'dlls/ntdll/unix/horizon.c').read_text()
+
+end_fixture = r'''
+#define _GNU_SOURCE
+#include <linux/futex.h>
+#include <pthread.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <string.h>
+#include <sys/syscall.h>
+#include <time.h>
+#include <unistd.h>
+
+typedef int BOOL;
+#define TRUE 1
+#define FALSE 0
+typedef void *HANDLE;
+typedef long NTSTATUS;
+typedef int64_t s64;
+typedef struct { int registers[8]; } CONTEXT;
+typedef struct { struct { uint64_t x; } pc; } ThreadExceptionDump;
+enum { ArbitrationType_WaitIfEqual };
+#define HORIZON_STOP_END 2
+@DEFINES@
+__thread volatile int *wine_nx_stop_word;
+__thread const void *wine_nx_kernel_frame;
+static int terminated, terminated_code, exit_on_terminate;
+
+static HANDLE GetCurrentThread( void ) { return (HANDLE)~(uintptr_t)1; }
+static NTSTATUS NtTerminateThread( HANDLE handle, NTSTATUS code )
+{
+    (void)handle;
+    terminated++;
+    terminated_code = code;
+    if (exit_on_terminate) pthread_exit( NULL );
+    return 0;
+}
+static int horizon_capture_context( CONTEXT *context ) { (void)context; return 1; }
+static void wait_suspend( CONTEXT *context ) { (void)context; }
+static BOOL program_frame( const void *frame ) { (void)frame; return TRUE; }
+static int runtime_code( uint64_t address ) { return address >= 0x1000 && address < 0x2000; }
+static int (*wine_nx_in_runtime_code)( uint64_t address ) = runtime_code;
+static void svcWaitForAddress( void *addr, int type, int value, s64 ns )
+{
+    struct timespec ts = { ns / 1000000000LL, ns % 1000000000LL };
+    (void)type;
+    syscall( SYS_futex, (int *)addr, FUTEX_WAIT, value, &ts, NULL, 0 );
+}
+static void svcSleepThread( s64 ns )
+{
+    struct timespec ts = { ns / 1000000000LL, ns % 1000000000LL };
+    nanosleep( &ts, NULL );
+}
+
+@FUNCTIONS@
+
+static int failures;
+static volatile int word[2];
+static const char frame_of_call[64];
+
+static void check( const char *name, int ok )
+{
+    printf( "%s %s\n", ok ? "PASS" : "FAIL", name );
+    failures += !ok;
+}
+
+static unsigned long long ms( void )
+{
+    struct timespec ts;
+    clock_gettime( CLOCK_MONOTONIC, &ts );
+    return ts.tv_sec * 1000ull + ts.tv_nsec / 1000000;
+}
+
+static void *ended_at_an_exception( void *arg )
+{
+    (void)arg;
+    wine_nx_stop_word = word;
+    wine_nx_kernel_frame = NULL;
+    wine_nx_stop_end();
+    return NULL;
+}
+
+int main( void )
+{
+    ThreadExceptionDump dump;
+    unsigned long long start;
+    pthread_t thread;
+
+    alarm( 30 );
+    wine_nx_stop_word = word;
+    word[1] = 7;
+    word[0] = WINE_NX_STOP_END;
+
+    /* The emulator's own call (no program frame), as FEX makes under its locks. */
+    wine_nx_kernel_frame = NULL;
+    wine_nx_stop_point();
+    check( "end-skipped-in-the-emulators-own-call", terminated == 0 );
+    end_point( FALSE );
+    check( "end-skipped-on-the-way-in-and-out-of-its-call", terminated == 0 );
+    start = ms();
+    wine_nx_stop_sleep( 60000000LL );
+    check( "the-emulators-sleep-still-sleeps", ms() - start >= 40 );
+
+    /* The program's call. */
+    wine_nx_kernel_frame = frame_of_call;
+    start = ms();
+    wine_nx_stop_sleep( 2000000000LL );
+    check( "the-programs-sleep-returns-at-once", ms() - start < 500 );
+    wine_nx_stop_point();
+    check( "ended-in-the-programs-call", terminated == 1 && terminated_code == 7 );
+    end_point( TRUE );
+    check( "ended-on-the-way-in-and-out-of-its-call", terminated == 2 );
+
+    /* An exception in the program's code takes the thread to wine_nx_stop_end. */
+    exit_on_terminate = 1;
+    pthread_create( &thread, NULL, ended_at_an_exception, NULL );
+    pthread_join( thread, NULL );
+    exit_on_terminate = 0;
+    check( "ended-at-an-exception-without-a-frame", terminated == 3 );
+
+    dump.pc.x = 0x1800;
+    check( "not-ended-at-an-exception-in-the-runtime", !horizon_exception_ends_thread( &dump ) );
+    dump.pc.x = 0x40000000;
+    check( "ended-at-an-exception-in-the-program", horizon_exception_ends_thread( &dump ) );
+    word[0] = 0;
+    check( "not-ended-unless-asked", !horizon_exception_ends_thread( &dump ) );
+
+    printf( "end points: %d failures\n", failures );
+    return failures != 0;
+}
+'''
+
+failures = []
+
+
+def source_check(name, ok):
+    print(('PASS ' if ok else 'FAIL ') + name, flush=True)
+    if not ok:
+        failures.append(name)
+
+
+handler = function('__libnx_exception_handler', horizon)
+ends_at = handler.find('horizon_exception_ends_thread(')
+source_check('exception-end-asked-after-the-alias-window-lazy-commit-and-transient-handlers',
+             ends_at > 0 and 'HORIZON_STOP_END' not in handler and
+             all(0 < handler.find(h + '(') < ends_at for h in
+                 ('horizon_redirect_alias_window', 'horizon_commit_lazy_fault', 'horizon_transient_page_fault')))
+dispatch = function('wine_nx_do_syscall', signal)
+source_check('system-call-ends-only-with-the-programs-frame',
+             dispatch.count('end_point( program )') == 2 and 'end_point()' not in dispatch and
+             re.search(r'enter_kernel\( frame \);\s*BOOL program = wine_nx_kernel_frame != NULL;', dispatch)
+             is not None)
+
+end_code = end_fixture.replace('@DEFINES@', defines).replace(
+    '@FUNCTIONS@', function('end_point', signal) + function('wine_nx_stop_point', signal) +
+    function('wine_nx_stop_end', signal) + function('wine_nx_stop_sleep') +
+    function('horizon_exception_ends_thread', horizon))
+
 code = fixture.replace('@DEFINES@', defines).replace('@FUNCTIONS@', ''.join(function(n) for n in names))
 with tempfile.TemporaryDirectory() as directory:
-    c = Path(directory) / 'stop_word.c'
-    c.write_text(code)
-    for sanitizer in ('address,undefined', 'thread'):
-        exe = Path(directory) / ('stop_word_' + sanitizer.split(',')[0])
-        subprocess.run([os.environ.get('CC', 'clang'), '-std=gnu11', '-Wall', '-Wextra', '-Werror', '-O1', '-g',
-                        '-Wno-unused-function', '-pthread', '-fsanitize=' + sanitizer, str(c), '-o', str(exe)],
-                       check=True)
-        subprocess.run([str(exe)], check=True)
+    for stem, text in (('stop_word', code), ('end_points', end_code)):
+        c = Path(directory) / (stem + '.c')
+        c.write_text(text)
+        for sanitizer in ('address,undefined', 'thread'):
+            exe = Path(directory) / (stem + '_' + sanitizer.split(',')[0])
+            subprocess.run([os.environ.get('CC', 'clang'), '-std=gnu11', '-Wall', '-Wextra', '-Werror', '-O1', '-g',
+                            '-Wno-unused-function', '-pthread', '-fsanitize=' + sanitizer, str(c), '-o', str(exe)],
+                           check=True)
+            subprocess.run([str(exe)], check=True)
+if failures:
+    raise SystemExit('source checks failed: ' + ', '.join(failures))

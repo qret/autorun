@@ -91,11 +91,16 @@ static BOOL program_frame( const ULONG_PTR *frame )
     return sp < area->EmulatorStackLimit || sp > area->EmulatorStackBase;
 }
 
-static void end_point( void )
+/* A thread asked to end (TerminateThread) ends only where the program made the
+ * call, which then has its frame (wine_nx_kernel_frame, see program_frame).
+ * The emulator makes system calls of its own, some under its locks; a thread
+ * ended in one of them would leave those held and the others waiting. */
+static void end_point( BOOL program )
 {
     volatile int *word = wine_nx_stop_word;
 
-    if (word && (__atomic_load_n( word, __ATOMIC_ACQUIRE ) & 2)) NtTerminateThread( GetCurrentThread(), word[1] );
+    if (program && word && (__atomic_load_n( word, __ATOMIC_ACQUIRE ) & 2))
+        NtTerminateThread( GetCurrentThread(), word[1] );
 }
 
 static void continue_changed( const void *changed )
@@ -711,12 +716,14 @@ void wine_nx_stop_point( void )
         if (!horizon_capture_context( &context )) wait_suspend( &context );
         stop = __atomic_load_n( word, __ATOMIC_ACQUIRE );
     }
-    if (stop & 2) NtTerminateThread( GetCurrentThread(), word[1] );
+    if (stop & 2) end_point( wine_nx_kernel_frame != NULL );
 }
 
+/* An exception in the program's code takes a thread asked to end here
+ * (__libnx_exception_handler). */
 void wine_nx_stop_end( void )
 {
-    for (;;) wine_nx_stop_point();
+    for (;;) end_point( TRUE );
 }
 
 ULONG_PTR wine_nx_do_syscall( ULONG_PTR *stack_args,
@@ -730,6 +737,7 @@ ULONG_PTR wine_nx_do_syscall( ULONG_PTR *stack_args,
     unsigned int func_idx  = syscall_id & 0xfff;
     const ULONG_PTR *frame = (const ULONG_PTR *)stack_args - KERNEL_FRAME_WORDS;
     const void *outer = enter_kernel( frame );
+    BOOL program = wine_nx_kernel_frame != NULL;
 #ifdef __SWITCH__
     /* + and - ask for the launcher back. A thread cannot be ended from outside
      * on Horizon, so each ends itself here, where every one of them passes. */
@@ -739,7 +747,7 @@ ULONG_PTR wine_nx_do_syscall( ULONG_PTR *stack_args,
 
         if (&wine_nx_quit_requested && wine_nx_quit_requested && &wine_nx_quit_point) wine_nx_quit_point();
     }
-    end_point();
+    end_point( program );
 #endif
     SYSTEM_SERVICE_TABLE *table = &KeServiceDescriptorTable[table_idx];
     ULONG_PTR *handler;
@@ -820,7 +828,7 @@ ULONG_PTR wine_nx_do_syscall( ULONG_PTR *stack_args,
     }
 
     leave_kernel( outer );
-    end_point();
+    end_point( program );
     return result;
 }
 
