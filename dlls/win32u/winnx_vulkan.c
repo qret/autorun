@@ -102,6 +102,21 @@ static VkResult nx_vulkan_surface_create( struct client_surface *client, const s
 
     TRACE( "hwnd %p, raw %u, instance %p\n", hwnd, client->raw, instance );
 
+    /* The screen goes to one surface at a time. Wine's ddraw builds a D3D
+     * device on a hidden window of its own ("Hidden D3D Window", WS_DISABLED
+     * and never shown) before the game hands SetCooperativeLevel its window;
+     * holding the screen for as long as the device lives, it left the game's
+     * window none, SetCooperativeLevel failed and the game used the NULL it
+     * got (The Twin Heroes II, autorunhq/autorun issue #35).
+     * That window is refused. Other windows not yet shown still get the
+     * screen: a game may well make its device before ShowWindow, and unlike
+     * OpenGL's offscreen pbuffer, a refused Vulkan surface is final. */
+    if ((get_window_long( hwnd, GWL_STYLE ) & (WS_VISIBLE | WS_DISABLED)) == WS_DISABLED)
+    {
+        nx_log( "[NXVK] hwnd %p: disabled and hidden, ddraw's own window; the screen stays free", hwnd );
+        return VK_ERROR_NATIVE_WINDOW_IN_USE_KHR;
+    }
+
     if (!(info.window = wine_nx_gl_acquire_window()))
     {
         ERR( "hwnd %p: the screen already has an OpenGL or Vulkan surface\n", hwnd );
