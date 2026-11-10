@@ -46,6 +46,9 @@ void wine_nx_thread_report( void );
 /* Interrupts every registered thread's wait but this one's, so each reaches its
  * next check; returns how many it interrupted. */
 unsigned int wine_nx_threads_wake( void );
+/* For a quit: lets every thread the kernel holds paused for SuspendThread go on
+ * to its next system call; returns how many were paused. */
+unsigned int wine_nx_threads_unpause( void );
 /* Registered threads other than this one. */
 unsigned int wine_nx_threads_other( void );
 /* The same, without the runtime's presenter: the threads of the program itself. */

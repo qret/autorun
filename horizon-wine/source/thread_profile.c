@@ -358,8 +358,31 @@ unsigned int wine_nx_threads_wake( void )
 
         if (!handle || handle == self) continue;
         if (R_SUCCEEDED( svcCancelSynchronization( handle ) )) woken++;
+        /* A thread held in a system call waits on its stop word, which no
+         * cancel reaches (wait_while_held). */
+        svcSignalToAddress( (void *)&registry[i].stop[0], SignalType_Signal, 0, -1 );
     }
     return woken;
+}
+
+/* A quit: threads the server paused through the kernel for SuspendThread
+ * (wine_nx_thread_pause) never run again unless someone resumes them, and the
+ * thread that would has stopped. They go on to their next system call, where
+ * their stop word, which still says suspended, holds them and wait_while_held
+ * takes them to the quit point. Returns how many were paused. */
+unsigned int wine_nx_threads_unpause( void )
+{
+    Handle self = threadGetCurHandle();
+    unsigned int i, count = 0;
+
+    for (i = 0; i < NX_PROF_MAX_THREADS; i++)
+    {
+        Handle handle = registry[i].handle;
+
+        if (!handle || handle == self || registry[i].kind == 'c') continue;
+        if (R_SUCCEEDED( svcSetThreadActivity( handle, ThreadActivity_Runnable ) )) count++;
+    }
+    return count;
 }
 
 /* A thread says it has stopped where it can be ended, or has gone back to work. */
@@ -459,12 +482,29 @@ static void stop_signal( struct nx_prof_thread *thread )
     svcSignalToAddress( (void *)&thread->stop[0], SignalType_Signal, 0, -1 );
 }
 
+/* runtime.c: a return to the launcher under way, and where a thread stops for it. */
+extern volatile int wine_nx_quit_requested;
+void wine_nx_quit_point( void );
+
 static void wait_while_held( struct nx_prof_thread *thread )
 {
     int state;
 
     while (((state = stop_state( thread )) & WINE_NX_STOP_HELD) && !(state & WINE_NX_STOP_END))
+    {
+        /* A quit ends every thread of the program, the held ones too: no
+         * resume comes for them once the thread that suspended them has
+         * stopped. Megabonk's garbage collector had seven threads held when
+         * the game ended; the quit waited 5 s for them and the console went
+         * to the HOME menu instead of the launcher. The quit point returns
+         * when the quit is given up, and the thread is held again. */
+        if (__atomic_load_n( &wine_nx_quit_requested, __ATOMIC_SEQ_CST ))
+        {
+            wine_nx_quit_point();
+            continue;
+        }
         horizon_futex_wait( (const int *)&thread->stop[0], state, -1 );
+    }
 }
 
 static const void *take_changed( struct nx_prof_thread *thread )
@@ -1249,7 +1289,10 @@ void wine_nx_threads_report_unparked( void )
     {
         if (!registry[i].handle || registry[i].handle == self || registry[i].kind == 'c') continue;
         if (registry[i].parked) continue;
-        len = appendf( line, len, " %u%c", registry[i].tid, registry[i].kind );
+        /* +held: in a system call, suspended; +suspended: asked to stop, not yet stopped. */
+        len = appendf( line, len, " %u%c%s", registry[i].tid, registry[i].kind,
+                       stop_state( &registry[i] ) & WINE_NX_STOP_HELD ? "+held" :
+                       stop_state( &registry[i] ) & WINE_NX_STOP_SUSPEND ? "+suspended" : "" );
     }
     wine_nx_runtime_trace( line );
 }

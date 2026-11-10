@@ -6,7 +6,10 @@ NtWaitForAlertByThreadId, Megabonk's hang) must give its registers at once,
 and the thread, woken meanwhile, must stay stopped until it is resumed. The
 functions are taken from the source as they are; Horizon's address
 arbitration is Linux futexes here. Also where a thread asked to end may
-end (end_point, wine_nx_stop_point and the exception handler's check)."""
+end (end_point, wine_nx_stop_point and the exception handler's check). And a
+quit: a thread held in a call, as a garbage collector leaves the threads it
+stopped, goes to its quit point, and a thread paused by the kernel is let go
+(Megabonk's exit to the HOME menu)."""
 from pathlib import Path
 import os
 import re
@@ -14,7 +17,8 @@ import subprocess
 import tempfile
 
 root = Path(__file__).resolve().parents[2]
-source = (root / 'horizon-wine/source/thread_profile.c').read_text()
+# Another revision of the file (a mutant) can be given in WINE_NX_THREAD_PROFILE.
+source = Path(os.environ.get('WINE_NX_THREAD_PROFILE', root / 'horizon-wine/source/thread_profile.c')).read_text()
 
 
 def function(name, text=source):
@@ -33,7 +37,7 @@ names = ('wine_nx_thread_stop_request', 'stop_state', 'stop_signal', 'wait_while
          'wine_nx_kernel_enter', 'wine_nx_kernel_leave', 'wine_nx_suspend_requested', 'registered_locked',
          'wine_nx_thread_state', 'wine_nx_thread_hold', 'wine_nx_thread_signal', 'wine_nx_thread_release',
          'wine_nx_thread_wait_change', 'wine_nx_stop_sleep', 'wine_nx_thread_pause',
-         'wine_nx_threads_report_ending')
+         'wine_nx_threads_report_ending', 'wine_nx_threads_wake', 'wine_nx_threads_unpause')
 
 fixture = r'''
 #define _GNU_SOURCE
@@ -61,9 +65,13 @@ static void svcSignalToAddress( void *addr, int type, int value, int count )
     (void)type; (void)value; (void)count;
     futex( addr, FUTEX_WAKE, 0x7fffffff, NULL );
 }
+/* Waits with no timeout wake every 250 ms unless forever_waits says they must
+ * be woken, as on Horizon. */
+static int forever_waits;
 static int horizon_futex_wait( const int *addr, int value, long long timeout_ns )
 {
     struct timespec ts = { timeout_ns / 1000000000LL, timeout_ns % 1000000000LL };
+    if (timeout_ns < 0 && forever_waits) return futex( (volatile int *)addr, FUTEX_WAIT, value, NULL ) ? -1 : 0;
     if (timeout_ns < 0) timeout_ns = 250000000LL, ts.tv_sec = 0, ts.tv_nsec = timeout_ns;
     return futex( (volatile int *)addr, FUTEX_WAIT, value, &ts ) ? -1 : 0;
 }
@@ -82,6 +90,7 @@ struct nx_prof_thread
 {
     Handle handle;
     unsigned int tid;
+    char kind;
     uint64_t teb;
     volatile int stop[2];
     const void * volatile frame;
@@ -105,6 +114,7 @@ enum { ThreadActivity_Runnable, ThreadActivity_Paused };
 typedef struct { struct { uint64_t x; } pc; } ThreadContext;
 static uint64_t paused_pc;
 static int pauses, unpauses, locked_pauses, locked_unpauses;
+static Handle unpaused[32];
 
 static int registry_locked( void )
 {
@@ -114,9 +124,12 @@ static int registry_locked( void )
 }
 static Result svcSetThreadActivity( Handle handle, int activity )
 {
-    (void)handle;
     if (activity == ThreadActivity_Paused) pauses++, locked_pauses += registry_locked();
-    else unpauses++, locked_unpauses += registry_locked();
+    else
+    {
+        if (unpauses < 32) unpaused[unpauses] = handle;
+        unpauses++, locked_unpauses += registry_locked();
+    }
     return 0;
 }
 static Result svcGetThreadContext3( ThreadContext *context, Handle handle )
@@ -126,6 +139,19 @@ static Result svcGetThreadContext3( ThreadContext *context, Handle handle )
     return 0;
 }
 static int wine_nx_in_runtime_code( uint64_t address ) { return address >= 0x1000 && address < 0x2000; }
+static Handle threadGetCurHandle( void ) { return 5; }
+static Result svcCancelSynchronization( Handle handle ) { (void)handle; return 0; }
+
+/* runtime.c's quit: the point counts its callers, then ends the thread or,
+ * for a quit given up, clears the request and returns. */
+volatile int wine_nx_quit_requested;
+static volatile int quit_points, quit_ends;
+void wine_nx_quit_point( void )
+{
+    __atomic_add_fetch( &quit_points, 1, __ATOMIC_SEQ_CST );
+    if (__atomic_load_n( &quit_ends, __ATOMIC_SEQ_CST )) pthread_exit( NULL );
+    __atomic_store_n( &wine_nx_quit_requested, 0, __ATOMIC_SEQ_CST );
+}
 
 /* The clock (one tick a nanosecond here) and the log, for the [TERMINATE] lines. */
 static uint64_t ticks;
@@ -200,6 +226,25 @@ static void *worker( void *arg )
     while (__atomic_load_n( &phase, __ATOMIC_SEQ_CST ) < 6) svcSleepThread( 1000000 );
     wine_nx_kernel_leave();
     __atomic_store_n( &left, 4, __ATOMIC_SEQ_CST );
+    return NULL;
+}
+
+/* 7: held on its way out of a call (a collector's stopped thread) when the program quits. */
+static int teb_of_quitter;
+static volatile int quit_entered, quit_alert, quit_left;
+static void *held_worker( void *arg )
+{
+    (void)arg;
+    registry[3].handle = 9;
+    registry[3].tid = 0x18;
+    registry[3].teb = (uintptr_t)&teb_of_quitter;
+    wine_nx_stop_word = registry[3].stop;
+    self_thread = &registry[3];
+    wine_nx_kernel_enter( frame_of_call );
+    __atomic_store_n( &quit_entered, 1, __ATOMIC_SEQ_CST );
+    while (!__atomic_load_n( &quit_alert, __ATOMIC_SEQ_CST )) horizon_futex_wait( (const int *)&quit_alert, 0, 1000000 );
+    wine_nx_kernel_leave();
+    __atomic_store_n( &quit_left, 1, __ATOMIC_SEQ_CST );
     return NULL;
 }
 
@@ -344,6 +389,57 @@ int main( void )
         registry[2].handle = 0;
         wine_nx_threads_report_ending();
         check( "an-ended-thread-is-not-named", traces == 6 );
+    }
+
+    /* 7: a quit while a thread is held: it stops at its quit point, stays held
+     * when the quit is given up, and ends when the quit goes on. Waits here
+     * last for ever, so only a signal reaches the held thread. */
+    {
+        const void *held_frame = NULL;
+        struct timespec deadline;
+        int changed = 0, i, expected = 0, compositor = 0;
+
+        forever_waits = 1;
+        pthread_create( &thread, NULL, held_worker, NULL );
+        wait_for( &quit_entered, 1 );
+        svcSleepThread( 20000000 );
+        wine_nx_thread_stop_request( &teb_of_quitter, 0x18, WINE_NX_STOP_SUSPEND, 0, 0, NULL );
+        check( "quitter-held-in-its-call", wine_nx_thread_hold( &teb_of_quitter, 0x18, &held_frame, &changed ) &&
+               held_frame == frame_of_call );
+        __atomic_store_n( &quit_alert, 1, __ATOMIC_SEQ_CST );
+        svcSleepThread( 50000000 );
+        check( "quitter-held-on-its-way-out", !__atomic_load_n( &quit_left, __ATOMIC_SEQ_CST ) &&
+               !__atomic_load_n( &quit_points, __ATOMIC_SEQ_CST ) );
+
+        __atomic_store_n( &wine_nx_quit_requested, 1, __ATOMIC_SEQ_CST );
+        wine_nx_threads_wake();
+        wait_for( &quit_points, 1 );
+        svcSleepThread( 50000000 );
+        check( "held-thread-goes-to-its-quit-point", __atomic_load_n( &quit_points, __ATOMIC_SEQ_CST ) == 1 );
+        check( "a-quit-given-up-leaves-it-held", !__atomic_load_n( &quit_left, __ATOMIC_SEQ_CST ) &&
+               (stop_state( &registry[3] ) & WINE_NX_STOP_HELD) );
+
+        __atomic_store_n( &quit_ends, 1, __ATOMIC_SEQ_CST );
+        __atomic_store_n( &wine_nx_quit_requested, 1, __ATOMIC_SEQ_CST );
+        wine_nx_threads_wake();
+        wait_for( &quit_points, 2 );
+        clock_gettime( CLOCK_REALTIME, &deadline );
+        deadline.tv_sec += 2;
+        check( "held-thread-ends-at-the-quit", !pthread_timedjoin_np( thread, NULL, &deadline ) &&
+               __atomic_load_n( &quit_points, __ATOMIC_SEQ_CST ) == 2 && !quit_left );
+        forever_waits = 0;
+
+        /* Threads the kernel paused for SuspendThread go on, the presenter
+         * and this thread aside. */
+        registry[4].handle = 11;
+        registry[4].kind = 'c';
+        registry[5].handle = 5;
+        for (i = 0; i < NX_PROF_MAX_THREADS; i++)
+            if (registry[i].handle && registry[i].handle != 5 && registry[i].kind != 'c') expected++;
+        unpauses = 0;
+        check( "quit-lets-paused-threads-go", (int)wine_nx_threads_unpause() == expected && unpauses == expected );
+        for (i = 0; i < unpauses && i < 32; i++) compositor += unpaused[i] == 11 || unpaused[i] == 5;
+        check( "presenter-and-self-not-touched", expected > 0 && !compositor );
     }
     printf( "stop word: %d failures\n", failures );
     return failures != 0;
@@ -521,6 +617,22 @@ wow64 = terminate.find('if (horizon_server_wow64_locked( object ))')
 end_request = terminate.find('HORIZON_STOP_END')
 source_check('32-bit-thread-is-not-ended-from-outside',
              0 < wow64 < end_request and 'status = HORIZON_STATUS_NOT_SUPPORTED;' in terminate[wow64:end_request])
+
+
+def definition(name, text):
+    """A function's body, skipping its prototypes."""
+    start = re.search(r'^\w[^\n;{}=]*\b' + re.escape(name) + r'\([^;{]*\)\n\{', text, re.M).start()
+    return text[start:text.index('\n}\n', start)]
+
+
+# A quit lets the threads the kernel paused for SuspendThread go on, when it is
+# asked for and again while the thread that started the program waits.
+runtime = (root / 'horizon-wine/source/runtime.c').read_text()
+request_quit = definition('wine_nx_request_quit', runtime)
+quit_point = definition('wine_nx_quit_point', runtime)
+source_check('quit-lets-paused-threads-go-when-asked-and-while-waiting',
+             'wine_nx_threads_unpause()' in request_quit and
+             0 < quit_point.find('wine_nx_threads_unpause()') < quit_point.find('[QUIT] %d of the program'))
 
 end_code = end_fixture.replace('@DEFINES@', defines).replace(
     '@FUNCTIONS@', function('end_point', signal) + function('wine_nx_stop_point', signal) +

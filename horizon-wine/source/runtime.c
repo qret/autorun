@@ -3489,6 +3489,8 @@ void wine_nx_quit_point( void )
         left = wine_nx_threads_program();
         if ((int)left <= __atomic_load_n( &quit_parked, __ATOMIC_SEQ_CST )) break;
         wine_nx_threads_wake();
+        /* The server may pause one for a SuspendThread still on its way. */
+        wine_nx_threads_unpause();
         svcSleepThread( 10000000LL );
     }
     log_line( "[QUIT] %d of the program's %u threads parked after %d ms",
@@ -3514,6 +3516,14 @@ void wine_nx_request_quit( const char *why )
     if (__atomic_exchange_n( (int *)&wine_nx_quit_requested, 1, __ATOMIC_SEQ_CST )) return;
     log_line( "[QUIT] %s; ending %u threads to return to the launcher", why, wine_nx_threads_other() );
     wine_nx_threads_wake();
+    /* Threads suspended by the program -- a garbage collector stopping the
+     * world -- park too: held ones at their quit point (wait_while_held),
+     * paused ones once they go on to their next system call. */
+    {
+        unsigned int paused = wine_nx_threads_unpause();
+
+        if (paused) log_line( "[QUIT] %u threads paused for SuspendThread let go", paused );
+    }
 }
 
 /* Wine calls this where it used to park after the program it ran terminated.
