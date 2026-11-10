@@ -248,6 +248,26 @@ static void *held_worker( void *arg )
     return NULL;
 }
 
+/* 7b: suspended before its next call, so held on the way in. */
+static int teb_of_entering;
+static volatile int entering_ready, entering_go, entering_in, entering_out;
+static void *entering_worker( void *arg )
+{
+    (void)arg;
+    registry[6].handle = 13;
+    registry[6].tid = 0x1c;
+    registry[6].teb = (uintptr_t)&teb_of_entering;
+    wine_nx_stop_word = registry[6].stop;
+    self_thread = &registry[6];
+    __atomic_store_n( &entering_ready, 1, __ATOMIC_SEQ_CST );
+    while (!__atomic_load_n( &entering_go, __ATOMIC_SEQ_CST )) svcSleepThread( 1000000 );
+    wine_nx_kernel_enter( frame_of_call );
+    __atomic_store_n( &entering_in, 1, __ATOMIC_SEQ_CST );
+    wine_nx_kernel_leave();
+    __atomic_store_n( &entering_out, 1, __ATOMIC_SEQ_CST );
+    return NULL;
+}
+
 /* The shape of horizon_server_handle_get_thread_context's wait: hold, or wait for the word to change. */
 static int get_context( const void **frame, unsigned long long limit_ms )
 {
@@ -427,6 +447,28 @@ int main( void )
         deadline.tv_sec += 2;
         check( "held-thread-ends-at-the-quit", !pthread_timedjoin_np( thread, NULL, &deadline ) &&
                __atomic_load_n( &quit_points, __ATOMIC_SEQ_CST ) == 2 && !quit_left );
+
+        /* 7b: held on the way in, a quit given up must not let it into its call. */
+        __atomic_store_n( &quit_ends, 0, __ATOMIC_SEQ_CST );
+        __atomic_store_n( &wine_nx_quit_requested, 0, __ATOMIC_SEQ_CST );  /* the ended thread left it set */
+        pthread_create( &thread, NULL, entering_worker, NULL );
+        wait_for( &entering_ready, 1 );
+        wine_nx_thread_stop_request( &teb_of_entering, 0x1c, WINE_NX_STOP_SUSPEND, 0, 0, NULL );
+        __atomic_store_n( &entering_go, 1, __ATOMIC_SEQ_CST );
+        svcSleepThread( 50000000 );
+        check( "entering-thread-held-on-the-way-in", !__atomic_load_n( &entering_in, __ATOMIC_SEQ_CST ) );
+        __atomic_store_n( &wine_nx_quit_requested, 1, __ATOMIC_SEQ_CST );
+        wine_nx_threads_wake();
+        wait_for( &quit_points, 3 );
+        svcSleepThread( 50000000 );
+        check( "a-quit-given-up-keeps-it-out-of-its-call", __atomic_load_n( &quit_points, __ATOMIC_SEQ_CST ) == 3 &&
+               !__atomic_load_n( &entering_in, __ATOMIC_SEQ_CST ) );
+        wine_nx_thread_stop_request( &teb_of_entering, 0x1c, 0, WINE_NX_STOP_SUSPEND, 0, NULL );
+        wine_nx_thread_release( &teb_of_entering, 0x1c, NULL );
+        clock_gettime( CLOCK_REALTIME, &deadline );
+        deadline.tv_sec += 2;
+        check( "and-resumed-it-goes-on", !pthread_timedjoin_np( thread, NULL, &deadline ) && entering_in &&
+               entering_out );
         forever_waits = 0;
 
         /* Threads the kernel paused for SuspendThread go on, the presenter
