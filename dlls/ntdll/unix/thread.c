@@ -1921,8 +1921,10 @@ NTSTATUS WINAPI NtSuspendThread( HANDLE handle, ULONG *count )
      * another thread resumes them: each ran on, its count reached 127, and the
      * one ResumeThread that came later never woke it. Stop here instead, as
      * wait_suspend does: a wait with no objects and no timeout returns once
-     * the thread is resumed. */
-    if (!ret && is_current_thread_handle( handle ))
+     * the thread is resumed. A 64-bit (ARM64EC) thread is held by the server
+     * itself on its way out of this call (horizon_server_handle_suspend_thread),
+     * so this is for 32-bit threads only. */
+    if (!ret && !is_arm64ec() && is_current_thread_handle( handle ))
         server_select( NULL, 0, SELECT_INTERRUPTIBLE, 0, NULL, NULL );
 #endif
     return ret;
