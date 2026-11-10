@@ -402,6 +402,13 @@ source_check('system-call-ends-only-with-the-programs-frame',
              dispatch.count('end_point( program )') == 2 and 'end_point()' not in dispatch and
              re.search(r'enter_kernel\( frame \);\s*BOOL program = wine_nx_kernel_frame != NULL;', dispatch)
              is not None)
+# A 32-bit thread is neither paused nor held (FEX's own calls come under its
+# locks), so it is not ended from outside either: TerminateThread refuses it.
+terminate = function('horizon_server_handle_terminate_thread', horizon)
+wow64 = terminate.find('if (horizon_server_wow64_locked( object ))')
+end_request = terminate.find('HORIZON_STOP_END')
+source_check('32-bit-thread-is-not-ended-from-outside',
+             0 < wow64 < end_request and 'status = HORIZON_STATUS_NOT_SUPPORTED;' in terminate[wow64:end_request])
 
 end_code = end_fixture.replace('@DEFINES@', defines).replace(
     '@FUNCTIONS@', function('end_point', signal) + function('wine_nx_stop_point', signal) +

@@ -12539,8 +12539,9 @@ static int horizon_server_handle_query_directory_file( struct horizon_server_con
  * emulator's safe point (the ARM64EC doorbell), or is paused by the kernel in
  * PE code; GetThreadContext gets the registers it has there. A 32-bit (WoW64)
  * thread still stops only in a server wait (see horizon_server_wow64_locked).
- * Terminating another thread asks it to end at its next system call, sleep,
- * wait or exception.
+ * Terminating another 64-bit thread asks it to end at its next system call,
+ * sleep, wait or exception in the program's code; a 32-bit one is not ended
+ * from outside (STATUS_NOT_SUPPORTED, as before).
  */
 
 static void *horizon_server_thread( void *param );
@@ -13120,8 +13121,20 @@ static int horizon_server_handle_terminate_thread( struct horizon_server_connect
         {
             tid = object->thread.tid;
 #ifndef HORIZON_STANDALONE_SYNTAX
-            if (horizon_server_stop_request_locked( object, HORIZON_STOP_END, HORIZON_STOP_SUSPEND,
-                                                    request->exit_code, NULL ))
+            /* A 32-bit thread is not ended from outside, as it is not paused or
+             * held (horizon_server_wow64_locked): FEX makes system calls of its
+             * own under its locks, and one ended there would leave them held. */
+            if (horizon_server_wow64_locked( object ))
+            {
+                static int reported;
+
+                if (!__atomic_exchange_n( &reported, 1, __ATOMIC_RELAXED ))
+                    horizon_suspend_report( "[TERMINATE] tid=%04x is a 32-bit thread: it is not ended from outside",
+                                            tid );
+                status = HORIZON_STATUS_NOT_SUPPORTED;
+            }
+            else if (horizon_server_stop_request_locked( object, HORIZON_STOP_END, HORIZON_STOP_SUSPEND,
+                                                         request->exit_code, NULL ))
             {
                 horizon_thread_set_exit_code( &object->thread, request->exit_code );
                 __atomic_store_n( &object->ending, 1, __ATOMIC_RELEASE );
