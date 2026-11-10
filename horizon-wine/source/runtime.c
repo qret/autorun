@@ -41,6 +41,7 @@
 #include "games/kingdom_hearts.h"
 #include "games/tomb_raider.h"
 #include "games/left4dead.h"
+#include "games/generals.h"
 #include "games/ff7remake.h"
 #include "fex_options.h"
 #include "dxvk_options.h"
@@ -2796,6 +2797,118 @@ static void runtime_witcher_install_folder( const char *target )
     log_line( "[GAME] The Witcher: InstallFolder=%s status=%08x", dos, (unsigned)status );
 }
 
+/* A string value as UTF-8, or 0 when the key or the value is not there. */
+static int runtime_registry_string( const char *path, const WCHAR *value, char *out, size_t size )
+{
+    union
+    {
+        KEY_VALUE_PARTIAL_INFORMATION info;
+        char bytes[offsetof(KEY_VALUE_PARTIAL_INFORMATION, Data) + 1024];
+    } buffer;
+    WCHAR key_name[256];
+    UNICODE_STRING name, value_name;
+    OBJECT_ATTRIBUTES attr;
+    HANDLE key;
+    NTSTATUS status;
+    ULONG got = 0;
+    size_t i, length = strlen( path );
+
+    if (length >= ARRAY_SIZE(key_name)) return 0;
+    for (i = 0; i <= length; i++) key_name[i] = (unsigned char)path[i];
+    name.Buffer = key_name;
+    name.Length = length * sizeof(WCHAR);
+    name.MaximumLength = sizeof(key_name);
+    for (i = 0; value[i]; i++) {}
+    value_name.Buffer = (WCHAR *)value;
+    value_name.Length = i * sizeof(WCHAR);
+    value_name.MaximumLength = (i + 1) * sizeof(WCHAR);
+    InitializeObjectAttributes( &attr, &name, OBJ_CASE_INSENSITIVE, NULL, NULL );
+    if (NtOpenKey( &key, KEY_QUERY_VALUE, &attr )) return 0;
+    status = NtQueryValueKey( key, &value_name, KeyValuePartialInformation, &buffer, sizeof(buffer), &got );
+    NtClose( key );
+    if (status || (buffer.info.Type != REG_SZ && buffer.info.Type != REG_EXPAND_SZ)) return 0;
+    return generals_utf16_to_utf8( (const uint16_t *)buffer.info.Data, buffer.info.DataLength / sizeof(WCHAR),
+                                   out, size ) >= 0;
+}
+
+/* Command & Conquer: Generals Zero Hour loads the base game's archives from
+ * the folder its installer wrote as InstallPath (Win32BIGFileSystem::init in
+ * EA's released source); a copy put on the card has no such key, Music.big of
+ * the base game is not found and the game asks for its CD and quits
+ * (AudioManager::isMusicAlreadyLoaded, GameEngine::init). For a program
+ * beside an archive only Zero Hour has, the base game is looked for one
+ * folder up and beside it, by generals.exe and its archives, and written as
+ * the installer writes it, in both registry views. The game reads HKLM and
+ * then HKCU: a path already in either is kept while its folder is there. */
+static void runtime_generals_install_path( const char *target )
+{
+    static const char *const keys[] =
+    {
+        "\\Registry\\Machine\\Software\\Electronic Arts\\EA Games\\Generals",
+        "\\Registry\\Machine\\Software\\Wow6432Node\\Electronic Arts\\EA Games\\Generals",
+        "\\Registry\\User\\S-1-5-21-0-0-0-1000\\Software\\Electronic Arts\\EA Games\\Generals",
+    };
+    static const WCHAR install_path[] = {'I','n','s','t','a','l','l','P','a','t','h',0};
+    char zero_hour[768], parent[768], base[768], dos[768], value[770], card[800], stale[770] = "";
+    WCHAR wide[770];
+    UNICODE_STRING name;
+    struct stat st;
+    unsigned int kind, checked = 0;
+    size_t k;
+    HANDLE key;
+    NTSTATUS status = STATUS_SUCCESS;
+    int count;
+
+    if (!generals_target( target )) return;
+    path_dirname( target, zero_hour, sizeof(zero_hour) );
+    kind = generals_folder_kind( zero_hour );
+    if (!(kind & GENERALS_FOLDER_ZH)) return;
+    if (kind & GENERALS_FOLDER_BASE)
+    {
+        log_line( "[GENERALS] Zero Hour with the base game's archives in its own folder; registry left as it is" );
+        return;
+    }
+    for (k = 0; k < ARRAY_SIZE(keys); k += 2)
+    {
+        if (!runtime_registry_string( keys[k], install_path, value, sizeof(value) ) || !value[0]) continue;
+        if (!generals_card_path( value, card, sizeof(card) ) || (!stat( card, &st ) && S_ISDIR( st.st_mode )))
+        {
+            log_line( "[GENERALS] base game at %s, as the registry has it already", value );
+            return;
+        }
+        snprintf( stale, sizeof(stale), "%s", value );
+    }
+    if (!generals_find_base( zero_hour, parent, sizeof(parent), base, sizeof(base), &checked ))
+    {
+        if (!target_to_dos_path( parent, dos, sizeof(dos) )) snprintf( dos, sizeof(dos), "%s", parent );
+        log_line( "[GENERALS] Zero Hour without the base game beside it: looked in %s and %u folders in it "
+                  "for generals.exe with INI.big, Music.big or W3D.big%s%s%s", dos, checked,
+                  stale[0] ? "; the registry's " : "", stale, stale[0] ? " is not there" : "" );
+        return;
+    }
+    if (!target_to_dos_path( base, dos, sizeof(dos) ) || !generals_install_path( dos, value, sizeof(value) ) ||
+        (count = generals_utf8_to_utf16( value, (uint16_t *)wide, ARRAY_SIZE(wide) )) < 0)
+    {
+        log_line( "[GENERALS] base game at %s, a path too long for the registry", base );
+        return;
+    }
+    name.Buffer = (WCHAR *)install_path;
+    name.Length = sizeof(install_path) - sizeof(WCHAR);
+    name.MaximumLength = sizeof(install_path);
+    for (k = 0; k < 2 && !status; k++)
+    {
+        if ((status = runtime_create_registry_path( keys[k], &key ))) break;
+        status = NtSetValueKey( key, &name, 0, REG_SZ, wide, (count + 1) * sizeof(WCHAR) );
+        NtClose( key );
+    }
+    if (status) log_line( "[GENERALS] base game at %s not written to the registry: status %08x", value, (unsigned)status );
+    else log_line( "[GENERALS] base game at %s written to the registry%s%s", value,
+                   stale[0] ? " in place of " : "", stale[0] ? stale : "" );
+    /* The game reads it into 256 bytes (getStringFromRegistry). */
+    if (strlen( value ) > 255)
+        log_line( "[GENERALS] the path is %u bytes; the game reads at most 255", (unsigned)strlen( value ) );
+}
+
 static NTSTATUS runtime_prepare_left4dead( const char *target, const char *dos_path, int *enabled )
 {
     static const char registry_path[] = "Software\\Valve\\Steam\\ActiveProcess";
@@ -4914,6 +5027,7 @@ int main( int argc, char **argv )
         set_load_order_app_name( params->ImagePathName.Buffer );
         log_line( "[PEB] image=%s nt=\\??\\%s", dos_path, dos_path );
         runtime_witcher_install_folder( target );
+        runtime_generals_install_path( target );
 
 #ifdef WINE_NX_AMD64
         if (target_machine == IMAGE_FILE_MACHINE_AMD64)
