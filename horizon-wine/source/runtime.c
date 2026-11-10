@@ -3381,6 +3381,11 @@ void wine_nx_leave_process( const char *why )
  * placeholder threads fill every slot the process can have, one per page stays
  * behind to keep its page, and those pages are taken out of the program's
  * reservations. Threads made later take slots in pages already out of its way.
+ * When no page landed below 4 GB and the program is 64-bit, those kept threads
+ * hold nothing it needs, only a dozen of its 96 thread slots, so they go: new
+ * pages are put at random and a reservation hit is redone (svcCreateThread's
+ * wrapper in horizon.c). A 32-bit program keeps them -- every free gap below
+ * 4 GB is its address space, and a page put there later would take it.
  */
 #define TLS_PLACEHOLDERS_MAX 96   /* Horizon's thread limit for an application */
 
@@ -3401,7 +3406,9 @@ static void tls_placeholder( void *arg )
     waitSingle( waiterForUEvent( &tls_released ), UINT64_MAX );
 }
 
-static void hold_thread_local_pages( void )
+static void release_thread_local_pages( void );
+
+static void hold_thread_local_pages( int program_64bit )
 {
     extern unsigned int horizon_drop_thread_local_pages( unsigned int *found );
     unsigned int i, j, kept = 0, found = 0, dropped;
@@ -3446,6 +3453,11 @@ static void hold_thread_local_pages( void )
     log_line( "[TLS] %u placeholder threads (the next refused: rc=%#x), %u kept to hold a thread-local page "
               "each; of %u such pages below 4 GB, %u were inside the program's reserved memory and were taken "
               "out of it", tls_count, rc, kept, found, dropped );
+    if (!found && program_64bit && kept)
+    {
+        release_thread_local_pages();
+        log_line( "[TLS] 64-bit program, no page below 4 GB: the %u kept placeholder threads released", kept );
+    }
 }
 
 /* Before the loader takes the process back: the placeholders' stacks are on
@@ -4683,7 +4695,7 @@ int main( int argc, char **argv )
 
     /* With the image mapped, so no thread-local page can be put where it has
      * to go, and before the program runs or makes a thread of its own. */
-    if (!low_window_available) hold_thread_local_pages();
+    if (!low_window_available) hold_thread_local_pages( target_machine == IMAGE_FILE_MACHINE_AMD64 );
     else log_line( "[TLS] kernel TLS stays above 4 GiB; placeholder threads not needed" );
     {
         params = runtime_create_process_params( target, &main_nt_name, dos_path, sizeof(dos_path) );
