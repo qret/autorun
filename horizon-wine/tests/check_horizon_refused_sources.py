@@ -1,12 +1,15 @@
 #!/usr/bin/env python3
-"""Run the backing code with a kernel that refuses some heap pages as an alias source.
+"""Run the backing code with a kernel that refuses some heap pages as an alias source,
+and with a heap too fragmented for a block of the size asked for.
 
 Megabonk asked for 3.75 MB (0x3c0000) as a Vulkan surface took the screen; the
 block malloc gave began with 256 KB the GPU still held (MemAttr_IsDeviceMapped),
 svcMapProcessCodeMemory refused it (InvalidCurrentMemory), and every later try,
 at any address, got the same block back. The map has to take other pages, keep
 the refused ones until the kernel would take them, and say ENOMEM, not EEXIST,
-when it runs out of tries. Run against any revision of horizon.c:
+when it runs out of tries. A heap with no free block as large as a mapping
+gives it in smaller pieces, down to a page (Carafe 0137). Run against any
+revision of horizon.c:
     check_horizon_refused_sources.py [path/to/horizon.c]
 """
 from pathlib import Path
@@ -22,6 +25,8 @@ s = source.read_text()
 
 def function(name):
     start = s.index(name)
+    while ';' in s[start:s.index('{', start)]:  # a declaration
+        start = s.index(name, start + 1)
     i = s.index('{', start) + 1
     depth = 1
     while depth:
@@ -42,6 +47,14 @@ fixture = r'''
 #include <string.h>
 #include <unistd.h>
 #include "wine/rbtree.h"
+/* A fragmented heap: no free block larger than alloc_limit. */
+static size_t alloc_limit = (size_t)-1;
+static void *limited_aligned_alloc(size_t alignment, size_t size)
+{
+    if (size > alloc_limit) { errno = ENOMEM; return NULL; }
+    return aligned_alloc(alignment, size);
+}
+#define aligned_alloc limited_aligned_alloc
 #include "horizon_pool.h"
 #include "horizon_mman.h"
 typedef int BOOL;
@@ -68,11 +81,11 @@ static void write_fd_at(int fd, const void *ptr, size_t size, off_t off)
 { (void)fd; (void)ptr; (void)size; (void)off; }
 static int unmap_code_memory_range(void *addr, void *source, size_t size)
 { (void)addr; (void)source; (void)size; return 0; }
-static int unmap_range_locked(void *addr, size_t size) { (void)addr; (void)size; return 0; }
+static int unmap_range_locked(void *addr, size_t size);
 
 /* The kernel: pages lent to the GPU are not plain heap. */
 static uintptr_t device_lo, device_hi;
-static int refuse_first, refuse_all, refuse_destination, map_calls;
+static int refuse_first, refuse_all, refuse_destination, map_calls, fail_map_at = -1;
 static void *last_source;
 static int overlaps_device(const void *addr, size_t size)
 {
@@ -85,7 +98,11 @@ static __attribute__((unused)) BOOL backing_source_usable(const void *addr, size
 static int map_code_memory_range(void *addr, void *source, size_t size, int prot, int map_errno)
 {
     (void)addr; (void)prot; (void)map_errno;
-    map_calls++;
+    if (map_calls++ == fail_map_at)
+    {
+        errno = EACCES;
+        return -1;
+    }
     if (refuse_first)
     {
         /* The first 256 KB of the block malloc gave, as in the log: the
@@ -126,6 +143,7 @@ if has_quarantine:
     fixture += re.search(r'^#define HORIZON_SOURCE_TRIES .*$', s, re.M).group(0) + '\n'
     names += ['static void free_backing_pages(', 'static void release_refused_sources_locked(',
               'static BOOL keep_refused_source_locked(']
+fixture += '\n'.join(re.findall(r'^#define HORIZON_ANONYMOUS_BACKING_(?:MIN|UNIT) .*$', s, re.M)) + '\n'
 names += ['static struct horizon_backing *create_backing_locked(', 'static int map_backing_at_locked(',
           'static int map_backing_at(', 'static int map_anonymous_backings(']
 for name in names:
@@ -139,6 +157,36 @@ fixture += r'''
 #else
 #define HELD() 0u
 #endif
+static int unmap_range_locked(void *addr, size_t size)
+{
+    struct horizon_mapping *m;
+    while ((m = find_overlap_mapping(addr, size)))
+    {
+        assert((char *)m->addr >= (char *)addr && (char *)m->addr + m->size <= (char *)addr + size);
+        list_remove_mapping(m);
+        release_backing(m->backing);
+        free_mapping(m);
+    }
+    return 0;
+}
+
+/* The range is mapped whole, in pieces of at most limit bytes, zero filled. */
+static size_t check_pieces(char *addr, size_t size, size_t limit)
+{
+    size_t pieces = 0, i;
+    char *cursor = addr;
+    while (cursor < addr + size)
+    {
+        struct horizon_mapping *m = find_overlap_mapping(cursor, 1);
+        assert(m && m->addr == cursor && m->size <= limit && m->backing && m->backing->size == m->size);
+        for (i = 0; i < m->size; i++) assert(!((unsigned char *)m->backing->heap_addr)[i]);
+        cursor += m->size;
+        pieces++;
+    }
+    assert(cursor == addr + size);
+    return pieces;
+}
+
 static void unmap_all(void)
 {
     struct horizon_mapping *m;
@@ -207,7 +255,38 @@ int main(void)
     ret = map_backing_at(addr, request, PROT_READ|PROT_WRITE, -1, 0, MAP_PRIVATE|MAP_ANON, EINVAL);
     assert(ret == -1 && errno == EEXIST && map_calls == 1 && HELD() == 0 && !mappings.root);
     refuse_destination = 0;
-    puts("Refused alias sources: Megabonk's 0x3c0000 with GPU pages, kept until free, bounded retries, ENOMEM passed");
+
+    /* The heap has no free block above 512 KB: 2 MB + 64 KB comes in pieces. */
+    horizon_pages_trim(&backing_pages);
+    alloc_limit = 0x80000;
+    ret = map_anonymous_backings(addr, 0x210000, PROT_READ|PROT_WRITE, MAP_PRIVATE|MAP_ANON, EINVAL);
+    if (ret)
+    {
+        fprintf(stderr, "FAIL 2 MB + 64 KB with no free block above 512 KB: errno=%d\n", errno);
+        return 1;
+    }
+    assert(check_pieces(addr, 0x210000, 0x80000) > 1);
+    unmap_all();
+    /* No free block above 64 KB: pieces of 64 KB. */
+    alloc_limit = 0x10000;
+    assert(!map_anonymous_backings(addr, 0x210000, PROT_READ|PROT_WRITE, MAP_PRIVATE|MAP_ANON, EINVAL));
+    assert(check_pieces(addr, 0x210000, 0x10000) == 0x210000 / 0x10000);
+    unmap_all();
+    /* Nothing above a page: pieces of a page. */
+    alloc_limit = 0x1000;
+    assert(!map_anonymous_backings(addr, 0x10000, PROT_READ|PROT_WRITE, MAP_PRIVATE|MAP_ANON, EINVAL));
+    assert(check_pieces(addr, 0x10000, 0x1000) == 0x10 && !find_overlap_mapping((char *)addr + 0x10000, 1));
+    unmap_all();
+    /* A piece the kernel refuses for another reason undoes the pieces before it. */
+    alloc_limit = 0x80000;
+    map_calls = 0;
+    fail_map_at = 2;
+    ret = map_anonymous_backings(addr, 0x210000, PROT_READ|PROT_WRITE, MAP_PRIVATE|MAP_ANON, EINVAL);
+    assert(ret == -1 && errno == EACCES && !mappings.root);
+    fail_map_at = -1;
+    alloc_limit = (size_t)-1;
+    puts("Backing sources: Megabonk's 0x3c0000 with GPU pages, kept until free, bounded retries, ENOMEM; "
+         "fragmented heap in 512 KB, 64 KB and 4 KB pieces, rollback passed");
     horizon_pages_trim(&backing_pages);
     return 0;
 }
