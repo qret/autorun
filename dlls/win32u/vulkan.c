@@ -1101,6 +1101,70 @@ static void init_device_queues( struct vulkan_device *device, const VkDeviceQueu
     device->queue_count += create_info->queueCount;
 }
 
+#ifdef __SWITCH__
+/* For the runtime's [PROGRESS]: pipelines and shader modules made, and the
+ * time in the driver making them, in ns. NVK compiles a pipeline's shaders in
+ * the calling thread, so a game stuttering on new effects shows here. Every
+ * device's functions are the one linked-in NVK's, so the driver's function
+ * is kept once; winevulkan's thunks call the device's table and come through
+ * here, as do this file's own scaling pipelines (one or two a swapchain). */
+unsigned int wine_nx_vk_pipelines, wine_nx_vk_shader_modules;
+unsigned long long wine_nx_vk_pipeline_ns, wine_nx_vk_shader_module_ns;
+static PFN_vkCreateGraphicsPipelines nx_host_create_graphics_pipelines;
+static PFN_vkCreateComputePipelines nx_host_create_compute_pipelines;
+static PFN_vkCreateShaderModule nx_host_create_shader_module;
+
+static VkResult VKAPI_CALL nx_create_graphics_pipelines( VkDevice device, VkPipelineCache cache, uint32_t count,
+                                                         const VkGraphicsPipelineCreateInfo *infos,
+                                                         const VkAllocationCallbacks *allocator, VkPipeline *pipelines )
+{
+    unsigned long long start = horizon_interrupt_time();
+    VkResult res = nx_host_create_graphics_pipelines( device, cache, count, infos, allocator, pipelines );
+
+    nx_vk_add_time( &wine_nx_vk_pipeline_ns, start );
+    __atomic_add_fetch( &wine_nx_vk_pipelines, count, __ATOMIC_RELAXED );
+    return res;
+}
+
+static VkResult VKAPI_CALL nx_create_compute_pipelines( VkDevice device, VkPipelineCache cache, uint32_t count,
+                                                        const VkComputePipelineCreateInfo *infos,
+                                                        const VkAllocationCallbacks *allocator, VkPipeline *pipelines )
+{
+    unsigned long long start = horizon_interrupt_time();
+    VkResult res = nx_host_create_compute_pipelines( device, cache, count, infos, allocator, pipelines );
+
+    nx_vk_add_time( &wine_nx_vk_pipeline_ns, start );
+    __atomic_add_fetch( &wine_nx_vk_pipelines, count, __ATOMIC_RELAXED );
+    return res;
+}
+
+static VkResult VKAPI_CALL nx_create_shader_module( VkDevice device, const VkShaderModuleCreateInfo *info,
+                                                    const VkAllocationCallbacks *allocator, VkShaderModule *module )
+{
+    unsigned long long start = horizon_interrupt_time();
+    VkResult res = nx_host_create_shader_module( device, info, allocator, module );
+
+    nx_vk_add_time( &wine_nx_vk_shader_module_ns, start );
+    __atomic_add_fetch( &wine_nx_vk_shader_modules, 1, __ATOMIC_RELAXED );
+    return res;
+}
+
+/* A device whose driver function is not the one kept is left as it is. */
+static void nx_vk_time_compiles( struct vulkan_device *device )
+{
+#define NX_TIME_FUNC( name, host, wrapper )                                                   \
+    if (device->p_##name && (!host || host == device->p_##name))                              \
+    {                                                                                         \
+        host = device->p_##name;                                                              \
+        device->p_##name = wrapper;                                                           \
+    }
+    NX_TIME_FUNC( vkCreateGraphicsPipelines, nx_host_create_graphics_pipelines, nx_create_graphics_pipelines )
+    NX_TIME_FUNC( vkCreateComputePipelines, nx_host_create_compute_pipelines, nx_create_compute_pipelines )
+    NX_TIME_FUNC( vkCreateShaderModule, nx_host_create_shader_module, nx_create_shader_module )
+#undef NX_TIME_FUNC
+}
+#endif
+
 static VkResult win32u_vkCreateDevice( VkPhysicalDevice client_physical_device, const VkDeviceCreateInfo *client_create_info,
                                        const VkAllocationCallbacks *allocator, VkDevice *client_device_ptr )
 {
@@ -1170,6 +1234,9 @@ static VkResult win32u_vkCreateDevice( VkPhysicalDevice client_physical_device, 
     if (!device->p_##name) TRACE( "Device proc %s not found.\n", #name );
     ALL_VK_DEVICE_FUNCS
 #undef USE_VK_FUNC
+#ifdef __SWITCH__
+    nx_vk_time_compiles( device );
+#endif
 
     for (i = 0; i < create_info->queueCreateInfoCount; i++) init_device_queues( device, create_info->pQueueCreateInfos + i, client_device );
     instance->p_vkGetPhysicalDeviceQueueFamilyProperties( physical_device->host.physical_device, &props_count, device->queue_props );

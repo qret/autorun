@@ -1149,18 +1149,23 @@ extern ULONGLONG wine_nx_box64_executed_total __attribute__((weak));
 extern ULONGLONG wine_nx_box64_runs_total __attribute__((weak));
 
 /* Vulkan since the previous [PROGRESS] line (dlls/win32u/vulkan.c): frames
- * presented and the time in the driver's present and acquire. Only when there
- * were frames, so a game on a loading screen made with GDI says nothing. */
+ * presented and the time in the driver's present and acquire, only when there
+ * were frames, so a game on a loading screen made with GDI says nothing. Then,
+ * only when there were any, pipelines and shader modules made and their time,
+ * and the shaders NVK's compiler turned into GPU code (source/shader_compile.c):
+ * a stutter on a new effect shows as vk_pipeline_ms in the line it falls in,
+ * and a second run with DXVK's caches warm should show less of it. */
 struct runtime_vk_counts
 {
-    unsigned int presents;
-    unsigned long long present_ns, acquire_ns;
+    unsigned int presents, pipelines, modules, shaders;
+    unsigned long long present_ns, acquire_ns, pipeline_ns, module_ns, shader_ns;
 };
 
 static int runtime_format_vk( char *buffer, size_t size, const struct runtime_vk_counts *now,
                               struct runtime_vk_counts *last )
 {
-    unsigned int presents = now->presents - last->presents;
+    unsigned int presents = now->presents - last->presents, pipelines = now->pipelines - last->pipelines;
+    unsigned int modules = now->modules - last->modules, shaders = now->shaders - last->shaders;
     int len = 0;
 
     buffer[0] = 0;
@@ -1168,6 +1173,13 @@ static int runtime_format_vk( char *buffer, size_t size, const struct runtime_vk
         len = snprintf( buffer, size, " vk_presents=%u vk_present_ms=%llu vk_acquire_ms=%llu", presents,
                         (now->present_ns - last->present_ns) / 1000000,
                         (now->acquire_ns - last->acquire_ns) / 1000000 );
+    if ((pipelines || modules || shaders) && len >= 0 && (size_t)len < size)
+        len += snprintf( buffer + len, size - len,
+                         " vk_pipelines=%u vk_pipeline_ms=%llu vk_modules=%u vk_module_ms=%llu"
+                         " nak_shaders=%u nak_ms=%llu", pipelines,
+                         (now->pipeline_ns - last->pipeline_ns) / 1000000, modules,
+                         (now->module_ns - last->module_ns) / 1000000, shaders,
+                         (now->shader_ns - last->shader_ns) / 1000000 );
     *last = *now;
     return len;
 }
@@ -1205,6 +1217,12 @@ static void runtime_report_interpreter(void)
         extern unsigned int wine_nx_vk_presents __attribute__((weak));
         extern unsigned long long wine_nx_vk_present_ns __attribute__((weak));
         extern unsigned long long wine_nx_vk_acquire_ns __attribute__((weak));
+        extern unsigned int wine_nx_vk_pipelines __attribute__((weak));
+        extern unsigned int wine_nx_vk_shader_modules __attribute__((weak));
+        extern unsigned long long wine_nx_vk_pipeline_ns __attribute__((weak));
+        extern unsigned long long wine_nx_vk_shader_module_ns __attribute__((weak));
+        extern unsigned int wine_nx_nak_shaders __attribute__((weak));
+        extern unsigned long long wine_nx_nak_shader_ns __attribute__((weak));
         static struct runtime_vk_counts last_vk;
         struct runtime_vk_counts vk_now = {0};
         extern unsigned int wine_nx_gl_persistent_failures __attribute__((weak));
@@ -1240,7 +1258,7 @@ static void runtime_report_interpreter(void)
         unsigned long long read_ms = &wine_nx_file_read_100ns
                                      ? __atomic_load_n( &wine_nx_file_read_100ns, __ATOMIC_RELAXED ) / 10000 : 0;
         unsigned int syscalls = &wine_nx_syscalls ? __atomic_load_n( &wine_nx_syscalls, __ATOMIC_RELAXED ) : 0;
-        char native[384] = "", gl[512] = "", vk[192] = "", audio[32] = "", systop[64] = "", usb[128] = "";
+        char native[384] = "", gl[512] = "", vk[256] = "", audio[32] = "", systop[64] = "", usb[128] = "";
 
         if (!start) start = now;
         if (++calls % 2) return;
@@ -1364,6 +1382,18 @@ static void runtime_report_interpreter(void)
             vk_now.present_ns = __atomic_load_n( &wine_nx_vk_present_ns, __ATOMIC_RELAXED );
         if (&wine_nx_vk_acquire_ns)
             vk_now.acquire_ns = __atomic_load_n( &wine_nx_vk_acquire_ns, __ATOMIC_RELAXED );
+        if (&wine_nx_vk_pipelines)
+        {
+            vk_now.pipelines = __atomic_load_n( &wine_nx_vk_pipelines, __ATOMIC_RELAXED );
+            vk_now.pipeline_ns = __atomic_load_n( &wine_nx_vk_pipeline_ns, __ATOMIC_RELAXED );
+            vk_now.modules = __atomic_load_n( &wine_nx_vk_shader_modules, __ATOMIC_RELAXED );
+            vk_now.module_ns = __atomic_load_n( &wine_nx_vk_shader_module_ns, __ATOMIC_RELAXED );
+        }
+        if (&wine_nx_nak_shaders)
+        {
+            vk_now.shaders = __atomic_load_n( &wine_nx_nak_shaders, __ATOMIC_RELAXED );
+            vk_now.shader_ns = __atomic_load_n( &wine_nx_nak_shader_ns, __ATOMIC_RELAXED );
+        }
         runtime_format_vk( vk, sizeof(vk), &vk_now, &last_vk );
         /* Gaps in playback: audout ran out of queued frames. */
         if (&wine_nx_audio_underruns && wine_nx_audio_underruns)
