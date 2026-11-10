@@ -212,6 +212,31 @@ static void test_machine_identity(void)
     }
     puts("Machine identity: NetBIOS/DNS defaults and saved overrides passed");
 }
+/* The seed fills in what a saved hive lacks and leaves what it has. */
+static void test_documents_parsing(void)
+{
+    static const unsigned short path[] = u"Software\\Classes\\CLSID\\{450d8fba-ad25-11d0-98a8-0800361b1103}\\ShellFolder";
+    static const unsigned short name[] = u"WantsForParsing", custom[] = u"existing";
+    struct horizon_reg_key *key;
+
+    check_value(machine_key(), path, sizeof(path) - 2, name, sizeof(name) - 2, HORIZON_REG_SZ, none, sizeof(none));
+    key = open_key(machine_key(), path, sizeof(path) - 2);
+    assert(key);
+    assert(!horizon_reg_set_value(&horizon_registry, key, name, sizeof(name) - 2,
+                                  HORIZON_REG_SZ, custom, sizeof(custom)));
+    horizon_reg_release(&horizon_registry, key);
+    assert(horizon_registry_flush());
+    reload();
+    check_value(machine_key(), path, sizeof(path) - 2, name, sizeof(name) - 2, HORIZON_REG_SZ, custom, sizeof(custom));
+    key = open_key(machine_key(), path, sizeof(path) - 2);
+    assert(key);
+    assert(!horizon_reg_delete(&horizon_registry, key));
+    horizon_reg_release(&horizon_registry, key);
+    assert(horizon_registry_flush());
+    reload();
+    check_value(machine_key(), path, sizeof(path) - 2, name, sizeof(name) - 2, HORIZON_REG_SZ, none, sizeof(none));
+    puts("My Documents parsing: seeded, saved value kept, missing value restored passed");
+}
 static void read_file(const char *path, char *buffer, size_t size)
 {
     FILE *file = fopen(path, "rb");
@@ -480,6 +505,7 @@ int main(void)
     for(i=0;i<handle_count;i++) horizon_server_free_object(handles[i].object);
     test_batching();
     test_machine_identity();
+    test_documents_parsing();
     test_session_key();
     test_save_and_load();
     puts("Registry server: protocol layouts, HKCU identity, COM/audio seeds, truncated replies, notifications and saved hives passed");

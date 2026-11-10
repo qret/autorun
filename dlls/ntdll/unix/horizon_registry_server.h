@@ -310,6 +310,12 @@ static unsigned int horizon_registry_init(void)
             "[System\\\\CurrentControlSet\\\\Services\\\\Tcpip\\\\Parameters]\n"
             "\"Hostname\"=\"wine-nx\"\n"
             "\"Domain\"=\"\"\n"
+            /* What shell32's set_folder_attributes writes when it registers,
+             * which never happens here. Without it My Documents parses as
+             * ::{450d8fba-...}, a path no file opens: White Album 2 cannot
+             * save. A value already in a saved hive still wins. */
+            "[Software\\\\Classes\\\\CLSID\\\\{450d8fba-ad25-11d0-98a8-0800361b1103}\\\\ShellFolder]\n"
+            "\"WantsForParsing\"=\"\"\n"
             "[Software\\\\Classes\\\\CLSID\\\\{BCDE0395-E52F-467C-8E3D-C4579291692E}\\\\InprocServer32]\n"
             "@=\"mmdevapi.dll\"\n"
             "\"ThreadingModel\"=\"Both\"\n"
