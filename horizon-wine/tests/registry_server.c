@@ -102,7 +102,16 @@ static FILE *checked_fopen(const char *path, const char *mode)
 #include "../../dlls/ntdll/unix/horizon_registry_server.h"
 /* The runtime's log; macOS will not link a weak reference nothing defines. */
 int wine_nx_runtime_verbose;
-void wine_nx_runtime_trace( const char *msg ) { (void)msg; }
+static char traced[64][512];
+static unsigned int traced_count;
+void wine_nx_runtime_trace( const char *msg )
+{
+    assert(traced_count < 64);
+    /* The log is written with the server unlocked. */
+    assert(!pthread_mutex_trylock(&horizon_server_objects_mutex));
+    pthread_mutex_unlock(&horizon_server_objects_mutex);
+    snprintf(traced[traced_count++], sizeof(traced[0]), "%s", msg);
+}
 #undef rename
 #undef fopen
 #define CHECK_LAYOUT(n) _Static_assert(sizeof(struct horizon_##n) == sizeof(struct n), #n)
@@ -122,6 +131,85 @@ static unsigned int open_path(unsigned int root, const char *path)
     struct horizon_open_key_request req = {{REQ_open_key,0,0},root,0,0};
     horizon_server_handle_registry(&connection,(void *)&req,(void *)name,wide(name,path));
     assert(!status()); return ((struct horizon_open_key_reply *)last_reply)->hkey;
+}
+static unsigned int open_status(unsigned int root, const char *path)
+{
+    unsigned short name[256];
+    struct horizon_open_key_request req = {{REQ_open_key,0,0},root,0,0};
+    horizon_server_handle_registry(&connection,(void *)&req,(void *)name,wide(name,path));
+    return status();
+}
+static unsigned int query_status(unsigned int key, const char *value)
+{
+    unsigned short name[64];
+    struct horizon_get_key_value_request get = {{REQ_get_key_value,0,sizeof(payload)},key};
+    horizon_server_handle_registry(&connection,(void *)&get,(void *)name,wide(name,value));
+    return status();
+}
+/* What a game asked for and did not find, once each, under Software only,
+ * without Windows' and Wine's own branches, at most 40 lines a run. */
+static void test_misses(void)
+{
+    static const char *const quiet[] = {
+        "\\Registry\\Machine\\Software\\Microsoft\\DirectX",
+        "\\Registry\\Machine\\Software\\Wow6432Node\\Microsoft\\DirectX",
+        "\\Registry\\Machine\\Software\\Classes\\CLSID\\{00000000-0000-0000-0000-000000000000}",
+        "\\Registry\\Machine\\Software\\Policies\\Microsoft",
+        "\\Registry\\Machine\\Software\\Clients\\Media",
+        "\\Registry\\Machine\\Software\\RegisteredApplications\\x",
+        "\\Registry\\User\\S-1-5-21-0-0-0-1000\\Software\\Wine\\AppDefaults\\generals.exe",
+        "\\Registry\\Machine\\System\\CurrentControlSet\\Services\\Nothing",
+        "\\Registry\\Machine\\Software",
+        "\\Registry\\Machine\\SoftwareX\\Game",
+    };
+    struct horizon_reg_key *made;
+    unsigned int software, game, i, before;
+    char path[128];
+
+    traced_count = 0;
+    for (i = 0; i < sizeof(quiet) / sizeof(quiet[0]); i++)
+        assert(open_status(0, quiet[i]) == HORIZON_REG_NAME_NOT_FOUND || !status());
+    assert(!traced_count);
+    assert(open_status(0, "\\Registry\\Machine\\Software\\Electronic Arts\\EA Games\\Generals") == HORIZON_REG_NAME_NOT_FOUND);
+    assert(traced_count == 1 && !strcmp(traced[0], "[REGMISS] HKLM\\SOFTWARE\\Electronic Arts\\EA Games\\Generals"));
+    assert(open_status(0, "\\REGISTRY\\MACHINE\\SOFTWARE\\electronic arts\\EA Games\\Generals") == HORIZON_REG_NAME_NOT_FOUND);
+    assert(traced_count == 1);
+    assert(open_status(0, "\\Registry\\User\\S-1-5-21-0-0-0-1000\\Software\\Electronic Arts\\EA Games\\Generals") ==
+           HORIZON_REG_NAME_NOT_FOUND);
+    assert(traced_count == 2 && !strcmp(traced[1], "[REGMISS] HKCU\\Software\\Electronic Arts\\EA Games\\Generals"));
+    software = open_path(0, "\\Registry\\Machine\\Software");
+    assert(open_status(software, "CD Projekt RED\\The Witcher") == HORIZON_REG_NAME_NOT_FOUND);
+    assert(traced_count == 3 && !strcmp(traced[2], "[REGMISS] HKLM\\SOFTWARE\\CD Projekt RED\\The Witcher"));
+    assert(open_status(software, "Wow6432Node\\Electronic Arts") == HORIZON_REG_NAME_NOT_FOUND);
+    assert(open_status(software, "MicrosoftGames\\Age") == HORIZON_REG_NAME_NOT_FOUND);
+    assert(traced_count == 5 && !strcmp(traced[3], "[REGMISS] HKLM\\SOFTWARE\\Wow6432Node\\Electronic Arts") &&
+           !strcmp(traced[4], "[REGMISS] HKLM\\SOFTWARE\\MicrosoftGames\\Age"));
+    made = horizon_reg_create_ascii(&horizon_registry, horizon_registry_hives[0], "Software\\Test Game");
+    assert(made);  /* the tree holds it from here, as horizon_registry_init's keys */
+    game = open_path(software, "Test Game");
+    assert(traced_count == 5);
+    assert(query_status(game, "Language") == HORIZON_REG_NAME_NOT_FOUND);
+    assert(query_status(game, "") == HORIZON_REG_NAME_NOT_FOUND);
+    assert(query_status(game, "LANGUAGE") == HORIZON_REG_NAME_NOT_FOUND);
+    assert(traced_count == 7 && !strcmp(traced[5], "[REGMISS] HKLM\\SOFTWARE\\Test Game : Language") &&
+           !strcmp(traced[6], "[REGMISS] HKLM\\SOFTWARE\\Test Game : (default)"));
+    assert(query_status(open_path(0, "\\Registry\\User\\S-1-5-21-0-0-0-1000\\Software\\Wine\\Drivers"), "Nothing") ==
+           HORIZON_REG_NAME_NOT_FOUND);
+    assert(traced_count == 7);
+    /* 40 lines, the last saying so; then nothing more. */
+    for (i = 0; i < 60; i++)
+    {
+        snprintf(path, sizeof(path), "Game %u", i);
+        assert(open_status(software, path) == HORIZON_REG_NAME_NOT_FOUND);
+    }
+    assert(traced_count == HORIZON_REGISTRY_MISS_LIMIT);
+    assert(!strcmp(traced[39], "[REGMISS] HKLM\\SOFTWARE\\Game 32 (and no more of these this run)"));
+    assert(!strstr(traced[38], "no more"));
+    before = traced_count;
+    assert(open_status(0, "\\Registry\\Machine\\Software\\Another Game") == HORIZON_REG_NAME_NOT_FOUND);
+    assert(query_status(game, "Version") == HORIZON_REG_NAME_NOT_FOUND);
+    assert(traced_count == before && horizon_registry_misses == HORIZON_REGISTRY_MISS_LIMIT);
+    puts("Registry misses: Software only, without Windows' and Wine's branches, once each, 40 at most passed");
 }
 static const unsigned short none[1];
 static struct horizon_reg_key *open_key(struct horizon_reg_key *base, const unsigned short *path, unsigned int len)
@@ -502,6 +590,7 @@ int main(void)
     assert(horizon_registry_flush_key(key) == 0xc0000001u);
     fail_write = 0;
     assert(!horizon_registry_flush_key(key));
+    test_misses();
     for(i=0;i<handle_count;i++) horizon_server_free_object(handles[i].object);
     test_batching();
     test_machine_identity();

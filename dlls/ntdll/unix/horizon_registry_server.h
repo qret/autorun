@@ -1,6 +1,7 @@
 /* Copyright 2026 Wine-NX contributors. LGPL-2.1-or-later.
  * Included by horizon.c with the server's wire and object definitions. */
 #include <ctype.h>
+#include <strings.h>
 #include <time.h>
 #include <unistd.h>
 
@@ -506,6 +507,60 @@ static unsigned int horizon_registry_trace_path( char *out, unsigned int at, uns
     return horizon_registry_trace_name( out, at, max, key->name, key->namelen );
 }
 
+/* Every run names, once each, the keys and values under Software that a
+ * program asked for and was told are not there: a game that quits over a
+ * key its installer would have written then says which ([REGMISS]), without
+ * a verbose run. Windows' and Wine's own branches, which every program asks
+ * for and many lack, are left out. After HORIZON_REGISTRY_MISS_LIMIT lines a
+ * miss costs one comparison; the count and the names seen are kept under
+ * the server lock the request already holds. */
+#define HORIZON_REGISTRY_MISS_LIMIT 40
+static unsigned int horizon_registry_misses;
+static unsigned int horizon_registry_miss_seen[HORIZON_REGISTRY_MISS_LIMIT];
+
+/* path is a key's path from the root, as horizon_registry_trace_path gives
+ * it, with " : value" after it for a value. */
+static int horizon_registry_miss_line( char *line, unsigned int size, const char *path )
+{
+    static const struct { const char *prefix, *hive; } hives[] =
+    {
+        { "Registry\\Machine\\Software\\", "HKLM\\SOFTWARE\\" },
+        { "Registry\\User\\S-1-5-21-0-0-0-1000\\Software\\", "HKCU\\Software\\" },
+    };
+    static const char *const noise[] =
+    {
+        "Microsoft", "Wine", "Classes", "Policies", "Clients", "RegisteredApplications",
+    };
+    const char *rest = NULL, *hive = NULL, *branch;
+    unsigned int i, hash = 2166136261u;
+    size_t len;
+
+    while (*path == '\\') path++;
+    for (i = 0; i < sizeof(hives) / sizeof(hives[0]) && !rest; i++)
+    {
+        len = strlen( hives[i].prefix );
+        if (strncasecmp( path, hives[i].prefix, len )) continue;
+        rest = path + len;
+        hive = hives[i].hive;
+    }
+    if (!rest || !*rest) return 0;
+    branch = rest;
+    if (!strncasecmp( branch, "Wow6432Node\\", 12 )) branch += 12;
+    for (i = 0; i < sizeof(noise) / sizeof(noise[0]); i++)
+    {
+        len = strlen( noise[i] );
+        if (!strncasecmp( branch, noise[i], len ) &&
+            (!branch[len] || branch[len] == '\\' || branch[len] == ' ')) return 0;
+    }
+    for (i = 0; rest[i]; i++) hash = (hash ^ (unsigned char)tolower( (unsigned char)rest[i] )) * 16777619u;
+    hash ^= hive[3];  /* HKLM and HKCU apart */
+    for (i = 0; i < horizon_registry_misses; i++) if (horizon_registry_miss_seen[i] == hash) return 0;
+    horizon_registry_miss_seen[horizon_registry_misses++] = hash;
+    snprintf( line, size, "[REGMISS] %s%s%s", hive, rest,
+              horizon_registry_misses == HORIZON_REGISTRY_MISS_LIMIT ? " (and no more of these this run)" : "" );
+    return 1;
+}
+
 static int horizon_server_handle_registry( struct horizon_server_connection *connection,
                                            const unsigned char *message,
                                            const unsigned char *data, unsigned int data_size )
@@ -524,9 +579,9 @@ static int horizon_server_handle_registry( struct horizon_server_connection *con
     unsigned char *out = NULL;
     unsigned int status, size = 0, max = header->reply_size;
     int tracing = &wine_nx_runtime_verbose && wine_nx_runtime_verbose && &wine_nx_runtime_trace;
-    char trace[512];
-    unsigned int trace_at = 0;
-    trace[0] = 0;
+    char trace[512], miss[512], miss_path[480];
+    unsigned int trace_at = 0, miss_at;
+    trace[0] = miss[0] = 0;
     memset( &reply, 0, sizeof(reply) );
     /* Bound peer-controlled allocations; regular values can be fetched in
      * smaller buffers with the full required length returned in the reply. */
@@ -582,6 +637,19 @@ static int horizon_server_handle_registry( struct horizon_server_connection *con
                 if (trace_at + 1 < sizeof(trace)) trace[trace_at++] = '\\';
             }
             trace_at = horizon_registry_trace_name( trace, trace_at, sizeof(trace), name, len );
+        }
+        if (status == HORIZON_REG_NAME_NOT_FOUND && header->req == HORIZON_REQ_OPEN_KEY &&
+            horizon_registry_misses < HORIZON_REGISTRY_MISS_LIMIT)
+        {
+            miss_at = 0;
+            if (base)
+            {
+                miss_at = horizon_registry_trace_path( miss_path, 0, sizeof(miss_path), base );
+                if (miss_at + 1 < sizeof(miss_path)) miss_path[miss_at++] = '\\';
+            }
+            miss_path[miss_at < sizeof(miss_path) ? miss_at : sizeof(miss_path) - 1] = 0;
+            horizon_registry_trace_name( miss_path, miss_at, sizeof(miss_path), name, len );
+            horizon_registry_miss_line( miss, sizeof(miss), miss_path );
         }
         if (!key) goto done;
         if (!(entry = horizon_server_create_handle_locked( HORIZON_SERVER_OBJECT_REG_KEY )))
@@ -639,6 +707,15 @@ static int horizon_server_handle_registry( struct horizon_server_connection *con
             if (trace_at + 3 < sizeof(trace)) { trace[trace_at++] = ' '; trace[trace_at++] = ':'; trace[trace_at++] = ' '; }
             trace_at = horizon_registry_trace_name( trace, trace_at, sizeof(trace), (const void *)data, data_size );
         }
+        if (status == HORIZON_REG_NAME_NOT_FOUND && horizon_registry_misses < HORIZON_REGISTRY_MISS_LIMIT)
+        {
+            miss_at = horizon_registry_trace_path( miss_path, 0, sizeof(miss_path), key );
+            miss_at += snprintf( miss_path + miss_at, sizeof(miss_path) - miss_at, " : %s",
+                                 data_size >= 2 ? "" : "(default)" );
+            if (miss_at < sizeof(miss_path))
+                horizon_registry_trace_name( miss_path, miss_at, sizeof(miss_path), (const void *)data, data_size & ~1u );
+            horizon_registry_miss_line( miss, sizeof(miss), miss_path );
+        }
         break;
     case HORIZON_REQ_ENUM_KEY_VALUE:
     {
@@ -676,6 +753,7 @@ done:
         if (trace_at + 16 < sizeof(trace)) snprintf( trace + trace_at, sizeof(trace) - trace_at, " -> %08x", status );
         wine_nx_runtime_trace( trace );
     }
+    if (miss[0] && &wine_nx_runtime_trace) wine_nx_runtime_trace( miss );
     reply.header.error = status;
     reply.header.reply_size = size;
     status = horizon_server_write_reply( connection->reply_fd, &reply, sizeof(reply), out, size );
