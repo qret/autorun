@@ -3694,6 +3694,93 @@ static LONGLONG update_timeout( ULONGLONG end )
 #endif
 
 
+#ifdef __SWITCH__
+/* RtlWaitOnAddress keeps its wait's entry on the thread's stack, in the
+ * process's table of address waits that critical sections, SRW locks and
+ * condition variables go through. A thread ended while it waits there never
+ * returns to the program to take the entry out; left behind, it outlives the
+ * stack and breaks the later waits of its queue. A PE ntdll that names the
+ * entry and its queue's lock in the address argument (Carafe's
+ * wine-pe/0003, layout below) lets the thread take it out on its way out
+ * (horizon_address_wait_take_out, from pthread_exit_wrapper). The ntdll of
+ * the DLL repository passes NULL: then nothing is known and nothing done. */
+#define HORIZON_ADDRESS_WAIT_MAGIC 0x46555458
+#define HORIZON_ADDRESS_WAIT_LOCK_HELD -1
+#define HORIZON_STOP_END 2
+
+struct horizon_address_wait
+{
+    ULONG magic;
+    ULONG pointer_size;
+    ULONG64 entry;
+    ULONG64 lock;
+};
+
+extern __thread volatile int *wine_nx_stop_word;
+
+static __thread const struct horizon_address_wait *horizon_address_wait;
+
+static const struct horizon_address_wait *horizon_address_wait_of( const void *address )
+{
+    const struct horizon_address_wait *wait = address;
+
+    if (!wait || !virtual_check_buffer_for_read( wait, sizeof(*wait) )) return NULL;
+    if (wait->magic != HORIZON_ADDRESS_WAIT_MAGIC) return NULL;
+    if (wait->pointer_size != sizeof(UINT) && wait->pointer_size != sizeof(ULONG64)) return NULL;
+    return wait;
+}
+
+static ULONG64 horizon_address_wait_load( ULONG64 address, ULONG size )
+{
+    if (size == sizeof(UINT)) return *(volatile UINT *)(ULONG_PTR)address;
+    return *(volatile ULONG64 *)(ULONG_PTR)address;
+}
+
+static void horizon_address_wait_store( ULONG64 address, ULONG size, ULONG64 value )
+{
+    if (size == sizeof(UINT)) *(volatile UINT *)(ULONG_PTR)address = (UINT)value;
+    else *(volatile ULONG64 *)(ULONG_PTR)address = value;
+}
+
+/* The wait returned: the entry is the program's again, unless the thread is
+ * being ended and will not get back to it. */
+static NTSTATUS horizon_address_wait_left( NTSTATUS status )
+{
+    volatile int *word = wine_nx_stop_word;
+
+    if (!word || !(__atomic_load_n( word, __ATOMIC_ACQUIRE ) & HORIZON_STOP_END)) horizon_address_wait = NULL;
+    return status;
+}
+
+void horizon_address_wait_take_out( void )
+{
+    const struct horizon_address_wait *wait = horizon_address_wait;
+    LONG *lock, free_lock = 0;
+    ULONG64 next, prev;
+    ULONG size;
+
+    if (!wait) return;
+    horizon_address_wait = NULL;
+    lock = (LONG *)(ULONG_PTR)wait->lock;
+    size = wait->pointer_size;
+    while (!__atomic_compare_exchange_n( lock, &free_lock, HORIZON_ADDRESS_WAIT_LOCK_HELD, FALSE,
+                                         __ATOMIC_SEQ_CST, __ATOMIC_SEQ_CST ))
+    {
+        free_lock = 0;
+        NtYieldExecution();
+    }
+    /* struct futex_entry: list next, list prev, addr; a woken entry has addr 0. */
+    if (horizon_address_wait_load( wait->entry + 2 * size, size ))
+    {
+        next = horizon_address_wait_load( wait->entry, size );
+        prev = horizon_address_wait_load( wait->entry + size, size );
+        horizon_address_wait_store( next + size, size, prev );
+        horizon_address_wait_store( prev, size, next );
+    }
+    __atomic_store_n( lock, 0, __ATOMIC_SEQ_CST );
+}
+#endif
+
 /***********************************************************************
  *             NtWaitForAlertByThreadId (NTDLL.@)
  */
@@ -3719,6 +3806,12 @@ NTSTATUS WINAPI NtWaitForAlertByThreadId( const void *address, const LARGE_INTEG
                 end = get_absolute_timeout( timeout );
         }
 
+#ifdef __SWITCH__
+        horizon_address_wait = horizon_address_wait_of( address );
+#define return_wait( status ) return horizon_address_wait_left( status )
+#else
+#define return_wait( status ) return status
+#endif
         while (!InterlockedExchange( futex, 0 ))
         {
             if (timeout)
@@ -3733,9 +3826,10 @@ NTSTATUS WINAPI NtWaitForAlertByThreadId( const void *address, const LARGE_INTEG
             else
                 ret = futex_wait( futex, 0, NULL );
 
-            if (ret == -1 && errno == ETIMEDOUT) return STATUS_TIMEOUT;
+            if (ret == -1 && errno == ETIMEDOUT) return_wait( STATUS_TIMEOUT );
         }
-        return STATUS_ALERTED;
+        return_wait( STATUS_ALERTED );
+#undef return_wait
     }
 #elif defined(HAVE_KQUEUE)
     {
