@@ -827,6 +827,30 @@ static void init_locale(void)
         if (preferred_langs) CFRelease( preferred_langs );
     }
 #endif
+#ifdef __SWITCH__
+    /* There is no LANG here, so both were American English. The system
+     * locale, which picks the code page of programs without Unicode, follows
+     * the runtime's choice (horizon-wine/source/windows_locale.h): the
+     * console's language, as on a Windows set up in it, or the game's locale=
+     * setting. A locale given through LC_ALL stays. Formats and the
+     * interface language stay American English: a game reading numbers with
+     * the locale's decimal separator would read them wrong otherwise. */
+    {
+        extern const char *wine_nx_windows_locale( void ) __attribute__((weak));
+        extern void wine_nx_runtime_trace( const char *msg ) __attribute__((weak));
+        const char *chosen = &wine_nx_windows_locale ? wine_nx_windows_locale() : NULL;
+        char line[128];
+
+        if (!system_locale[0] && chosen && strlen( chosen ) < sizeof(system_locale))
+        {
+            strcpy( system_locale, chosen );
+            if (!user_locale[0]) strcpy( user_locale, "en-US" );
+        }
+        snprintf( line, sizeof(line), "[NLS] Wine's system locale %s, user locale %s",
+                  system_locale[0] ? system_locale : "en-US", user_locale[0] ? user_locale : "as the system's" );
+        if (&wine_nx_runtime_trace) wine_nx_runtime_trace( line );
+    }
+#endif
 
     if ((header = read_nls_file( "locale.nls" )))
     {
