@@ -5123,6 +5123,13 @@ int main( int argc, char **argv )
     /* Before the game makes its Vulkan device; the launcher's, made before
      * this, kept the driver's own choice. */
     setenv( "NVK_SWITCH_CPU_WRITE_MEM_UNCACHED", runtime_nvk_cached ? "0" : "1", 1 );
+    /* The driver keeps up to 128 MB of freed GPU buffers for reuse
+     * (nouveau_horizon_memory.c), memory the game shares with the GPU and
+     * cannot have back. Megabonk lost its GPU with 160-190 MB free of about
+     * 3 GB (a user's logs); 32 MB leaves it about 96 more. */
+    setenv( "NOUVEAU_HORIZON_BO_CACHE_MB", "32", 0 );
+    log_line( "[NVK] freed GPU buffers kept for reuse: %s MB (NOUVEAU_HORIZON_BO_CACHE_MB)",
+              getenv( "NOUVEAU_HORIZON_BO_CACHE_MB" ) );
     /* Before Wine starts: the console's language, unless the game's settings
      * name a locale. */
     {
