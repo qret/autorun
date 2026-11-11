@@ -40,6 +40,11 @@ static void *get_cpu_area(struct thread_data *data, USHORT machine) {
     assert(data == &thread_data && machine == IMAGE_FILE_MACHINE_I386);
     return &saved;
 }
+/* Another thread's context without the fork's wow64.dll and FEX (horizon_wow64_other_context). */
+NTSTATUS horizon_wow64_other_context(HANDLE handle, ACCESS_MASK access, WOW64_CPURESERVED **cpu, void **area) {
+    (void)handle; (void)access; (void)cpu; (void)area;
+    return STATUS_NOT_IMPLEMENTED;
+}
 NTSTATUS WINAPI NtCompareObjects(HANDLE first, HANDLE second) {
     assert(second == GetCurrentThread());
     comparisons++;

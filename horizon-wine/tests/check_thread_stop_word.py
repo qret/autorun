@@ -652,10 +652,11 @@ source_check('freeze-allocates-and-locks-before-the-pause',
              0 < freeze.find('malloc(') < pause_at and 0 < freeze.find('calloc(') < pause_at and
              not any(f in freeze[pause_at:] for f in ('alloc(', 'horizon_server_stop_request_locked(',
                                                       'wine_nx_thread_state(', 'svcSetThreadActivity(')))
-# A 32-bit thread is neither paused nor held (FEX's own calls come under its
-# locks), so it is not ended from outside either: TerminateThread refuses it.
+# A 32-bit thread is not ended from outside (FEX's own calls come under its
+# locks), even when the fork's wow64.dll and FEX let it be paused or held:
+# TerminateThread refuses every one.
 terminate = function('horizon_server_handle_terminate_thread', horizon)
-wow64 = terminate.find('if (horizon_server_wow64_locked( object ))')
+wow64 = terminate.find('if (horizon_server_is_wow64( object ))')
 end_request = terminate.find('HORIZON_STOP_END')
 source_check('32-bit-thread-is-not-ended-from-outside',
              0 < wow64 < end_request and 'status = HORIZON_STATUS_NOT_SUPPORTED;' in terminate[wow64:end_request])

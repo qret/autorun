@@ -12588,7 +12588,8 @@ static int horizon_server_handle_query_directory_file( struct horizon_server_con
  * A suspended 64-bit thread is held in the system call it is in, stops at its
  * emulator's safe point (the ARM64EC doorbell), or is paused by the kernel in
  * PE code; GetThreadContext gets the registers it has there. A 32-bit (WoW64)
- * thread still stops only in a server wait (see horizon_server_wow64_locked).
+ * thread does the same with the fork's wow64.dll and FEX, and otherwise stops
+ * only in a server wait (see horizon_server_wow64_locked).
  * Terminating another 64-bit thread asks it to end at its next system call,
  * sleep, wait or exception in the program's code; a 32-bit one is not ended
  * from outside (STATUS_NOT_SUPPORTED, as before).
@@ -12628,18 +12629,32 @@ static void horizon_suspend_report( const char *fmt, ... )
     wine_nx_runtime_trace( message );
 }
 
+/* Set by the runtime before the program's first thread starts (runtime.c,
+ * runtime_wow64_suspend_choose): the fork's wow64.dll and FEX are loaded. */
+int horizon_wow64_suspend_enabled;
+
+static int horizon_server_is_wow64( struct horizon_server_object *object )
+{
+    TEB *teb = (TEB *)(ULONG_PTR)object->thread.teb;
+
+    return teb && teb->WowTebOffset;
+}
+
 /* A WoW64 thread runs x86 code in its CPU backend, which keeps the x86
  * registers to itself: only BTCpuSuspendLocalThread stops it at a consistent
  * point and writes them to the CPU area, and the wow64.dll of the DLL
  * repository does not call it. Paused by the kernel or held in a system call
  * (FEX makes system calls of its own, some under its locks), such a thread
  * could hold the emulator's locks and would give stale x86 registers, so it is
- * suspended as before: it stops in a server wait. */
+ * suspended as before: it stops in a server wait.
+ * The fork's wow64.dll (Carafe wine-pe 0001, 0002) suspends a thread of the
+ * program through BTCpuSuspendLocalThread, which first gets it out of
+ * translated code (its fault page, which the fork's FEX keeps in pages
+ * NtProtectVirtualMemory knows: Carafe FEX 0023) and only then asks here, so
+ * with both a 32-bit thread is held, paused or stopped like a 64-bit one. */
 static int horizon_server_wow64_locked( struct horizon_server_object *object )
 {
-    TEB *teb = (TEB *)(ULONG_PTR)object->thread.teb;
-
-    return teb && teb->WowTebOffset;
+    return horizon_server_is_wow64( object ) && !horizon_wow64_suspend_enabled;
 }
 
 extern int wine_nx_thread_stop_request( const void *teb, unsigned int tid, int set, int clear, int code,
@@ -12969,6 +12984,11 @@ static int horizon_server_handle_suspend_thread( struct horizon_server_connectio
         }
         else if (!status && object->thread.started && !reply.count)
         {
+            static int reported;
+
+            if (horizon_server_is_wow64( object ) && !__atomic_exchange_n( &reported, 1, __ATOMIC_RELAXED ))
+                horizon_suspend_report( "[SUSPEND] tid=%04x is a 32-bit thread: suspended through the fork's "
+                                        "wow64.dll and FEX, it stops as a 64-bit one does", object->thread.tid );
             horizon_server_stop_request_locked( object, HORIZON_STOP_SUSPEND, 0, 0, NULL );
             horizon_server_set_suspend_doorbell_locked( object, 1 );
             if (!horizon_server_hold_locked( object )) horizon_server_freeze_locked( object );
@@ -13158,10 +13178,12 @@ static int horizon_server_handle_terminate_thread( struct horizon_server_connect
         {
             tid = object->thread.tid;
 #ifndef HORIZON_STANDALONE_SYNTAX
-            /* A 32-bit thread is not ended from outside, as it is not paused or
-             * held (horizon_server_wow64_locked): FEX makes system calls of its
-             * own under its locks, and one ended there would leave them held. */
-            if (horizon_server_wow64_locked( object ))
+            /* A 32-bit thread is not ended from outside, even when it can be
+             * paused or held (horizon_server_wow64_locked): FEX makes system
+             * calls of its own under its locks, and one ended there would leave
+             * them held. Suspension goes through BTCpuSuspendLocalThread first;
+             * TerminateThread has no such step. */
+            if (horizon_server_is_wow64( object ))
             {
                 static int reported;
 

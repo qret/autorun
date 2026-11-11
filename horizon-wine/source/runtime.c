@@ -539,6 +539,8 @@ static int runtime_fork_game;
 static int runtime_fex_fork;
 #define RUNTIME_FEX_FORK_DLL "libwow64fex-fork.dll"
 extern struct horizon_fork_dlls horizon_fork_dlls;  /* dlls/ntdll/unix/file.c */
+extern unsigned int horizon_fork_dlls_opened;
+extern int horizon_wow64_suspend_enabled;          /* dlls/ntdll/unix/horizon.c */
 static int runtime_four_cores;
 static int runtime_dxvk_hud;
 static char runtime_vkd3d_version[32];
@@ -2735,6 +2737,33 @@ static int runtime_choose_fex_fork( USHORT machine )
     return 0;
 }
 
+/* Whether the fork's module path opened from fork-dlls (file.c). */
+static int runtime_fork_dll_opened( const char *path )
+{
+    unsigned int i, opened = __atomic_load_n( &horizon_fork_dlls_opened, __ATOMIC_RELAXED );
+
+    for (i = 0; i < horizon_fork_dlls.count; i++)
+        if (!strcmp( horizon_fork_dlls.dlls[i].path, path )) return !!(opened & (1u << i));
+    return 0;
+}
+
+/* SuspendThread of a 32-bit thread stops it, and GetThreadContext reads its
+ * x86 registers, only with both halves of the fork: its wow64.dll, which
+ * suspends a thread of the program through the CPU module
+ * (BTCpuSuspendLocalThread: the thread leaves translated code and its
+ * registers go to its CPU area), and its FEX, whose thread state lies in
+ * pages the runtime can write-protect to interrupt it. Otherwise 32-bit
+ * threads stop only in a server wait, as before (horizon.c,
+ * horizon_server_wow64_locked). */
+static void runtime_wow64_suspend_choose(void)
+{
+    horizon_wow64_suspend_enabled = (runtime_fex_window || runtime_fex_fork) &&
+                                    runtime_fork_dll_opened( "system32/wow64.dll" );
+    log_line( horizon_wow64_suspend_enabled
+              ? "[SUSPEND] 32-bit threads: suspended through the fork's wow64.dll and FEX (BTCpuSuspendLocalThread)"
+              : "[SUSPEND] 32-bit threads: they stop only in a server wait (no fork wow64.dll with the fork's FEX)" );
+}
+
 static NTSTATUS runtime_start_wow64( void *module, void *entry,
                                      RTL_USER_PROCESS_PARAMETERS *params,
                                      const UNICODE_STRING *main_nt_name, BOOL autorun )
@@ -2758,6 +2787,7 @@ static NTSTATUS runtime_start_wow64( void *module, void *entry,
                                            runtime_fex_window ? 2 : runtime_fex_fork ? 3 : runtime_fex );
     log_line( "[WOW64] native DLLs status=%08x", status );
     if (status) return status;
+    runtime_wow64_suspend_choose();
     status = map_pe_image( WINE_NX_RUNTIME_SYSWOW64 "/ntdll.dll", (void **)&guest, &size );
     if (status) return status;
     /* ntdll cannot relocate itself (cf. load_wow64_ntdll); the main image is

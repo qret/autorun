@@ -1,0 +1,52 @@
+#!/bin/sh
+# The fork's own Windows modules (dlls/ntdll/unix/horizon_fork_dlls.h), built
+# in the PE tree build-amd64-components.sh configures, the way the DLL
+# repository builds its own (horizon-dlls/tools/build-dlls.py: Wine's make,
+# then llvm-strip --strip-debug), into build-fork-dlls/<folder>/<name> with
+# the list the runtime reads, fork-dlls.txt. tools/package-autorun.py puts
+# them in the archive's fork-dlls/, beside the DLL repository's modules and
+# out of its updater's sight.
+#   WINE_NX_LLVM_MINGW=... sh horizon-wine/tools/build-fork-dlls.sh
+set -eu
+horizon_wine="$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)"
+root="$(CDPATH= cd -- "$horizon_wine/.." && pwd)"
+pe="${WINE_NX_PE_BUILD_DIR:-$horizon_wine/build-wine-amd64-pe}"
+out="$horizon_wine/build-fork-dlls"
+# folder, make target, and what the module needs besides itself ("fex": the
+# fork's FEX as the CPU module). wow64.dll suspends a thread of the program
+# through BTCpuSuspendLocalThread (Carafe wine-pe 0001, 0002), which needs the
+# thread state of the fork's FEX (Carafe FEX 0023).
+modules="system32:dlls/wow64/aarch64-windows/wow64.dll:fex"
+
+if [ -n "${WINE_NX_LLVM_MINGW:-}" ]; then
+    export PATH="$WINE_NX_LLVM_MINGW/bin:$PATH"
+fi
+for tool in make git llvm-strip aarch64-w64-mingw32-clang; do
+    command -v "$tool" >/dev/null || { echo "Missing $tool; set WINE_NX_LLVM_MINGW." >&2; exit 1; }
+done
+[ -f "$pe/Makefile" ] || { echo "No configured PE tree in $pe; run build-amd64-components.sh." >&2; exit 1; }
+targets=""
+for module in $modules; do
+    target="${module#*:}"
+    targets="$targets ${target%:*}"
+done
+# shellcheck disable=SC2086
+make -C "$pe" -s -j"${WINE_NX_JOBS:-4}" $targets
+mkdir -p "$out/system32" "$out/syswow64"
+# The runtime takes the modules only with the runtime of the same commit
+# (AUTORUN_COMMIT: git rev-parse --short=10 HEAD, as CMakeLists.txt reads it).
+list="$out/fork-dlls.txt"
+{
+    echo "# The fork's own Windows modules (dlls/ntdll/unix/horizon_fork_dlls.h); written by the build."
+    echo "commit $(git -C "$root" rev-parse --short=10 HEAD)"
+} > "$list"
+for module in $modules; do
+    folder="${module%%:*}"
+    rest="${module#*:}"
+    target="${rest%:*}"
+    needs="${rest#*:}"
+    name="$(basename "$target")"
+    llvm-strip --strip-debug -o "$out/$folder/$name" "$pe/$target"
+    echo "$folder/$name $(wc -c < "$out/$folder/$name" | tr -d ' ')${needs:+ $needs}" >> "$list"
+done
+cat "$list"

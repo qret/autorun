@@ -278,33 +278,43 @@ static NTSTATUS check_current_thread_context_access( HANDLE handle, ACCESS_MASK 
     return (info.GrantedAccess & access) == access ? STATUS_SUCCESS : STATUS_ACCESS_DENIED;
 }
 
-/* Another WoW64 thread's x86 context stays unsupported: its CPU backend keeps
- * the registers to itself until BTCpuSuspendLocalThread writes them to the CPU
- * area, and the wow64.dll of the DLL repository does not call it, so the area
- * would give stale registers (see horizon_server_wow64_locked in horizon.c). */
+/* Another WoW64 thread's x86 context: its CPU backend keeps the registers to
+ * itself until BTCpuSuspendLocalThread writes them to the thread's CPU area,
+ * and the wow64.dll of the DLL repository does not call it, so the area would
+ * give stale registers and the call stays unsupported (see
+ * horizon_server_wow64_locked in horizon.c). With the fork's wow64.dll and
+ * FEX it is read and written in that area (horizon_wow64_other_context). */
+extern NTSTATUS horizon_wow64_other_context( HANDLE handle, ACCESS_MASK access, WOW64_CPURESERVED **cpu,
+                                             void **area );
+
 NTSTATUS set_thread_wow64_context( HANDLE handle, const void *ctx, ULONG size )
 {
     WOW64_CPURESERVED *cpu = NtCurrentTeb()->TlsSlots[WOW64_TLS_CPURESERVED];
+    void *area = NULL;
     NTSTATUS status;
 
     if (size != sizeof(I386_CONTEXT)) return STATUS_INFO_LENGTH_MISMATCH;
-    if ((status = check_current_thread_context_access( handle, THREAD_SET_CONTEXT ))) return status;
+    if ((status = check_current_thread_context_access( handle, THREAD_SET_CONTEXT )) == STATUS_NOT_IMPLEMENTED)
+        status = horizon_wow64_other_context( handle, THREAD_SET_CONTEXT, &cpu, &area );
+    if (status) return status;
     if (!cpu) return STATUS_INVALID_PARAMETER;
-    return horizon_transfer_i386_context( cpu,
-                                          get_cpu_area( get_thread_data(), IMAGE_FILE_MACHINE_I386 ),
+    return horizon_transfer_i386_context( cpu, area ? area : get_cpu_area( get_thread_data(), IMAGE_FILE_MACHINE_I386 ),
                                           (I386_CONTEXT *)ctx, TRUE );
 }
 
 NTSTATUS get_thread_wow64_context( HANDLE handle, void *ctx, ULONG size )
 {
     WOW64_CPURESERVED *cpu = NtCurrentTeb()->TlsSlots[WOW64_TLS_CPURESERVED];
+    void *area = NULL;
     NTSTATUS status;
 
     if (size != sizeof(I386_CONTEXT)) return STATUS_INFO_LENGTH_MISMATCH;
-    if ((status = check_current_thread_context_access( handle, THREAD_GET_CONTEXT ))) return status;
+    if ((status = check_current_thread_context_access( handle, THREAD_GET_CONTEXT )) == STATUS_NOT_IMPLEMENTED)
+        status = horizon_wow64_other_context( handle, THREAD_GET_CONTEXT, &cpu, &area );
+    if (status) return status;
     if (!cpu) return STATUS_INVALID_PARAMETER;
-    return horizon_transfer_i386_context( cpu,
-                                          get_cpu_area( get_thread_data(), IMAGE_FILE_MACHINE_I386 ), ctx, FALSE );
+    return horizon_transfer_i386_context( cpu, area ? area : get_cpu_area( get_thread_data(), IMAGE_FILE_MACHINE_I386 ),
+                                          ctx, FALSE );
 }
 
 extern void wine_nx_call_pe_apc( PNTAPCFUNC func, ULONG_PTR arg1, ULONG_PTR arg2, ULONG_PTR arg3,
@@ -326,6 +336,41 @@ __ASM_GLOBAL_FUNC( wine_nx_call_pe_apc,
                    "ldp x24, x28, [sp, #32]\n\t"
                    "ldp x29, x30, [sp], #64\n\t"
                    "ret" )
+
+extern int horizon_wow64_suspend_enabled;  /* horizon.c */
+
+/* Another WoW64 thread's CPU area, with the fork's wow64.dll and FEX
+ * (horizon_wow64_suspend_enabled; Carafe 0033, 0087): its x86 registers are
+ * there once BTCpuSuspendLocalThread has suspended it. As GetThreadContext on
+ * Windows, a suspended thread is first waited for until it has stopped (the
+ * server's get_thread_context does the waiting). Mono's collector suspends
+ * each thread and then needs its registers ("GetThreadContext failed").
+ * STATUS_NOT_IMPLEMENTED without the fork's halves, as before. */
+NTSTATUS horizon_wow64_other_context( HANDLE handle, ACCESS_MASK access, WOW64_CPURESERVED **cpu, void **area )
+{
+    struct thread_data *data;
+    CONTEXT context;
+    NTSTATUS status;
+    TEB *teb = NULL;
+    BOOL self;
+
+    if (!horizon_wow64_suspend_enabled) return STATUS_NOT_IMPLEMENTED;
+    SERVER_START_REQ( get_thread_info )
+    {
+        req->handle = wine_server_obj_handle( handle );
+        req->access = access;
+        if (!(status = wine_server_call( req ))) teb = wine_server_get_ptr( reply->teb );
+    }
+    SERVER_END_REQ;
+    if (status) return status;
+    if (!teb || !(data = ((struct teb_data *)&teb->GdiTebBatch)->thread)) return STATUS_INVALID_PARAMETER;
+    memset( &context, 0, sizeof(context) );
+    context.ContextFlags = CONTEXT_ARM64_CONTROL;
+    get_thread_context( handle, &context, &self, IMAGE_FILE_MACHINE_ARM64 );
+    if (!(*cpu = data->teb->TlsSlots[WOW64_TLS_CPURESERVED])) return STATUS_INVALID_PARAMETER;
+    *area = get_cpu_area( data, IMAGE_FILE_MACHINE_I386 );
+    return *area ? STATUS_SUCCESS : STATUS_INVALID_PARAMETER;
+}
 
 /* WoW64 resumes the captured native context after its guest APC returns. */
 NTSTATUS call_user_apc_dispatcher( CONTEXT *context, unsigned int flags, ULONG_PTR arg1, ULONG_PTR arg2,

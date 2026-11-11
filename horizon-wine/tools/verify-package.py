@@ -75,6 +75,11 @@ if fork_dlls.is_dir():
         listed.add(path)
     present = {p.relative_to(fork_dlls).as_posix() for p in fork_dlls.rglob("*") if p.is_file()} - {"fork-dlls.txt"}
     assert present == listed, f"fork-dlls holds {sorted(present - listed)} unlisted, lacks {sorted(listed - present)}"
+    if "system32/wow64.dll" in listed:
+        own_wow64 = inspect(fork_dlls / "system32/wow64.dll", "--coff-exports")
+        assert "Name: __wine_switch_cpu_dll" in own_wow64, "the fork's wow64.dll lacks the Switch CPU selection"
+        assert b"BTCpuSuspendLocalThread" in (fork_dlls / "system32/wow64.dll").read_bytes(), \
+            "the fork's wow64.dll does not suspend through the CPU module"
 
 wow64 = card("drive_c/windows/system32/wow64.dll")
 assert "Name: __wine_switch_cpu_dll" in inspect(wow64, "--coff-exports"), "Missing Switch CPU selection export"
