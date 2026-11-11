@@ -168,6 +168,7 @@ static void horizon_trace( const char *format, ... ) { (void)format; }
 static void wine_nx_runtime_trace( const char *message ) { (void)message; }
 static void horizon_report_async( const char *what, const struct horizon_async *async, unsigned int status )
 { (void)what; (void)async; (void)status; }
+static void horizon_server_device_done_locked( unsigned int handle ) { (void)handle; }  /* HID device reads */
 static unsigned long long horizon_async_now( void ) { return fake_now; }
 static void horizon_sock_poller_start( void ) {}
 static void horizon_sync_notify_object_locked(struct horizon_server_object *o, int satisfy) { (void)o; (void)satisfy; woken++; }
