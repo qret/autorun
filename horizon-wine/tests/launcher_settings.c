@@ -238,10 +238,21 @@ static void test_settings( const char *dir )
     assert( launcher_settings_write( &kv, &settings ) );
     assert( !strstr( kv.text, "upscaling=" ) && !strstr( kv.text, "upscaling-sharpness=" ) );
 
+    /* The fork's modules: on unless fork-dlls=0, which is kept when written back. */
+    load_text( &kv, "" );
+    launcher_settings_read( &kv, &settings );
+    assert( settings.fork_dlls == 1 );
+    load_text( &kv, "fork-dlls=0\n" );
+    launcher_settings_read( &kv, &settings );
+    assert( settings.fork_dlls == 0 );
+    assert( launcher_settings_write( &kv, &settings ) && strstr( kv.text, "fork-dlls=0" ) );
+    settings.fork_dlls = 1;
+    assert( launcher_settings_write( &kv, &settings ) && !strstr( kv.text, "fork-dlls" ) );
+
     snprintf( path, sizeof(path), "%s/game.wine-nx.txt", dir );
     load_text( &kv, "# written by hand\n" );
     memset( &settings, 0, sizeof(settings) );
-    settings.fex = settings.four_cores = 1;
+    settings.fex = settings.four_cores = settings.fork_dlls = 1;
     settings.address_space = -1;
     settings.vsync = settings.lsfg_performance = settings.lsfg_flow = 1;
     strcpy( settings.title, "Need for Speed" );
@@ -260,7 +271,7 @@ static void test_settings( const char *dir )
 
     /* Back to the global settings: only the comment stays; without it the file goes. */
     memset( &settings, 0, sizeof(settings) );
-    settings.fex = settings.four_cores = 1;
+    settings.fex = settings.four_cores = settings.fork_dlls = 1;
     settings.address_space = -1;
     settings.d3d = LAUNCHER_D3D_DXVK;
     settings.verbose = settings.profile = settings.framebuffer = -1;
