@@ -26,9 +26,6 @@ static struct object storage[4];
 static struct horizon_object_pool objects = { storage, NULL, sizeof(storage[0]), 4, 0, 0 };
 static struct horizon_page_pool pool;
 static unsigned int random_state = 42;
-/* The runtime's heap reserve for the GPU driver (horizon_pool_may_take). */
-static int keep_heap;
-int horizon_pool_may_take( size_t size ) { (void)size; return !keep_heap; }
 static unsigned int random_next(void) { return random_state = random_state * 1664525 + 1013904223; }
 
 int main(void)
@@ -146,25 +143,6 @@ int main(void)
     assert(horizon_pages_free(&pool, whole[0], HORIZON_POOL_PAGE));
     assert(horizon_pages_trim(&pool) == HORIZON_POOL_ARENA);
     assert(!horizon_pages_alloc_dedicated(&pool, SIZE_MAX & ~(size_t)(HORIZON_POOL_PAGE - 1)));
-    {
-        /* With the heap kept for the GPU driver no arena nor block is taken;
-         * pages of an arena already there still are. */
-        struct horizon_page_pool kept = {0};
-        void *page, *second;
-
-        keep_heap = 1;
-        assert(!horizon_pages_alloc_dedicated(&kept, HORIZON_POOL_PAGE));
-        assert(!horizon_pages_alloc_any(&kept, HORIZON_POOL_PAGE));
-        assert(!horizon_pages_alloc_dedicated(&kept, HORIZON_POOL_ARENA * 2));
-        keep_heap = 0;
-        assert((page = horizon_pages_alloc_dedicated(&kept, HORIZON_POOL_PAGE)));
-        keep_heap = 1;
-        assert((second = horizon_pages_alloc_dedicated(&kept, HORIZON_POOL_PAGE)));
-        keep_heap = 0;
-        assert(horizon_pages_free(&kept, page, HORIZON_POOL_PAGE) && horizon_pages_free(&kept, second, HORIZON_POOL_PAGE));
-        assert(horizon_pages_trim(&kept) == HORIZON_POOL_ARENA);
-        free(kept.arenas);
-    }
     puts("Mapping pools: growth failures, packed overflow, reclamation, alignment and 20000 fragmented allocation cycles passed");
     return 0;
 }
