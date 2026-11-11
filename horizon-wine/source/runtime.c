@@ -3820,7 +3820,26 @@ static Thread tls_threads[TLS_PLACEHOLDERS_MAX];
 static unsigned long long tls_page[TLS_PLACEHOLDERS_MAX];
 static unsigned char tls_keep[TLS_PLACEHOLDERS_MAX];
 static unsigned int tls_count;
-static UEvent tls_trimmed, tls_released;
+/* What the placeholders wait on: a word, 0 until they may go on. They waited
+ * on libnx UEvents, which keep a node in a list on each waiter's stack, all 96
+ * on one: now and then one that left as soon as it was told took a write
+ * fault in libnx's _waiterNodeRemove at the stack of one that had ended, and
+ * the main thread, waiting for it to end, waited for good -- a game with no
+ * first frame. svcWaitForAddress keeps nothing of the waiter in memory. */
+static s32 tls_trimmed, tls_released;
+
+static void tls_wait_word( s32 *word )
+{
+    while (!__atomic_load_n( word, __ATOMIC_ACQUIRE ))
+        svcWaitForAddress( word, ArbitrationType_WaitIfEqual, 0, -1 );
+}
+
+/* Lets every waiter go: a count of -1 wakes them all. */
+static void tls_wake_word( s32 *word )
+{
+    __atomic_store_n( word, 1, __ATOMIC_RELEASE );
+    svcSignalToAddress( word, SignalType_Signal, 0, -1 );
+}
 
 static void tls_placeholder( void *arg )
 {
@@ -3828,9 +3847,9 @@ static void tls_placeholder( void *arg )
 
     __atomic_store_n( &tls_page[index], (unsigned long long)(uintptr_t)armGetTls() & ~0xfffull,
                       __ATOMIC_RELEASE );
-    waitSingle( waiterForUEvent( &tls_trimmed ), UINT64_MAX );
+    tls_wait_word( &tls_trimmed );
     if (!__atomic_load_n( &tls_keep[index], __ATOMIC_ACQUIRE )) return;
-    waitSingle( waiterForUEvent( &tls_released ), UINT64_MAX );
+    tls_wait_word( &tls_released );
 }
 
 static void release_thread_local_pages( void );
@@ -3841,8 +3860,8 @@ static void hold_thread_local_pages( int program_64bit )
     unsigned int i, j, kept = 0, found = 0, dropped;
     Result rc = 0;
 
-    ueventCreate( &tls_trimmed, false );
-    ueventCreate( &tls_released, false );
+    __atomic_store_n( &tls_trimmed, 0, __ATOMIC_RELAXED );
+    __atomic_store_n( &tls_released, 0, __ATOMIC_RELAXED );
     for (i = 0; i < TLS_PLACEHOLDERS_MAX; i++)
     {
         /* 0x3b, the lowest priority an application may give a thread on cores
@@ -3869,7 +3888,7 @@ static void hold_thread_local_pages( int program_64bit )
             kept++;
         }
     }
-    ueventSignal( &tls_trimmed );
+    tls_wake_word( &tls_trimmed );
     for (i = 0; i < tls_count; i++)
     {
         if (tls_keep[i]) continue;
@@ -3894,7 +3913,7 @@ static void release_thread_local_pages( void )
     unsigned int i;
 
     if (!tls_count) return;
-    ueventSignal( &tls_released );
+    tls_wake_word( &tls_released );
     for (i = 0; i < tls_count; i++)
     {
         if (!tls_keep[i]) continue;
