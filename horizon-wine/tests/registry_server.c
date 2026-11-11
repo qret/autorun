@@ -325,6 +325,29 @@ static void test_documents_parsing(void)
     check_value(machine_key(), path, sizeof(path) - 2, name, sizeof(name) - 2, HORIZON_REG_SZ, none, sizeof(none));
     puts("My Documents parsing: seeded, saved value kept, missing value restored passed");
 }
+/* The one Windows Runtime class in the seed, read as combase's
+ * get_library_for_classid reads it, and none of Windows.Gaming.Input's. */
+static void test_winrt_class(void)
+{
+    static const unsigned short path[] =
+        u"Software\\Microsoft\\WindowsRuntime\\ActivatableClassId\\Windows.Foundation.Metadata.ApiInformation";
+    static const unsigned short activation[] = u"ActivationType", threading[] = u"Threading";
+    static const unsigned short dll[] = u"C:\\windows\\system32\\wintypes.dll";
+    static const unsigned char zero[4];
+    unsigned short name[64];
+    struct horizon_get_key_value_request get = {{REQ_get_key_value,0,sizeof(payload)},0};
+    unsigned int root = open_path(0, "\\Registry\\Machine\\Software\\Microsoft\\WindowsRuntime\\ActivatableClassId");
+
+    get.hkey = open_path(root, "Windows.Foundation.Metadata.ApiInformation");
+    horizon_server_handle_registry(&connection, (void *)&get, (void *)name, wide(name, "DllPath"));
+    assert(!status() && ((struct horizon_get_key_value_reply *)last_reply)->type == HORIZON_REG_SZ);
+    assert(payload_size == sizeof(dll) && !memcmp(payload, dll, sizeof(dll)));
+    check_value(machine_key(), path, sizeof(path) - 2, activation, sizeof(activation) - 2, HORIZON_REG_DWORD, zero, 4);
+    check_value(machine_key(), path, sizeof(path) - 2, threading, sizeof(threading) - 2, HORIZON_REG_DWORD, zero, 4);
+    assert(open_status(root, "Windows.Gaming.Input.Gamepad") == HORIZON_REG_NAME_NOT_FOUND);
+    assert(open_status(root, "Windows.Gaming.Input.RawGameController") == HORIZON_REG_NAME_NOT_FOUND);
+    puts("WinRT class: ApiInformation in wintypes.dll, as combase reads it; no Windows.Gaming.Input passed");
+}
 static void read_file(const char *path, char *buffer, size_t size)
 {
     FILE *file = fopen(path, "rb");
@@ -596,6 +619,7 @@ int main(void)
     test_machine_identity();
     test_documents_parsing();
     test_session_key();
+    test_winrt_class();
     test_save_and_load();
     puts("Registry server: protocol layouts, HKCU identity, COM/audio seeds, truncated replies, notifications and saved hives passed");
     return 0;

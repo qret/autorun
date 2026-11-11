@@ -326,7 +326,21 @@ static unsigned int horizon_registry_init(void)
              * AWL.dll looks for a drive in it and, finding none, has Guitar Hero
              * III say "Windows Virtual Memory must be enabled". */
             "[System\\\\CurrentControlSet\\\\Control\\\\Session Manager\\\\Memory Management]\n"
-            "\"PagingFiles\"=\"C:\\\\pagefile.sys 27 77\"\n";
+            "\"PagingFiles\"=\"C:\\\\pagefile.sys 27 77\"\n"
+            /* A Windows Runtime class, which wintypes' DllRegisterServer
+             * writes at wineboot (the registry script widl makes of its
+             * classes.idl) and the DLL repository's classes.reg, COM only,
+             * does not: combase's RoGetActivationFactory finds a class only
+             * here. Megabonk's Rewired_WindowsGamingInput.dll asks for it
+             * first and quits when it is not there. ActivationType 0 (in
+             * process) and Threading 0 (both) are what Windows has; combase
+             * reads DllPath only. Windows.Gaming.Input's classes are left
+             * out: a game that finds them looks for its pads there, and
+             * Wine's finds pads through HID, which the Switch's are not. */
+            "[Software\\\\Microsoft\\\\WindowsRuntime\\\\ActivatableClassId\\\\Windows.Foundation.Metadata.ApiInformation]\n"
+            "\"DllPath\"=\"C:\\\\windows\\\\system32\\\\wintypes.dll\"\n"
+            "\"ActivationType\"=dword:00000000\n"
+            "\"Threading\"=dword:00000000\n";
         static const char user_seed[] =
             "WINE REGISTRY Version 2\n[Software\\\\Wine\\\\Drivers]\n\"Audio\"=\"nxaudio\"\n"
             "[Software\\\\Wine\\\\MediaFoundation]\n\"DisableGstByteStreamHandler\"=dword:00000001\n";
