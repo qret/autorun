@@ -21,14 +21,14 @@ def definition(name, struct=False):
     return source[match.start():pos] + (";\n" if struct else "\n")
 
 
-constants = "\n".join(re.findall(r"^#define HORIZON_(?:STATUS_|REQ_|SELECT_|SERVER_OBJECT_|SERVER_FIXED_MESSAGE_SIZE|APC_|PULSE_EVENT|SET_EVENT|RESET_EVENT|CURRENT_THREAD_HANDLE).*", source, re.M))
+constants = "\n".join(re.findall(r"^#define HORIZON_(?:STATUS_|REQ_|SELECT_|SERVER_OBJECT_|SERVER_FIXED_MESSAGE_SIZE|APC_|PULSE_EVENT|SET_EVENT|RESET_EVENT|CURRENT_THREAD_HANDLE|FD_TYPE_).*", source, re.M))
 constants += "\n" + "\n".join(re.findall(r"enum horizon_(?:select_opcode|event_op|server_object_type)\s*\{[^}]+\};", source))
 types = "".join(definition("horizon_" + name, True) for name in (
     "server_request_header", "server_reply_header", "select_request", "select_reply",
     "select_wait_op", "select_signal_and_wait_op", "event_op_request", "event_op_reply",
     "query_event_request", "query_event_reply", "release_mutex_request", "release_mutex_reply",
     "query_mutex_request", "query_mutex_reply", "release_semaphore_request", "release_semaphore_reply",
-    "query_semaphore_request", "query_semaphore_reply"))
+    "query_semaphore_request", "query_semaphore_reply", "get_handle_fd_request", "get_handle_fd_reply"))
 fixture = r'''
 #define HORIZON_STANDALONE_SYNTAX
 #include <assert.h>
@@ -68,6 +68,8 @@ struct horizon_server_object {
     struct horizon_completion_queue completion;
     struct horizon_completion_msg wait_msg;
     int completion_closed, wait_has_msg;
+    int file_fd, file_is_dir;
+    unsigned file_access, file_options;
 };
 struct horizon_server_handle_entry { struct horizon_server_object *object; };
 struct horizon_server_connection {
@@ -76,6 +78,7 @@ struct horizon_server_connection {
     struct horizon_server_object *thread;
     void *direct_reply, *direct_data;
     size_t direct_size;
+    struct horizon_pipe *request_pipe;
 };
 static struct horizon_server_object objects[8], threads[2];
 static struct horizon_server_handle_entry handles[8];
@@ -178,6 +181,23 @@ static unsigned horizon_server_async_apc_locked(struct horizon_server_connection
     c->thread->system_apc = 0; memset(call, 0x5a, HORIZON_APC_CALL_SIZE); return 7;
 }
 static int horizon_server_handle_polls_locked(unsigned h) { return h == 6; }
+/* get_handle_fd: the fd goes to the queue of the pipe the handler names, which
+ * on the calling thread must be the caller's own (wine_server_receive_fd). */
+struct horizon_pipe { int id; };
+static struct horizon_pipe client_pipe = { 1 };
+static const struct horizon_pipe *horizon_fd_client_owner(void) { return &client_pipe; }
+static int queued_fd = -1, null_fd = -1;
+static const struct horizon_pipe *queued_owner;
+static void horizon_server_queue_fd(int fd, unsigned h) {
+    (void)h; queued_fd = fd; queued_owner = horizon_server_current ? horizon_server_current->request_pipe : NULL;
+}
+static int horizon_is_null_fd(int fd) { return fd == null_fd; }
+static struct horizon_server_handle_entry *horizon_server_find_handle_locked(unsigned h) {
+    return h && h < 8 ? handles + h : NULL;
+}
+#define FILE_READ_DATA 1
+#define FILE_WRITE_DATA 2
+#define FILE_APPEND_DATA 4
 static struct { void *head; } horizon_asyncs = { (void *)1 };
 #define HORIZON_ASYNC_STALE 1
 static long long horizon_async_now(void) { return clock_ticks(); }
@@ -220,7 +240,7 @@ fixture = fixture.replace('&horizon_server_objects_cond.cond', '&horizon_server_
     '&horizon_server_objects_mutex.normal', '&horizon_server_objects_mutex')
 functions = "".join(definition("horizon_server_" + name) for name in (
     "sync_reply", "handle_event_op", "handle_query_event", "handle_release_mutex", "handle_query_mutex",
-    "handle_release_semaphore", "handle_query_semaphore", "select_wait",
+    "handle_release_semaphore", "handle_query_semaphore", "handle_get_handle_fd", "select_wait",
     "select_status", "select_polls_locked", "select_signals"))
 functions += ''.join(definition('horizon_sync_' + name) for name in (
     'unqueue_locked', 'queue_locked', 'notify_object_locked', 'queue_timeout_locked', 'sleep_locked'))
@@ -619,6 +639,23 @@ int main(void) {
     horizon_server_current = &standard;
     assert(horizon_server_sync_call(4, &query, NULL, 0, &reply, NULL));
     assert(horizon_server_current == &standard);
+    /* get_handle_fd on the calling thread: the objects lock is the direct
+     * path's, the reply goes to the caller's buffer, the fd to its own pipe. */
+    objects[5].type = HORIZON_SERVER_OBJECT_FILE; objects[5].file_fd = 33; objects[5].file_access = 0x80;
+    struct horizon_get_handle_fd_request fd_request = { .header.req = HORIZON_REQ_GET_HANDLE_FD, .handle = 5 };
+    struct horizon_get_handle_fd_reply *fd_reply = (void *)&reply;
+    assert(horizon_server_sync_call(4, &fd_request, NULL, 0, &reply, NULL) && !fd_reply->header.error);
+    assert(horizon_server_current == &standard && queued_fd == 33 && queued_owner == &client_pipe);
+    assert(fd_reply->type == HORIZON_FD_TYPE_FILE && fd_reply->access == 0x80 && !pipe_replies);
+    assert(!pthread_mutex_trylock(&horizon_server_objects_mutex));
+    pthread_mutex_unlock(&horizon_server_objects_mutex);
+    fd_request.handle = 7; queued_fd = -1;
+    assert(horizon_server_sync_call(4, &fd_request, NULL, 0, &reply, NULL));
+    assert(fd_reply->header.error == HORIZON_STATUS_OBJECT_TYPE_MISMATCH && queued_fd == -1);
+    fd_request.handle = 5; standard.request_pipe = (struct horizon_pipe *)&standard;
+    assert(!horizon_server_handle_get_handle_fd(&standard, (const unsigned char *)&fd_request));
+    assert(pipe_replies == 1 && queued_owner == (void *)&standard);
+    pipe_replies = 0; standard.request_pipe = NULL;
     assert(!horizon_server_handle_query_event(&standard, (const unsigned char *)&query));
     assert(pipe_replies == 1);
     horizon_server_current = NULL;
@@ -649,7 +686,7 @@ static struct thread_data thread_data = { .tid = 42 };
 #define NtCurrentTeb() get_thread_data()
 #define HandleToULong(value) (value)
 enum { REQ_select, REQ_event_op, REQ_query_event, REQ_release_mutex, REQ_query_mutex,
-       REQ_release_semaphore, REQ_query_semaphore, REQ_other };
+       REQ_release_semaphore, REQ_query_semaphore, REQ_get_handle_fd, REQ_other };
 union apc_result { uint64_t words[8]; };
 struct request_header { unsigned req, request_size; };
 struct __server_request_info {
@@ -706,6 +743,8 @@ int main(void)
     horizon_fast_sync_enabled = 1;
     quitting = 0;
     assert(horizon_sync_call(&req) && quit_calls == 2 && reads == 2);
+    req.u.req.request_header.req = REQ_get_handle_fd;
+    assert(horizon_sync_call(&req) && calls == 3 && reads == 3);
     puts("Horizon direct sync client: teardown before TEB access, cancelled quit, mode and payload bounds passed");
 }
 '''
