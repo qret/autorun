@@ -203,7 +203,12 @@ functions = "".join(definition(name) for name in (
     "wine_nx_thread_register", "wine_nx_thread_affinity_fixed", "wine_nx_thread_balance"))
 with tempfile.TemporaryDirectory(prefix="wine-nx-cores-") as tmp:
     c, exe = Path(tmp) / "test.c", Path(tmp) / "test"
-    c.write_text(fixture + definition("nx_prof_thread", True) + globals_ + functions + test)
+    # The structure's shader affinity (5a75cfb6) is an enum the test must carry too.
+    affinity = re.search(r"^enum nx_shader_affinity\s*\{.*?^\};\n", source, re.M | re.S)
+    assert affinity, "enum nx_shader_affinity"
+    # Registering a thread also gives it its stop word (1e42dbec, SuspendThread).
+    stop = "static __thread volatile int *wine_nx_stop_word;\nstatic __thread struct nx_prof_thread *self_thread;\n"
+    c.write_text(fixture + affinity.group(0) + definition("nx_prof_thread", True) + stop + globals_ + functions + test)
     subprocess.run(["clang", "-Wall", "-Wextra", "-Werror", "-pthread", "-fsanitize=address,undefined",
                     "-I" + str(root / "horizon-wine/source"), str(c), "-o", str(exe)], check=True)
     subprocess.run([str(exe)], check=True, timeout=15)
