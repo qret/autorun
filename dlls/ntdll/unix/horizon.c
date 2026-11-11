@@ -5378,10 +5378,17 @@ static int horizon_server_handle_unlock_file( struct horizon_server_connection *
     return horizon_server_write_status( connection->reply_fd, status );
 }
 
+static void horizon_dir_stream_drop( struct horizon_server_object *object );
+static void horizon_dir_streams_close(void);
+
 static void horizon_server_free_object( struct horizon_server_object *object )
 {
     if (!object) return;
-    if (object->type == HORIZON_SERVER_OBJECT_FILE) horizon_file_locks_release_locked( object );
+    if (object->type == HORIZON_SERVER_OBJECT_FILE)
+    {
+        horizon_file_locks_release_locked( object );
+        horizon_dir_stream_drop( object );
+    }
     if (object->type == HORIZON_SERVER_OBJECT_TIMER) horizon_server_unlink_timer_locked( object );
     if (object->type == HORIZON_SERVER_OBJECT_DEVICE && wine_nx_hid_close) wine_nx_hid_close( object->device_file );
     if (object->type == HORIZON_SERVER_OBJECT_THREAD)
@@ -5521,6 +5528,7 @@ static unsigned int horizon_server_close_object_handle( unsigned int handle )
                     object->file_fd = -1;
                     if (ret == -1) status = horizon_server_errno_status( errno );
                 }
+                horizon_dir_streams_close();
                 ret = object->file_is_dir ? rmdir( object->file_name ) : unlink( object->file_name );
                 error = ret == -1 ? errno : 0;
                 if (error && error != ENOENT) status = horizon_server_errno_status( error );
@@ -12050,6 +12058,12 @@ static int horizon_server_handle_create_file( struct horizon_server_connection *
 
         /* CreateDirectoryW: create first, as wineserver's open_fd does. An
          * existing directory is fine unless the disposition was FILE_CREATE. */
+        if (flags & O_CREAT)
+        {
+            pthread_mutex_lock( &horizon_server_objects_mutex );
+            horizon_dir_streams_close();
+            pthread_mutex_unlock( &horizon_server_objects_mutex );
+        }
         if ((flags & O_CREAT) && mkdir( filename, 0777 ) == -1 && (errno != EEXIST || (flags & O_EXCL)))
             reply.header.error = horizon_server_errno_status( errno );
         else if (!(dir = opendir( filename ))) reply.header.error = horizon_server_errno_status( errno );
@@ -12077,6 +12091,7 @@ static int horizon_server_handle_create_file( struct horizon_server_connection *
             existing_access |= object->file_access;
             existing_sharing &= object->file_sharing;
         }
+        if (flags & O_CREAT) horizon_dir_streams_close();  /* it may make a name in a listed directory */
         pthread_mutex_unlock( &horizon_server_objects_mutex );
         if (horizon_file_sharing_violation( existing_access, existing_sharing,
                                             horizon_file_map_access( request->access ), request->sharing ))
@@ -12312,6 +12327,7 @@ static int horizon_server_handle_set_fd_name_info( struct horizon_server_connect
             close( object->file_fd );
             object->file_fd = -1;
         }
+        horizon_dir_streams_close();
         if (action == HORIZON_RENAME_REPLACE && unlink( target ) == -1 && errno != ENOENT)
             status = horizon_server_errno_status( errno );
         else if (rename( object->file_name, target ) == -1)
@@ -12510,6 +12526,88 @@ static void horizon_report_resource_fork( const char *dir, const char *name )
     wine_nx_runtime_trace( message );
 }
 
+/* Each query returns one name, and opening the directory again for each one
+ * and reading past every name before it made a listing of n names cost n*n/2
+ * reads of the card: Mass Effect 2 lists the 2893 files of BIOGame\CookedPC
+ * four times before its window opens and sat on a black screen for minutes
+ * (autorunhq/autorun issue #41). The stream a query stops in is kept for the
+ * next query of the same scan, which reads on from there. The listing is the
+ * one a fresh stream gives, in its order: a kept stream is used only where the
+ * scan stands (dir_enum_index), so a restart, or a query whose name did not
+ * fit, opens the directory again, and every kept stream is closed before the
+ * server creates, deletes or renames anything, after which the next query
+ * reads to its place as before. A scan that ends closes its stream. Each one
+ * holds a directory open on the card, so at most HORIZON_DIR_STREAMS are kept,
+ * the longest unused closed first. All of it under horizon_server_objects_mutex. */
+#define HORIZON_DIR_STREAMS 8
+static struct
+{
+    struct horizon_server_object *object;
+    DIR *dir;
+    unsigned int index;  /* the raw index of the next name it gives */
+    unsigned long long used;
+} horizon_dir_streams[HORIZON_DIR_STREAMS];
+static unsigned long long horizon_dir_stream_uses;
+
+/* Takes object's kept stream if it stands at index, closing it otherwise. */
+static DIR *horizon_dir_stream_take( struct horizon_server_object *object, unsigned int index )
+{
+    unsigned int i;
+
+    for (i = 0; i < HORIZON_DIR_STREAMS; i++)
+    {
+        DIR *dir = horizon_dir_streams[i].dir;
+
+        if (horizon_dir_streams[i].object != object) continue;
+        horizon_dir_streams[i].object = NULL;
+        horizon_dir_streams[i].dir = NULL;
+        if (horizon_dir_streams[i].index == index) return dir;
+        closedir( dir );
+        break;
+    }
+    return NULL;
+}
+
+static void horizon_dir_stream_keep( struct horizon_server_object *object, DIR *dir, unsigned int index )
+{
+    unsigned int i, slot = 0;
+
+    for (i = 0; i < HORIZON_DIR_STREAMS; i++)
+    {
+        if (!horizon_dir_streams[i].object)
+        {
+            slot = i;
+            break;
+        }
+        if (horizon_dir_streams[i].used < horizon_dir_streams[slot].used) slot = i;
+    }
+    if (horizon_dir_streams[slot].object) closedir( horizon_dir_streams[slot].dir );
+    horizon_dir_streams[slot].object = object;
+    horizon_dir_streams[slot].dir = dir;
+    horizon_dir_streams[slot].index = index;
+    horizon_dir_streams[slot].used = ++horizon_dir_stream_uses;
+}
+
+/* The object is going: its stream goes with it. */
+static void horizon_dir_stream_drop( struct horizon_server_object *object )
+{
+    horizon_dir_stream_take( object, ~0u );
+}
+
+/* What a directory holds is about to change. */
+static void horizon_dir_streams_close(void)
+{
+    unsigned int i;
+
+    for (i = 0; i < HORIZON_DIR_STREAMS; i++)
+    {
+        if (!horizon_dir_streams[i].object) continue;
+        closedir( horizon_dir_streams[i].dir );
+        horizon_dir_streams[i].object = NULL;
+        horizon_dir_streams[i].dir = NULL;
+    }
+}
+
 static int horizon_server_handle_query_directory_file( struct horizon_server_connection *connection,
                                                        const unsigned char *message,
                                                        const unsigned char *data, unsigned int data_size )
@@ -12563,7 +12661,8 @@ static int horizon_server_handle_query_directory_file( struct horizon_server_con
             new_mask = NULL;
         }
 
-        if (!(dir = opendir( object->file_name ))) reply.header.error = horizon_server_errno_status( errno );
+        if ((dir = horizon_dir_stream_take( object, object->dir_enum_index ))) raw_index = object->dir_enum_index;
+        else if (!(dir = opendir( object->file_name ))) reply.header.error = horizon_server_errno_status( errno );
     }
 
     while (!reply.header.error)
@@ -12626,7 +12725,9 @@ static int horizon_server_handle_query_directory_file( struct horizon_server_con
         trace_index = object->dir_enum_index;
         if (object->dir_mask) snprintf( trace_mask, sizeof(trace_mask), "%s", object->dir_mask );
     }
-    if (dir) closedir( dir );
+    /* A name was given, and the stream stands just past it (dir_enum_index). */
+    if (dir && !reply.header.error) horizon_dir_stream_keep( object, dir, raw_index );
+    else if (dir) closedir( dir );
     pthread_mutex_unlock( &horizon_server_objects_mutex );
     horizon_trace( "[HZDIR] query handle=%08x restart=%u mask=%s name=%s idx=%u err=%08x\n",
                    request->handle, request->restart_scan, trace_mask, trace_name,
