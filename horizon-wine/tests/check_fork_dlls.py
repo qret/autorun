@@ -1,0 +1,391 @@
+#!/usr/bin/env python3
+"""Run the fork's own Windows modules and FEX choice as built for Horizon
+(dlls/ntdll/unix/horizon_fork_dlls.h): the list fork-dlls/fork-dlls.txt is
+read (a damaged one, one without the runtime's commit, a module of the wrong
+size, or one needing the fork's FEX without it, gives nothing); an open of
+C:\\windows\\system32\\<listed name> for reading gets the fork's file and says
+so once in the log (file.c, horizon_fork_dll_redirect), an open that may
+write keeps the DLL repository's; a 32-bit game outside the alias window runs
+the fork's FEX when the file is there and the fork's modules are on for it
+(runtime.c, runtime_choose_fex_fork); 32-bit threads are suspended through the
+fork's wow64.dll only when it really was opened from fork-dlls and the FEX is
+the fork's (runtime_wow64_suspend_choose).
+
+Then each of a few mutants of that code must fail the same test."""
+from pathlib import Path
+import os
+import subprocess
+import sys
+import tempfile
+
+root = Path(__file__).resolve().parents[2]
+header = (root / 'dlls/ntdll/unix/horizon_fork_dlls.h').read_text()
+file_c = (root / 'dlls/ntdll/unix/file.c').read_text()
+runtime = (root / 'horizon-wine/source/runtime.c').read_text()
+loader = (root / 'dlls/ntdll/loader.c').read_text()
+virtual = (root / 'dlls/ntdll/unix/virtual.c').read_text()
+horizon = (root / 'dlls/ntdll/unix/horizon.c').read_text()
+signal = (root / 'dlls/ntdll/unix/signal_arm64.c').read_text()
+settings = (root / 'horizon-wine/source/launcher_settings.h').read_text()
+
+
+def function(source, name):
+    start = source.index(name)
+    brace = source.index('{', start)
+    depth = 1
+    end = brace + 1
+    while depth:
+        depth += (source[end] == '{') - (source[end] == '}')
+        end += 1
+    return source[start:end]
+
+
+# Where the code sits: each check comes before what it guards.
+create = function(file_c, 'NTSTATUS WINAPI NtCreateFile')
+assert create.index('get_nt_and_unix_names(') < create.index('horizon_cdrom_open_status(') < \
+    create.index('horizon_fork_dll_redirect( &unix_name, access, disposition, options )') < \
+    create.index('open_unix_file(')
+assert 'if (!status && !created && horizon_fork_dlls.count)' in create
+main = runtime[runtime.index('main_image_info.Machine = target_machine;'):]
+assert main.index('runtime_fex_fork = runtime_choose_fex_fork( target_machine );') < \
+    main.index('runtime_fex_fork ? WINE_SYSTEM_DIR "/" RUNTIME_FEX_FORK_DLL :') < \
+    main.index('runtime_fork_dlls_prepare( runtime_fork_dlls && runtime_fork_game, '
+               'runtime_fex_window || runtime_fex_fork );')
+start = function(runtime, 'static NTSTATUS runtime_start_wow64')
+assert start.index('runtime_fex_window ? 2 : runtime_fex_fork ? 3 : runtime_fex );') < \
+    start.index('runtime_wow64_suspend_choose();') < start.index('map_pe_image( WINE_NX_RUNTIME_SYSWOW64')
+assert 'runtime_fork_dlls = config_bool( "fork-dlls", 1, "no-fork-dlls.txt", 1 );' in runtime
+assert 'runtime_fork_game = settings.fork_dlls;' in runtime and '"%.*sno-fork-dlls.txt"' in runtime
+assert 'settings->fork_dlls = launcher_setting_state( kv, "fork-dlls" ) != 0;' in settings
+assert 'launcher_kv_set( kv, "fork-dlls", settings->fork_dlls ? NULL : "0" )' in settings
+prepare_wow64 = function(loader, 'NTSTATUS wine_nx_loader_prepare_wow64')
+assert 'fex == 3 ? L"libwow64fex-fork.dll" : fex == 2 ? L"libwow64fex-window.dll" :' in prepare_wow64
+assert '{ "libwow64fex-fork.dll", wine_nx_fex_unix_funcs },' in virtual
+# The server lets a 32-bit thread be held and paused only with the fork's
+# halves, and still never ends one from outside.
+assert 'return horizon_server_is_wow64( object ) && !horizon_wow64_suspend_enabled;' in \
+    function(horizon, 'static int horizon_server_wow64_locked')
+terminate = function(horizon, 'static int horizon_server_handle_terminate_thread')
+assert 'if (horizon_server_is_wow64( object ))' in terminate and 'horizon_server_wow64_locked' not in \
+    terminate.replace('(horizon_server_wow64_locked)', '')
+other = function(signal, '\nNTSTATUS horizon_wow64_other_context( HANDLE handle, ACCESS_MASK access, '
+                         'WOW64_CPURESERVED **cpu, void **area )\n')
+assert other.index('if (!horizon_wow64_suspend_enabled) return STATUS_NOT_IMPLEMENTED;') < \
+    other.index('get_thread_context( handle, &context, &self, IMAGE_FILE_MACHINE_ARM64 );') < \
+    other.index('*area = get_cpu_area( data, IMAGE_FILE_MACHINE_I386 );')
+for name in ('NTSTATUS get_thread_wow64_context', 'NTSTATUS set_thread_wow64_context'):
+    body = function(signal, name)
+    assert body.index('== STATUS_NOT_IMPLEMENTED)') < body.index('horizon_wow64_other_context( handle,') < \
+        body.index('if (status) return status;')
+
+redirect = function(file_c, 'static void horizon_fork_dll_redirect')
+prepare = function(runtime, 'static void runtime_fork_dlls_prepare')
+choose = function(runtime, 'static int runtime_choose_fex_fork')
+opened = function(runtime, 'static int runtime_fork_dll_opened')
+suspend = function(runtime, 'static void runtime_wow64_suspend_choose')
+plain_header = header.split('#define __WINE_HORIZON_FORK_DLLS_H', 1)[1].rsplit('#endif', 1)[0]
+
+fixture = r'''
+#include <assert.h>
+#include <stdarg.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/stat.h>
+#include <unistd.h>
+
+typedef unsigned int ACCESS_MASK;
+typedef unsigned int ULONG;
+typedef unsigned short USHORT;
+#define IMAGE_FILE_MACHINE_I386  0x014c
+#define IMAGE_FILE_MACHINE_AMD64 0x8664
+#define WINE_NX_SHARED_ROOT CARD
+#define WINE_NX_RUNTIME_WINDOWS CARD "/drive_c/windows"
+#define WINE_SYSTEM_DIR WINE_NX_RUNTIME_WINDOWS "/system32"
+#define RUNTIME_FEX_FORK_DLL "libwow64fex-fork.dll"
+#define AUTORUN_COMMIT "1c8f943f7c"
+
+HEADER
+
+static char logged[8192];
+static void log_line( const char *format, ... )
+{
+    va_list args;
+    size_t used = strlen( logged );
+
+    va_start( args, format );
+    vsnprintf( logged + used, sizeof(logged) - used, format, args );
+    va_end( args );
+    strncat( logged, "\n", sizeof(logged) - strlen( logged ) - 1 );
+}
+extern void wine_nx_runtime_trace( const char *msg ) __attribute__((weak));
+void wine_nx_runtime_trace( const char *msg ) { log_line( "%s", msg ); }
+
+struct horizon_fork_dlls horizon_fork_dlls;
+unsigned int horizon_fork_dlls_opened;
+int horizon_wow64_suspend_enabled;
+static int runtime_fex, runtime_fex_window, runtime_fex_fork, runtime_fork_dlls, runtime_fork_game;
+
+REDIRECT
+PREPARE
+CHOOSE
+OPENED
+SUSPEND
+
+static void put( const char *relative, const char *data, size_t size )
+{
+    char path[512], *slash;
+    FILE *file;
+
+    snprintf( path, sizeof(path), "%s/%s", CARD, relative );
+    for (slash = strchr( path + strlen( CARD ) + 1, '/' ); slash; slash = strchr( slash + 1, '/' ))
+    {
+        *slash = 0;
+        mkdir( path, 0777 );
+        *slash = '/';
+    }
+    assert( (file = fopen( path, "wb" )) );
+    assert( fwrite( data, 1, size, file ) == size || !size );
+    fclose( file );
+}
+
+static void card_list( const char *text ) { put( "fork-dlls/fork-dlls.txt", text, strlen( text ) ); }
+
+static char *open_as( const char *name, ACCESS_MASK access, ULONG disposition, ULONG options )
+{
+    char *unix_name = strdup( name );
+
+    horizon_fork_dll_redirect( &unix_name, access, disposition, options );
+    return unix_name;
+}
+
+int main( void )
+{
+    static const char list[] = "# built\r\ncommit 1c8f943f7c\r\nsystem32/wow64.dll 4096 fex\r\n";
+    struct horizon_fork_dlls set;
+    char *name, block[4096];
+    int count;
+
+    /* The list's lines. */
+    assert( !horizon_fork_dlls_parse( list, sizeof(list) - 1, &set ) && set.count == 1 );
+    assert( !strcmp( set.commit, "1c8f943f7c" ) && !strcmp( set.dlls[0].path, "system32/wow64.dll" ) );
+    assert( set.dlls[0].size == 4096 && set.dlls[0].needs == HORIZON_FORK_DLL_NEEDS_FEX );
+    assert( !horizon_fork_dlls_parse( "commit ab\nsyswow64/Quartz.DLL 7\n", 32, &set ) &&
+            !strcmp( set.dlls[0].path, "syswow64/quartz.dll" ) && !set.dlls[0].needs );
+    {
+        static const char *bad[] = {
+            "system32/wow64.dll 4096\n",                        /* no commit */
+            "commit ab\nsystem64/wow64.dll 4096\n",             /* another folder */
+            "commit ab\nsystem32/../wow64.dll 4096\n",          /* out of the folder */
+            "commit ab\nsystem32/.. 4096\n",
+            "commit ab\nsystem32/wow64.dll 0\n",                /* no size */
+            "commit ab\nsystem32/wow64.dll 4096 box64\n",       /* an unknown need */
+            "commit ab\nsystem32/wow64.dll 4096\nsystem32/WOW64.dll 4096\n",  /* twice */
+            "commit a b\nsystem32/wow64.dll 4096\n",
+            "commit ab\nsystem32/wow64.dll 99999999999999999999\n",
+        };
+        for (unsigned int i = 0; i < sizeof(bad) / sizeof(*bad); i++)
+            assert( horizon_fork_dlls_parse( bad[i], strlen( bad[i] ), &set ) == -1 && !set.count && !set.commit[0] );
+    }
+
+    /* The module a Unix name opens. */
+    assert( !horizon_fork_dlls_parse( list, sizeof(list) - 1, &set ) );
+    assert( horizon_fork_dlls_find( &set, CARD "/drive_c/windows", CARD "/drive_c/windows/system32/wow64.dll" ) == 0 );
+    assert( horizon_fork_dlls_find( &set, CARD "/drive_c/windows", CARD "/drive_c/Windows/System32//WOW64.DLL" ) == 0 );
+    assert( horizon_fork_dlls_find( &set, CARD "/drive_c/windows", CARD "/drive_c/windows/syswow64/wow64.dll" ) < 0 );
+    assert( horizon_fork_dlls_find( &set, CARD "/drive_c/windows", CARD "/drive_c/windows/system32/wow64.dll.bak" ) < 0 );
+    assert( horizon_fork_dlls_find( &set, CARD "/drive_c/windows", CARD "/drive_c/windows/system32/wow64.dl" ) < 0 );
+    assert( horizon_fork_dlls_find( &set, CARD "/drive_c/windows", CARD "/drive_c/windows/system32/x/wow64.dll" ) < 0 );
+    assert( horizon_fork_dlls_find( &set, CARD "/drive_c/windows", CARD "/drive_c/game/system32/wow64.dll" ) < 0 );
+    assert( horizon_fork_dlls_find( &set, CARD "/drive_c/windows", CARD "/drive_c/windowsx/system32/wow64.dll" ) < 0 );
+
+    /* Opens that only read. */
+    assert( horizon_fork_dlls_read_only( 0x80100000u /* GENERIC_READ | SYNCHRONIZE */, 1, 0x20 ) );
+    assert( horizon_fork_dlls_read_only( 0x120089u, 3, 0 ) );
+    assert( !horizon_fork_dlls_read_only( 0x40000000u, 1, 0 ) );
+    assert( !horizon_fork_dlls_read_only( 0x00010000u, 1, 0 ) );  /* DELETE */
+    assert( !horizon_fork_dlls_read_only( 0x00000002u, 1, 0 ) );
+    assert( !horizon_fork_dlls_read_only( 0x02000000u, 1, 0 ) );
+    assert( !horizon_fork_dlls_read_only( 0x80000000u, 5, 0 ) );  /* FILE_OVERWRITE_IF */
+    assert( !horizon_fork_dlls_read_only( 0x80000000u, 1, 0x1000 ) );
+    assert( !horizon_fork_dlls_read_only( 0x80000000u, 1, 0x1 ) );
+
+    /* No list on the card: nothing said, nothing replaced. */
+    runtime_fork_dlls = 1;
+    runtime_fork_game = 1;
+    runtime_fork_dlls_prepare( 1, 1 );
+    assert( !horizon_fork_dlls.count && !logged[0] );
+    name = open_as( CARD "/drive_c/windows/system32/wow64.dll", 0x80100000u, 1, 0x20 );
+    assert( !strcmp( name, CARD "/drive_c/windows/system32/wow64.dll" ) );
+    free( name );
+
+    /* The list and its module. */
+    memset( block, 'M', sizeof(block) );
+    put( "fork-dlls/system32/wow64.dll", block, sizeof(block) );
+    card_list( list );
+    runtime_fork_dlls_prepare( 0, 1 );
+    assert( !horizon_fork_dlls.count && strstr( logged, "[FORKDLL] off for this game (fork-dlls=0" ) );
+    logged[0] = 0;
+    runtime_fork_dlls = 0;
+    runtime_fork_dlls_prepare( 0, 1 );
+    assert( !horizon_fork_dlls.count && strstr( logged, "fork-dlls: false in settings.json" ) );
+    runtime_fork_dlls = 1;
+    logged[0] = 0;
+    runtime_fork_dlls_prepare( 1, 0 );
+    assert( !horizon_fork_dlls.count && strstr( logged, "system32/wow64.dll needs the fork's FEX" ) );
+    logged[0] = 0;
+    runtime_fork_dlls_prepare( 1, 1 );
+    assert( horizon_fork_dlls.count == 1 && strstr( logged, "[FORKDLL] system32/wow64.dll ready (4096 bytes" ) );
+
+    /* Opens with the list in place. */
+    logged[0] = 0;
+    name = open_as( CARD "/drive_c/windows/System32/wow64.dll", 0x80100000u, 1, 0x20 );
+    assert( !strcmp( name, CARD "/fork-dlls/system32/wow64.dll" ) );
+    free( name );
+    assert( !strcmp( logged, "[FORKDLL] system32/wow64.dll from fork-dlls\n" ) );
+    name = open_as( CARD "/drive_c/windows/system32/wow64.dll", 0x80100000u, 1, 0x20 );
+    assert( !strcmp( name, CARD "/fork-dlls/system32/wow64.dll" ) );
+    free( name );
+    assert( !strcmp( logged, "[FORKDLL] system32/wow64.dll from fork-dlls\n" ) );  /* said once */
+    name = open_as( CARD "/drive_c/windows/system32/wow64.dll", 0xc0000000u, 1, 0 );
+    assert( !strcmp( name, CARD "/drive_c/windows/system32/wow64.dll" ) );
+    free( name );
+    name = open_as( CARD "/drive_c/windows/system32/kernel32.dll", 0x80100000u, 1, 0x20 );
+    assert( !strcmp( name, CARD "/drive_c/windows/system32/kernel32.dll" ) );
+    free( name );
+
+    /* What leaves the list unused. */
+    card_list( "commit 0123456789\nsystem32/wow64.dll 4096 fex\n" );
+    logged[0] = 0;
+    runtime_fork_dlls_prepare( 1, 1 );
+    assert( !horizon_fork_dlls.count && strstr( logged, "of build 0123456789 and this runtime is 1c8f943f7c" ) );
+    card_list( "commit 1c8f943f7c\nsystem32/wow64.dll 4097 fex\n" );
+    logged[0] = 0;
+    runtime_fork_dlls_prepare( 1, 1 );
+    assert( !horizon_fork_dlls.count && strstr( logged, "not the size the list has, 4097 bytes" ) );
+    card_list( "commit 1c8f943f7c\nsyswow64/dsound.dll 10\n" );
+    logged[0] = 0;
+    runtime_fork_dlls_prepare( 1, 1 );
+    assert( !horizon_fork_dlls.count && strstr( logged, "syswow64/dsound.dll: missing, the list has 10 bytes" ) );
+    put( "fork-dlls/syswow64/ntdll.dll", block, 4096 );
+    card_list( "commit 1c8f943f7c\nsyswow64/ntdll.dll 4096\n" );
+    logged[0] = 0;
+    runtime_fork_dlls_prepare( 1, 1 );
+    assert( !horizon_fork_dlls.count && strstr( logged, "does not take ntdll.dll" ) );
+    card_list( "commit 1c8f943f7c\nsystem32/wow64.dll 4096 fex\nsystem32\n" );
+    logged[0] = 0;
+    runtime_fork_dlls_prepare( 1, 1 );
+    assert( !horizon_fork_dlls.count && strstr( logged, "cannot be read" ) );
+
+    /* The fork's FEX for a 32-bit game outside the window. */
+    runtime_fex = 1;
+    runtime_fex_window = 0;
+    runtime_fork_dlls = runtime_fork_game = 1;
+    logged[0] = 0;
+    assert( !runtime_choose_fex_fork( IMAGE_FILE_MACHINE_I386 ) && strstr( logged, "no libwow64fex-fork.dll" ) );
+    put( "drive_c/windows/system32/libwow64fex-fork.dll", block, 16 );
+    assert( runtime_choose_fex_fork( IMAGE_FILE_MACHINE_I386 ) );
+    assert( !runtime_choose_fex_fork( IMAGE_FILE_MACHINE_AMD64 ) );
+    runtime_fex_window = 1;
+    assert( !runtime_choose_fex_fork( IMAGE_FILE_MACHINE_I386 ) );
+    runtime_fex_window = 0;
+    runtime_fork_game = 0;
+    assert( !runtime_choose_fex_fork( IMAGE_FILE_MACHINE_I386 ) );
+    runtime_fork_game = 1;
+    runtime_fork_dlls = 0;
+    assert( !runtime_choose_fex_fork( IMAGE_FILE_MACHINE_I386 ) );
+    runtime_fork_dlls = 1;
+    runtime_fex = 0;
+    assert( !runtime_choose_fex_fork( IMAGE_FILE_MACHINE_I386 ) );
+    runtime_fex = 1;
+
+    /* 32-bit suspension: the fork's wow64.dll opened and the fork's FEX. */
+    card_list( list );
+    runtime_fork_dlls_prepare( 1, 1 );
+    assert( horizon_fork_dlls.count == 1 );
+    horizon_fork_dlls_opened = 0;
+    runtime_fex_fork = 1;
+    runtime_wow64_suspend_choose();
+    assert( !horizon_wow64_suspend_enabled );
+    free( open_as( CARD "/drive_c/windows/system32/wow64.dll", 0x80100000u, 1, 0x20 ) );
+    logged[0] = 0;
+    runtime_wow64_suspend_choose();
+    assert( horizon_wow64_suspend_enabled && strstr( logged, "suspended through the fork's wow64.dll and FEX" ) );
+    runtime_fex_fork = 0;
+    runtime_wow64_suspend_choose();
+    assert( !horizon_wow64_suspend_enabled );
+    runtime_fex_window = 1;
+    runtime_wow64_suspend_choose();
+    assert( horizon_wow64_suspend_enabled );
+    count = 0;
+    (void)count;
+    puts( "fork-dlls: list, opens, FEX choice and 32-bit suspension passed" );
+    return 0;
+}
+'''
+
+
+def build_source(parts):
+    text = fixture
+    for key, value in parts.items():
+        text = text.replace(key, value)
+    return text
+
+
+parts = {'HEADER': plain_header, 'REDIRECT': redirect, 'PREPARE': prepare, 'CHOOSE': choose,
+         'OPENED': opened, 'SUSPEND': suspend}
+mutants = [
+    ('a name compared with its case', 'HEADER',
+     'while (*want && horizon_fork_dlls_lower( *have ) == *want)', 'while (*want && *have == *want)'),
+    ('an open that deletes counts as reading', 'HEADER', "0x00010000u /* DELETE */ | ", ''),
+    ('a list without a commit is taken', 'HEADER', '    if (!set->commit[0]) goto bad;\n', ''),
+    ('a module of another size is taken', 'PREPARE', ' || (unsigned long long)st.st_size != dll->size', ''),
+    ("another build's list is taken", 'PREPARE', 'if (strcmp( listed.commit, AUTORUN_COMMIT ))', 'if (0)'),
+    ("a module needing the fork's FEX is taken without it", 'PREPARE',
+     '(dll->needs & HORIZON_FORK_DLL_NEEDS_FEX) && !fork_fex', '!fork_fex && 0'),
+    ('an open that writes is redirected', 'REDIRECT',
+     '!horizon_fork_dlls_read_only( access, disposition, options ) ||', ''),
+    ('the window game takes the fork FEX', 'CHOOSE', 'runtime_fex_window || ', ''),
+    ("suspension without the fork's wow64.dll", 'SUSPEND',
+     '&&\n                                    runtime_fork_dll_opened( "system32/wow64.dll" )', ''),
+]
+
+compiler = os.environ.get('CC', 'clang')
+with tempfile.TemporaryDirectory() as temp:
+    temp = Path(temp)
+
+    def run(source, name):
+        card = temp / f'card-{name}'
+        card.mkdir()
+        c = temp / f'{name}.c'
+        c.write_text(source)
+        exe = temp / name
+        built = subprocess.run([compiler, '-std=gnu11', '-Wall', '-Wextra', '-Werror', '-Wno-unused-function', '-Wno-unused-parameter',
+                                '-O1', '-g', '-fsanitize=address,undefined', '-fno-sanitize-recover=all',
+                                f'-DCARD="{card}"', str(c), '-o', str(exe)], capture_output=True, text=True)
+        if built.returncode:
+            return 'build', built.stderr
+        ran = subprocess.run([str(exe)], capture_output=True, text=True)
+        return ran.returncode, ran.stdout + ran.stderr
+
+    rc, out = run(build_source(parts), 'fork_dlls')
+    print(out.strip())
+    if rc != 0:
+        sys.exit(f'FAIL: the fork-dlls test does not pass ({rc})')
+    caught = 0
+    for i, (what, part, old, new) in enumerate(mutants):
+        assert parts[part].count(old) == 1, f'mutant "{what}": {old!r} is not in {part} once'
+        mutated = dict(parts)
+        mutated[part] = parts[part].replace(old, new)
+        rc, out = run(build_source(mutated), f'mutant{i}')
+        if rc == 'build':
+            sys.exit(f'FAIL: mutant "{what}" does not build:\n{out}')
+        if rc == 0:
+            print(f'MISSED: mutant "{what}" passes the test')
+        else:
+            caught += 1
+            print(f'caught: {what}')
+    print(f'mutants caught: {caught} of {len(mutants)}')
+    if caught != len(mutants):
+        sys.exit('FAIL: a mutant passed')
+print('PASS fork-dlls')
