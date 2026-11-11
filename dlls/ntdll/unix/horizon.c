@@ -5949,6 +5949,38 @@ static unsigned int horizon_server_read_pe_version( int fd, unsigned int va, uns
     return HORIZON_STATUS_SUCCESS;
 }
 
+/* Why the image this thread read last was refused, for the line the section's
+ * creation writes: the program and its loader see only
+ * STATUS_INVALID_IMAGE_FORMAT, and LEGO Batman's log said no more than that. */
+static __thread char horizon_image_refusal[200];
+
+static unsigned int horizon_image_refused( const char *format, ... ) __attribute__((format(printf, 1, 2)));
+static unsigned int horizon_image_refused( const char *format, ... )
+{
+    va_list args;
+
+    va_start( args, format );
+    vsnprintf( horizon_image_refusal, sizeof(horizon_image_refusal), format, args );
+    va_end( args );
+    return HORIZON_STATUS_INVALID_IMAGE_FORMAT;
+}
+
+/* The first 32 images a section could not be made of, with the check that
+ * refused each, or a read that came short or failed. */
+static void horizon_image_refusal_report( const char *name, unsigned int status )
+{
+    extern void wine_nx_runtime_trace( const char *msg );
+    static unsigned int reported;
+    char buf[400];
+
+    if (__atomic_add_fetch( &reported, 1, __ATOMIC_RELAXED ) > 32) return;
+    snprintf( buf, sizeof(buf), "[IMAGE] %s not loaded, status=%08x: %s", name ? name : "(no name)", status,
+              horizon_image_refusal[0] ? horizon_image_refusal :
+              status == HORIZON_STATUS_INVALID_IMAGE_FORMAT ? "the file ends before what its headers describe" :
+              "the file could not be read" );
+    wine_nx_runtime_trace( buf );
+}
+
 static unsigned int horizon_server_build_shared_image( int fd, const unsigned char *sections,
                                                        unsigned int section_count, unsigned int align_mask,
                                                        unsigned long long file_size,
@@ -5974,7 +6006,10 @@ static unsigned int horizon_server_build_shared_image( int fd, const unsigned ch
         map_size = horizon_get_le32( section + 8 );
         if (!map_size) map_size = horizon_get_le32( section + 16 );
         map_size = (map_size + align_mask) & ~(unsigned long long)align_mask;
-        if (!map_size || total_size + map_size < total_size) return HORIZON_STATUS_INVALID_IMAGE_FORMAT;
+        if (!map_size || total_size + map_size < total_size)
+            return horizon_image_refused( "shared writable section %u '%.8s' (flags %#x) has %s",
+                                          i, (const char *)section, characteristics,
+                                          map_size ? "a size past the address space" : "no size" );
         total_size += map_size;
     }
     if (!total_size) return HORIZON_STATUS_SUCCESS;
@@ -6018,7 +6053,10 @@ static unsigned int horizon_server_build_shared_image( int fd, const unsigned ch
         if (read_pos >= file_size ||
             (read_size > file_size - read_pos && read_size - (file_size - read_pos) >= 0x200))
         {
-            status = HORIZON_STATUS_INVALID_IMAGE_FORMAT;
+            status = horizon_image_refused( "shared writable section %u '%.8s' (flags %#x): raw data at %#x, "
+                                            "%#llx bytes, is past the end of the file (%#llx bytes)",
+                                            i, (const char *)section, characteristics, raw_offset,
+                                            read_size, file_size );
             goto done;
         }
         if (read_size > file_size - read_pos) read_size = file_size - read_pos;
@@ -6081,13 +6119,16 @@ static unsigned int horizon_server_read_pe_image_info( int fd, struct horizon_pe
     memset( info, 0, sizeof(*info) );
     *shared_file = NULL;
     *version = NULL;
+    horizon_image_refusal[0] = 0;
 
     if (fstat( fd, &st ) == -1) return horizon_server_errno_status( errno );
-    if (st.st_size < (off_t)(sizeof(dos) + sizeof(nt))) return HORIZON_STATUS_INVALID_IMAGE_FORMAT;
+    if (st.st_size < (off_t)(sizeof(dos) + sizeof(nt)))
+        return horizon_image_refused( "the file has %lld bytes, too few for a PE header", (long long)st.st_size );
 
     if ((status = horizon_server_read_exact_at( fd, 0, dos, sizeof(dos) )))
         return status;
-    if (horizon_get_le16( dos ) != 0x5a4d) return HORIZON_STATUS_INVALID_IMAGE_FORMAT;
+    if (horizon_get_le16( dos ) != 0x5a4d)
+        return horizon_image_refused( "no MZ signature (%#x)", horizon_get_le16( dos ) );
     if (st.st_size >= sizeof(dos) + sizeof(mz_signature) &&
         !horizon_server_read_exact_at( fd, sizeof(dos), mz_signature, sizeof(mz_signature) ))
     {
@@ -6097,11 +6138,13 @@ static unsigned int horizon_server_read_pe_image_info( int fd, struct horizon_pe
 
     pe_offset = horizon_get_le32( dos + 0x3c );
     if (pe_offset > (unsigned long long)st.st_size - sizeof(nt))
-        return HORIZON_STATUS_INVALID_IMAGE_FORMAT;
+        return horizon_image_refused( "the PE header at %#x is past the end of the file (%lld bytes)",
+                                      pe_offset, (long long)st.st_size );
 
     if ((status = horizon_server_read_exact_at( fd, pe_offset, nt, sizeof(nt) )))
         return status;
-    if (memcmp( nt, "PE\0\0", 4 )) return HORIZON_STATUS_INVALID_IMAGE_FORMAT;
+    if (memcmp( nt, "PE\0\0", 4 ))
+        return horizon_image_refused( "no PE signature at %#x (an MS-DOS, 16-bit or other program)", pe_offset );
 
     machine = horizon_get_le16( nt + 4 );
     section_count = horizon_get_le16( nt + 6 );
@@ -6110,16 +6153,21 @@ static unsigned int horizon_server_read_pe_image_info( int fd, struct horizon_pe
 
     if (machine != HORIZON_IMAGE_FILE_MACHINE_ARM64 && machine != horizon_process_machine &&
         !(machine == HORIZON_IMAGE_FILE_MACHINE_I386 && horizon_process_machine == HORIZON_IMAGE_FILE_MACHINE_AMD64))
-        return HORIZON_STATUS_INVALID_IMAGE_FORMAT;
+        return horizon_image_refused( "machine %#x does not run in a process for machine %#x",
+                                      machine, horizon_process_machine );
     if (!section_count || section_count > 128 || opt_size < (machine == HORIZON_IMAGE_FILE_MACHINE_I386 ? 96 : 112))
-        return HORIZON_STATUS_INVALID_IMAGE_FORMAT;
+        return horizon_image_refused( "%u sections (1 to 128 taken) and an optional header of %u bytes",
+                                      section_count, opt_size );
     if (opt_size > 4096 || section_count > (0x10000 - opt_size) / 40)
-        return HORIZON_STATUS_INVALID_IMAGE_FORMAT;
+        return horizon_image_refused( "an optional header of %u bytes and %u sections are too large",
+                                      opt_size, section_count );
 
     headers_size = opt_size + section_count * 40;
     if (pe_offset + sizeof(nt) > (unsigned long long)st.st_size ||
         headers_size > (unsigned long long)st.st_size - pe_offset - sizeof(nt))
-        return HORIZON_STATUS_INVALID_IMAGE_FORMAT;
+        return horizon_image_refused( "the optional header and %u sections (%u bytes at %#x) run past the end "
+                                      "of the file (%lld bytes)", section_count, headers_size,
+                                      pe_offset + (unsigned int)sizeof(nt), (long long)st.st_size );
 
     if (!(headers = malloc( headers_size ))) return HORIZON_STATUS_NO_MEMORY;
     status = horizon_server_read_exact_at( fd, pe_offset + sizeof(nt), headers, headers_size );
@@ -6128,7 +6176,8 @@ static unsigned int horizon_server_read_pe_image_info( int fd, struct horizon_pe
     pe32 = machine == HORIZON_IMAGE_FILE_MACHINE_I386;
     if (horizon_get_le16( headers ) != (pe32 ? 0x10b : HORIZON_IMAGE_NT_OPTIONAL_HDR64_MAGIC))
     {
-        status = HORIZON_STATUS_INVALID_IMAGE_FORMAT;
+        status = horizon_image_refused( "optional header magic %#x for machine %#x",
+                                        horizon_get_le16( headers ), machine );
         goto done;
     }
 
@@ -6146,7 +6195,8 @@ static unsigned int horizon_server_read_pe_image_info( int fd, struct horizon_pe
 
     if (!section_alignment || !size_of_image || size_of_headers > size_of_image)
     {
-        status = HORIZON_STATUS_INVALID_IMAGE_FORMAT;
+        status = horizon_image_refused( "SectionAlignment %#x, SizeOfImage %#x, SizeOfHeaders %#x",
+                                        section_alignment, size_of_image, size_of_headers );
         goto done;
     }
 
@@ -6163,13 +6213,15 @@ static unsigned int horizon_server_read_pe_image_info( int fd, struct horizon_pe
     info->map_size = (size_of_image + align_mask) & ~align_mask;
     if (info->map_size < size_of_image)
     {
-        status = HORIZON_STATUS_INVALID_IMAGE_FORMAT;
+        status = horizon_image_refused( "SizeOfImage %#x does not fit once rounded to SectionAlignment %#x",
+                                        size_of_image, section_alignment );
         goto done;
     }
     header_end = (unsigned long long)pe_offset + sizeof(nt) + headers_size;
     if (header_end > info->map_size || header_end > 0xffffffffu)
     {
-        status = HORIZON_STATUS_INVALID_IMAGE_FORMAT;
+        status = horizon_image_refused( "the headers end at %#llx, past the image's %#x bytes",
+                                        header_end, info->map_size );
         goto done;
     }
     info->alignment = section_alignment;
@@ -16336,6 +16388,7 @@ static int horizon_server_handle_create_mapping( struct horizon_server_connectio
     {
         reply.header.error = horizon_server_read_pe_image_info( fd, &image_info, &shared_file, &version );
         mapping_size = image_info.map_size;
+        if (reply.header.error) horizon_image_refusal_report( mapping_name, reply.header.error );
 #ifdef __SWITCH__
         horizon_trace( "[HZ] create_mapping flags=0x%x SEC_IMAGE=1 read_pe=0x%x machine=0x%x map_size=0x%x name=%s",
                        request->flags, reply.header.error, image_info.machine,

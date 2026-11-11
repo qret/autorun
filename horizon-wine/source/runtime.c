@@ -2291,8 +2291,14 @@ static unsigned int map_pe_image( const char *path, void **module, SIZE_T *view_
     *view_size = 0;
 
     status = runtime_open_exe( path, &file );
-    if (status) return status;
+    if (status)
+    {
+        log_line( "[IMAGE] %s: the file could not be opened, status=%08x", path, status );
+        return status;
+    }
 
+    /* Which of the two refused the image; the [IMAGE] line before this one,
+     * from the server or from the view, says which check. */
     status = NtCreateSection( &section, SECTION_MAP_READ | SECTION_MAP_EXECUTE | SECTION_QUERY,
                               NULL, NULL, PAGE_EXECUTE_READ, SEC_IMAGE, file );
     if (!status)
@@ -2300,8 +2306,10 @@ static unsigned int map_pe_image( const char *path, void **module, SIZE_T *view_
         status = NtMapViewOfSection( section, NtCurrentProcess(), module, 0, 0, NULL,
                                      view_size, ViewShare, 0, PAGE_EXECUTE_READ );
         if (status == STATUS_IMAGE_NOT_AT_BASE) status = STATUS_SUCCESS;
+        if (status) log_line( "[IMAGE] %s: no view of its image, status=%08x", path, status );
         close_handle_object( section );
     }
+    else log_line( "[IMAGE] %s: no image section of it, status=%08x", path, status );
     close_handle_object( file );
     return status;
 }
@@ -3819,6 +3827,11 @@ u32 __nx_applet_exit_mode = 0;
 static jmp_buf quit_jump;
 static int quit_jump_ready;
 static char own_nro[512];
+/* What the launcher says when it next opens, for a game that went back to it
+ * before it could start: the launcher that started it is gone by then. Taken
+ * when the runtime starts again, dropped when a program starts. */
+#define LAUNCH_NOTE WINE_NX_RUNTIME_ROOT "/launch-note.txt"
+static char launch_note[400];
 
 static int launcher_schedule_restart(void)
 {
@@ -4840,6 +4853,11 @@ int main( int argc, char **argv )
             resumed_program = autorun = 0;
         }
     }
+    if (!launch_error && read_first_line( LAUNCH_NOTE, launch_note, sizeof(launch_note) ))
+    {
+        launch_error = launch_note;
+        remove( LAUNCH_NOTE );
+    }
     if (forwarded_game > 0 || resumed_program || (!forwarded_game && argc > 1 && argv[1] && argv[1][0]))
     {
         const char *name;
@@ -5168,6 +5186,7 @@ int main( int argc, char **argv )
                   label, serial >> 16, serial & 0xffff );
     }
     log_line( "[TARGET] %s", target );
+    remove( LAUNCH_NOTE );
 
     status = runtime_target_machine( target, &target_machine );
     if (status || (status = horizon_set_process_machine( target_machine )))
@@ -5291,8 +5310,15 @@ int main( int argc, char **argv )
     status = map_pe_image( target, &module, &view_size );
     if (status || !runtime_describe_image( module, view_size, &entry ))
     {
+        char note[400];
+
         log_line( "[FAIL] map target status=%08x", status );
-        park_forever();
+        /* LEGO Batman's stood here until HOME closed it. Back to the
+         * launcher instead, the way a program that ended goes, with a note. */
+        snprintf( note, sizeof(note), "Autorun could not load %s (status %08x). The log says which check "
+                  "of the executable failed.", path_basename( target ), status );
+        if (!write_line( LAUNCH_NOTE, note )) log_line( "[FAIL] could not leave a note for the launcher" );
+        wine_nx_leave_process( "the game's executable could not be loaded" );
     }
     main_module = module;
     virtual_alloc_first_teb();

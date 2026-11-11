@@ -3770,6 +3770,30 @@ static void wine_nx_log_relocated_image( const UNICODE_STRING *nt_name, ULONG64 
               name, (unsigned long long)base, (unsigned long long)addr );
     wine_nx_runtime_trace( msg );
 }
+
+/* The program and its loader see only STATUS_INVALID_IMAGE_FORMAT; the log
+ * says which check of the image refused it (the first 32 of them). */
+static void wine_nx_log_image_refused( const UNICODE_STRING *nt_name, const char *format, ... )
+    __attribute__((format(printf, 2, 3)));
+static void wine_nx_log_image_refused( const UNICODE_STRING *nt_name, const char *format, ... )
+{
+    static unsigned int reported;
+    char msg[400], name[128];
+    unsigned int i, start = 0, pos = 0, len = nt_name ? nt_name->Length / sizeof(WCHAR) : 0;
+    va_list args;
+    int used;
+
+    if (!&wine_nx_runtime_trace || __atomic_add_fetch( &reported, 1, __ATOMIC_RELAXED ) > 32) return;
+    for (i = 0; i < len; i++) if (nt_name->Buffer[i] == '\\') start = i + 1;
+    for (i = start; i < len && pos < sizeof(name) - 1; i++)
+        name[pos++] = nt_name->Buffer[i] < 0x80 ? (char)nt_name->Buffer[i] : '?';
+    name[pos] = 0;
+    used = snprintf( msg, sizeof(msg), "[IMAGE] %s not mapped: ", name );
+    va_start( args, format );
+    vsnprintf( msg + used, sizeof(msg) - used, format, args );
+    va_end( args );
+    wine_nx_runtime_trace( msg );
+}
 #endif
 
 static NTSTATUS map_image_into_view( struct file_view *view, const UNICODE_STRING *nt_name, int fd,
@@ -3813,9 +3837,23 @@ static NTSTATUS map_image_into_view( struct file_view *view, const UNICODE_STRIN
     nt = (IMAGE_NT_HEADERS *)(ptr + dos->e_lfanew);
     header_end = ptr + ROUND_SIZE( 0, header_size, align_mask );
     memset( ptr + header_size, 0, header_end - (ptr + header_size) );
-    if ((char *)(nt + 1) > header_end) return status;
+    if ((char *)(nt + 1) > header_end)
+    {
+#ifdef __SWITCH__
+        wine_nx_log_image_refused( nt_name, "the NT headers end past the %#lx bytes of headers",
+                                   (unsigned long)header_size );
+#endif
+        return status;
+    }
     sec = IMAGE_FIRST_SECTION( nt );
-    if ((char *)(sec + nt->FileHeader.NumberOfSections) > header_end) return status;
+    if ((char *)(sec + nt->FileHeader.NumberOfSections) > header_end)
+    {
+#ifdef __SWITCH__
+        wine_nx_log_image_refused( nt_name, "the table of %u sections ends past the %#lx bytes of headers",
+                                   nt->FileHeader.NumberOfSections, (unsigned long)header_size );
+#endif
+        return status;
+    }
     if ((char *)(sec + nt->FileHeader.NumberOfSections) > ptr + image_info->header_map_size)
     {
         /* copy section data since it will get overwritten by a section mapping */
@@ -3835,14 +3873,37 @@ static NTSTATUS map_image_into_view( struct file_view *view, const UNICODE_STRIN
 
         total_size = min( total_size, ROUND_SIZE( 0, st.st_size, page_mask ));
         if (map_file_into_view( view, fd, 0, total_size, 0, VPROT_COMMITTED | VPROT_READ | VPROT_WRITECOPY,
-                                removable ) != STATUS_SUCCESS) goto done;
+                                removable ) != STATUS_SUCCESS)
+        {
+#ifdef __SWITCH__
+            wine_nx_log_image_refused( nt_name, "the file (%#lx bytes, sections not page-aligned) could not be "
+                                       "mapped whole", (unsigned long)total_size );
+#endif
+            goto done;
+        }
 
         /* check that all sections are loaded at the right offset */
-        if (nt->OptionalHeader.FileAlignment != nt->OptionalHeader.SectionAlignment) goto done;
+        if (nt->OptionalHeader.FileAlignment != nt->OptionalHeader.SectionAlignment)
+        {
+#ifdef __SWITCH__
+            wine_nx_log_image_refused( nt_name, "sections not page-aligned, and FileAlignment %#x is not "
+                                       "SectionAlignment %#x", (unsigned int)nt->OptionalHeader.FileAlignment,
+                                       (unsigned int)nt->OptionalHeader.SectionAlignment );
+#endif
+            goto done;
+        }
         for (i = 0; i < nt->FileHeader.NumberOfSections; i++)
         {
             if (sec[i].VirtualAddress != sec[i].PointerToRawData)
+            {
+#ifdef __SWITCH__
+                wine_nx_log_image_refused( nt_name, "sections not page-aligned, and section %d '%.8s' (flags %#x) "
+                                           "is at %#x but its data at %#x", i, sec[i].Name,
+                                           (unsigned int)sec[i].Characteristics, (unsigned int)sec[i].VirtualAddress,
+                                           (unsigned int)sec[i].PointerToRawData );
+#endif
                 goto done;  /* Windows refuses to load in that case too */
+            }
         }
 
         /* set the image protections */
@@ -3885,6 +3946,12 @@ static NTSTATUS map_image_into_view( struct file_view *view, const UNICODE_STRIN
         {
             WARN_(module)( "%s section %.8s too large (%x+%lx/%lx)\n",
                            debugstr_us(nt_name), sec[i].Name, sec[i].VirtualAddress, map_size, total_size );
+#ifdef __SWITCH__
+            wine_nx_log_image_refused( nt_name, "section %d '%.8s' (flags %#x) at %#x, %#lx bytes, ends past "
+                                       "the image's %#lx bytes", i, sec[i].Name, (unsigned int)sec[i].Characteristics,
+                                       (unsigned int)sec[i].VirtualAddress, (unsigned long)map_size,
+                                       (unsigned long)total_size );
+#endif
             goto done;
         }
 
@@ -3899,6 +3966,10 @@ static NTSTATUS map_image_into_view( struct file_view *view, const UNICODE_STRIN
                                     VPROT_COMMITTED | VPROT_READ | VPROT_WRITE, FALSE ) != STATUS_SUCCESS)
             {
                 ERR_(module)( "Could not map %s shared section %.8s\n", debugstr_us(nt_name), sec[i].Name );
+#ifdef __SWITCH__
+                wine_nx_log_image_refused( nt_name, "shared writable section %d '%.8s' (flags %#x) could not be "
+                                           "mapped", i, sec[i].Name, (unsigned int)sec[i].Characteristics );
+#endif
                 goto done;
             }
 
@@ -3938,6 +4009,14 @@ static NTSTATUS map_image_into_view( struct file_view *view, const UNICODE_STRIN
         {
             ERR_(module)( "Could not map %s section %.8s, file probably truncated\n",
                           debugstr_us(nt_name), sec[i].Name );
+#ifdef __SWITCH__
+            wine_nx_log_image_refused( nt_name, "section %d '%.8s' (flags %#x): data at %#x, %#lx bytes, %s",
+                                       i, sec[i].Name, (unsigned int)sec[i].Characteristics,
+                                       (unsigned int)sec[i].PointerToRawData, (unsigned long)file_size,
+                                       sec[i].PointerToRawData >= st.st_size ||
+                                       end > ((st.st_size + sector_align) & ~sector_align) || end < file_start ?
+                                       "past the end of the file" : "could not be mapped" );
+#endif
             goto done;
         }
 

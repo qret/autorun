@@ -34,11 +34,14 @@ struct_start = source.index('struct horizon_pe_image_info\n{')
 struct_text = source[struct_start:source.index('};', struct_start) + 2]
 defines = '\n'.join(line for line in source.splitlines()
                     if re.match(r'#define HORIZON_(IMAGE_|COMIMAGE_|STATUS_)', line))
+refusal_start = source.index('static __thread char horizon_image_refusal[')
+refusal = source[refusal_start:source.index('/* The first 32 images a section could not be made of', refusal_start)]
 
 fixture = f'''
 #include <assert.h>
 #include <errno.h>
 #include <limits.h>
+#include <stdarg.h>
 #include <stddef.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -68,6 +71,7 @@ static unsigned int horizon_server_errno_status( int error ) {{ return 0xc000000
 {block('static size_t horizon_server_read_pe_dir(')}
 {block('static unsigned int horizon_server_find_resource(')}
 {block('static unsigned int horizon_server_read_pe_version(')}
+{refusal}
 static unsigned int horizon_server_build_shared_image( int fd, const unsigned char *sections,
                                                        unsigned int section_count, unsigned int align_mask,
                                                        unsigned long long file_size,
