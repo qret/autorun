@@ -44,6 +44,7 @@
 #include "games/tomb_raider.h"
 #include "games/left4dead.h"
 #include "games/generals.h"
+#include "games/deus_ex_hr.h"
 #include "games/ff7remake.h"
 #include "fex_options.h"
 #include "dxvk_options.h"
@@ -2884,7 +2885,7 @@ static NTSTATUS runtime_create_registry_path( const char *path, HANDLE *key )
         InitializeObjectAttributes( &attr, &name, OBJ_CASE_INSENSITIVE, NULL, NULL );
         /* Persistent, like the key on Windows: a volatile parent created here
          * would refuse every non-volatile key later made below Software\Microsoft. */
-        status = NtCreateKey( &next, KEY_CREATE_SUB_KEY | KEY_SET_VALUE, &attr, 0, NULL,
+        status = NtCreateKey( &next, KEY_CREATE_SUB_KEY | KEY_SET_VALUE | KEY_QUERY_VALUE, &attr, 0, NULL,
                               REG_OPTION_NON_VOLATILE, NULL );
         key_name[i] = end;
         if (status) return status;
@@ -3055,6 +3056,130 @@ static void runtime_generals_install_path( const char *target )
     /* The game reads it into 256 bytes (getStringFromRegistry). */
     if (strlen( value ) > 255)
         log_line( "[GENERALS] the path is %u bytes; the game reads at most 255", (unsigned)strlen( value ) );
+}
+
+/* Whether a value is in an open key, with its type and, for a REG_DWORD of
+ * four bytes, its number; any other type is given as 0. */
+static int runtime_dxhr_query( HANDLE key, const char *ascii, uint32_t *type, uint32_t *dword )
+{
+    union
+    {
+        KEY_VALUE_PARTIAL_INFORMATION info;
+        char bytes[offsetof(KEY_VALUE_PARTIAL_INFORMATION, Data) + 256];
+    } buffer;
+    WCHAR name[96];
+    UNICODE_STRING value_name;
+    NTSTATUS status;
+    ULONG got = 0;
+    size_t n;
+
+    *type = *dword = 0;
+    for (n = 0; ascii[n] && n < ARRAY_SIZE(name) - 1; n++) name[n] = (unsigned char)ascii[n];
+    name[n] = 0;
+    value_name.Buffer = name;
+    value_name.Length = n * sizeof(WCHAR);
+    value_name.MaximumLength = (n + 1) * sizeof(WCHAR);
+    status = NtQueryValueKey( key, &value_name, KeyValuePartialInformation, &buffer, sizeof(buffer), &got );
+    if (status && status != STATUS_BUFFER_OVERFLOW) return 0;
+    if (!status && buffer.info.Type == REG_DWORD && buffer.info.DataLength == sizeof(*dword))
+    {
+        *type = DXHR_REG_DWORD;
+        memcpy( dword, buffer.info.Data, sizeof(*dword) );
+    }
+    return 1;
+}
+
+/* Deus Ex: Human Revolution's display settings (games/deus_ex_hr.h), before
+ * the game reads them: the user's values the registry does not have yet
+ * are written, which on a first start is all of them, and an AspectRatio no
+ * screen has (what the game's Auto left) becomes the Switch's 16:9. The
+ * player's own choices stay, and the game may change them in its menu. */
+static void runtime_dxhr_settings( const char *target )
+{
+    static const char root[] = "\\Registry\\User\\S-1-5-21-0-0-0-1000\\Software\\Eidos\\Deus Ex: HR";
+    static const struct
+    {
+        const char *subkey;
+        const struct dxhr_value *values;
+        size_t count;
+    } keys[] =
+    {
+        { "\\Graphics", dxhr_graphics_values, ARRAY_SIZE(dxhr_graphics_values) },
+        { "", dxhr_general_values, ARRAY_SIZE(dxhr_general_values) },
+    };
+    uint32_t type, dword, now[5] = { 0 };
+    unsigned int written = 0, kept = 0, failed = 0;
+    char dir[768], path[256];
+    WCHAR name[96], string[64];
+    UNICODE_STRING value_name;
+    NTSTATUS status;
+    HANDLE key;
+    size_t k, i, n;
+
+    if (!dxhr_target( target )) return;
+    path_dirname( target, dir, sizeof(dir) );
+    if (!dxhr_folder( dir ))
+    {
+        log_line( "[DXHR] %s without BIGFILE.000 beside it: not Deus Ex: Human Revolution, settings left alone",
+                  path_basename( target ) );
+        return;
+    }
+    for (k = 0; k < ARRAY_SIZE(keys); k++)
+    {
+        snprintf( path, sizeof(path), "%s%s", root, keys[k].subkey );
+        if ((status = runtime_create_registry_path( path, &key )))
+        {
+            log_line( "[DXHR] HKCU\\Software\\Eidos\\Deus Ex: HR%s not opened: status %08x", keys[k].subkey,
+                      (unsigned)status );
+            continue;
+        }
+        for (i = 0; i < keys[k].count; i++)
+        {
+            const struct dxhr_value *value = &keys[k].values[i];
+            int present = runtime_dxhr_query( key, value->name, &type, &dword );
+            int action = dxhr_value_action( value, present, type, dword );
+
+            if (action == DXHR_KEEP)
+            {
+                kept++;
+                continue;
+            }
+            for (n = 0; value->name[n] && n < ARRAY_SIZE(name) - 1; n++) name[n] = (unsigned char)value->name[n];
+            name[n] = 0;
+            value_name.Buffer = name;
+            value_name.Length = n * sizeof(WCHAR);
+            value_name.MaximumLength = (n + 1) * sizeof(WCHAR);
+            if (value->string)
+            {
+                for (n = 0; value->string[n] && n < ARRAY_SIZE(string) - 1; n++)
+                    string[n] = (unsigned char)value->string[n];
+                string[n] = 0;
+                status = NtSetValueKey( key, &value_name, 0, REG_SZ, string, (n + 1) * sizeof(WCHAR) );
+            }
+            else status = NtSetValueKey( key, &value_name, 0, REG_DWORD, &value->dword, sizeof(value->dword) );
+            if (status)
+            {
+                failed++;
+                log_line( "[DXHR] %s not written: status %08x", value->name, (unsigned)status );
+            }
+            else if (action == DXHR_WRITE) written++;
+            else if (type == DXHR_REG_DWORD)
+                log_line( "[DXHR] AspectRatio %u is no screen's proportion (the game's Auto): 16:9 (%u) in its place",
+                          dword, DXHR_ASPECT_16_9 );
+            else log_line( "[DXHR] AspectRatio was not a number: 16:9 (%u) in its place", DXHR_ASPECT_16_9 );
+        }
+        if (!k)
+        {
+            static const char *const shown[] =
+                { "AspectRatio", "Fullscreen", "FullscreenWidth", "FullscreenHeight", "EnableDirectX11" };
+
+            for (i = 0; i < ARRAY_SIZE(shown); i++) runtime_dxhr_query( key, shown[i], &type, &now[i] );
+        }
+        NtClose( key );
+    }
+    log_line( "[DXHR] Deus Ex: Human Revolution: %u values written, %u kept%s%s; AspectRatio=%u Fullscreen=%u "
+              "%ux%u DirectX11=%u", written, kept, failed ? ", some not written" : "",
+              written && !kept ? " (first start)" : "", now[0], now[1], now[2], now[3], now[4] );
 }
 
 static NTSTATUS runtime_prepare_left4dead( const char *target, const char *dos_path, int *enabled )
@@ -5258,6 +5383,7 @@ int main( int argc, char **argv )
         log_line( "[PEB] image=%s nt=\\??\\%s", dos_path, dos_path );
         runtime_witcher_install_folder( target );
         runtime_generals_install_path( target );
+        runtime_dxhr_settings( target );
 
 #ifdef WINE_NX_AMD64
         if (target_machine == IMAGE_FILE_MACHINE_AMD64)
