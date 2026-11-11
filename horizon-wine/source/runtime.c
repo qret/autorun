@@ -553,6 +553,28 @@ static int runtime_four_cores;
  * the bus: carafe-nx measured 14 % less main-thread time a frame in Need for
  * Speed Carbon. */
 static int runtime_nvk_cached;
+/* What of the heap the program's pages may not take: the GPU driver's
+ * buffers and FEX's code come from the same heap (horizon_pool.h,
+ * horizon_pool_heap_alloc). Megabonk grew until 150-200 MB were left and
+ * then lost its GPU, with 96 MB more as soon as it had them (a player's
+ * logs); kept back, the game collects its garbage instead of
+ * growing. Only with the full address space: a 32-bit one has a 1-2 GiB heap. */
+#define RUNTIME_GPU_RESERVE_MB 384ull
+static unsigned int runtime_gpu_reserve_refusals, runtime_gpu_reserve_logged;
+
+int horizon_pool_may_take( size_t size )
+{
+    extern char *fake_heap_start, *fake_heap_end;
+    unsigned long long heap_size = (unsigned long long)(fake_heap_end - fake_heap_start), heap_free;
+    struct mallinfo heap;
+
+    if (heap_size < (2ull << 30)) return 1;
+    heap = mallinfo();
+    heap_free = heap.fordblks + (heap_size > heap.arena ? heap_size - heap.arena : 0);
+    if (heap_free >= size + (RUNTIME_GPU_RESERVE_MB << 20)) return 1;
+    __atomic_add_fetch( &runtime_gpu_reserve_refusals, 1, __ATOMIC_RELAXED );
+    return 0;
+}
 /* The Windows system locale for programs without Unicode (windows_locale.h):
  * the game's locale= setting, else the console's language. */
 static char runtime_locale_setting[24], runtime_locale[24];
@@ -1559,6 +1581,16 @@ static void runtime_report_interpreter(void)
         extern char *fake_heap_start, *fake_heap_end;
         unsigned long long heap_size = (unsigned long long)(fake_heap_end - fake_heap_start);
         unsigned long long heap_free = heap.fordblks + (heap_size > heap.arena ? heap_size - heap.arena : 0);
+        {
+            unsigned int refusals = __atomic_load_n( &runtime_gpu_reserve_refusals, __ATOMIC_RELAXED );
+
+            if (refusals != runtime_gpu_reserve_logged)
+            {
+                log_line( "[MEMRESERVE] %u requests of the program's memory refused to keep %llu MB of the heap for "
+                          "the GPU driver; %llu MB free", refusals, RUNTIME_GPU_RESERVE_MB, heap_free >> 20 );
+                runtime_gpu_reserve_logged = refusals;
+            }
+        }
 
         /* read_mb is what the program asked for and sd_mb what the card gave:
          * apart they say whether a run is reading a lot or reading the same
@@ -5130,6 +5162,8 @@ int main( int argc, char **argv )
     setenv( "NOUVEAU_HORIZON_BO_CACHE_MB", "32", 0 );
     log_line( "[NVK] freed GPU buffers kept for reuse: %s MB (NOUVEAU_HORIZON_BO_CACHE_MB)",
               getenv( "NOUVEAU_HORIZON_BO_CACHE_MB" ) );
+    log_line( "[MEMRESERVE] the program's memory leaves %llu MB of the heap to the GPU driver and FEX "
+              "(only with a heap of 2 GiB or more)", RUNTIME_GPU_RESERVE_MB );
     /* Before Wine starts: the console's language, unless the game's settings
      * name a locale. */
     {

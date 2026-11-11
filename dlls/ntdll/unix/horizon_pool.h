@@ -7,6 +7,19 @@
 #include <stdlib.h>
 #include <string.h>
 
+/* The program's pages come from the heap the GPU driver allocates its
+ * buffers from too. The runtime may keep part of it for the driver
+ * (horizon-wine/source/runtime.c, horizon_pool_may_take): a game that grows
+ * into the last of it leaves the driver none, and the GPU is lost (Megabonk,
+ * Undefined, as in the host tests, nothing is kept. */
+extern int horizon_pool_may_take( size_t size ) __attribute__((weak));
+
+static inline void *horizon_pool_heap_alloc( size_t align, size_t size )
+{
+    if (horizon_pool_may_take && !horizon_pool_may_take( size )) return NULL;
+    return aligned_alloc( align, size );
+}
+
 /* The table is no limit: past it objects come from the heap, and "spilled"
  * counts those still live, so a log shows how many there really are. */
 struct horizon_object_pool
@@ -112,7 +125,7 @@ static inline void *horizon_pages_alloc( struct horizon_page_pool *pool, size_t 
     {
         struct horizon_page_arena *arena = &pool->arenas[i];
 
-        arena->memory = aligned_alloc( HORIZON_POOL_ARENA, HORIZON_POOL_ARENA );
+        arena->memory = horizon_pool_heap_alloc( HORIZON_POOL_ARENA, HORIZON_POOL_ARENA );
         if (!arena->memory) return NULL;
         arena->free_pages = HORIZON_POOL_PAGES - pages;
         memset( arena->used, 1, pages );
@@ -133,7 +146,7 @@ static inline void *horizon_pages_alloc_dedicated( struct horizon_page_pool *poo
     if ((ptr = horizon_pages_alloc( pool, size ))) return ptr;
 
     rounded = ((size + HORIZON_POOL_ARENA - 1) / HORIZON_POOL_ARENA) * HORIZON_POOL_ARENA;
-    ptr = aligned_alloc( HORIZON_POOL_ARENA, rounded );
+    ptr = horizon_pool_heap_alloc( HORIZON_POOL_ARENA, rounded );
     if (ptr) pool->blocks++;
     return ptr;
 }
@@ -142,7 +155,7 @@ static inline void *horizon_pages_alloc_dedicated( struct horizon_page_pool *poo
 static inline void *horizon_pages_alloc_any( struct horizon_page_pool *pool, size_t size )
 {
     void *ptr = horizon_pages_alloc_dedicated( pool, size );
-    if (!ptr && size && !(size % HORIZON_POOL_PAGE) && (ptr = aligned_alloc( HORIZON_POOL_PAGE, size )))
+    if (!ptr && size && !(size % HORIZON_POOL_PAGE) && (ptr = horizon_pool_heap_alloc( HORIZON_POOL_PAGE, size )))
         pool->shared++;
     return ptr;
 }
