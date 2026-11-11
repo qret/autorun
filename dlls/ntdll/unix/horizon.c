@@ -15566,16 +15566,33 @@ int horizon_futex_wait( const int *addr, int value, long long timeout_ns )
     extern volatile int wine_nx_quit_requested __attribute__((weak));
     extern void wine_nx_quit_point( void ) __attribute__((weak));
     /* Nothing interrupts svcWaitForAddress, and a thread asked to end has to
-     * notice: wait without an end in slices, and look between them. */
+     * notice: wait in slices, and look between them. A wait with an end, too:
+     * at Megabonk's exit seven threads waited out long ends in one sleep each
+     * and the quit gave up on them. Its end is a point in time, so the slices
+     * add up to the wait asked for; one no longer than a slice is one wait. */
     const long long slice = 250000000LL;
+    unsigned long long deadline = 0, now;
+    long long wait = timeout_ns;
     Result rc;
 
+    if (timeout_ns > slice)
+    {
+        now = armTicksToNs( armGetSystemTick() );
+        deadline = now + (unsigned long long)timeout_ns;
+        if (deadline < now) deadline = ~0ull;
+    }
     for (;;)
     {
         if (&wine_nx_quit_requested && wine_nx_quit_requested && &wine_nx_quit_point) wine_nx_quit_point();
-        rc = svcWaitForAddress( (void *)addr, ArbitrationType_WaitIfEqual, value,
-                                timeout_ns < 0 ? slice : timeout_ns );
-        if (timeout_ns >= 0 || !(R_MODULE(rc) == Module_Kernel && R_DESCRIPTION(rc) == KernelError_TimedOut)) break;
+        if (deadline)
+        {
+            now = armTicksToNs( armGetSystemTick() );
+            wait = now < deadline ? (long long)(deadline - now < (unsigned long long)slice ? deadline - now : slice) : 0;
+        }
+        rc = svcWaitForAddress( (void *)addr, ArbitrationType_WaitIfEqual, value, timeout_ns < 0 ? slice : wait );
+        if (!(R_MODULE(rc) == Module_Kernel && R_DESCRIPTION(rc) == KernelError_TimedOut)) break;
+        /* Timed out: the whole wait, or only a slice of it. */
+        if (timeout_ns >= 0 && (!deadline || wait < slice)) break;
     }
     if (R_SUCCEEDED(rc)) return 0;
     if (R_MODULE(rc) == Module_Kernel && R_DESCRIPTION(rc) == KernelError_TimedOut) errno = ETIMEDOUT;
