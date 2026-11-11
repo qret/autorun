@@ -8,6 +8,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <malloc.h>
+#include "native_heap.h"
 #include <string.h>
 #include <strings.h>
 #include <ctype.h>
@@ -1573,9 +1574,16 @@ static void runtime_report_interpreter(void)
             unsigned long long cache = (unsigned long long)wine_nx_sd_cache_mb() << 20;
             unsigned long long known = program + vulkan + cache;
 
+            unsigned int given = 0, taken = 0;
+            size_t largest = 0;
+            int held = wine_nx_native_ballast_tick( &given, &taken, &largest );
+
             log_line( "[MEMUSE] used_mb=%llu program_mb=%llu vulkan_mb=%llu sdcache_mb=%llu rest_mb=%llu free_mb=%llu "
-                      "(rest: GPU driver, FEX code, Wine, modules, stacks)", used >> 20, program >> 20, vulkan >> 20,
-                      cache >> 20, used > known ? (used - known) >> 20 : 0, heap_free >> 20 );
+                      "largest_free_mb=%zu reserve=%s reserve_given=%u reserve_taken=%u "
+                      "(rest: GPU driver, FEX code, Wine, modules, stacks; reserve: 192 MB given back when an "
+                      "allocation fails)", used >> 20, program >> 20, vulkan >> 20,
+                      cache >> 20, used > known ? (used - known) >> 20 : 0, heap_free >> 20, largest >> 20,
+                      held ? "held" : "free", given, taken );
         }
 
         /* read_mb is what the program asked for and sd_mb what the card gave:

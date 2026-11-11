@@ -30,6 +30,8 @@ static unsigned long mallinfo_calls;
 static pthread_mutex_t mutex;
 static _Thread_local unsigned int locks;
 static _Thread_local unsigned int fail_allocations;
+#define WINE_NX_BALLAST_SIZE (32 * (size_t)1048576)
+#define WINE_NX_BALLAST_MARGIN (16 * (size_t)1048576)
 struct horizon_heap_chunk *__malloc_av_[258];
 static void __malloc_lock(struct _reent *r)
 { (void)r; assert(!pthread_mutex_lock(&mutex)); locks++; }
@@ -225,6 +227,22 @@ int main(void)
     p = __wrap__realloc_r(_REENT, NULL, 1024);
     assert(p && !owns_pointer(p));
     __wrap__free_r(_REENT, p);
+    {
+        /* The emergency reserve: taken with room to spare, given back when a
+         * block does not fit, then the heap fills past it; taken again once
+         * there is room. */
+        unsigned int given, taken, n = 0;
+        size_t largest;
+        void *held[32];
+
+        assert(wine_nx_native_ballast_tick(&given, &taken, &largest) && taken == 1 && !given);
+        while (n < 32 && (held[n] = __wrap__memalign_r(_REENT, 2097152, 8 * 1048576))) n++;
+        assert(ballast_given == 1 && !ballast && n * 8 > 128 - 32);
+        assert(!wine_nx_native_ballast_tick(&given, &taken, &largest) && given == 1 && taken == 1);
+        while (n) __wrap__free_r(_REENT, held[--n]);
+        assert(wine_nx_native_ballast_tick(&given, &taken, &largest) && taken == 2 && largest);
+        assert(ballast_give(_REENT) && !heap.used);
+    }
 #ifdef WINE_NX_SHADER_ALLOC_CACHE
     shader_alloc_cache_tests();
 #endif

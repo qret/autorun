@@ -30,6 +30,7 @@ static size_t cached_small_free;
 static unsigned long long small_allocated, cached_allocated;
 static size_t small_used;
 static __thread unsigned int allocation_depth;
+static int ballast_give( struct _reent *reent );
 
 static size_t small_allocation_size( struct _reent *reent, void *pointer )
 {
@@ -51,6 +52,7 @@ retry:
 #ifdef WINE_NX_SHADER_ALLOC_CACHE
     if (!result && !allocation_depth && wine_nx_shader_alloc_trim()) goto retry;
 #endif
+    if (!result && !allocation_depth && ballast_give( reent )) return wine_nx_native_malloc( reent, size );
     if (!allocation_depth && result)
         __atomic_fetch_add( &small_used, small_allocation_size( reent, result ), __ATOMIC_RELAXED );
     return result;
@@ -74,6 +76,7 @@ retry:
 #ifdef WINE_NX_SHADER_ALLOC_CACHE
     if (!result && size && count <= SIZE_MAX / size && !allocation_depth && wine_nx_shader_alloc_trim()) goto retry;
 #endif
+    if (!result && !allocation_depth && ballast_give( reent )) return wine_nx_native_calloc( reent, count, size );
     if (!allocation_depth && result)
         __atomic_fetch_add( &small_used, small_allocation_size( reent, result ), __ATOMIC_RELAXED );
     return result;
@@ -86,6 +89,41 @@ static size_t free_lower_bound_locked(void)
     size_t available = (size_t)(heap.count - heap.bottom) * BACKING_UNIT - heap.used;
     if (limit > floor) available += limit - floor;
     return available;
+}
+
+/* An emergency reserve: one large block of the heap held back from everyone,
+ * given back the moment an allocation fails, and taken again when the heap
+ * has room. Megabonk lost its GPU with 187 MB free in pieces when the driver
+ * and the game grew at once (see [MEMUSE]); a reserve given back
+ * then is room in one piece. Keeping it from the game alone instead
+ * left the game unable to load. */
+#ifndef WINE_NX_BALLAST_SIZE
+#define WINE_NX_BALLAST_SIZE (192 * (size_t)1048576)
+#endif
+/* Taken again only with this much more free beside it. */
+#ifndef WINE_NX_BALLAST_MARGIN
+#define WINE_NX_BALLAST_MARGIN (128 * (size_t)1048576)
+#endif
+static void *ballast;
+static unsigned int ballast_given, ballast_taken;
+
+static int ballast_give_locked(void)
+{
+    if (!ballast) return 0;
+    backing_free( &heap, ballast );
+    __atomic_store_n( &backing_start, heap.base + (size_t)heap.bottom * BACKING_UNIT, __ATOMIC_RELEASE );
+    ballast = NULL;
+    ballast_given++;
+    return 1;
+}
+
+static int ballast_give( struct _reent *reent )
+{
+    int given;
+    __malloc_lock( reent );
+    given = ballast_give_locked();
+    __malloc_unlock( reent );
+    return given;
 }
 
 static void cache_small_free_locked( size_t available )
@@ -147,6 +185,8 @@ retry:
 #ifdef WINE_NX_SHADER_ALLOC_CACHE
         if (!result && !allocation_depth && wine_nx_shader_alloc_trim()) goto retry;
 #endif
+        if (!result && !allocation_depth && ballast_give( reent ))
+            return wine_nx_native_memalign( reent, alignment, size );
         if (!allocation_depth && result)
             __atomic_fetch_add( &small_used, small_allocation_size( reent, result ), __ATOMIC_RELAXED );
         return result;
@@ -155,6 +195,7 @@ retry:
     init_heap();
     floor = (uintptr_t)__real__sbrk_r( reent, 0 );
     result = heap.blocks ? backing_alloc( &heap, floor, alignment, size ) : NULL;
+    if (!result && heap.blocks && ballast_give_locked()) result = backing_alloc( &heap, floor, alignment, size );
     if (result)
         __atomic_store_n( &backing_start, heap.base + (size_t)heap.bottom * BACKING_UNIT, __ATOMIC_RELEASE );
     else reent->_errno = ENOMEM;
@@ -273,6 +314,35 @@ bool __wrap_os_get_available_system_memory( uint64_t *available )
     __malloc_unlock( _REENT );
     *available = used < capacity ? capacity - used : 0;
     return capacity != 0;
+}
+
+/* Takes the reserve when the heap has room for it and some to spare; says
+ * whether it is held, how often it was given back and taken, and the largest
+ * free piece of the heap. */
+int wine_nx_native_ballast_tick( unsigned int *given, unsigned int *taken, size_t *largest )
+{
+    uintptr_t floor, limit;
+    int held;
+    __malloc_lock( _REENT );
+    init_heap();
+    if (!ballast && heap.blocks && free_lower_bound_locked() >= WINE_NX_BALLAST_SIZE + WINE_NX_BALLAST_MARGIN)
+    {
+        floor = (uintptr_t)__real__sbrk_r( _REENT, 0 );
+        if ((ballast = backing_alloc( &heap, floor, BACKING_UNIT, WINE_NX_BALLAST_SIZE )))
+        {
+            __atomic_store_n( &backing_start, heap.base + (size_t)heap.bottom * BACKING_UNIT, __ATOMIC_RELEASE );
+            ballast_taken++;
+        }
+    }
+    held = ballast != NULL;
+    *given = ballast_given;
+    *taken = ballast_taken;
+    floor = (uintptr_t)__real__sbrk_r( _REENT, 0 );
+    limit = heap.blocks ? heap.base + (size_t)heap.bottom * BACKING_UNIT : (uintptr_t)fake_heap_end;
+    *largest = heap.blocks ? backing_largest( &heap ) : 0;
+    if (limit > floor && limit - floor > *largest) *largest = limit - floor;
+    __malloc_unlock( _REENT );
+    return held;
 }
 
 size_t wine_nx_native_heap_free_lower_bound(void)
