@@ -119,6 +119,13 @@ static void svcSleepThread(long long ns) {
 static void horizon_thread_waited(unsigned long long ns, int placed) { (void)ns; ++waited_calls; waited_placed = placed; }
 static void horizon_thread_still_waiting(unsigned long long ns, int first) { (void)ns; (void)first; }
 static void horizon_thread_refused(void) { ++refused_calls; }
+/* A creation waiting for a place asks the server pool's idle workers beyond its spare to end. */
+static int trims;
+static void horizon_server_pool_trim(void) {
+  assert(!pthread_mutex_trylock(&mapping_mutex));
+  pthread_mutex_unlock(&mapping_mutex);
+  ++trims;
+}
 static void entry(void *arg) { (void)arg; assert(0); }
 Result __real_svcCreateThread(Handle *handle, ThreadFunc fn, void *arg, void *stack, s32 priority, s32 core) {
   check_locked();
@@ -260,9 +267,10 @@ int main(void) {
   assert(waited_calls == 1 && waited_placed && !refused_calls);
   close_thread(handle);
   /* ...and gives up after 20 s, refused. */
-  at_limit = 1 << 30; sleeps = 0; waited_calls = 0; before = creates;
+  at_limit = 1 << 30; sleeps = 0; waited_calls = 0; before = creates; trims = 0;
   assert(create(&handle) == MAKERESULT(Module_Kernel, KernelError_OutOfResource) && creates == before);
   assert(waited_calls == 1 && !waited_placed && refused_calls == 1 && sleeps > 50 && sleeps < 2000);
+  assert(trims == sleeps + 1);
   /* Another thread (Mesa's, the profiler's) finding no place is refused
    * at once, without waiting, while the program runs. */
   horizon_thread_essential = 0; at_limit = 1; refused_calls = 0; sleeps = 0; waited_calls = 0; before = creates;

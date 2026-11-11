@@ -114,6 +114,9 @@ static unsigned condvarWaitTimeout(pthread_cond_t *cond, pthread_mutex_t *mutex,
     return ret ? 0xea01 : 0;
 }
 static void horizon_server_signal_changed_locked(void);
+/* Only a server pool worker counts its waits; here every caller is a client. */
+static __thread int horizon_server_pool_worker, horizon_server_pool_blocked;
+static void horizon_server_pool_blocking_locked(void) { assert(0); }
 static void horizon_sync_notify_object_locked(struct horizon_server_object *o, int satisfy);
 static void horizon_server_free_object(struct horizon_server_object *o) { (void)o; assert(0); }
 static int horizon_server_write_reply(int fd, const void *r, size_t s, const void *d, size_t ds) {
