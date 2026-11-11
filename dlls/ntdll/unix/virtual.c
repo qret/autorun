@@ -1164,6 +1164,80 @@ static BOOL wine_nx_unix_name_equal( const UNICODE_STRING *name, const char *exp
     return TRUE;
 }
 
+/* LDR_DATA_TABLE_ENTRY of a 32-bit process, as far as its name. */
+struct wine_nx_ldr_entry32
+{
+    LIST_ENTRY32     InLoadOrderLinks;
+    LIST_ENTRY32     InMemoryOrderLinks;
+    LIST_ENTRY32     InInitializationOrderLinks;
+    ULONG            DllBase;
+    ULONG            EntryPoint;
+    ULONG            SizeOfImage;
+    UNICODE_STRING32 FullDllName;
+    UNICODE_STRING32 BaseDllName;
+};
+C_ASSERT( offsetof( struct wine_nx_ldr_entry32, BaseDllName ) == 0x2c );
+
+/* Whether a DLL of that name is loaded in the process: in the 64-bit loader's
+ * list, and in a WoW64 process in the 32-bit one too. */
+static BOOL wine_nx_module_loaded( const char *name )
+{
+    TEB *teb = NtCurrentTeb();
+    PEB *peb = teb ? teb->Peb : NULL;
+    PEB_LDR_DATA *ldr = peb ? peb->LdrData : NULL;
+    LIST_ENTRY *head, *cursor;
+
+    if (ldr)
+    {
+        head = &ldr->InLoadOrderModuleList;
+        for (cursor = head->Flink; cursor && cursor != head; cursor = cursor->Flink)
+        {
+            LDR_DATA_TABLE_ENTRY *mod = CONTAINING_RECORD( cursor, LDR_DATA_TABLE_ENTRY, InLoadOrderLinks );
+            if (wine_nx_unix_name_equal( &mod->BaseDllName, name )) return TRUE;
+        }
+    }
+    if (teb && teb->WowTebOffset)
+    {
+        TEB32 *teb32 = (TEB32 *)((char *)teb + teb->WowTebOffset);
+        PEB32 *peb32 = ULongToPtr( teb32->Peb );
+        PEB_LDR_DATA32 *ldr32 = peb32 ? ULongToPtr( peb32->LdrData ) : NULL;
+        LIST_ENTRY32 *head32, *cursor32;
+
+        if (!ldr32) return FALSE;
+        head32 = &ldr32->InLoadOrderModuleList;
+        for (cursor32 = ULongToPtr( head32->Flink ); cursor32 && cursor32 != head32;
+             cursor32 = ULongToPtr( cursor32->Flink ))
+        {
+            const struct wine_nx_ldr_entry32 *mod = (const void *)cursor32;
+            UNICODE_STRING base = { mod->BaseDllName.Length, mod->BaseDllName.MaximumLength,
+                                    ULongToPtr( mod->BaseDllName.Buffer ) };
+            if (wine_nx_unix_name_equal( &base, name )) return TRUE;
+        }
+    }
+    return FALSE;
+}
+
+/* The runtime's HID gamepad (horizon-wine/source/hid_gamepad.c). */
+extern int wine_nx_hid_gamepad_announced( void ) __attribute__((weak));
+
+/* DirectInput's Switch pad (dlls/dinput/joystick_nx.c) takes the place of its
+ * HID joysticks whenever dinput has this table, and it answers only its own
+ * GUIDs. Windows.Gaming.Input makes its controllers of the HID devices through
+ * DirectInput (dlls/windows.gaming.input/provider.c, provider_create, which
+ * names the device by its path), so in a process that has loaded it, once the
+ * pad is announced as a HID gamepad, dinput is left without the table and
+ * finds the pad among the HID devices, as Wine does on Linux. Other processes
+ * keep the Switch pad. The DLLs check once, at their first enumeration
+ * (nx_joystick_enabled), which in Windows.Gaming.Input's comes after it has
+ * loaded. Carafe gets the same with its own dinput (carafe-nx/carafe
+ * runtime/patches/wine-pe/0004, Deskri). */
+static BOOL wine_nx_unix_lib_withheld( const char *name )
+{
+    if (strcasecmp( name, "dinput.dll" ) && strcasecmp( name, "dinput8.dll" )) return FALSE;
+    if (!wine_nx_hid_gamepad_announced || !wine_nx_hid_gamepad_announced()) return FALSE;
+    return wine_nx_module_loaded( "windows.gaming.input.dll" );
+}
+
 static NTSTATUS wine_nx_load_static_unix_lib( const UNICODE_STRING *name, BOOL wow, UINT64 res[2] )
 {
     unsigned int i;
@@ -1173,6 +1247,7 @@ static NTSTATUS wine_nx_load_static_unix_lib( const UNICODE_STRING *name, BOOL w
         for (i = 0; i < ARRAY_SIZE(wine_nx_static_wow64_unix_libs); i++)
         {
             if (!wine_nx_unix_name_equal( name, wine_nx_static_wow64_unix_libs[i].name )) continue;
+            if (wine_nx_unix_lib_withheld( wine_nx_static_wow64_unix_libs[i].name )) break;
             res[0] = (UINT_PTR)&wine_nx_static_wow64_unix_libs[i];
             res[1] = (UINT_PTR)wine_nx_static_wow64_unix_libs[i].funcs;
             return STATUS_SUCCESS;
@@ -1184,6 +1259,7 @@ static NTSTATUS wine_nx_load_static_unix_lib( const UNICODE_STRING *name, BOOL w
         {
             NTSTATUS status;
             if (!wine_nx_unix_name_equal( name, wine_nx_static_unix_libs[i].name )) continue;
+            if (wine_nx_unix_lib_withheld( wine_nx_static_unix_libs[i].name )) break;
             if (wine_nx_static_unix_libs[i].init && (status = wine_nx_static_unix_libs[i].init())) return status;
             res[0] = (UINT_PTR)&wine_nx_static_unix_libs[i];
             res[1] = (UINT_PTR)wine_nx_static_unix_libs[i].funcs;
@@ -1254,6 +1330,7 @@ static NTSTATUS load_builtin_unixlib( void *module, BOOL wow, const void **funcs
         for (i = 0; name && i < ARRAY_SIZE(wine_nx_static_wow64_unix_libs); i++)
         {
             if (strcasecmp( name, wine_nx_static_wow64_unix_libs[i].name )) continue;
+            if (wine_nx_unix_lib_withheld( name )) break;
             *funcs = wine_nx_static_wow64_unix_libs[i].funcs;
             return STATUS_SUCCESS;
         }

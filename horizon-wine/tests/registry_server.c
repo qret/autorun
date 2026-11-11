@@ -325,10 +325,19 @@ static void test_documents_parsing(void)
     check_value(machine_key(), path, sizeof(path) - 2, name, sizeof(name) - 2, HORIZON_REG_SZ, none, sizeof(none));
     puts("My Documents parsing: seeded, saved value kept, missing value restored passed");
 }
-/* The one Windows Runtime class in the seed, read as combase's
- * get_library_for_classid reads it, and none of Windows.Gaming.Input's. */
+/* The Windows Runtime classes in the seed, read as combase's
+ * get_library_for_classid reads them: ApiInformation in wintypes.dll and the
+ * eight windows.gaming.input.dll serves. */
 static void test_winrt_class(void)
 {
+    static const char *gaming[] = {
+        "RawGameController", "Gamepad", "RacingWheel", "Custom.GameControllerFactoryManager",
+        "ForceFeedback.ConstantForceEffect", "ForceFeedback.RampForceEffect",
+        "ForceFeedback.PeriodicForceEffect", "ForceFeedback.ConditionForceEffect",
+    };
+    static const unsigned short gaming_dll[] = u"C:\\windows\\system32\\windows.gaming.input.dll";
+    char class_name[128];
+    unsigned int i, count;
     static const unsigned short path[] =
         u"Software\\Microsoft\\WindowsRuntime\\ActivatableClassId\\Windows.Foundation.Metadata.ApiInformation";
     static const unsigned short activation[] = u"ActivationType", threading[] = u"Threading";
@@ -344,9 +353,106 @@ static void test_winrt_class(void)
     assert(payload_size == sizeof(dll) && !memcmp(payload, dll, sizeof(dll)));
     check_value(machine_key(), path, sizeof(path) - 2, activation, sizeof(activation) - 2, HORIZON_REG_DWORD, zero, 4);
     check_value(machine_key(), path, sizeof(path) - 2, threading, sizeof(threading) - 2, HORIZON_REG_DWORD, zero, 4);
-    assert(open_status(root, "Windows.Gaming.Input.Gamepad") == HORIZON_REG_NAME_NOT_FOUND);
-    assert(open_status(root, "Windows.Gaming.Input.RawGameController") == HORIZON_REG_NAME_NOT_FOUND);
-    puts("WinRT class: ApiInformation in wintypes.dll, as combase reads it; no Windows.Gaming.Input passed");
+    for (i = 0; i < sizeof(gaming) / sizeof(gaming[0]); i++)
+    {
+        snprintf(class_name, sizeof(class_name), "Windows.Gaming.Input.%s", gaming[i]);
+        get.hkey = open_path(root, class_name);
+        horizon_server_handle_registry(&connection, (void *)&get, (void *)name, wide(name, "DllPath"));
+        assert(!status() && ((struct horizon_get_key_value_reply *)last_reply)->type == HORIZON_REG_SZ);
+        assert(payload_size == sizeof(gaming_dll) && !memcmp(payload, gaming_dll, sizeof(gaming_dll)));
+    }
+    /* No more of them than that. */
+    {
+        struct horizon_reg_key *classes = open_key(machine_key(), u"Software\\Microsoft\\WindowsRuntime\\ActivatableClassId",
+                                                   sizeof(u"Software\\Microsoft\\WindowsRuntime\\ActivatableClassId") - 2);
+        assert(classes);
+        count = classes->subkey_count;
+        horizon_reg_release(&horizon_registry, classes);
+    }
+    assert(count == 1 + sizeof(gaming) / sizeof(gaming[0]));
+    puts("WinRT classes: ApiInformation in wintypes.dll, Windows.Gaming.Input's in its DLL, as combase reads them passed");
+}
+
+/* The runtime's HID gamepad writes its Plug and Play keys from the registry's
+ * load (horizon-wine/source/hid_gamepad.c); here a stand-in writes one device
+ * the same way once asked, with the objects lock held as the load holds it. */
+static int announce_devices, announce_calls;
+#define HID_ENUM "System\\CurrentControlSet\\Enum\\HID\\VID_045E&PID_028E&XI_00\\0000"
+#define HID_IFACE "System\\CurrentControlSet\\Control\\DeviceClasses\\{6c53d5fd-6480-440f-b618-476750c5e1a6}\\" \
+                  "##?#HID#VID_045E&PID_028E&XI_00#0000#{6c53d5fd-6480-440f-b618-476750c5e1a6}"
+void wine_nx_hid_gamepad_announce(void)
+{
+    static const unsigned short instance[] = u"HID\\VID_045E&PID_028E&XI_00\\0000";
+    unsigned short path[256], name[64];
+    unsigned int len, one = 1;
+
+    announce_calls++;
+    assert(horizon_registry_hives[0] && horizon_registry_hives[1]);
+    if (!announce_devices) return;
+    assert(pthread_mutex_trylock(&horizon_server_objects_mutex));
+    len = wide(path, HID_ENUM);
+    assert(wine_nx_registry_create_volatile(2, path, len) == HORIZON_REG_INVALID_PARAMETER);
+    assert(!wine_nx_registry_create_volatile(0, path, len));
+    assert(!wine_nx_registry_set(0, path, len, name, wide(name, "DeviceDesc"), HORIZON_REG_SZ, instance, sizeof(instance)));
+    len = wide(path, HID_IFACE);
+    assert(!wine_nx_registry_set(0, path, len, name, wide(name, "DeviceInstance"), HORIZON_REG_SZ, instance, sizeof(instance)));
+    len = wide(path, HID_IFACE "\\#");
+    assert(!wine_nx_registry_create_volatile(0, path, len));
+    len = wide(path, HID_IFACE "\\#\\Control");
+    assert(!wine_nx_registry_create_volatile(0, path, len));
+    assert(!wine_nx_registry_set(0, path, len, name, wide(name, "Linked"), HORIZON_REG_DWORD, &one, 4));
+    /* A key that comes under a volatile one is volatile too. */
+    len = wide(path, HID_ENUM "\\Device Parameters");
+    assert(!wine_nx_registry_set(0, path, len, name, wide(name, "x"), HORIZON_REG_DWORD, &one, 4));
+}
+static int key_volatile(const char *path)
+{
+    unsigned short name[256];
+    struct horizon_reg_key *key = open_key(machine_key(), name, wide(name, path));
+    int flags;
+    assert(key);
+    flags = key->flags;
+    horizon_reg_release(&horizon_registry, key);
+    return (flags & HORIZON_REG_FLAG_VOLATILE) != 0;
+}
+static int key_present(const char *path)
+{
+    unsigned short name[256];
+    return key_exists(name, wide(name, path));
+}
+static void read_file(const char *path, char *buffer, size_t size);
+static void test_hid_devices(void)
+{
+    static char text[65536];
+    unsigned short path[256], name[64];
+    static const unsigned char one[4] = {1, 0, 0, 0};
+    char file[512];
+    int calls = announce_calls;
+
+    announce_devices = 1;
+    pthread_mutex_lock(&horizon_server_objects_mutex);
+    reload();
+    pthread_mutex_unlock(&horizon_server_objects_mutex);
+    assert(announce_calls == calls + 1);
+    assert(key_volatile(HID_ENUM) && key_volatile(HID_ENUM "\\Device Parameters"));
+    assert(!key_volatile("System\\CurrentControlSet\\Enum\\HID\\VID_045E&PID_028E&XI_00"));
+    assert(!key_volatile("System\\CurrentControlSet\\Enum\\HID"));
+    assert(!key_volatile(HID_IFACE));
+    assert(key_volatile(HID_IFACE "\\#") && key_volatile(HID_IFACE "\\#\\Control"));
+    check_value(machine_key(), path, wide(path, HID_IFACE "\\#\\Control"), name, wide(name, "Linked"),
+                HORIZON_REG_DWORD, one, 4);
+    /* The volatile keys are not saved; the ordinary ones are. */
+    horizon_registry_flush();
+    snprintf(file, sizeof(file), "%sregistry/system.reg", registry_dir);
+    read_file(file, text, sizeof(text));
+    assert(strstr(text, "\"DeviceInstance\""));
+    assert(!strstr(text, "\"Linked\"") && !strstr(text, "\"DeviceDesc\"") && !strstr(text, "Device Parameters"));
+    /* Started without the pad: nothing of it is there. */
+    announce_devices = 0;
+    reload();
+    assert(!key_present(HID_ENUM) && !key_present(HID_IFACE "\\#"));
+    assert(key_present(HID_IFACE));
+    puts("HID devices: volatile instance and interface keys, ordinary parents, not saved passed");
 }
 static void read_file(const char *path, char *buffer, size_t size)
 {
@@ -620,6 +726,7 @@ int main(void)
     test_documents_parsing();
     test_session_key();
     test_winrt_class();
+    test_hid_devices();
     test_save_and_load();
     puts("Registry server: protocol layouts, HKCU identity, COM/audio seeds, truncated replies, notifications and saved hives passed");
     return 0;

@@ -47,6 +47,10 @@ typedef struct { uint16_t Length, MaximumLength; WCHAR *Buffer; } UNICODE_STRING
 #define WINE_NX_MESA_SWITCH
 static int initialized, init_status;
 static NTSTATUS wine_nx_win32u_unix_init(void) { initialized++; return init_status; }
+/* dinput's table, held back where Windows.Gaming.Input needs DirectInput's HID
+ * path (check_dinput_hid_path.py tests when). */
+static const char *withheld;
+static BOOL wine_nx_unix_lib_withheld(const char *name) { return withheld && !strcmp(name, withheld); }
 '''
 fixture += '\n'.join(f'static const unixlib_entry_t {name}[1] = {{0}};' for name in symbols)
 fixture += '\n' + '\n'.join(f'static const unsigned int {name} = 1;' for name in counts)
@@ -94,6 +98,16 @@ int main(void)
     assert(wine_nx_load_static_unix_lib(NULL, 0, res) == STATUS_DLL_NOT_FOUND);
     assert(wine_nx_unload_static_unix_lib(0) == STATUS_INVALID_HANDLE);
     assert(wine_nx_unload_static_unix_lib((UINT_PTR)wine_nx_audio_unix_funcs) == STATUS_INVALID_HANDLE);
+    /* A table held back is not found, native or WoW64; the others still are. */
+    withheld = "dinput8.dll";
+    {
+        WCHAR dinput8[] = {'D','I','N','P','U','T','8','.','D','L','L'};
+        UNICODE_STRING held = {sizeof(dinput8), sizeof(dinput8), dinput8};
+        assert(wine_nx_load_static_unix_lib(&held, 0, res) == STATUS_DLL_NOT_FOUND);
+        assert(wine_nx_load_static_unix_lib(&held, 1, res) == STATUS_DLL_NOT_FOUND);
+    }
+    check("dinput.dll", 0, wine_nx_xinput_unix_funcs);
+    check("dinput.dll", 1, wine_nx_xinput_wow64_unix_funcs);
     return 0;
 }
 '''
@@ -104,4 +118,4 @@ with tempfile.TemporaryDirectory() as tmp:
     subprocess.run(['cc', '-std=c11', '-Wall', '-Wextra', '-Werror', '-Wno-missing-field-initializers',
                     '-fsanitize=address,undefined', '-g', str(path), '-o', str(binary)], check=True)
     subprocess.run([str(binary)], check=True)
-print('Static native/WoW64 Unix-library loading passed')
+print('Static native/WoW64 Unix-library loading, held-back tables passed')

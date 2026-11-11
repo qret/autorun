@@ -1,11 +1,14 @@
 #!/usr/bin/env python3
-"""The Windows Runtime class the in-process registry server seeds
+"""The Windows Runtime classes the in-process registry server seeds
 (dlls/ntdll/unix/horizon_registry_server.h, machine_seed):
-Windows.Foundation.Metadata.ApiInformation under
-HKLM\\Software\\Microsoft\\WindowsRuntime\\ActivatableClassId with the DllPath
-combase's get_library_for_classid reads, and none of Windows.Gaming.Input's.
+Windows.Foundation.Metadata.ApiInformation in wintypes.dll and the eight
+classes of windows.gaming.input.dll under
+HKLM\\Software\\Microsoft\\WindowsRuntime\\ActivatableClassId, with the DllPath
+combase's get_library_for_classid reads; and the keys the runtime's HID
+gamepad writes from the registry's load (wine_nx_registry_create_volatile,
+wine_nx_registry_set): volatile where asked, ordinary parents, not saved.
 Runs tests/registry_server.c as it is, then makes sure each of a few mutants of
-the seed fails it.
+the server fails it.
 
 The scratch folders are left in a new temporary directory, named at the end."""
 from pathlib import Path
@@ -45,7 +48,8 @@ def run(name, text):
 result = run('original', server)
 print(result.stdout, end='')
 assert result.returncode == 0, result.stderr
-assert 'WinRT class: ApiInformation' in result.stdout
+assert 'WinRT classes: ApiInformation in wintypes.dll' in result.stdout
+assert 'HID devices: volatile instance and interface keys' in result.stdout
 
 key = '"[Software\\\\\\\\Microsoft\\\\\\\\WindowsRuntime\\\\\\\\ActivatableClassId\\\\\\\\Windows.Foundation.Metadata.ApiInformation]\\n"\n'
 dll_path = '"\\"DllPath\\"=\\"C:\\\\\\\\windows\\\\\\\\system32\\\\\\\\wintypes.dll\\"\\n"\n'
@@ -56,13 +60,22 @@ mutants = {
     'another DLL': ('system32\\\\\\\\wintypes.dll', 'system32\\\\\\\\combase.dll'),
     'no DllPath': (' ' * 12 + dll_path, ''),
     'DllPath a dword': (dll_path, '"\\"DllPath\\"=dword:00000000\\n"\n'),
-    'Threading not both': ('"\\"Threading\\"=dword:00000000\\n"', '"\\"Threading\\"=dword:00000001\\n"'),
-    'Windows.Gaming.Input too': (
-        '"\\"Threading\\"=dword:00000000\\n";',
-        '"\\"Threading\\"=dword:00000000\\n"\n'
-        '"[Software\\\\\\\\Microsoft\\\\\\\\WindowsRuntime\\\\\\\\ActivatableClassId\\\\\\\\'
-        'Windows.Gaming.Input.Gamepad]\\n"\n'
-        '"\\"DllPath\\"=\\"C:\\\\\\\\windows\\\\\\\\system32\\\\\\\\windows.gaming.input.dll\\"\\n";'),
+    'Threading not both': ('"\\"Threading\\"=dword:00000000\\n"\n            /* The classes',
+                           '"\\"Threading\\"=dword:00000001\\n"\n            /* The classes'),
+    'no Gamepad': ('            WINE_NX_GAMING_INPUT_CLASS("Gamepad")\n', ''),
+    'no RawGameController': ('            WINE_NX_GAMING_INPUT_CLASS("RawGameController")\n', ''),
+    'Gamepad misnamed': ('WINE_NX_GAMING_INPUT_CLASS("Gamepad")', 'WINE_NX_GAMING_INPUT_CLASS("GamePad2")'),
+    'Gaming.Input in another DLL': ('system32\\\\\\\\windows.gaming.input.dll', 'system32\\\\\\\\wintypes.dll'),
+    'a class too many': ('            WINE_NX_GAMING_INPUT_CLASS("RacingWheel")\n',
+                         '            WINE_NX_GAMING_INPUT_CLASS("RacingWheel")\n'
+                         '            WINE_NX_GAMING_INPUT_CLASS("ArcadeStick")\n'),
+    'no announcement': ('    if (wine_nx_hid_gamepad_announce) wine_nx_hid_gamepad_announce();\n', ''),
+    'last key ordinary': ('if ((last_volatile && end >= len) ||', 'if ((last_volatile && end > len) ||'),
+    'every key volatile': ('if ((last_volatile && end >= len) ||', 'if ((last_volatile) ||'),
+    'volatile parent ignored': ('if ((last_volatile && end >= len) || (key->flags & HORIZON_REG_FLAG_VOLATILE))',
+                                'if ((last_volatile && end >= len))'),
+    'any hive': ('if (hive < 0 || hive > 1 || !(key = horizon_registry_hives[hive])) return NULL;',
+                 'if (!(key = horizon_registry_hives[hive & 1])) return NULL;'),
 }
 for name, (old, new) in mutants.items():
     assert server.count(old) == 1, name

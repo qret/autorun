@@ -283,6 +283,10 @@ static void horizon_registry_signal( void *event )
     if (!--object->refs) horizon_server_free_object( object );
 }
 
+/* The runtime's HID gamepad writes its Plug and Play keys once the hives are
+ * read (horizon-wine/source/hid_gamepad.c), with the calls below. */
+extern void wine_nx_hid_gamepad_announce( void ) __attribute__((weak));
+
 static unsigned int horizon_registry_init(void)
 {
     struct horizon_reg_key *machine, *user;
@@ -334,13 +338,30 @@ static unsigned int horizon_registry_init(void)
              * here. Megabonk's Rewired_WindowsGamingInput.dll asks for it
              * first and quits when it is not there. ActivationType 0 (in
              * process) and Threading 0 (both) are what Windows has; combase
-             * reads DllPath only. Windows.Gaming.Input's classes are left
-             * out: a game that finds them looks for its pads there, and
-             * Wine's finds pads through HID, which the Switch's are not. */
+             * reads DllPath only. */
             "[Software\\\\Microsoft\\\\WindowsRuntime\\\\ActivatableClassId\\\\Windows.Foundation.Metadata.ApiInformation]\n"
             "\"DllPath\"=\"C:\\\\windows\\\\system32\\\\wintypes.dll\"\n"
             "\"ActivationType\"=dword:00000000\n"
-            "\"Threading\"=dword:00000000\n";
+            "\"Threading\"=dword:00000000\n"
+            /* The classes windows.gaming.input.dll serves (its
+             * DllGetActivationFactory and classes.idl). Rewired asks for them
+             * next. Wine's finds pads among the HID devices, which the
+             * runtime's HID gamepad now announces (hid_gamepad.c), through
+             * DirectInput's HID path (virtual.c, wine_nx_unix_lib_withheld). */
+#define WINE_NX_GAMING_INPUT_CLASS(name) \
+            "[Software\\\\Microsoft\\\\WindowsRuntime\\\\ActivatableClassId\\\\Windows.Gaming.Input." name "]\n" \
+            "\"DllPath\"=\"C:\\\\windows\\\\system32\\\\windows.gaming.input.dll\"\n" \
+            "\"ActivationType\"=dword:00000000\n" \
+            "\"Threading\"=dword:00000000\n"
+            WINE_NX_GAMING_INPUT_CLASS("RawGameController")
+            WINE_NX_GAMING_INPUT_CLASS("Gamepad")
+            WINE_NX_GAMING_INPUT_CLASS("RacingWheel")
+            WINE_NX_GAMING_INPUT_CLASS("Custom.GameControllerFactoryManager")
+            WINE_NX_GAMING_INPUT_CLASS("ForceFeedback.ConstantForceEffect")
+            WINE_NX_GAMING_INPUT_CLASS("ForceFeedback.RampForceEffect")
+            WINE_NX_GAMING_INPUT_CLASS("ForceFeedback.PeriodicForceEffect")
+            WINE_NX_GAMING_INPUT_CLASS("ForceFeedback.ConditionForceEffect");
+#undef WINE_NX_GAMING_INPUT_CLASS
         static const char user_seed[] =
             "WINE REGISTRY Version 2\n[Software\\\\Wine\\\\Drivers]\n\"Audio\"=\"nxaudio\"\n"
             "[Software\\\\Wine\\\\MediaFoundation]\n\"DisableGstByteStreamHandler\"=dword:00000001\n";
@@ -369,7 +390,74 @@ static unsigned int horizon_registry_init(void)
     memset( horizon_registry_generation, 0, sizeof(horizon_registry_generation) );
     memset( horizon_registry_saved, 0, sizeof(horizon_registry_saved) );
     horizon_registry.changed = horizon_registry_changed;
+    if (wine_nx_hid_gamepad_announce) wine_nx_hid_gamepad_announce();
     return 0;
+}
+
+/* For the runtime's devices, which announce themselves at every start as the
+ * Plug and Play manager does on Windows; called with
+ * horizon_server_objects_mutex held, from wine_nx_hid_gamepad_announce.
+ * hive is 0 for HKLM, 1 for HKCU. From carafe-nx/carafe
+ * runtime/patches/autorun/0049 and 0132 (Deskri).
+ *
+ * The key at path, the keys it lacks on the way created: ordinary keys, or
+ * volatile ones under a volatile key; the last one volatile too when asked. */
+static struct horizon_reg_key *horizon_registry_walk( int hive, const unsigned short *path, unsigned int path_len,
+                                                      int last_volatile, unsigned int *status )
+{
+    struct horizon_reg_key *key;
+    unsigned int at = 0, len = path_len / 2;
+
+    *status = HORIZON_REG_INVALID_PARAMETER;
+    if (hive < 0 || hive > 1 || !(key = horizon_registry_hives[hive])) return NULL;
+    *status = HORIZON_REG_NO_MEMORY;
+    while (at < len)
+    {
+        struct horizon_reg_key *sub;
+        unsigned int end = at, index;
+
+        while (end < len && path[end] != '\\') end++;
+        if (end > at)
+        {
+            if (!(sub = horizon_reg_find_subkey( key, path + at, (end - at) * 2, &index )))
+            {
+                if (!(sub = horizon_reg_alloc_key( path + at, (end - at) * 2, horizon_registry.now() ))) return NULL;
+                if ((last_volatile && end >= len) || (key->flags & HORIZON_REG_FLAG_VOLATILE))
+                    sub->flags |= HORIZON_REG_FLAG_VOLATILE;
+                if (horizon_reg_link( key, sub, index ))
+                {
+                    horizon_reg_release( &horizon_registry, sub );
+                    return NULL;
+                }
+            }
+            key = sub;
+        }
+        at = end + 1;
+    }
+    *status = HORIZON_REG_SUCCESS;
+    return key;
+}
+
+/* A key that is never saved. Only the key itself is volatile; parents it
+ * lacks are ordinary keys, so the programs that write their own keys beside
+ * it, such as win32u its monitors under DeviceClasses, still can. */
+unsigned int wine_nx_registry_create_volatile( int hive, const unsigned short *path, unsigned int path_len )
+{
+    unsigned int status;
+
+    horizon_registry_walk( hive, path, path_len, 1, &status );
+    return status;
+}
+
+unsigned int wine_nx_registry_set( int hive, const unsigned short *path, unsigned int path_len,
+                                   const unsigned short *name, unsigned int name_len,
+                                   unsigned int type, const void *data, unsigned int size )
+{
+    struct horizon_reg_key *key;
+    unsigned int status;
+
+    if (!(key = horizon_registry_walk( hive, path, path_len, 0, &status ))) return status;
+    return horizon_reg_set_value( &horizon_registry, key, name, name_len, type, data, size );
 }
 
 static int horizon_registry_ascii( const char *text, unsigned short *wide, size_t capacity )

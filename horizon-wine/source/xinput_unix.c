@@ -34,13 +34,12 @@ static int pad_ready;
 static XINPUT_GAMEPAD last_gamepad;
 static DWORD packet;
 
-static NTSTATUS nx_xinput_get_state_unix( void *args )
+static void nx_xinput_read( struct nx_xinput_state_params *params )
 {
-    struct nx_xinput_state_params *params = args;
     XINPUT_GAMEPAD gamepad;
 
     params->connected = 0;
-    if (params->index || wine_nx_input_profile.mode == INPUT_KEYBOARD_MOUSE) return STATUS_SUCCESS;
+    if (params->index || wine_nx_input_profile.mode == INPUT_KEYBOARD_MOUSE) return;
     pthread_mutex_lock( &pad_mutex );
     if (!pad_ready)
     {
@@ -73,6 +72,29 @@ static NTSTATUS nx_xinput_get_state_unix( void *args )
         params->state.Gamepad = gamepad;
     }
     pthread_mutex_unlock( &pad_mutex );
+}
+
+/* The runtime's HID gamepad (hid_gamepad.c) shows the same pad to DirectInput
+ * and Windows.Gaming.Input: player 1 as XInput hands it out, bindings and
+ * floating keyboard applied, and whether the controls are a controller at all.
+ * From carafe-nx/carafe runtime/patches/autorun/0130 (Deskri). */
+int wine_nx_xinput_presented( void )
+{
+    return wine_nx_input_profile.mode != INPUT_KEYBOARD_MOUSE;
+}
+
+int wine_nx_xinput_player( XINPUT_GAMEPAD *gamepad )
+{
+    struct nx_xinput_state_params params = { .index = 0 };
+
+    nx_xinput_read( &params );
+    *gamepad = params.state.Gamepad;
+    return params.connected;
+}
+
+static NTSTATUS nx_xinput_get_state_unix( void *args )
+{
+    nx_xinput_read( args );
     return STATUS_SUCCESS;
 }
 

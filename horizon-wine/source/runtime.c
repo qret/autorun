@@ -889,6 +889,7 @@ static int runtime_wheel[2];
 
 void wine_nx_leave_process( const char *why );
 void wine_nx_request_quit( const char *why );
+extern void wine_nx_hid_poll( void ) __attribute__((weak));
 
 
 int wine_nx_pointer_poll( int *x, int *y, unsigned int *buttons )
@@ -995,6 +996,9 @@ int wine_nx_pointer_poll( int *x, int *y, unsigned int *buttons )
         else if (armTicksToNs( now - quit_since ) >= 1000000000ull) leave = 1;
     }
     pthread_mutex_unlock( &wine_nx_pointer_mutex );
+    /* The HID gamepad sends a report when the pad changed (hid_gamepad.c);
+     * from carafe-nx/carafe runtime/patches/autorun/0131 (Deskri). */
+    if (wine_nx_hid_poll) wine_nx_hid_poll();
     if (leave) wine_nx_request_quit( "+ and - held" );
     wine_nx_cursor_move( *x, *y );
     return moved;

@@ -626,6 +626,7 @@ add_executable(wine-nx-runtime
     source/audio_unix.c
     source/wma_unix.c
     source/xinput_unix.c
+    source/hid_gamepad.c
     source/thread_profile.c
     source/compositor.c
     source/osk.c
@@ -733,6 +734,15 @@ endif()
 set_source_files_properties(source/forwarder.c PROPERTIES COMPILE_OPTIONS "-std=gnu11")
 set_source_files_properties(source/audio_unix.c source/wma_unix.c source/xinput_unix.c
     source/schannel_mbedtls.c source/crypt32_roots.c PROPERTIES COMPILE_DEFINITIONS WINE_UNIX_LIB)
+# The pad as a HID gamepad (source/hid_gamepad.c): winebus's report builder makes
+# its XInput descriptor, hidparse.sys's parser its preparsed data, both built
+# into the runtime as Carafe does (carafe-nx/carafe runtime/overlay/
+# carafe-overlay.cmake). hid_gamepad.h declares the pool functions hidparse
+# calls, which ddk/wdm.h has only for PE code. u"" strings need C11.
+target_sources(wine-nx-runtime PRIVATE ../dlls/winebus.sys/hid.c ../dlls/hidparse.sys/main.c)
+set_property(SOURCE source/hid_gamepad.c APPEND PROPERTY COMPILE_OPTIONS -std=gnu11)
+set_property(SOURCE ../dlls/hidparse.sys/main.c APPEND PROPERTY COMPILE_OPTIONS
+    -include "${CMAKE_CURRENT_SOURCE_DIR}/source/hid_gamepad.h")
 include(cmake/Media.cmake)
 target_include_directories(wine-nx-runtime PRIVATE "${WINE_NX_PE_BUILD_DIR}/include")
 find_package(Git QUIET)
