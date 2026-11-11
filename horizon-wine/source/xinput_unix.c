@@ -2,6 +2,7 @@
  * The Switch controller behind Wine's XInput DLLs: player 1's pad, handheld
  * or docked. */
 #include <pthread.h>
+#include <stdio.h>
 #include <string.h>
 #include <switch.h>
 #include "ntstatus.h"
@@ -92,9 +93,39 @@ int wine_nx_xinput_player( XINPUT_GAMEPAD *gamepad )
     return params.connected;
 }
 
+/* Once each: the game's first read of player 1, and the first press that
+ * reaches it, so a game that does not answer the pad shows whether it reads
+ * the pad at all. */
+static void nx_xinput_note( const struct nx_xinput_state_params *params )
+{
+    extern void wine_nx_runtime_trace( const char *msg );
+    static int read_noted, press_noted;
+    char message[128];
+
+    if (params->index) return;
+    if (!__atomic_exchange_n( &read_noted, 1, __ATOMIC_RELAXED ))
+    {
+        snprintf( message, sizeof(message), "[XINPUT] the game reads player 1: %s",
+                  params->connected ? "the pad is there" :
+                  wine_nx_input_profile.mode == INPUT_KEYBOARD_MOUSE ? "no pad (the controls are keyboard and mouse)"
+                                                                    : "no pad" );
+        wine_nx_runtime_trace( message );
+    }
+    if (params->connected && params->state.Gamepad.wButtons && !__atomic_load_n( &press_noted, __ATOMIC_RELAXED ) &&
+        !__atomic_exchange_n( &press_noted, 1, __ATOMIC_RELAXED ))
+    {
+        snprintf( message, sizeof(message), "[XINPUT] the first press reaches the game: buttons %#x",
+                  params->state.Gamepad.wButtons );
+        wine_nx_runtime_trace( message );
+    }
+}
+
 static NTSTATUS nx_xinput_get_state_unix( void *args )
 {
-    nx_xinput_read( args );
+    struct nx_xinput_state_params *params = args;
+
+    nx_xinput_read( params );
+    nx_xinput_note( params );
     return STATUS_SUCCESS;
 }
 
@@ -104,7 +135,7 @@ static NTSTATUS nx_xinput_set_state_unix( void *args )
     struct nx_xinput_vibration_params *params = args;
     struct nx_xinput_state_params state = { .index = params->index };
 
-    nx_xinput_get_state_unix( &state );
+    nx_xinput_read( &state );
     params->connected = state.connected;
     return STATUS_SUCCESS;
 }

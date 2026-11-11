@@ -1837,13 +1837,71 @@ NTSTATUS send_debug_event( struct thread_data *data, EXCEPTION_RECORD *rec,
 }
 
 
+#ifdef __SWITCH__
+/* The type a C++ throw (0xe06d7363) throws: the decorated name of the first
+ * of its catchable types in MSVC's ThrowInfo (".?AVexception@std@@"). A
+ * 32-bit program's are pointers, a 64-bit one's offsets from the module in
+ * the fourth parameter. "" when any of it cannot be read. */
+static const char *nx_cxx_type_name( const EXCEPTION_RECORD *rec )
+{
+    const unsigned int *info, *types, *type;
+    const char *name;
+    ULONG_PTR base = 0;
+    unsigned int name_offset = 8;  /* past the type descriptor's vtable and spare */
+
+    if (rec->ExceptionCode != 0xe06d7363 || !rec->ExceptionInformation[2]) return "";
+    if (rec->NumberParameters == 4 && rec->ExceptionInformation[3])
+    {
+        base = rec->ExceptionInformation[3];
+        name_offset = 16;
+    }
+    else if (rec->NumberParameters != 3) return "";
+    info = (const unsigned int *)rec->ExceptionInformation[2];
+    if (!virtual_check_buffer_for_read( info, 4 * sizeof(*info) ) || !info[3]) return "";
+    types = (const unsigned int *)(base + info[3]);
+    if (!virtual_check_buffer_for_read( types, 2 * sizeof(*types) ) || !types[0] || !types[1]) return "";
+    type = (const unsigned int *)(base + types[1]);
+    if (!virtual_check_buffer_for_read( type, 2 * sizeof(*type) ) || !type[1]) return "";
+    name = (const char *)(base + type[1]) + name_offset;
+    if (!virtual_check_buffer_for_read( name, 64 )) return "";
+    return name;
+}
+
+/* The first 32 exceptions a program raises go to the runtime log, so a crash
+ * shows the one that started it and not only the last: Megabonk's end was a
+ * C++ throw after a failed Windows Runtime call. Debug prints and thread
+ * names are left out. */
+static void nx_trace_raised_exception( const EXCEPTION_RECORD *rec )
+{
+    extern void wine_nx_runtime_trace( const char *msg ) __attribute__((weak));
+    static unsigned int traced;
+    char buffer[320];
+
+    if (!&wine_nx_runtime_trace || rec->ExceptionCode == DBG_PRINTEXCEPTION_C ||
+        rec->ExceptionCode == DBG_PRINTEXCEPTION_WIDE_C || rec->ExceptionCode == 0x406d1388)
+        return;
+    if (__atomic_add_fetch( &traced, 1, __ATOMIC_RELAXED ) > 32) return;
+    snprintf( buffer, sizeof(buffer), "[SEH] raised tid=%04x code=%08x at %p flags=%x params=%u: %lx %lx %lx %.64s",
+              (unsigned int)GetCurrentThreadId(), (unsigned int)rec->ExceptionCode, rec->ExceptionAddress,
+              (unsigned int)rec->ExceptionFlags, (unsigned int)rec->NumberParameters,
+              (unsigned long)rec->ExceptionInformation[0], (unsigned long)rec->ExceptionInformation[1],
+              (unsigned long)rec->ExceptionInformation[2], nx_cxx_type_name( rec ) );
+    wine_nx_runtime_trace( buffer );
+}
+#endif
+
 /*******************************************************************
  *		NtRaiseException (NTDLL.@)
  */
 NTSTATUS WINAPI NtRaiseException( EXCEPTION_RECORD *rec, CONTEXT *context, BOOL first_chance )
 {
     struct thread_data *data = get_thread_data();
-    NTSTATUS status = send_debug_event( data, rec, context, first_chance );
+    NTSTATUS status;
+
+#ifdef __SWITCH__
+    if (first_chance) nx_trace_raised_exception( rec );
+#endif
+    status = send_debug_event( data, rec, context, first_chance );
 
     if (status == DBG_CONTINUE || status == DBG_EXCEPTION_HANDLED)
         return NtContinue( context, FALSE );

@@ -21,6 +21,14 @@ u64 padGetButtons(PadState *pad) { (void)pad; return mock_buttons; }
 u64 armGetSystemTick(void) { return mock_tick; }
 static int mock_keyboard;
 int wine_nx_osk_visible( void ) { return mock_keyboard; }
+/* The runtime log's lines. */
+static int notes;
+static char note_lines[4][160];
+void wine_nx_runtime_trace( const char *msg )
+{
+    if (notes < 4) snprintf( note_lines[notes], sizeof(note_lines[notes]), "%s", msg );
+    notes++;
+}
 
 int main(void)
 {
@@ -78,8 +86,19 @@ int main(void)
         mock_sticks[0] = (HidAnalogStickState){123, -456};
         mock_sticks[1] = (HidAnalogStickState){789, -1234};
         mock_tick = 0x100000001ull;
+        /* Rumble alone is no read of the pad. */
+        wine_nx_xinput_unix_funcs[nx_xinput_set_state](&vibration);
+        assert(vibration.connected && !notes);
+        /* The first read and the first press, once each, in the log. */
+        mock_buttons = 0;
+        wine_nx_xinput_unix_funcs[nx_xinput_get_state](&state);
+        assert(state.connected && !state.state.Gamepad.wButtons && notes == 1);
+        assert(!strcmp(note_lines[0], "[XINPUT] the game reads player 1: the pad is there"));
+        mock_buttons = NX_PAD_B | NX_PAD_ZR;
         wine_nx_xinput_unix_funcs[nx_xinput_get_state](&state);
         assert(state.connected && state.state.Gamepad.wButtons == XINPUT_GAMEPAD_A);
+        assert(notes == 2);
+        assert(!strcmp(note_lines[1], "[XINPUT] the first press reaches the game: buttons 0x1000"));
         assert(state.state.Gamepad.bRightTrigger == 255 && !state.state.Gamepad.sThumbLX);
         /* The floating keyboard has the controller while it is up: still
          * there, nothing held. */
@@ -110,6 +129,7 @@ int main(void)
         state.connected = 1;
         wine_nx_xinput_unix_funcs[nx_xinput_get_state](&state);
         assert(!state.connected);
+        assert(notes == 2);
     }
 
     puts( "XInput Switch pad: mapping, native and WoW64 tables, 64-bit call pointer, layout and the floating keyboard passed" );
