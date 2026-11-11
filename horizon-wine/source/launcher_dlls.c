@@ -22,6 +22,9 @@ struct launcher_dlls
     /* The worker's while it runs, the launcher's between jobs. */
     struct horizon_dll_manifest remote, local;
     int have_remote, have_local, planned, notify;
+    /* The card has the files and no record of them, and the record could not
+     * be written. */
+    int record_failed;
     struct horizon_dlls_plan plan;
     enum horizon_dlls_result result;
     /* What the worker is doing, under the mutex. */
@@ -93,6 +96,25 @@ static void replan( struct launcher_dlls *d, int verify )
     result = horizon_dlls_plan( d->root, &d->remote, d->have_local ? &d->local : NULL, verify, progress, d, &d->plan );
     d->planned = result == HORIZON_DLLS_OK;
     if (result != HORIZON_DLLS_OK) d->result = result;
+}
+
+/* What the player is told when the record cannot be written. A card a Mac
+ * has written to often has the archive bit set on its folders, and Horizon
+ * takes such a folder for a file split in parts: nothing can be written in it. */
+static const char record_failed_text[] =
+    "The Windows DLLs are on the card, but Autorun could not write its record of them in "
+    "switch/wine/horizon-dlls, so games cannot start. A card used on a Mac often has the archive bit set "
+    "on its folders. In hekate: Tools > Arch bit > Fix Archive bit, then start Autorun again.";
+
+/* Every file of the repository's that this runtime can run is on the card and
+ * has just been read and found to be the repository's, but the card has no
+ * record of them (horizon-dlls/manifest.json), as when a computer took the file
+ * away. There is nothing to download, so Download stays off, and nothing else
+ * would ever write the record: every start would read them all again and still
+ * not start a game. */
+static int files_without_record( const struct launcher_dlls *d )
+{
+    return d->have_remote && d->planned && !d->have_local && !d->plan.pending && d->plan.current;
 }
 
 static int worker( void *opaque )
@@ -177,6 +199,29 @@ static int worker( void *opaque )
         /* Offline, the card is still worth reading: what it has, and what it
          * had of the repository the last time it was reached. */
         replan( d, d->job == JOB_VERIFY );
+        d->record_failed = 0;
+        if (d->result == HORIZON_DLLS_OK && files_without_record( d ))
+        {
+            /* With nothing to download, applying only writes the record of
+             * the files just found to be the repository's. */
+            enum horizon_dlls_result result = horizon_dlls_apply( d->root, &d->remote, NULL, transports, 1,
+                                                                  progress, d );
+            char line[256];
+
+            if (result == HORIZON_DLLS_OK)
+            {
+                wine_nx_runtime_trace( "[DLLS] the card had the files but no record of them; the record is written" );
+                replan( d, 0 );
+            }
+            else
+            {
+                snprintf( line, sizeof(line), "[DLLS] the card has the files but no record of them, and the record "
+                          "could not be written: %s", horizon_dlls_error( result ) );
+                wine_nx_runtime_trace( line );
+                d->record_failed = 1;
+                d->result = result;
+            }
+        }
     }
     horizon_dlls_curl_close( transports, connections );
     {
@@ -225,7 +270,8 @@ void launcher_dlls_tick( struct launcher_dlls *d )
     if (!d || !finish( d ) || !d->notify || d->ui->modal_depth) return;
     d->notify = 0;
     if (!ready( d, NULL, 0 ))
-        ui_notice( d->ui, "Windows DLLs needed: Settings > System > Windows DLLs" );
+        ui_notice( d->ui, d->record_failed ? "Windows DLLs: the card could not be written. Settings > System > Windows DLLs"
+                                           : "Windows DLLs needed: Settings > System > Windows DLLs" );
     else if (d->planned && d->have_remote && d->plan.pending)
         ui_notice( d->ui, "Windows DLL updates available" );
 }
@@ -381,6 +427,7 @@ void launcher_dlls_open( struct launcher_dlls *d )
     d->notify = 0;
     if (d->thread) run( d, JOB_NONE, "Checking the DLL repository" );
     else if (!d->planned) run( d, JOB_CHECK, "Checking the DLL repository" );
+    if (d->record_failed && ui->running) ui_message( ui, "Windows DLLs", record_failed_text );
     while (ui->running)
     {
         const struct horizon_dll_manifest *m = d->have_remote ? &d->remote : &d->local;
@@ -436,7 +483,7 @@ void launcher_dlls_open( struct launcher_dlls *d )
         case 0: update( d ); break;
         case 1:
             if (run( d, JOB_CHECK, "Checking the DLL repository" ) != HORIZON_DLLS_OK && ui->running)
-                ui_message( ui, "Windows DLLs", horizon_dlls_error( d->result ) );
+                ui_message( ui, "Windows DLLs", d->record_failed ? record_failed_text : horizon_dlls_error( d->result ) );
             break;
         case 2:
             if (run( d, JOB_VERIFY, "Verifying the Windows DLLs" ) == HORIZON_DLLS_OK && ui->running)
@@ -444,6 +491,7 @@ void launcher_dlls_open( struct launcher_dlls *d )
                 if (d->plan.pending) update( d );
                 else ui_message( ui, "Windows DLLs", "Every file on the card is what it should be." );
             }
+            else if (d->record_failed && ui->running) ui_message( ui, "Windows DLLs", record_failed_text );
             break;
         }
     }
@@ -478,8 +526,9 @@ int launcher_dlls_ready( struct launcher_dlls *d )
     char why[160], text[512];
 
     if (!d || ready( d, why, sizeof(why) )) return 1;
-    snprintf( text, sizeof(text), "This game needs the Windows DLLs Autorun downloads from its DLL repository. %s\n\n"
-              "Download them in Windows DLLs; the game starts when you come back with them there.", why );
+    if (d->record_failed) snprintf( text, sizeof(text), "%s", record_failed_text );
+    else snprintf( text, sizeof(text), "This game needs the Windows DLLs Autorun downloads from its DLL repository. %s\n\n"
+                   "Download them in Windows DLLs; the game starts when you come back with them there.", why );
     if (!ui_confirm( d->ui, "Windows DLLs needed", text, "Open Windows DLLs" )) return 0;
     launcher_dlls_open( d );
     return ready( d, NULL, 0 );
