@@ -12,6 +12,7 @@
 #define HORIZON_REGISTRY_DIR WINE_NX_RUNTIME_ROOT "/"
 #endif
 #include "horizon_registry_paths.h"
+#include "horizon_wic_registry.h"
 
 static long long horizon_registry_now(void)
 {
@@ -373,6 +374,21 @@ static unsigned int horizon_registry_init(void)
             horizon_registry.root = NULL;
             return HORIZON_REG_NO_MEMORY;
         }
+    }
+    /* What windowscodecs.dll writes for itself, in code, when it is registered:
+     * the lists Windows' imaging component finds its decoders, encoders, format
+     * converters and pixel formats by (CLSID\{category}\Instance, and each
+     * decoder's Patterns). No registration script has them, so classes.reg
+     * does not either, and without them no picture format was recognised:
+     * D3DX loaded no PNG or JPEG texture. Written from regsvr.c's tables by
+     * horizon-wine/tools/make-wic-registry.py. Loaded before classes.reg and
+     * system.reg, so what either says still wins; a fault in it costs only
+     * these keys. */
+    {
+        unsigned int errors = 0;
+
+        horizon_reg_load( &horizon_registry, machine, horizon_wic_registry, sizeof(horizon_wic_registry) - 1,
+                          &errors );
     }
     /* The classes the DLLs serve, which on Windows are written by each DLL's
      * own DllRegisterServer when it is installed. Nothing here installs

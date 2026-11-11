@@ -454,6 +454,70 @@ static void test_hid_devices(void)
     assert(key_present(HID_IFACE));
     puts("HID devices: volatile instance and interface keys, ordinary parents, not saved passed");
 }
+/* windowscodecs' own lists (horizon_wic_registry.h), read where its info.c
+ * reads them: the decoders by category, a decoder's pattern, a pixel format's
+ * masks. classes.reg, which names the same classes in lower case and is read
+ * after them (check_wic_registry.py checks the order), adds to them and wins
+ * where both have a value. */
+static void test_wic_registry(void)
+{
+#define WIC_CLSID u"Software\\Classes\\CLSID\\"
+#define WIC_DECODERS WIC_CLSID "{7ED96837-96F0-4812-B211-F13C24117ED3}\\Instance\\"
+#define WIC_PNG u"{389EA17B-5078-4CDE-B6EF-25C15175C751}"
+#define WIC_JPEG u"{9456A480-E88B-43EA-9E73-0B2D9B71B1CA}"
+    static const unsigned short png_instance[] = WIC_DECODERS WIC_PNG, jpeg_instance[] = WIC_DECODERS WIC_JPEG;
+    static const unsigned short png[] = WIC_CLSID WIC_PNG, png_pattern[] = WIC_CLSID WIC_PNG u"\\Patterns\\0";
+    static const unsigned short png_server[] = WIC_CLSID WIC_PNG u"\\InprocServer32";
+    static const unsigned short jpeg[] = WIC_CLSID WIC_JPEG, jpeg_pattern[] = WIC_CLSID WIC_JPEG u"\\Patterns\\0";
+    static const unsigned short bgra_masks[] = WIC_CLSID u"{6FDDC324-4E03-4BFE-B185-3D77768DC90F}\\ChannelMasks";
+    static const unsigned short converter[] =
+        WIC_CLSID u"{7835EAE8-BF14-49D1-93CE-533A407B2248}\\Instance\\{1A3F11DC-B514-4B17-8C5F-2154513852F1}";
+    static const unsigned short png_formats[] = WIC_CLSID WIC_PNG u"\\Formats\\{6FDDC324-4E03-4BFE-B185-3D77768DC90F}";
+    static const unsigned short clsid[] = u"CLSID", friendly[] = u"FriendlyName", pattern[] = u"Pattern";
+    static const unsigned short mask[] = u"Mask", length[] = u"Length", alpha[] = u"3";
+    static const unsigned short png_id[] = WIC_PNG, jpeg_id[] = WIC_JPEG, png_name[] = u"PNG Decoder";
+    static const unsigned short jpeg_name[] = u"JPEG from classes.reg", dll[] = u"windowscodecs.dll";
+    static const unsigned char png_magic[] = {0x89,0x50,0x4e,0x47,0x0d,0x0a,0x1a,0x0a}, jpeg_magic[] = {0xff,0xd8};
+    static const unsigned char all[8] = {0xff,0xff,0xff,0xff,0xff,0xff,0xff,0xff}, eight[4] = {8};
+    static const unsigned char alpha_mask[4] = {0,0,0,0xff};
+    static const char classes[] =
+        "WINE REGISTRY Version 2\n"
+        "[Software\\\\Classes\\\\CLSID\\\\{389ea17b-5078-4cde-b6ef-25c15175c751}\\\\InprocServer32]\n"
+        "@=\"windowscodecs.dll\"\n\"ThreadingModel\"=\"Both\"\n"
+        "[Software\\\\Classes\\\\CLSID\\\\{9456a480-e88b-43ea-9e73-0b2d9b71b1ca}]\n"
+        "\"FriendlyName\"=\"JPEG from classes.reg\"\n";
+    unsigned int errors = 0;
+
+    check_value(machine_key(), png_instance, sizeof(png_instance) - 2, clsid, sizeof(clsid) - 2,
+                HORIZON_REG_SZ, png_id, sizeof(png_id));
+    check_value(machine_key(), jpeg_instance, sizeof(jpeg_instance) - 2, clsid, sizeof(clsid) - 2,
+                HORIZON_REG_SZ, jpeg_id, sizeof(jpeg_id));
+    check_value(machine_key(), png_pattern, sizeof(png_pattern) - 2, pattern, sizeof(pattern) - 2,
+                HORIZON_REG_BINARY, png_magic, sizeof(png_magic));
+    check_value(machine_key(), png_pattern, sizeof(png_pattern) - 2, mask, sizeof(mask) - 2,
+                HORIZON_REG_BINARY, all, sizeof(png_magic));
+    check_value(machine_key(), png_pattern, sizeof(png_pattern) - 2, length, sizeof(length) - 2,
+                HORIZON_REG_DWORD, eight, 4);
+    check_value(machine_key(), jpeg_pattern, sizeof(jpeg_pattern) - 2, pattern, sizeof(pattern) - 2,
+                HORIZON_REG_BINARY, jpeg_magic, sizeof(jpeg_magic));
+    check_value(machine_key(), bgra_masks, sizeof(bgra_masks) - 2, alpha, sizeof(alpha) - 2,
+                HORIZON_REG_BINARY, alpha_mask, sizeof(alpha_mask));
+    assert(key_exists(converter, sizeof(converter) - 2) && key_exists(png_formats, sizeof(png_formats) - 2));
+
+    assert(!horizon_reg_load(&horizon_registry, machine_key(), classes, sizeof(classes) - 1, &errors) && !errors);
+    check_value(machine_key(), png, sizeof(png) - 2, friendly, sizeof(friendly) - 2,
+                HORIZON_REG_SZ, png_name, sizeof(png_name));
+    check_value(machine_key(), png_server, sizeof(png_server) - 2, none, 0, HORIZON_REG_SZ, dll, sizeof(dll));
+    check_value(machine_key(), jpeg, sizeof(jpeg) - 2, friendly, sizeof(friendly) - 2,
+                HORIZON_REG_SZ, jpeg_name, sizeof(jpeg_name));
+    check_value(machine_key(), png_pattern, sizeof(png_pattern) - 2, pattern, sizeof(pattern) - 2,
+                HORIZON_REG_BINARY, png_magic, sizeof(png_magic));
+    puts("WIC registry: decoders by category, PNG and JPEG patterns, pixel format masks; classes.reg adds and wins passed");
+#undef WIC_CLSID
+#undef WIC_DECODERS
+#undef WIC_PNG
+#undef WIC_JPEG
+}
 static void read_file(const char *path, char *buffer, size_t size)
 {
     FILE *file = fopen(path, "rb");
@@ -488,7 +552,9 @@ static void test_save_and_load(void)
     unsigned char binary[100], odd_data[3] = {1, 2, 3}, one[4] = {1, 0, 0, 0};
     unsigned int dword = 0x12345678, i;
     struct horizon_reg_key *key, *user;
-    char path[512], tmp[512], user_file[512], text_file[8192];
+    /* system.reg holds the seeds too, windowscodecs' lists among them. */
+    static char text_file[131072];
+    char path[512], tmp[512], user_file[512];
 
     for (i = 0; i < sizeof(binary); i++) binary[i] = i * 7;
     check_value(machine_key(), physx, sizeof(physx) - 2, core_path, sizeof(core_path) - 2,
@@ -727,6 +793,7 @@ int main(void)
     test_session_key();
     test_winrt_class();
     test_hid_devices();
+    test_wic_registry();
     test_save_and_load();
     puts("Registry server: protocol layouts, HKCU identity, COM/audio seeds, truncated replies, notifications and saved hives passed");
     return 0;
