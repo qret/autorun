@@ -403,6 +403,14 @@ static void nx_memory_note_alloc( VkDeviceSize size, BOOL imported )
                  (bytes - freed) >> 20, (int)__atomic_load_n( &nx_memory_imports, __ATOMIC_RELAXED ) );
 }
 
+/* The program's Vulkan memory live now ([MEMUSE], runtime.c). */
+unsigned long long wine_nx_vulkan_live_bytes(void)
+{
+    LONGLONG live = __atomic_load_n( &nx_memory_alloc_bytes, __ATOMIC_RELAXED ) -
+                    __atomic_load_n( &nx_memory_free_bytes, __ATOMIC_RELAXED );
+    return live > 0 ? live : 0;
+}
+
 static BOOL nx_memory_log_failure(void)
 {
     return __atomic_add_fetch( &nx_memory_failure_logs, 1, __ATOMIC_RELAXED ) <= 32;

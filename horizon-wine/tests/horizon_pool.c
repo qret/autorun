@@ -143,6 +143,16 @@ int main(void)
     assert(horizon_pages_free(&pool, whole[0], HORIZON_POOL_PAGE));
     assert(horizon_pages_trim(&pool) == HORIZON_POOL_ARENA);
     assert(!horizon_pages_alloc_dedicated(&pool, SIZE_MAX & ~(size_t)(HORIZON_POOL_PAGE - 1)));
+    {
+        /* [MEMUSE]: a block beside the arenas is counted while it lives. */
+        struct horizon_page_pool blocks = {0};
+        void *block = horizon_pages_alloc_dedicated(&blocks, HORIZON_POOL_ARENA * 2);
+
+        assert(block && blocks.block_bytes >= HORIZON_POOL_ARENA * 2);
+        assert(!horizon_pages_free(&blocks, block, HORIZON_POOL_ARENA * 2) && !blocks.block_bytes);
+        free(block);
+        free(blocks.arenas);
+    }
     puts("Mapping pools: growth failures, packed overflow, reclamation, alignment and 20000 fragmented allocation cycles passed");
     return 0;
 }

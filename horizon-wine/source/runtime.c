@@ -1559,6 +1559,24 @@ static void runtime_report_interpreter(void)
         extern char *fake_heap_start, *fake_heap_end;
         unsigned long long heap_size = (unsigned long long)(fake_heap_end - fake_heap_start);
         unsigned long long heap_free = heap.fordblks + (heap_size > heap.arena ? heap_size - heap.arena : 0);
+        {
+            /* Who holds the heap: the program's pages (Wine's page pools), its
+             * Vulkan memory (DXVK's, through win32u), our card cache, and the
+             * rest -- the GPU driver's own buffers and shader compiles, FEX's
+             * translated code, Wine itself, modules and thread stacks. */
+            extern unsigned long long horizon_memory_program_bytes(void) __attribute__((weak));
+            extern unsigned long long wine_nx_vulkan_live_bytes(void) __attribute__((weak));
+            extern unsigned int wine_nx_sd_cache_mb( void );
+            unsigned long long used = heap_size > heap_free ? heap_size - heap_free : 0;
+            unsigned long long program = horizon_memory_program_bytes ? horizon_memory_program_bytes() : 0;
+            unsigned long long vulkan = wine_nx_vulkan_live_bytes ? wine_nx_vulkan_live_bytes() : 0;
+            unsigned long long cache = (unsigned long long)wine_nx_sd_cache_mb() << 20;
+            unsigned long long known = program + vulkan + cache;
+
+            log_line( "[MEMUSE] used_mb=%llu program_mb=%llu vulkan_mb=%llu sdcache_mb=%llu rest_mb=%llu free_mb=%llu "
+                      "(rest: GPU driver, FEX code, Wine, modules, stacks)", used >> 20, program >> 20, vulkan >> 20,
+                      cache >> 20, used > known ? (used - known) >> 20 : 0, heap_free >> 20 );
+        }
 
         /* read_mb is what the program asked for and sd_mb what the card gave:
          * apart they say whether a run is reading a lot or reading the same

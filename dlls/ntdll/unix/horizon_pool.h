@@ -5,6 +5,7 @@
 #define HORIZON_POOL_H
 #include <stdint.h>
 #include <stdlib.h>
+#include <malloc.h>
 #include <string.h>
 
 /* The table is no limit: past it objects come from the heap, and "spilled"
@@ -67,6 +68,9 @@ struct horizon_page_pool
     size_t capacity;
     unsigned int active_arenas, peak_arenas;
     unsigned long long hits, misses, reclaims, blocks, shared;
+    /* What the blocks and shared pages outside the arenas hold now, as malloc
+     * gave them ([MEMUSE]: the program's memory). */
+    unsigned long long block_bytes;
 };
 
 /* Arena pages, or NULL for a request larger than an arena or an allocation
@@ -134,7 +138,11 @@ static inline void *horizon_pages_alloc_dedicated( struct horizon_page_pool *poo
 
     rounded = ((size + HORIZON_POOL_ARENA - 1) / HORIZON_POOL_ARENA) * HORIZON_POOL_ARENA;
     ptr = aligned_alloc( HORIZON_POOL_ARENA, rounded );
-    if (ptr) pool->blocks++;
+    if (ptr)
+    {
+        pool->blocks++;
+        pool->block_bytes += malloc_usable_size( ptr );
+    }
     return ptr;
 }
 
@@ -143,7 +151,10 @@ static inline void *horizon_pages_alloc_any( struct horizon_page_pool *pool, siz
 {
     void *ptr = horizon_pages_alloc_dedicated( pool, size );
     if (!ptr && size && !(size % HORIZON_POOL_PAGE) && (ptr = aligned_alloc( HORIZON_POOL_PAGE, size )))
+    {
         pool->shared++;
+        pool->block_bytes += malloc_usable_size( ptr );
+    }
     return ptr;
 }
 
@@ -176,6 +187,11 @@ static inline int horizon_pages_free( struct horizon_page_pool *pool, void *ptr,
             }
             return 1;
         }
+    }
+    {
+        /* The caller frees it: a block or shared pages, or none of the pool's. */
+        size_t held = malloc_usable_size( ptr );
+        pool->block_bytes -= held < pool->block_bytes ? held : pool->block_bytes;
     }
     return 0;
 }

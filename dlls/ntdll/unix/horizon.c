@@ -4055,6 +4055,14 @@ static void alias_source_report( const void *addr, char *buffer, size_t size )
 
 extern unsigned int horizon_lazy_file_views, horizon_lazy_file_chunks;
 
+/* The program's memory in the page pools now ([MEMUSE], runtime.c): their
+ * arenas and the blocks beside them. Read without the locks, as a log line. */
+unsigned long long horizon_memory_program_bytes(void)
+{
+    return (unsigned long long)(backing_pages.active_arenas + section_pages.active_arenas) * HORIZON_POOL_ARENA +
+           backing_pages.block_bytes + section_pages.block_bytes;
+}
+
 void horizon_memory_pool_stats( char *buffer, size_t size )
 {
     pthread_mutex_lock( &mapping_mutex );
