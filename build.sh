@@ -80,6 +80,9 @@ if [ "$x86" = 0 ]; then
     # Our WoW64 FEX for fixed-low games in the alias window, under its own name.
     step "Building FEX for the alias window"
     sh "$hw/tools/build-fex-window.sh"
+    # The same FEX for the other 32-bit games, under its own name too.
+    step "Building the fork's FEX"
+    sh "$hw/tools/build-fex-window.sh" --fork
 fi
 if [ "$x86" = 1 ]; then
     step "Building the x86 runtime"

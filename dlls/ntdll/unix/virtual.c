@@ -976,6 +976,8 @@ static const struct
     { "libwow64fex.dll", wine_nx_fex_unix_funcs },
     /* our build of it for games in the alias window (runtime.c, runtime_fex_window) */
     { "libwow64fex-window.dll", wine_nx_fex_unix_funcs },
+    /* and for other 32-bit games (runtime.c, runtime_fex_fork) */
+    { "libwow64fex-fork.dll", wine_nx_fex_unix_funcs },
 #endif
 #ifdef WINE_NX_BOX64_INTERPRETER
     { "winebox64.dll", wine_nx_winebox64_unix_funcs },

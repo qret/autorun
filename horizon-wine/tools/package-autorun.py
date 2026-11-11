@@ -402,6 +402,16 @@ else:
         print(f'{fex_window.name} staged')
     else:
         print(f'{fex_window.name} not built; fixed-low games in the alias window will use Box64')
+    # The same FEX for the other 32-bit games (tools/build-fex-window.sh --fork),
+    # under its own name too; without it they use the DLL repository's FEX.
+    fex_fork = horizon_wine / 'toolchains/build-fex-2609-fork/libwow64fex-fork.dll'
+    if fex_fork.is_file():
+        (stage / 'drive_c/windows/system32').mkdir(parents=True, exist_ok=True)
+        shutil.copy2(fex_fork, stage / 'drive_c/windows/system32' / fex_fork.name)
+        shutil.copy2(fex_fork.parent / 'FEX-MIT.txt', licenses / 'FEX-MIT.txt')
+        print(f'{fex_fork.name} staged')
+    else:
+        print(f'{fex_fork.name} not built; 32-bit games outside the window will use the DLL repository\'s FEX')
     # The fork's own Windows modules (tools/build-fork-dlls.sh), in fork-dlls/
     # with their list, which names the runtime's commit: the runtime takes
     # them only with the runtime they were built with (horizon_fork_dlls.h).

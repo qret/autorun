@@ -5,17 +5,34 @@
 # in the Autorun package under its own name, libwow64fex-window.dll, so the
 # DLL repository's libwow64fex.dll stays exactly what it is; the runtime loads
 # ours only for a game in the window (runtime.c, runtime_fex_window).
-#   WINE_NX_LLVM_MINGW=... sh horizon-wine/tools/build-fex-window.sh [--source-only]
+# --fork builds the same FEX without the window, libwow64fex-fork.dll, for
+# the other 32-bit games (runtime.c, runtime_fex_fork), in a checkout and
+# build folder of its own. Both carry Carafe's FEX fixes the fork takes:
+# fex/thread-state-in-virtual-memory.patch (SuspendThread of a 32-bit thread
+# in translated code, with the fork's wow64.dll) and
+# fex/locked-instructions-are-full-barriers.patch (lost wakeups on the A57).
+#   WINE_NX_LLVM_MINGW=... sh horizon-wine/tools/build-fex-window.sh [--fork] [--source-only]
 # --source-only prepares the patched checkout and stops: the FEXCore tests are
 # built from it, so they test the source the module is built from.
 set -eu
+fork=0
+[ "${1:-}" != --fork ] || { fork=1; shift; }
 source_only=0
 [ "${1:-}" != --source-only ] || source_only=1
 horizon_wine="$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)"
-source_dir="${WINE_NX_FEX_WINDOW_DIR:-$horizon_wine/toolchains/fex-2609-window}"
-build="${WINE_NX_FEX_WINDOW_BUILD_DIR:-$horizon_wine/toolchains/build-fex-2609-window}"
 revision=395b132f346b1a45def246d10c52245edba1ef02
-patches="$horizon_wine/fex/horizon.patch $horizon_wine/fex/alias-window.patch"
+fixes="$horizon_wine/fex/thread-state-in-virtual-memory.patch $horizon_wine/fex/locked-instructions-are-full-barriers.patch"
+if [ "$fork" = 1 ]; then
+    source_dir="${WINE_NX_FEX_FORK_DIR:-$horizon_wine/toolchains/fex-2609-fork}"
+    build="${WINE_NX_FEX_FORK_BUILD_DIR:-$horizon_wine/toolchains/build-fex-2609-fork}"
+    patches="$horizon_wine/fex/horizon.patch $fixes"
+    name=libwow64fex-fork.dll
+else
+    source_dir="${WINE_NX_FEX_WINDOW_DIR:-$horizon_wine/toolchains/fex-2609-window}"
+    build="${WINE_NX_FEX_WINDOW_BUILD_DIR:-$horizon_wine/toolchains/build-fex-2609-window}"
+    patches="$horizon_wine/fex/horizon.patch $horizon_wine/fex/alias-window.patch $fixes"
+    name=libwow64fex-window.dll
+fi
 
 if [ -n "${WINE_NX_LLVM_MINGW:-}" ]; then
     export PATH="$WINE_NX_LLVM_MINGW/bin:$PATH"
@@ -61,6 +78,6 @@ cmake -S "$source_dir" -B "$build" -G Ninja \
     -DENABLE_JEMALLOC_GLIBC_ALLOC=OFF -DENABLE_OFFLINE_TELEMETRY=OFF -DTUNE_CPU=none \
     -DFEX_HORIZON=ON -DFEX_HORIZON_ABI_DIR="$horizon_wine/fex" >/dev/null
 cmake --build "$build" --target wow64fex -j "${WINE_NX_JOBS:-4}"
-cp "$build/Bin/libwow64fex.dll" "$build/libwow64fex-window.dll"
+cp "$build/Bin/libwow64fex.dll" "$build/$name"
 cp "$source_dir/LICENSE" "$build/FEX-MIT.txt"
-echo "$build/libwow64fex-window.dll"
+echo "$build/$name"

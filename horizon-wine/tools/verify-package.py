@@ -33,23 +33,28 @@ def card(path):
     return stage / path if (stage / path).exists() else dlls / path
 
 assert (dlls / "horizon-dlls/manifest.json").is_file(), f"{dlls} is not the DLL repository's card tree"
-# The Windows modules are the DLL repository's; the package brings none of its
-# own but its WoW64 FEX for games in the alias window, under a name of its own.
+# The Windows modules in system32 and syswow64 are the DLL repository's; the
+# package brings none of its own there but its WoW64 FEX builds, under names
+# of their own: for games in the alias window, and for the other 32-bit games.
 fex_window = "libwow64fex-window.dll"
+fex_fork = "libwow64fex-fork.dll"
 for folder in ("drive_c/windows/system32", "drive_c/windows/syswow64", "drive_c/dxvk", "drive_c/dxvk64",
                "drive_c/vkd3d64"):
     if (stage / folder).is_dir():
         own = [p.name for p in (stage / folder).iterdir()
                if p.suffix.lower() in (".dll", ".drv", ".acm", ".ax", ".ocx", ".sys", ".cpl", ".tlb")
-               and not (folder == "drive_c/windows/system32" and p.name == fex_window)]
+               and not (folder == "drive_c/windows/system32" and p.name in (fex_window, fex_fork))]
         assert not own, f"{folder} in the package holds modules the DLL repository provides: {own[:8]}"
-own_fex = stage / "drive_c/windows/system32" / fex_window
-if own_fex.exists():
-    assert not (dlls / "drive_c/windows/system32" / fex_window).exists(), f"the DLL repository has a {fex_window} too"
+for name, window in ((fex_window, True), (fex_fork, False)):
+    own_fex = stage / "drive_c/windows/system32" / name
+    if not own_fex.exists():
+        continue
+    assert not (dlls / "drive_c/windows/system32" / name).exists(), f"the DLL repository has a {name} too"
     fex_exports = inspect(own_fex, "--coff-exports")
-    for name in ("BTCpuProcessInit", "BTCpuSimulate", "BTCpuResetToConsistentState"):
-        assert f"Name: {name}\n" in fex_exports, f"{fex_window} lacks {name}"
-    assert b"WINE_NX_FEX_WINDOW_SHIFT" in own_fex.read_bytes(), f"{fex_window} is not the alias window build"
+    for export in ("BTCpuProcessInit", "BTCpuSimulate", "BTCpuResetToConsistentState", "BTCpuSuspendLocalThread"):
+        assert f"Name: {export}\n" in fex_exports, f"{name} lacks {export}"
+    assert (b"WINE_NX_FEX_WINDOW_SHIFT" in own_fex.read_bytes()) == window, \
+        f"{name} is {'not ' if window else ''}the alias window build"
     assert (stage / "licenses/FEX-MIT.txt").is_file(), "FEX's license is not beside its module"
 # The fork's own modules (dlls/ntdll/unix/horizon_fork_dlls.h): in fork-dlls/,
 # each listed with its size in fork-dlls.txt, and nothing there unlisted.

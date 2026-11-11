@@ -533,6 +533,11 @@ static unsigned int runtime_window_shift;
  * its settings or no-fork-dlls.txt in its folder. */
 static int runtime_fork_dlls = 1;
 static int runtime_fork_game;
+/* A 32-bit game under FEX outside the alias window, through our build of the
+ * WoW64 FEX (tools/build-fex-window.sh --fork) under its own name: Carafe's
+ * barrier after locked instructions and thread state the runtime can protect. */
+static int runtime_fex_fork;
+#define RUNTIME_FEX_FORK_DLL "libwow64fex-fork.dll"
 extern struct horizon_fork_dlls horizon_fork_dlls;  /* dlls/ntdll/unix/file.c */
 static int runtime_four_cores;
 static int runtime_dxvk_hud;
@@ -2717,6 +2722,19 @@ static void runtime_fork_dlls_prepare( int enabled, int fork_fex )
     }
 }
 
+/* Whether a game runs with the fork's WoW64 FEX (libwow64fex-fork.dll): a
+ * 32-bit one under FEX outside the alias window (which has a build of its
+ * own), with the fork's modules on, and the file on the card. */
+static int runtime_choose_fex_fork( USHORT machine )
+{
+    if (!runtime_fex || runtime_fex_window || machine != IMAGE_FILE_MACHINE_I386 || !runtime_fork_dlls ||
+        !runtime_fork_game)
+        return 0;
+    if (!access( WINE_SYSTEM_DIR "/" RUNTIME_FEX_FORK_DLL, R_OK )) return 1;
+    log_line( "[CPU] no " RUNTIME_FEX_FORK_DLL " on the card; the DLL repository's FEX runs this game" );
+    return 0;
+}
+
 static NTSTATUS runtime_start_wow64( void *module, void *entry,
                                      RTL_USER_PROCESS_PARAMETERS *params,
                                      const UNICODE_STRING *main_nt_name, BOOL autorun )
@@ -2736,7 +2754,8 @@ static NTSTATUS runtime_start_wow64( void *module, void *entry,
     status = wine_nx_loader_bootstrap( main_nt_name );
     log_line( "[WOW64] native loader bootstrap status=%08x", status );
     if (status) return status;
-    status = wine_nx_loader_prepare_wow64( &native, &initialize, runtime_fex_window ? 2 : runtime_fex );
+    status = wine_nx_loader_prepare_wow64( &native, &initialize,
+                                           runtime_fex_window ? 2 : runtime_fex_fork ? 3 : runtime_fex );
     log_line( "[WOW64] native DLLs status=%08x", status );
     if (status) return status;
     status = map_pe_image( WINE_NX_RUNTIME_SYSWOW64 "/ntdll.dll", (void **)&guest, &size );
@@ -4914,12 +4933,16 @@ int main( int argc, char **argv )
         park_forever();
     }
     main_image_info.Machine = target_machine;
+    /* A 32-bit game outside the window: our build of the WoW64 FEX when it is
+     * on the card and the fork's modules are on for the game. */
+    runtime_fex_fork = runtime_choose_fex_fork( target_machine );
     if (runtime_fex)
     {
 #ifdef WINE_NX_FEX
         const char *cpu_module = target_machine == IMAGE_FILE_MACHINE_AMD64 ?
                                  WINE_SYSTEM_DIR "/libarm64ecfex.dll" :
                                  runtime_fex_window ? WINE_SYSTEM_DIR "/" RUNTIME_FEX_WINDOW_DLL :
+                                 runtime_fex_fork ? WINE_SYSTEM_DIR "/" RUNTIME_FEX_FORK_DLL :
                                  WINE_SYSTEM_DIR "/libwow64fex.dll";
 
         if ((target_machine != IMAGE_FILE_MACHINE_AMD64 && target_machine != IMAGE_FILE_MACHINE_I386) ||
@@ -4940,8 +4963,10 @@ int main( int argc, char **argv )
 #endif
     }
     log_line( "[CPU] %s", target_machine == IMAGE_FILE_MACHINE_ARM64 ? "Native ARM64" :
-                         runtime_fex_window ? "FEX-2609, alias window build" : runtime_fex ? "FEX-2609" : "Box64" );
-    runtime_fork_dlls_prepare( runtime_fork_dlls && runtime_fork_game, runtime_fex_window );
+                         runtime_fex_window ? "FEX-2609, alias window build" :
+                         runtime_fex_fork ? "FEX-2609, fork build (" RUNTIME_FEX_FORK_DLL ")" :
+                         runtime_fex ? "FEX-2609" : "Box64" );
+    runtime_fork_dlls_prepare( runtime_fork_dlls && runtime_fork_game, runtime_fex_window || runtime_fex_fork );
     /* Before any guest code runs or its image is mapped: keep the window's
      * addresses for it and tell Box64 where it is. */
     if (window_game && target_machine == IMAGE_FILE_MACHINE_I386)
