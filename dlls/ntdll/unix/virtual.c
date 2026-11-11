@@ -2098,6 +2098,45 @@ static struct wine_rb_entry *find_view_inside_range( void **base_ptr, void **end
 }
 
 
+#ifdef __SWITCH__
+/* The kernel's heap and alias regions above 4 GB are kept out of the free
+ * ranges (virtual_init), but map_free_area walks the gaps between views, and
+ * they are none. A probe there is refused with EEXIST like a page that is
+ * taken, so a top-down search that started in the 64 GB alias region went
+ * through it 64 KB at a time, about a million probes (carafe-nx saw OpenTTD's
+ * start take that long). Where to probe next: start when it is clear of
+ * them, else the first aligned place past the region the search is going
+ * towards, or NULL when there is none. */
+static void *horizon_free_area_skip( void *start, size_t size, ptrdiff_t step )
+{
+    extern void wine_nx_runtime_trace( const char *msg ) __attribute__((weak));
+    static unsigned int reported;
+    unsigned int i;
+
+    for (i = 0; i < horizon_free_range_exclusion_count; i++)
+    {
+        char *region = horizon_free_range_exclusions[i].base, *region_end = horizon_free_range_exclusions[i].end;
+        void *next = NULL;
+
+        if ((char *)start >= region_end || (char *)start + size <= region) continue;
+        if (step < 0 && (UINT_PTR)region >= size)
+            next = (void *)(((UINT_PTR)region - size) & ~((UINT_PTR)-step - 1));
+        else if (step > 0)
+            next = (void *)(((UINT_PTR)region_end + step - 1) & ~((UINT_PTR)step - 1));
+        if (&wine_nx_runtime_trace && __atomic_add_fetch( &reported, 1, __ATOMIC_RELAXED ) <= 8)
+        {
+            char message[160];
+
+            snprintf( message, sizeof(message), "[VA] free-area search at %p stepped over the kernel's region "
+                      "%p-%p to %p", start, region, region_end, next );
+            wine_nx_runtime_trace( message );
+        }
+        return next;
+    }
+    return start;
+}
+#endif
+
 /***********************************************************************
  *           try_map_free_area
  *
@@ -2109,6 +2148,15 @@ static void* try_map_free_area( void *base, void *end, ptrdiff_t step,
 {
     while (start && base <= start && (char*)start + size <= (char*)end)
     {
+#ifdef __SWITCH__
+        void *next = horizon_free_area_skip( start, size, step );
+
+        if (next != start)
+        {
+            start = next;
+            continue;
+        }
+#endif
         if (anon_mmap_tryfixed( start, size, unix_prot, 0 ) != MAP_FAILED) return start;
         TRACE( "Found free area is already mapped, start %p.\n", start );
         if (errno != EEXIST)
