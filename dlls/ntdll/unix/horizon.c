@@ -19578,6 +19578,55 @@ static void horizon_trace_program_fault( const ThreadExceptionDump *ctx, const E
 }
 #endif
 
+/* A program that writes into pages it also runs takes a fault for each write
+ * virtual_handle_fault then lets through: Mini Ninjas under Box64 took 2702 of
+ * them, about 126 a page and nearly all at two places in translated code, and
+ * each wrote its two [EXC] lines to the card before it was let through, so the
+ * game crawled and the log was nothing else. A place is the pc and the kind of
+ * access. The first HORIZON_FAULT_LINES faults at a place are written in full;
+ * after that, one line for every HORIZON_FAULT_EVERY says how many more were
+ * let through. A new place starts again from the first, and a fault that is
+ * not let through is written whatever its count (__libnx_exception_handler). */
+#define HORIZON_FAULT_PLACES 64
+#define HORIZON_FAULT_LINES 8
+#define HORIZON_FAULT_EVERY 256
+
+static struct
+{
+    unsigned long long place;
+    unsigned int count;
+} horizon_fault_places[HORIZON_FAULT_PLACES];
+
+/* The fault's number at its place, 1 for a place not seen last in its slot.
+ * Two places that share a slot take it in turns and are both written in full. */
+static unsigned int horizon_fault_place_count( unsigned long long place )
+{
+    unsigned int slot = (unsigned int)(place ^ (place >> 6) ^ (place >> 12)) % HORIZON_FAULT_PLACES;
+
+    if (__atomic_exchange_n( &horizon_fault_places[slot].place, place, __ATOMIC_RELAXED ) != place)
+    {
+        __atomic_store_n( &horizon_fault_places[slot].count, 1, __ATOMIC_RELAXED );
+        return 1;
+    }
+    return __atomic_add_fetch( &horizon_fault_places[slot].count, 1, __ATOMIC_RELAXED );
+}
+
+static BOOL horizon_fault_written_in_full( unsigned int count )
+{
+    return count <= HORIZON_FAULT_LINES;
+}
+
+/* After a fault let through: whether this one closes a run of
+ * HORIZON_FAULT_EVERY left out, and the line that says so. */
+static BOOL horizon_fault_summary( unsigned int count, unsigned long long pc, unsigned long long far,
+                                   const char *kind, char *buf, size_t size )
+{
+    if (horizon_fault_written_in_full( count ) || (count - HORIZON_FAULT_LINES) % HORIZON_FAULT_EVERY) return FALSE;
+    snprintf( buf, size, "[EXC] %u more %s faults at pc=0x%llx let through, %u here in all; last far=0x%llx",
+              HORIZON_FAULT_EVERY, kind, pc, count, far );
+    return TRUE;
+}
+
 #ifdef WINE_NX_SWAP_POC
 extern int wine_nx_swap_fault( uint64_t address, uint32_t esr ) __attribute__((weak));
 static BOOL horizon_swap_fault( unsigned long long address, unsigned int esr );
@@ -19604,7 +19653,9 @@ void __libnx_exception_handler( ThreadExceptionDump *ctx )
     EXCEPTION_RECORD rec = { 0 };
     DWORD64 esr = ctx->esr;
     NTSTATUS status;
-    char buf[512];
+    unsigned int kind_index, fault_count;
+    const char *kind;
+    char buf[512], regs[160];
 
 #if defined(__aarch64__)
     wine_nx_kernel_enter( NULL );
@@ -19725,13 +19776,18 @@ void __libnx_exception_handler( ThreadExceptionDump *ctx )
     }
 #endif
 
+    /* Both lines are made before the fault is handled, which may change the
+     * page they describe, and written then only for the first faults at their
+     * place (horizon_fault_place_count); the rest only if not let through. */
+    kind_index = rec.ExceptionInformation[0] == EXCEPTION_EXECUTE_FAULT ? 2 :
+                 rec.ExceptionInformation[0] == EXCEPTION_WRITE_FAULT ? 1 : 0;
+    kind = kind_index == 2 ? "exec" : kind_index ? "write" : "read";
+    fault_count = horizon_fault_place_count( ctx->pc.x | kind_index );
     snprintf( buf, sizeof(buf),
               "[EXC] desc=0x%08x esr=0x%08x pc=0x%llx far=0x%llx sp=0x%llx lr=0x%llx kind=%s",
               ctx->error_desc, ctx->esr,
               (unsigned long long)ctx->pc.x, (unsigned long long)ctx->far.x,
-              (unsigned long long)ctx->sp.x, (unsigned long long)ctx->lr.x,
-              rec.ExceptionInformation[0] == EXCEPTION_EXECUTE_FAULT ? "exec" :
-              rec.ExceptionInformation[0] == EXCEPTION_WRITE_FAULT   ? "write" : "read" );
+              (unsigned long long)ctx->sp.x, (unsigned long long)ctx->lr.x, kind );
     /* The fault status tells an unmapped page (translation, 0b0001xx) from one
      * the process may not touch that way (permission, 0b0011xx). */
     {
@@ -19755,15 +19811,28 @@ void __libnx_exception_handler( ThreadExceptionDump *ctx )
     /* Ordinary heap in that report means little on its own: the kernel unmaps
      * the source of an alias without recording anything a later query shows. */
     alias_source_report( (const void *)(ULONG_PTR)ctx->far.x, buf, sizeof(buf) );
-    wine_nx_runtime_trace( buf );
-    snprintf( buf, sizeof(buf),
+    snprintf( regs, sizeof(regs),
               "[EXC] x0=0x%llx x1=0x%llx x2=0x%llx x3=0x%llx x18=0x%llx",
               (unsigned long long)ctx->cpu_gprs[0].x, (unsigned long long)ctx->cpu_gprs[1].x,
               (unsigned long long)ctx->cpu_gprs[2].x, (unsigned long long)ctx->cpu_gprs[3].x,
               (unsigned long long)ctx->cpu_gprs[18].x );
-    wine_nx_runtime_trace( buf );
+    if (horizon_fault_written_in_full( fault_count ))
+    {
+        wine_nx_runtime_trace( buf );
+        wine_nx_runtime_trace( regs );
+    }
 
     status = virtual_handle_fault( get_thread_data(), &rec, (void *)ctx->sp.x );
+    if (!status)
+    {
+        if (horizon_fault_summary( fault_count, ctx->pc.x, ctx->far.x, kind, buf, sizeof(buf) ))
+            wine_nx_runtime_trace( buf );
+    }
+    else if (!horizon_fault_written_in_full( fault_count ))
+    {
+        wine_nx_runtime_trace( buf );
+        wine_nx_runtime_trace( regs );
+    }
 #if defined(__aarch64__)
     /* A fault inside a Wine __TRY block returns to its handler, as
      * handle_syscall_fault does on Unix. virtual_check_buffer_for_write and
