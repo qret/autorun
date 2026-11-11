@@ -348,6 +348,7 @@ extern int horizon_wow64_suspend_enabled;  /* horizon.c */
  * STATUS_NOT_IMPLEMENTED without the fork's halves, as before. */
 NTSTATUS horizon_wow64_other_context( HANDLE handle, ACCESS_MASK access, WOW64_CPURESERVED **cpu, void **area )
 {
+    struct teb_data *teb_data;
     struct thread_data *data;
     CONTEXT context;
     NTSTATUS status;
@@ -363,7 +364,9 @@ NTSTATUS horizon_wow64_other_context( HANDLE handle, ACCESS_MASK access, WOW64_C
     }
     SERVER_END_REQ;
     if (status) return status;
-    if (!teb || !(data = ((struct teb_data *)&teb->GdiTebBatch)->thread)) return STATUS_INVALID_PARAMETER;
+    if (!teb) return STATUS_INVALID_PARAMETER;
+    teb_data = (void *)&teb->GdiTebBatch;
+    if (!(data = teb_data->thread)) return STATUS_INVALID_PARAMETER;
     memset( &context, 0, sizeof(context) );
     context.ContextFlags = CONTEXT_ARM64_CONTROL;
     get_thread_context( handle, &context, &self, IMAGE_FILE_MACHINE_ARM64 );
