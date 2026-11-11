@@ -58,6 +58,7 @@ mutants = {
     'folder above not looked at': ('    if (generals_is_base( generals_folder_kind( parent ) ))', '    if (0)'),
     'last by name': ('strcasecmp( entry->d_name, best ) < 0', 'strcasecmp( entry->d_name, best ) > 0'),
     'names in one case only': ('if (!strcasecmp( name, zero_hour[i] ))', 'if (!strcmp( name, zero_hour[i] ))'),
+    'Music.big not told apart': ('(!strcasecmp( name, "Music.big" ) ? GENERALS_FOLDER_MUSIC : 0)', '0'),
     'drive_c not on the card': ('prefix = LAUNCHER_DRIVE_C "/";', 'prefix = "sdmc:/";'),
     'broken surrogates': ('out[n++] = 0xd800 | (c >> 10);', 'out[n++] = 0xd800 | (c >> 11);'),
     'Zero Hour counted beside itself': ('!strcasecmp( entry->d_name, leaf )',

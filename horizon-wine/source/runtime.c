@@ -3020,11 +3020,18 @@ static void runtime_generals_install_path( const char *target )
     path_dirname( target, zero_hour, sizeof(zero_hour) );
     kind = generals_folder_kind( zero_hour );
     if (!(kind & GENERALS_FOLDER_ZH)) return;
-    if (kind & GENERALS_FOLDER_BASE)
+    /* A copy with every archive in one folder needs nothing; one with some of
+     * the base game's but not Music.big still asks for the CD (a user's copy),
+     * so the base game is looked for as for a Zero Hour on its own. */
+    if (kind & GENERALS_FOLDER_MUSIC)
     {
-        log_line( "[GENERALS] Zero Hour with the base game's archives in its own folder; registry left as it is" );
+        log_line( "[GENERALS] Zero Hour with the base game's archives, Music.big among them, in its own folder; "
+                  "registry left as it is" );
         return;
     }
+    if (kind & GENERALS_FOLDER_BASE)
+        log_line( "[GENERALS] Zero Hour with some of the base game's archives in its own folder but not Music.big, "
+                  "which it asks its CD for: looking for the base game" );
     for (k = 0; k < ARRAY_SIZE(keys); k += 2)
     {
         if (!runtime_registry_string( keys[k], install_path, value, sizeof(value) ) || !value[0]) continue;
@@ -3039,7 +3046,8 @@ static void runtime_generals_install_path( const char *target )
     {
         if (!target_to_dos_path( parent, dos, sizeof(dos) )) snprintf( dos, sizeof(dos), "%s", parent );
         log_line( "[GENERALS] Zero Hour without the base game beside it: looked in %s and %u folders in it "
-                  "for generals.exe with INI.big, Music.big or W3D.big%s%s%s", dos, checked,
+                  "for generals.exe with INI.big, Music.big or W3D.big%s%s%s; without the base game's Music.big "
+                  "Zero Hour asks for its CD", dos, checked,
                   stale[0] ? "; the registry's " : "", stale, stale[0] ? " is not there" : "" );
         return;
     }

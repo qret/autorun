@@ -17,6 +17,7 @@
 #define GENERALS_FOLDER_EXE  1u  /* generals.exe, the program of both games */
 #define GENERALS_FOLDER_BASE 2u  /* an archive of the base game */
 #define GENERALS_FOLDER_ZH   4u  /* an archive only Zero Hour has */
+#define GENERALS_FOLDER_MUSIC 8u /* the base game's Music.big, which Zero Hour asks its CD for */
 /* Folders beside Zero Hour looked into, at most: it may sit in drive_c
  * among every other game. */
 #define GENERALS_MAX_FOLDERS 64
@@ -43,7 +44,8 @@ static inline unsigned int generals_file_kind( const char *name )
     for (i = 0; i < sizeof(zero_hour) / sizeof(zero_hour[0]); i++)
         if (!strcasecmp( name, zero_hour[i] )) return GENERALS_FOLDER_ZH;
     for (i = 0; i < sizeof(base) / sizeof(base[0]); i++)
-        if (!strcasecmp( name, base[i] )) return GENERALS_FOLDER_BASE;
+        if (!strcasecmp( name, base[i] ))
+            return GENERALS_FOLDER_BASE | (!strcasecmp( name, "Music.big" ) ? GENERALS_FOLDER_MUSIC : 0);
     return 0;
 }
 

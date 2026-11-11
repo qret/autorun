@@ -60,7 +60,8 @@ int main(void)
     assert( generals_file_kind( "INIZH.big" ) == GENERALS_FOLDER_ZH );
     assert( generals_file_kind( "musiczh.BIG" ) == GENERALS_FOLDER_ZH );
     assert( generals_file_kind( "gensecZH.big" ) == GENERALS_FOLDER_ZH );
-    assert( generals_file_kind( "Music.big" ) == GENERALS_FOLDER_BASE );
+    assert( generals_file_kind( "Music.big" ) == (GENERALS_FOLDER_BASE | GENERALS_FOLDER_MUSIC) );
+    assert( generals_file_kind( "music.BIG" ) == (GENERALS_FOLDER_BASE | GENERALS_FOLDER_MUSIC) );
     assert( generals_file_kind( "w3d.big" ) == GENERALS_FOLDER_BASE );
     assert( generals_file_kind( "INI.big" ) == GENERALS_FOLDER_BASE );
     assert( generals_file_kind( "Generals.exe" ) == GENERALS_FOLDER_EXE );
