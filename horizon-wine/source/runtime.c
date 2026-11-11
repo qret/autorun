@@ -542,6 +542,15 @@ extern struct horizon_fork_dlls horizon_fork_dlls;  /* dlls/ntdll/unix/file.c */
 extern unsigned int horizon_fork_dlls_opened;
 extern int horizon_wow64_suspend_enabled;          /* dlls/ntdll/unix/horizon.c */
 static int runtime_four_cores;
+/* NVK's command buffers and upload streams CPU-cached (nvk-cached-commands in
+ * the program's settings, on unless turned off): mesa-switch reads
+ * NVK_SWITCH_CPU_WRITE_MEM_UNCACHED each time a Vulkan device is made
+ * (nvk_device_init_cpu_write_mem_policy), uncached unless it is 0, and with 0
+ * cleans the cache once when the commands are sent. DXVK's command thread
+ * writes them four bytes at a time, each store to uncached memory waiting on
+ * the bus: carafe-nx measured 14 % less main-thread time a frame in Need for
+ * Speed Carbon. */
+static int runtime_nvk_cached;
 static int runtime_dxvk_hud;
 static char runtime_vkd3d_version[32];
 static char runtime_dxvk_version[32];
@@ -4802,6 +4811,7 @@ int main( int argc, char **argv )
         runtime_fex = 0;
 #endif
         runtime_four_cores = 1;
+        runtime_nvk_cached = 1;
         horizon_fast_sync_enabled = 0;
 #ifdef WINE_NX_MESA_SWITCH
         wine_nx_graphics_configure( 0, 1 );
@@ -4826,6 +4836,7 @@ int main( int argc, char **argv )
 #endif
 
             runtime_four_cores = settings.four_cores;
+            runtime_nvk_cached = settings.nvk_cached_commands;
             if (settings.verbose >= 0) wine_nx_runtime_verbose = settings.verbose;
             if (settings.profile >= 0) runtime_profile = settings.profile;
             if (settings.framebuffer >= 0) wine_nx_compositor_mode = !settings.framebuffer;
@@ -4922,6 +4933,9 @@ int main( int argc, char **argv )
         if (length > 0 && (size_t)length < sizeof(marker) && !access( marker, F_OK )) runtime_fork_game = 0;
     }
 
+    /* Before the game makes its Vulkan device; the launcher's, made before
+     * this, kept the driver's own choice. */
+    setenv( "NVK_SWITCH_CPU_WRITE_MEM_UNCACHED", runtime_nvk_cached ? "0" : "1", 1 );
     horizon_server_profile_enabled = runtime_profile;
     open_game_log( target );
     log_line( "wine-nx-runtime: generic Wine ntdll PE loader path" );
@@ -4947,6 +4961,11 @@ int main( int argc, char **argv )
                                       : "no sdmc device; reads are not cached" );
     if (wine_nx_lazy_file_views)
         log_line( "[INIT] views of files read on demand (lazy-file-views): only the parts a program touches come from the card" );
+    log_line( runtime_nvk_cached
+              ? "[NVK] GPU command memory cached, cleaned when sent (NVK_SWITCH_CPU_WRITE_MEM_UNCACHED=0); "
+                "nvk-cached-commands=0 in the game's settings turns it off"
+              : "[NVK] GPU command memory uncached (NVK_SWITCH_CPU_WRITE_MEM_UNCACHED=1), "
+                "as nvk-cached-commands=0 in the game's settings asks" );
     log_line( "[INIT] verbose traces %s (verbose.txt)", wine_nx_runtime_verbose ? "on" : "off" );
     log_line( "[INIT] profiler %s (profile.txt)", runtime_profile ? "on" : "off" );
     log_line( "[INIT] windows shown by %s", wine_nx_compositor_mode ? "the OpenGL compositor" : "the framebuffer" );

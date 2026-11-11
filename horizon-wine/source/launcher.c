@@ -441,6 +441,7 @@ static void load_program_settings( struct launcher *l, struct program *p )
     p->settings.address_space = -1;  /* Auto: the header decides */
     p->settings.fex = p->settings.four_cores = 1;
     p->settings.fork_dlls = 1;  /* the fork's modules and FEX unless fork-dlls=0 */
+    p->settings.nvk_cached_commands = 1;
     if (launcher_program_settings_path( l->options->runtime_dir, p->path, path, sizeof(path) ) &&
         launcher_kv_load( &kv, path ))
     {
@@ -1755,7 +1756,7 @@ enum program_row
 {
     ROW_START, ROW_FAVORITE, ROW_ARTWORK, ROW_FORWARDER, ROW_LOCATE, ROW_TITLE, ROW_ARGS, ROW_VERBOSE, ROW_PROFILE,
     ROW_WINDOWS, ROW_D3D9, ROW_VKD3D_VERSION, ROW_DXVK_VERSION, ROW_DXVK_OPTIONS, ROW_DXVK_HUD, ROW_FRAME_LIMIT, ROW_VSYNC,
-    ROW_LSFG, ROW_LSFG_DLL, ROW_LSFG_PERFORMANCE, ROW_LSFG_FLOW,
+    ROW_NVK_CACHED, ROW_LSFG, ROW_LSFG_DLL, ROW_LSFG_PERFORMANCE, ROW_LSFG_FLOW,
     ROW_UPSCALING, ROW_UPSCALING_SHARPNESS,
     ROW_INPUT, ROW_INPUT_END = ROW_INPUT + INPUT_ROW_COUNT - 1, ROW_BOX64, ROW_FEX, ROW_SYNC, ROW_CPU, ROW_FOUR_CORES,
     ROW_LAZY_FILE_VIEWS, ROW_ADDRESS,
@@ -2653,6 +2654,14 @@ static int program_menu_run( struct launcher *l, struct program *p, char *target
             row->on = p->settings.vsync;
             snprintf( row->value, sizeof(row->value), "%s", p->settings.vsync ? "Enabled" : "Disabled" );
 
+            ADD_ROW( ROW_NVK_CACHED, SECTION_GRAPHICS, "Cached GPU commands",
+                     "Vulkan's driver writes its GPU commands through the CPU's cache and flushes them when "
+                     "they are sent. Faster for games that wait on DXVK's command thread; turn it off to compare "
+                     "or if the picture misbehaves." );
+            row->kind = UI_ROW_SWITCH;
+            row->on = p->settings.nvk_cached_commands;
+            snprintf( row->value, sizeof(row->value), "%s", p->settings.nvk_cached_commands ? "Enabled" : "Disabled" );
+
             ADD_ROW( ROW_UPSCALING, SECTION_GRAPHICS, "Upscaling",
                      "How a Vulkan or DXVK game drawing fewer pixels than the screen is enlarged. FSR 1.0 is "
                      "AMD's edge-aware upscaler with sharpening. Integer enlarges by whole steps with square "
@@ -3046,6 +3055,11 @@ static int program_menu_run( struct launcher *l, struct program *p, char *target
             save_program_settings( l, p );
             break;
         }
+
+        case ROW_NVK_CACHED:
+            p->settings.nvk_cached_commands = action == UI_ACTION_RESET ? 1 : !p->settings.nvk_cached_commands;
+            save_program_settings( l, p );
+            break;
 
         case ROW_UPSCALING:
             if (action == UI_ACTION_RESET) p->settings.upscaling = 0;

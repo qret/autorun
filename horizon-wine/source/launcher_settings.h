@@ -206,6 +206,10 @@ struct launcher_settings
     int lsfg_flow;
     int upscaling;
     int upscaling_sharpness;
+    /* NVK's command buffers and upload streams in CPU-cached memory, cleaned
+     * when they are sent, rather than uncached (mesa-switch's
+     * NVK_SWITCH_CPU_WRITE_MEM_UNCACHED=0). On unless turned off. */
+    int nvk_cached_commands;
     /* Whether the program's own keys apply over the shared ones: -1 they do
      * when it has a file of them, which is what a card written before this
      * setting existed means; 0 Autorun's keys alone, the file kept for when it
@@ -459,6 +463,7 @@ static inline void launcher_settings_read( const struct launcher_kv *kv, struct 
         for (int i = 1; i < LAUNCHER_FRAME_LIMIT_COUNT; i++)
             if (!strcasecmp( value, launcher_frame_limit_labels[i] )) settings->frame_limit = i;
     settings->vsync = launcher_setting_state( kv, "vsync" ) != 0;
+    settings->nvk_cached_commands = launcher_setting_state( kv, "nvk-cached-commands" ) != 0;
     settings->lsfg_enabled = launcher_setting_state( kv, "lsfg" ) == 1;
     settings->lsfg_performance = launcher_setting_state( kv, "lsfg-performance" ) != 0;
     settings->lsfg_flow = 1;
@@ -520,6 +525,7 @@ static inline int launcher_settings_write( struct launcher_kv *kv, const struct 
            launcher_kv_set( kv, "frame-limit", settings->frame_limit ?
                             launcher_frame_limit_labels[settings->frame_limit] : NULL ) &&
            launcher_kv_set( kv, "vsync", settings->vsync ? NULL : "0" ) &&
+           launcher_kv_set( kv, "nvk-cached-commands", settings->nvk_cached_commands ? NULL : "0" ) &&
            launcher_kv_set( kv, "lsfg", settings->lsfg_enabled ? "1" : NULL ) &&
            launcher_kv_set( kv, "lsfg-performance", settings->lsfg_performance ? NULL : "0" ) &&
            launcher_kv_set( kv, "lsfg-flow", settings->lsfg_flow == 1 ? NULL :

@@ -82,6 +82,22 @@ static void test_settings( const char *dir )
     load_text( &kv, "four-cores=unknown\n" );
     launcher_settings_read( &kv, &settings );
     assert( settings.four_cores );
+    /* NVK's command memory is cached unless a game turns it off; on is left
+     * out of the file, off is written as 0 and read back. */
+    assert( settings.nvk_cached_commands );
+    load_text( &kv, "nvk-cached-commands=0\n" );
+    launcher_settings_read( &kv, &settings );
+    assert( !settings.nvk_cached_commands && launcher_settings_write( &kv, &settings ) );
+    launcher_settings_read( &kv, &back );
+    assert( !back.nvk_cached_commands && strstr( kv.text, "nvk-cached-commands=0" ) );
+    settings.nvk_cached_commands = 1;
+    assert( launcher_settings_write( &kv, &settings ) && !strstr( kv.text, "nvk-cached-commands=" ) );
+    load_text( &kv, "nvk-cached-commands=off\n" );
+    launcher_settings_read( &kv, &settings );
+    assert( !settings.nvk_cached_commands );
+    load_text( &kv, "nvk-cached-commands=maybe\n" );
+    launcher_settings_read( &kv, &settings );
+    assert( settings.nvk_cached_commands );
     /* Address space: Auto by default and left out of the file; 32-bit and any
      * are written as upstream wrote them, and read back. */
     assert( settings.address_space == -1 );
@@ -255,6 +271,7 @@ static void test_settings( const char *dir )
     settings.fex = settings.four_cores = settings.fork_dlls = 1;
     settings.address_space = -1;
     settings.vsync = settings.lsfg_performance = settings.lsfg_flow = 1;
+    settings.nvk_cached_commands = 1;
     strcpy( settings.title, "Need for Speed" );
     settings.hidden = 1;
     settings.verbose = -1;
@@ -276,6 +293,7 @@ static void test_settings( const char *dir )
     settings.d3d = LAUNCHER_D3D_DXVK;
     settings.verbose = settings.profile = settings.framebuffer = -1;
     settings.vsync = settings.lsfg_performance = settings.lsfg_flow = 1;
+    settings.nvk_cached_commands = 1;
     assert( launcher_settings_write( &kv, &settings ) && !strcmp( kv.text, "# written by hand\n" ) );
     assert( launcher_kv_save( &kv, path ) && !access( path, F_OK ) );
     load_text( &kv, "" );
