@@ -2982,6 +2982,18 @@ BOOL WINAPI NtUserClipCursor( const RECT *rect )
         new_rect = map_rect_virt_to_raw( *rect, dpi );
         rect = &new_rect;
     }
+#ifdef __SWITCH__
+    /* No clip is the program's screen, as on Windows. A game's display mode
+     * is a virtual screen fitted in the console's with black bars around it
+     * (emulate_modeset), and the server's whole screen let the cursor onto
+     * them, where a click landed on the window's frame and a right click
+     * opened its system menu. */
+    else
+    {
+        new_rect = map_rect_virt_to_raw( get_virtual_screen_rect( dpi, MDT_DEFAULT ), dpi );
+        rect = &new_rect;
+    }
+#endif
 
     SERVER_START_REQ( set_cursor )
     {
