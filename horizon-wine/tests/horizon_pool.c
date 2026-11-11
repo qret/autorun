@@ -23,7 +23,7 @@ static void *test_aligned_alloc(size_t alignment, size_t size)
 
 struct object { void *link; unsigned long long value[6]; };
 static struct object storage[4];
-static struct horizon_object_pool objects = { storage, NULL, sizeof(storage[0]), 4, 0 };
+static struct horizon_object_pool objects = { storage, NULL, sizeof(storage[0]), 4, 0, 0 };
 static struct horizon_page_pool pool;
 static unsigned int random_state = 42;
 static unsigned int random_next(void) { return random_state = random_state * 1664525 + 1013904223; }
@@ -42,9 +42,13 @@ int main(void)
         items[i]->value[0] = 123;
     }
     assert((uintptr_t)items[4] < (uintptr_t)storage || (uintptr_t)items[4] >= (uintptr_t)(storage + 4));
+    /* Past the table, from the heap, and counted while they live. */
+    assert(objects.used == 4 && objects.spilled == 1);
     horizon_object_free(&objects, items[2]);
     assert(horizon_object_alloc(&objects) == items[2] && !items[2]->value[0]);
+    assert(objects.spilled == 1);
     for (i = 0; i < 5; i++) horizon_object_free(&objects, items[i]);
+    assert(objects.used == 4 && !objects.spilled);
     assert(!horizon_pages_alloc(&pool, 0));
     assert(!horizon_pages_alloc(&pool, 4097));
     assert(!horizon_pages_alloc(&pool, (HORIZON_POOL_PAGES + 1) * HORIZON_POOL_PAGE));

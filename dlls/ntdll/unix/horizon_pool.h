@@ -7,10 +7,12 @@
 #include <stdlib.h>
 #include <string.h>
 
+/* The table is no limit: past it objects come from the heap, and "spilled"
+ * counts those still live, so a log shows how many there really are. */
 struct horizon_object_pool
 {
     void *storage, *free;
-    size_t size, count, used;
+    size_t size, count, used, spilled;
 };
 
 static inline void *horizon_object_alloc( struct horizon_object_pool *pool )
@@ -18,7 +20,11 @@ static inline void *horizon_object_alloc( struct horizon_object_pool *pool )
     void *ptr;
     if ((ptr = pool->free)) memcpy( &pool->free, ptr, sizeof(pool->free) );
     else if (pool->used < pool->count) ptr = (char *)pool->storage + pool->size * pool->used++;
-    else return calloc( 1, pool->size );
+    else
+    {
+        if ((ptr = calloc( 1, pool->size ))) pool->spilled++;
+        return ptr;
+    }
     memset( ptr, 0, pool->size );
     return ptr;
 }
@@ -33,7 +39,11 @@ static inline void horizon_object_free( struct horizon_object_pool *pool, void *
         memcpy( ptr, &pool->free, sizeof(pool->free) );
         pool->free = ptr;
     }
-    else free( ptr );
+    else
+    {
+        free( ptr );
+        pool->spilled--;
+    }
 }
 
 #define HORIZON_POOL_PAGE 4096

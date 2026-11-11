@@ -3846,11 +3846,16 @@ static void section_pages_free( void *ptr, size_t size )
 #define HORIZON_MEMFILE_FREE_PAGES(ptr, size) section_pages_free( ptr, size )
 #include "horizon_memfile.h"
 
-/* These freelists are protected by mapping_mutex, like the mapping tree. */
+/* These freelists are protected by mapping_mutex, like the mapping tree. The
+ * tables are no limit: past them objects come from the heap ([MEMPOOL]
+ * backing_heap, mapping_heap), so a program that splits its memory into tens
+ * of thousands of ranges (Mono and Unity commit and protect page by page) gets
+ * them as long as there is heap. A mapping is 128 bytes: the table is 1 MiB
+ * of the runtime's own image whether or not a game uses it. */
 static struct horizon_backing backing_slots[4096];
 static struct horizon_mapping mapping_slots[8192];
-static struct horizon_object_pool backing_pool = { backing_slots, NULL, sizeof(backing_slots[0]), 4096, 0 };
-static struct horizon_object_pool mapping_pool = { mapping_slots, NULL, sizeof(mapping_slots[0]), 8192, 0 };
+static struct horizon_object_pool backing_pool = { backing_slots, NULL, sizeof(backing_slots[0]), 4096, 0, 0 };
+static struct horizon_object_pool mapping_pool = { mapping_slots, NULL, sizeof(mapping_slots[0]), 8192, 0, 0 };
 static struct horizon_page_pool backing_pages;
 /* Backing pages the kernel refused as an alias source, kept until it would
  * take them (keep_refused_source_locked). Under mapping_mutex. */
@@ -4021,7 +4026,8 @@ void horizon_memory_pool_stats( char *buffer, size_t size )
     pthread_mutex_lock( &mapping_mutex );
     pthread_mutex_lock( &section_pages_mutex );
     snprintf( buffer, size, "[MEMPOOL] arena_mb=%u arena_peak_mb=%u arena_reclaims=%llu pooled_allocs=%llu"
-              " block_allocs=%llu shared_allocs=%llu backing_slots=%zu mapping_slots=%zu section_views=%llu"
+              " block_allocs=%llu shared_allocs=%llu backing_slots=%zu backing_heap=%zu mapping_slots=%zu"
+              " mapping_heap=%zu section_views=%llu"
               " anchors=%u anchor_mb=%llu section_failures=%u file_views_on_demand=%u file_chunks_read=%u"
               " refused_sources=%llu refused_held=%u",
               (backing_pages.active_arenas + section_pages.active_arenas) * 2,
@@ -4030,7 +4036,8 @@ void horizon_memory_pool_stats( char *buffer, size_t size )
               backing_pages.hits + section_pages.hits,
               backing_pages.blocks + section_pages.blocks,
               backing_pages.shared + section_pages.shared,
-              backing_pool.used, mapping_pool.used, section_view_maps, section_anchors,
+              backing_pool.used, backing_pool.spilled, mapping_pool.used, mapping_pool.spilled,
+              section_view_maps, section_anchors,
               section_anchor_bytes >> 20, section_failures, horizon_lazy_file_views, horizon_lazy_file_chunks,
               refused_source_total, refused_source_count );
     pthread_mutex_unlock( &section_pages_mutex );
