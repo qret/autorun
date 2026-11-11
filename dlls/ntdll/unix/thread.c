@@ -1401,6 +1401,9 @@ static NTSTATUS spawn_thread( struct thread_data *data )
     pthread_t pthread_id;
     pthread_attr_t attr;
     NTSTATUS status = STATUS_SUCCESS;
+#ifdef __SWITCH__
+    int ret;
+#endif
 
     wine_pthread_sigmask( SIG_BLOCK, &server_block_set, &sigset );
     pthread_attr_init( &attr );
@@ -1416,8 +1419,15 @@ static NTSTATUS spawn_thread( struct thread_data *data )
     InterlockedIncrement( &nb_threads );
 #ifdef __SWITCH__
     __atomic_add_fetch( &horizon_lifecycle.worker_pthreads, 1, __ATOMIC_RELAXED );
-#endif
+    /* A Windows thread of the program: it may take the places kept for those
+     * (HORIZON_THREAD_RESERVE) and wait for one. */
+    horizon_thread_essential++;
+    ret = pthread_create( &pthread_id, &attr, (void * (*)(void *))server_init_thread, data );
+    horizon_thread_essential--;
+    if (ret)
+#else
     if (pthread_create( &pthread_id, &attr, (void * (*)(void *))server_init_thread, data ))
+#endif
     {
         InterlockedDecrement( &nb_threads );
 #ifdef __SWITCH__

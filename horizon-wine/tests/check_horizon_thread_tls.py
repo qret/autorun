@@ -2,12 +2,30 @@
 from pathlib import Path
 import os
 import subprocess
+import re
+import sys
 import tempfile
 
-root = Path(__file__).resolve().parents[2]
+# The tree to read: this one, or another (a mutant) given as the first argument.
+root = Path(sys.argv[1]).resolve() if len(sys.argv) > 1 else Path(__file__).resolve().parents[2]
 source = (root / 'dlls/ntdll/unix/horizon.c').read_text()
 start = source.index('static Result check_thread_local_range(')
 end = source.index('\nstatic void *horizon_mmap_fixed(', start)
+
+
+def function(signature):
+    begin = source.index(signature)
+    pos = source.index('{', begin) + 1
+    depth = 1
+    while depth:
+        depth += (source[pos] == '{') - (source[pos] == '}')
+        pos += 1
+    return source[begin:pos] + '\n'
+
+
+# The places kept for the program's threads (horizon_thread_refused_for_program).
+reserve = re.search(r'^#define HORIZON_THREAD_RESERVE .*', source, re.M).group(0) + '\n'
+reserve += function('static int horizon_threads_free(') + function('static int horizon_thread_refused_for_program(')
 fixture = r'''
 #include <assert.h>
 #include <errno.h>
@@ -58,9 +76,10 @@ static Result svcGetInfo(u64 *value, int type, Handle handle, u64 id) {
   *value = 0xf000;
   return 0;
 }
+static s64 used_threads = 96, used_after_reap = -1;
 static Result svcGetResourceLimitCurrentValue(s64 *value, Handle handle, int resource) {
   assert(handle == 0xf000 && resource == LimitableResource_Threads);
-  *value = 96;
+  *value = used_threads;
   return 0;
 }
 static Result svcGetResourceLimitLimitValue(s64 *value, Handle handle, int resource) {
@@ -77,10 +96,15 @@ static void check_locked(void) { assert(pthread_mutex_trylock(&mapping_mutex) ==
 #define KernelError_OutOfResource 103
 static int may_wait, at_limit, reaped, sleeps, waited_calls, waited_placed, refused_calls;
 static int horizon_thread_may_wait(void) { return may_wait; }
+static __thread int horizon_thread_essential;
+static int others_refused;
+static long long others_left;
+static void horizon_thread_other_refused(long long left) { ++others_refused; others_left = left; }
 static int horizon_threads_at_limit(void) { check_locked(); return at_limit > 0 ? (at_limit--, 1) : 0; }
 static unsigned int horizon_reap_ended_threads(void) {
   assert(!pthread_mutex_trylock(&mapping_mutex));
   pthread_mutex_unlock(&mapping_mutex);
+  if (reaped > 0 && used_after_reap >= 0) used_threads = used_after_reap;
   return reaped > 0 ? (reaped--, 1) : 0;
 }
 static unsigned long long clock_ns = 1000;
@@ -231,6 +255,7 @@ int main(void) {
   close_thread(handle);
   /* ...a creation that may wait joins ended threads first, then waits, outside the lock. */
   may_wait = 1; at_limit = 3; reaped = 1; sleeps = 0; waited_calls = 0; before = creates;
+  horizon_thread_essential = 1;
   assert(!create(&handle) && creates == before + 1 && !at_limit && !reaped && sleeps == 2);
   assert(waited_calls == 1 && waited_placed && !refused_calls);
   close_thread(handle);
@@ -238,15 +263,60 @@ int main(void) {
   at_limit = 1 << 30; sleeps = 0; waited_calls = 0; before = creates;
   assert(create(&handle) == MAKERESULT(Module_Kernel, KernelError_OutOfResource) && creates == before);
   assert(waited_calls == 1 && !waited_placed && refused_calls == 1 && sleeps > 50 && sleeps < 2000);
+  /* Another thread (Mesa's, the profiler's) finding no place is refused
+   * at once, without waiting, while the program runs. */
+  horizon_thread_essential = 0; at_limit = 1; refused_calls = 0; sleeps = 0; waited_calls = 0; before = creates;
+  assert(create(&handle) == MAKERESULT(Module_Kernel, KernelError_OutOfResource) && creates == before);
+  assert(!sleeps && !waited_calls && refused_calls == 1 && !others_refused);
+  at_limit = 0;
+  /* The last HORIZON_THREAD_RESERVE places: another thread is refused before
+   * the kernel is asked, the program's own takes one, and so does any thread
+   * while the runtime starts (nothing may wait then). */
+  resource_info = 1; refused_calls = 0;
+  for (s64 used = 92; used <= 96; ++used) {
+    used_threads = used; others_refused = 0; before = creates;
+    assert(create(&handle) == MAKERESULT(Module_Kernel, KernelError_OutOfResource) && creates == before);
+    assert(others_refused == 1 && others_left == 96 - used && !sleeps && !refused_calls);
+  }
+  used_threads = 91; others_refused = 0;
+  assert(!create(&handle) && !others_refused);
+  close_thread(handle);
+  used_threads = 94;
+  horizon_thread_essential = 1;
+  assert(!create(&handle) && !others_refused);
+  close_thread(handle);
+  horizon_thread_essential = 0; may_wait = 0;
+  assert(!create(&handle) && !others_refused);
+  close_thread(handle);
+  /* Ended threads are joined first: a place that comes free that way is taken. */
+  may_wait = 1; reaped = 1; used_after_reap = 90;
+  assert(!create(&handle) && !others_refused && !reaped);
+  close_thread(handle);
+  reaped = 1; used_threads = 95; used_after_reap = 93;
+  assert(create(&handle) == MAKERESULT(Module_Kernel, KernelError_OutOfResource) && others_refused == 1 && !reaped);
+  /* No word from the kernel: as before. */
+  resource_info = 0; used_threads = 96; used_after_reap = -1; others_refused = 0;
+  assert(!create(&handle) && !others_refused);
+  close_thread(handle);
   may_wait = 0; at_limit = 0;
   assert(!pthread_mutex_trylock(&mapping_mutex));
   assert(!pthread_mutex_unlock(&mapping_mutex));
-  puts("Horizon thread TLS: guest reservations, unused anchor arenas, section holes, 64-bit addresses, failure cleanup and the wait for a place at the limit passed");
+  puts("Horizon thread TLS: guest reservations, unused anchor arenas, section holes, 64-bit addresses, failure cleanup, the wait for a place at the limit and the places kept for the program's threads passed");
 }
 '''
+# Where the places go: a Windows thread (spawn_thread), the server's thread for
+# one (new_thread) and the socket poller are created as the program's threads.
+thread_c = (root / 'dlls/ntdll/unix/thread.c').read_text()
+for text, call in ((thread_c, 'pthread_create( &pthread_id, &attr, (void * (*)(void *))server_init_thread, data );'),
+                   (source, 'errno = pthread_create( &thread, NULL, horizon_server_thread, thread_connection );'),
+                   (source, 'error = pthread_create( &horizon_sock_poller_thread_id, NULL, horizon_sock_poller_thread, NULL );')):
+    at = text.index(call)
+    assert text.rindex('horizon_thread_essential++;', 0, at) > at - 200, call
+    assert text.index('horizon_thread_essential--;', at) < at + len(call) + 40, call
+
 with tempfile.TemporaryDirectory(prefix='horizon-thread-tls-') as directory:
     path = Path(directory)
-    (path / 'tls.c').write_text(fixture + source[start:end] + tests)
+    (path / 'tls.c').write_text(fixture + reserve + source[start:end] + tests)
     subprocess.run([os.environ.get('CC', 'clang'), '-std=gnu11', '-Wall', '-Wextra', '-Werror',
                     '-pthread', '-fsanitize=address,undefined', '-I', str(root / 'include'),
                     str(path / 'tls.c'), '-o', str(path / 'tls')], check=True)

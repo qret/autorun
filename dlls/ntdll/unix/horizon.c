@@ -13082,7 +13082,11 @@ static int horizon_server_handle_new_thread( struct horizon_server_connection *c
         return horizon_server_write_reply( connection->reply_fd, &reply, sizeof(reply), NULL, 0 );
     }
 
-    if ((errno = pthread_create( &thread, NULL, horizon_server_thread, thread_connection )))
+    /* The connection thread is the Windows thread's other half: as needed as it. */
+    horizon_thread_essential++;
+    errno = pthread_create( &thread, NULL, horizon_server_thread, thread_connection );
+    horizon_thread_essential--;
+    if (errno)
     {
         pthread_mutex_lock( &horizon_server_objects_mutex );
         horizon_server_end_thread_locked( thread_connection );
@@ -14245,8 +14249,14 @@ static void *horizon_sock_poller_thread( void *param )
 
 static void horizon_sock_poller_start(void)
 {
+    int error;
+
     if (__atomic_exchange_n( &horizon_sock_poller_running, 1, __ATOMIC_ACQ_REL )) return;
-    if (!pthread_create( &horizon_sock_poller_thread_id, NULL, horizon_sock_poller_thread, NULL ))
+    /* The server's: the program's sockets need it. */
+    horizon_thread_essential++;
+    error = pthread_create( &horizon_sock_poller_thread_id, NULL, horizon_sock_poller_thread, NULL );
+    horizon_thread_essential--;
+    if (!error)
     {
         pthread_detach( horizon_sock_poller_thread_id );
     }
@@ -18077,12 +18087,28 @@ int horizon_server_sync_call( unsigned int tid, const void *message, const void 
 /* How the process's threads are spent against the kernel's limit (96 for an
  * application): [BUDGET] gives the threads in use, the limit and the peak, the
  * Windows threads, the server's connection threads, the creations refused and
- * the waits for a place (lost/all) with the time spent in them. Every 30 s
- * while the server works, and at the first, second, fourth... refusal while a
- * program runs. */
+ * the waits for a place (lost/all) with the time spent in them, then the
+ * places kept for the program's threads and how many other threads were
+ * refused for them. Every 30 s while the server works, and at the first,
+ * second, fourth... refusal while a program runs. */
 #define HORIZON_BUDGET_REPORT_NS 30000000000ull
 
-static unsigned int horizon_threads_refused;
+/* While a program runs, the last HORIZON_THREAD_RESERVE places are kept for
+ * the threads it needs (horizon_thread_essential): its Windows threads and
+ * the server's threads for them. Any other thread asking for one then -- a
+ * queue Mesa adds as it goes, the profiler's -- is refused at once instead of
+ * waiting up to 20 s for a place: Mesa asked 13 times from DXVK's dxvk-cs
+ * thread in Megabonk, waited 20 s each time, was refused each time and went
+ * on without it (4 minutes of a still screen). Four places are two more
+ * Windows threads with Standard sync, where each has a connection thread
+ * (FMOD's one more thread was what Megabonk lacked), or with the server pool
+ * one more Windows thread and the two workers the pool may add while its own
+ * wait inside a request. */
+#define HORIZON_THREAD_RESERVE 4
+
+__thread int horizon_thread_essential;
+
+static unsigned int horizon_threads_refused, horizon_threads_others_refused;
 static unsigned int horizon_threads_waits, horizon_threads_waits_lost;
 static unsigned long long horizon_threads_waited_ns;
 static unsigned long long horizon_budget_reported;
@@ -18101,14 +18127,16 @@ static void horizon_thread_budget_report( void )
         svcCloseHandle( resource );
     }
     snprintf( line, sizeof(line),
-              "[BUDGET] threads=%lld/%lld peak=%lld windows=%d servers=%d refused=%u waits=%u/%u waited_ms=%llu",
+              "[BUDGET] threads=%lld/%lld peak=%lld windows=%d servers=%d refused=%u waits=%u/%u waited_ms=%llu "
+              "reserve=%d others_refused=%u",
               (long long)used, (long long)limit, (long long)peak,
               (int)__atomic_load_n( &horizon_lifecycle.tebs, __ATOMIC_RELAXED ),
               (int)__atomic_load_n( &horizon_lifecycle.connections, __ATOMIC_RELAXED ),
               __atomic_load_n( &horizon_threads_refused, __ATOMIC_RELAXED ),
               __atomic_load_n( &horizon_threads_waits_lost, __ATOMIC_RELAXED ),
               __atomic_load_n( &horizon_threads_waits, __ATOMIC_RELAXED ),
-              __atomic_load_n( &horizon_threads_waited_ns, __ATOMIC_RELAXED ) / 1000000ull );
+              __atomic_load_n( &horizon_threads_waited_ns, __ATOMIC_RELAXED ) / 1000000ull,
+              HORIZON_THREAD_RESERVE, __atomic_load_n( &horizon_threads_others_refused, __ATOMIC_RELAXED ) );
     wine_nx_runtime_trace( line );
 }
 
@@ -18163,15 +18191,34 @@ static void horizon_thread_waited( unsigned long long ns, int placed )
     wine_nx_runtime_trace( line );
 }
 
-/* At the first note of a long wait: where the waiting thread was called from. */
-static void horizon_thread_still_waiting( unsigned long long ns, int first )
+/* Appends where the calling thread was called from (its frame chain on a libnx
+ * stack; nothing on Wine's) to line. Inlined, so the chain starts at the
+ * function that reports. */
+static inline __attribute__((always_inline)) void horizon_thread_append_callers( char *line, size_t size, int len )
 {
     Thread *self = threadGetSelf();
     uintptr_t low = self ? (uintptr_t)self->stack_mirror : 0;
     uintptr_t high = self ? low + self->stack_sz : 0;
     uintptr_t *frame = __builtin_frame_address( 0 );
+    int depth;
+
+    for (depth = 0; depth < 12 && len > 0 && len < (int)size - 20; depth++)
+    {
+        uintptr_t *next;
+
+        if ((uintptr_t)frame < low || (uintptr_t)frame + 16 > high || ((uintptr_t)frame & 15)) break;
+        len += snprintf( line + len, size - len, " %#lx", (unsigned long)frame[1] );
+        next = (uintptr_t *)frame[0];
+        if (next <= frame) break;
+        frame = next;
+    }
+}
+
+/* At the first note of a long wait: where the waiting thread was called from. */
+static void horizon_thread_still_waiting( unsigned long long ns, int first )
+{
     char line[256];
-    int len, depth;
+    int len;
 
     snprintf( line, sizeof(line), "[THREAD] limit reached; still waiting for a place after %llu s",
               ns / 1000000000ull );
@@ -18179,17 +18226,25 @@ static void horizon_thread_still_waiting( unsigned long long ns, int first )
     if (!first) return;
     len = snprintf( line, sizeof(line), "[THREAD] the thread waiting for a place: h=%#x, called from",
                     threadGetCurHandle() );
-    for (depth = 0; depth < 12 && len > 0 && len < (int)sizeof(line) - 20; depth++)
-    {
-        uintptr_t *next;
-
-        if ((uintptr_t)frame < low || (uintptr_t)frame + 16 > high || ((uintptr_t)frame & 15)) break;
-        len += snprintf( line + len, sizeof(line) - len, " %#lx", (unsigned long)frame[1] );
-        next = (uintptr_t *)frame[0];
-        if (next <= frame) break;
-        frame = next;
-    }
+    horizon_thread_append_callers( line, sizeof(line), len );
     wine_nx_runtime_trace( line );
+}
+
+/* A thread the program does not need refused for the places kept for it: the
+ * first 8 times, then at powers of two, with where it was asked for. */
+static void horizon_thread_other_refused( long long left )
+{
+    unsigned int refused = __atomic_add_fetch( &horizon_threads_others_refused, 1, __ATOMIC_RELAXED );
+    char line[256];
+    int len;
+
+    if (refused > 8 && (refused & (refused - 1))) return;
+    len = snprintf( line, sizeof(line), "[THREAD] refused at once, not a thread of the program: %lld places left, "
+                    "%d kept for its threads (refusal %u); h=%#x, called from", left, HORIZON_THREAD_RESERVE,
+                    refused, threadGetCurHandle() );
+    horizon_thread_append_callers( line, sizeof(line), len );
+    wine_nx_runtime_trace( line );
+    if (!(refused & (refused - 1))) horizon_thread_budget_report();
 }
 
 int horizon_pthread_ended( pthread_t thread )
@@ -18238,7 +18293,8 @@ static unsigned int horizon_reap_ended_threads( void )
     return horizon_zombie_reap_ended( &horizon_server_zombies ) + horizon_join_ended_thread();
 }
 
-static int horizon_threads_at_limit( void )
+/* The places left among the process's threads, when the kernel says. */
+static int horizon_threads_free( long long *left )
 {
     s64 used = 0, limit = 0;
     u64 resource = 0;
@@ -18248,7 +18304,30 @@ static int horizon_threads_at_limit( void )
     rc = svcGetResourceLimitCurrentValue( &used, resource, LimitableResource_Threads );
     if (R_SUCCEEDED(rc)) rc = svcGetResourceLimitLimitValue( &limit, resource, LimitableResource_Threads );
     svcCloseHandle( resource );
-    return R_SUCCEEDED(rc) && limit > 0 && used >= limit;
+    if (R_FAILED(rc) || limit <= 0) return 0;
+    *left = limit - used;
+    return 1;
+}
+
+static int horizon_threads_at_limit( void )
+{
+    long long left;
+
+    return horizon_threads_free( &left ) && left <= 0;
+}
+
+/* A creation that is not of the program's threads (horizon_thread_essential)
+ * while it runs, with no more places than the program keeps: refused at once,
+ * after joining the threads that have ended. */
+static int horizon_thread_refused_for_program( void )
+{
+    long long left;
+
+    if (horizon_thread_essential || !horizon_thread_may_wait()) return 0;
+    if (!horizon_threads_free( &left ) || left > HORIZON_THREAD_RESERVE) return 0;
+    if (horizon_reap_ended_threads() && (!horizon_threads_free( &left ) || left > HORIZON_THREAD_RESERVE)) return 0;
+    horizon_thread_other_refused( left );
+    return 1;
 }
 
 static void *horizon_server_thread( void *param )
@@ -22484,11 +22563,15 @@ Result __wrap_svcCreateThread( Handle *handle, ThreadFunc entry, void *arg, void
     unsigned int retries = 0;
     Result rc;
 
+    if (horizon_thread_refused_for_program()) return MAKERESULT( Module_Kernel, KernelError_OutOfResource );
     for (;;)
     {
-        int may_wait = horizon_thread_may_wait();
+        int running = horizon_thread_may_wait();
+        /* Only the program's threads wait for a place; another one that
+         * finds none (it raced a creation past the reserve) is refused. */
+        int may_wait = running && horizon_thread_essential;
 
-        rc = horizon_create_thread_once( handle, entry, arg, stack, priority, core, may_wait, &retries );
+        rc = horizon_create_thread_once( handle, entry, arg, stack, priority, core, running, &retries );
         if (rc != MAKERESULT( Module_Kernel, KernelError_OutOfResource ) || !may_wait) break;
         if (horizon_reap_ended_threads()) continue;
         now = armTicksToNs( armGetSystemTick() );

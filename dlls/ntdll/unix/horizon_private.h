@@ -35,6 +35,9 @@ extern void wine_nx_thread_affinity_fixed( void ) __attribute__((weak));
 extern void wine_nx_thread_set_name( unsigned int tid, const char *name ) __attribute__((weak));
 extern void wine_nx_thread_set_affinity( unsigned int tid, unsigned int mask ) __attribute__((weak));
 extern __thread int horizon_suspend_pending;
+/* Raised around the creation of a thread the program needs: its Windows
+ * threads and the server's threads that serve them (horizon.c). */
+extern __thread int horizon_thread_essential;
 extern void horizon_wait_suspend_arm64ec(void);
 extern void horizon_get_memory_info( unsigned long long *total, unsigned long long *used );
 extern void horizon_get_address_space_limits( void **start, void **limit );
