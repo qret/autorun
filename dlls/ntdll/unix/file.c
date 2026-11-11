@@ -2250,6 +2250,77 @@ static unsigned int server_get_unix_name( HANDLE handle, char **unix_name )
 }
 
 #ifdef __SWITCH__
+/* The last opens of a module that failed, wherever the loader looked: a
+ * 32-bit program's loader is the i386 ntdll, whose opens come here through
+ * WoW64, and its log says only "Library Core.dll (which is needed by ...) not
+ * found" (POSTAL 2). The 64-bit loader keeps its own (loader.c,
+ * wine_nx_loader_last_open_path). */
+#define HORIZON_DLL_OPENS 12
+
+static struct
+{
+    char name[264];
+    unsigned int status;
+} horizon_dll_opens[HORIZON_DLL_OPENS];
+static unsigned int horizon_dll_open_count;
+
+static BOOL horizon_is_module_name( const UNICODE_STRING *name )
+{
+    static const char extensions[][5] = { ".dll", ".drv", ".ocx", ".asi", ".cpl" };
+    unsigned int i, j, len = name && name->Buffer ? name->Length / sizeof(WCHAR) : 0;
+
+    if (len < 5) return FALSE;
+    for (i = 0; i < ARRAY_SIZE(extensions); i++)
+    {
+        for (j = 0; j < 4; j++)
+        {
+            WCHAR ch = name->Buffer[len - 4 + j];
+            if (ch >= 'A' && ch <= 'Z') ch += 'a' - 'A';
+            if (ch != (unsigned char)extensions[i][j]) break;
+        }
+        if (j == 4) return TRUE;
+    }
+    return FALSE;
+}
+
+static void horizon_note_dll_open( const UNICODE_STRING *name, unsigned int status )
+{
+    unsigned int i, len, slot;
+
+    if (!status || !horizon_is_module_name( name )) return;
+    slot = __atomic_fetch_add( &horizon_dll_open_count, 1, __ATOMIC_RELAXED ) % HORIZON_DLL_OPENS;
+    len = name->Length / sizeof(WCHAR);
+    if (len > sizeof(horizon_dll_opens[slot].name) - 1) len = sizeof(horizon_dll_opens[slot].name) - 1;
+    for (i = 0; i < len; i++)
+    {
+        WCHAR ch = name->Buffer[i];
+        horizon_dll_opens[slot].name[i] = ch >= 0x20 && ch < 0x7f ? (char)ch : '?';
+    }
+    horizon_dll_opens[slot].name[len] = 0;
+    horizon_dll_opens[slot].status = status;
+}
+
+/* For a program that ends because a module was not found (process.c,
+ * NtTerminateProcess): where the loader looked last, oldest first. */
+void wine_nx_report_dll_opens( unsigned int exit_code, void (*trace)( const char *msg ) )
+{
+    unsigned int i, count = __atomic_load_n( &horizon_dll_open_count, __ATOMIC_RELAXED );
+    unsigned int first = count > HORIZON_DLL_OPENS ? count - HORIZON_DLL_OPENS : 0;
+    char buf[400];
+
+    if (exit_code != (unsigned int)STATUS_DLL_NOT_FOUND && exit_code != (unsigned int)STATUS_ENTRYPOINT_NOT_FOUND)
+        return;
+    snprintf( buf, sizeof(buf), "[LDR] the program ended with %08x; the last %u opens of a module that failed, "
+              "oldest first:", exit_code, count - first );
+    trace( buf );
+    for (i = first; i < count; i++)
+    {
+        snprintf( buf, sizeof(buf), "[LDR] dll open=%s status=%08x", horizon_dll_opens[i % HORIZON_DLL_OPENS].name,
+                  horizon_dll_opens[i % HORIZON_DLL_OPENS].status );
+        trace( buf );
+    }
+}
+
 /* The fork's own Windows modules (horizon_fork_dlls.h): the runtime fills the
  * list before the program's first module is loaded (runtime.c,
  * runtime_fork_dlls_prepare) and leaves it as it is after that. */
@@ -5300,6 +5371,9 @@ NTSTATUS WINAPI NtCreateFile( HANDLE *handle, ACCESS_MASK access, OBJECT_ATTRIBU
     }
 
  done:
+#ifdef __SWITCH__
+    horizon_note_dll_open( attr->ObjectName, status );
+#endif
     free( unix_name );
     free( nt_name.Buffer );
     return io->Status = status;

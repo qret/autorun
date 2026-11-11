@@ -993,12 +993,15 @@ NTSTATUS WINAPI NtTerminateProcess( HANDLE handle, LONG exit_code )
         }
         if (&wine_nx_runtime_trace)
         {
+            /* file.c: where a module that was not found was looked for. */
+            extern void wine_nx_report_dll_opens( unsigned int exit_code, void (*trace)( const char *msg ) );
             char buf[96];
             if (&wine_nx_runtime_dump_std_streams) wine_nx_runtime_dump_std_streams();
             horizon_lifecycle_report( "final", HandleToULong( NtCurrentTeb()->ClientId.UniqueThread ),
                                       exit_code );
             snprintf( buf, sizeof(buf), "[EXIT] NtTerminateProcess(self) exit_code=0x%08x", (unsigned)exit_code );
             wine_nx_runtime_trace( buf );
+            wine_nx_report_dll_opens( exit_code, wine_nx_runtime_trace );
         }
         {
             /* The runtime ends the process; without it there is nothing to
