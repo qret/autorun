@@ -89,6 +89,10 @@ static int managed( const char *path )
         { "drive_c/dxvk/", ".dll;" }, { "drive_c/dxvk64/", ".dll;" },
         { "drive_c/vkd3d/", ".dll;" }, { "drive_c/vkd3d64/", ".dll;" },
         { "licenses/", ".txt;" },
+        /* The fork's own Windows modules and their list (horizon_fork_dlls.h):
+         * a release replaces them with the runtime they go with. */
+        { "fork-dlls/system32/", ".dll;" }, { "fork-dlls/syswow64/", ".dll;" },
+        { "fork-dlls/", ".txt;" },
     };
     unsigned int i;
     const char *ext;

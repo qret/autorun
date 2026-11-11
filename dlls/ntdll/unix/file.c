@@ -51,6 +51,7 @@
 # include <sys/statvfs.h>
 # include "horizon_runtime_paths.h"
 # include "horizon_cdrom.h"
+# include "horizon_fork_dlls.h"
 #endif
 #ifdef HAVE_SYS_SYSCALL_H
 # include <sys/syscall.h>
@@ -2247,6 +2248,42 @@ static unsigned int server_get_unix_name( HANDLE handle, char **unix_name )
     }
     return ret;
 }
+
+#ifdef __SWITCH__
+/* The fork's own Windows modules (horizon_fork_dlls.h): the runtime fills the
+ * list before the program's first module is loaded (runtime.c,
+ * runtime_fork_dlls_prepare) and leaves it as it is after that. */
+struct horizon_fork_dlls horizon_fork_dlls;
+/* Which of them an open was given, one bit each (runtime.c reads it). */
+unsigned int horizon_fork_dlls_opened;
+
+/* An open that reads C:\windows\system32\<name> or syswow64\<name> for a
+ * module of the list gets the fork's file in its place. */
+static void horizon_fork_dll_redirect( char **unix_name, ACCESS_MASK access, ULONG disposition, ULONG options )
+{
+    extern void wine_nx_runtime_trace( const char *msg ) __attribute__((weak));
+    unsigned int bit;
+    char *path;
+    int index;
+
+    if (!horizon_fork_dlls_read_only( access, disposition, options ) ||
+        (index = horizon_fork_dlls_find( &horizon_fork_dlls, WINE_NX_RUNTIME_WINDOWS, *unix_name )) < 0)
+        return;
+    if (asprintf( &path, "%s/%s/%s", WINE_NX_SHARED_ROOT, HORIZON_FORK_DLLS_FOLDER,
+                  horizon_fork_dlls.dlls[index].path ) < 0)
+        return;
+    free( *unix_name );
+    *unix_name = path;
+    bit = 1u << index;
+    if (!(__atomic_fetch_or( &horizon_fork_dlls_opened, bit, __ATOMIC_RELAXED ) & bit) && &wine_nx_runtime_trace)
+    {
+        char line[128];
+
+        snprintf( line, sizeof(line), "[FORKDLL] %s from fork-dlls", horizon_fork_dlls.dlls[index].path );
+        wine_nx_runtime_trace( line );
+    }
+}
+#endif
 
 #ifdef __SWITCH__
 /* The disc drive (horizon_cdrom.h), looked at once a process: the player
@@ -5205,6 +5242,11 @@ NTSTATUS WINAPI NtCreateFile( HANDLE *handle, ACCESS_MASK access, OBJECT_ATTRIBU
     if (!status && horizon_cdrom_holds( unix_name ) &&
         (status = horizon_cdrom_open_status( access, disposition, options, ea_length, !created )))
         goto done;
+#endif
+#ifdef __SWITCH__
+    /* A module of the fork's own build, read in place of the DLL repository's. */
+    if (!status && !created && horizon_fork_dlls.count)
+        horizon_fork_dll_redirect( &unix_name, access, disposition, options );
 #endif
 
     if (status == STATUS_SUCCESS)

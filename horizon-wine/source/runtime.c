@@ -25,6 +25,7 @@
 #include "horizon_private.h"
 #include "horizon_runtime_paths.h"
 #include "horizon_cdrom.h"
+#include "horizon_fork_dlls.h"
 #include "launcher.h"
 #include "low_window.h"
 #include "autorun_install.h"
@@ -526,6 +527,13 @@ static char runtime_extra_environment[720];
 static size_t runtime_extra_environment_size;
 static unsigned int runtime_window_shift;
 #define RUNTIME_FEX_WINDOW_DLL "libwow64fex-window.dll"
+/* The fork's own Windows modules and FEX (horizon_fork_dlls.h): on for every
+ * game unless fork-dlls is false in config/settings.json (an older card's
+ * no-fork-dlls.txt is moved into it), and for one game unless fork-dlls=0 in
+ * its settings or no-fork-dlls.txt in its folder. */
+static int runtime_fork_dlls = 1;
+static int runtime_fork_game;
+extern struct horizon_fork_dlls horizon_fork_dlls;  /* dlls/ntdll/unix/file.c */
 static int runtime_four_cores;
 static int runtime_dxvk_hud;
 static char runtime_vkd3d_version[32];
@@ -2645,6 +2653,70 @@ static void runtime_start_x86_thread( PRTL_THREAD_START_ROUTINE entry, void *arg
 
 extern void wine_nx_load_apiset_dll(void);
 
+/* The list of the fork's own modules this game uses (horizon_fork_dlls.h),
+ * before its first module is loaded. Without fork-dlls/fork-dlls.txt nothing
+ * is said and nothing changes. fork_fex: the game runs with the fork's FEX
+ * (alias window or fork build), which a module marked "fex" needs. */
+static void runtime_fork_dlls_prepare( int enabled, int fork_fex )
+{
+    static const char list_path[] = WINE_NX_SHARED_ROOT "/" HORIZON_FORK_DLLS_FOLDER "/" HORIZON_FORK_DLLS_LIST;
+    static struct horizon_fork_dlls listed;
+    char data[2048];
+    unsigned int i;
+    size_t size;
+    FILE *file;
+
+    memset( &horizon_fork_dlls, 0, sizeof(horizon_fork_dlls) );
+    if (!(file = fopen( list_path, "rb" ))) return;
+    size = fread( data, 1, sizeof(data), file );
+    fclose( file );
+    if (!enabled)
+    {
+        log_line( "[FORKDLL] off for this game (%s); the DLL repository's modules run it",
+                  runtime_fork_dlls ? "fork-dlls=0 in its settings or no-fork-dlls.txt in its folder"
+                                    : "fork-dlls: false in settings.json" );
+        return;
+    }
+    if (size == sizeof(data) || horizon_fork_dlls_parse( data, size, &listed ))
+    {
+        log_line( "[FORKDLL] %s cannot be read; none of the fork's modules is used", list_path );
+        return;
+    }
+    if (strcmp( listed.commit, AUTORUN_COMMIT ))
+    {
+        log_line( "[FORKDLL] the modules in fork-dlls are of build %s and this runtime is %s; none is used",
+                  listed.commit, AUTORUN_COMMIT[0] ? AUTORUN_COMMIT : "unknown" );
+        return;
+    }
+    memcpy( horizon_fork_dlls.commit, listed.commit, sizeof(horizon_fork_dlls.commit) );
+    for (i = 0; i < listed.count; i++)
+    {
+        const struct horizon_fork_dll *dll = &listed.dlls[i];
+        const char *leaf = strrchr( dll->path, '/' ) + 1;
+        char path[160];
+        struct stat st;
+
+        snprintf( path, sizeof(path), "%s/%s/%s", WINE_NX_SHARED_ROOT, HORIZON_FORK_DLLS_FOLDER, dll->path );
+        /* The runtime maps ntdll.dll by its path (map_pe_image), past this
+         * list; a fork ntdll.dll would meet the DLL repository's. */
+        if (!strcmp( leaf, "ntdll.dll" ))
+            log_line( "[FORKDLL] %s: the runtime does not take ntdll.dll from fork-dlls; the DLL repository's is used",
+                      dll->path );
+        else if (stat( path, &st ) || (unsigned long long)st.st_size != dll->size)
+            log_line( "[FORKDLL] %s: %s %llu bytes; the DLL repository's is used", dll->path,
+                      access( path, F_OK ) ? "missing, the list has" : "not the size the list has,",
+                      dll->size );
+        else if ((dll->needs & HORIZON_FORK_DLL_NEEDS_FEX) && !fork_fex)
+            log_line( "[FORKDLL] %s needs the fork's FEX, which this game does not run with; "
+                      "the DLL repository's is used", dll->path );
+        else
+        {
+            horizon_fork_dlls.dlls[horizon_fork_dlls.count++] = *dll;
+            log_line( "[FORKDLL] %s ready (%llu bytes, build %s)", dll->path, dll->size, listed.commit );
+        }
+    }
+}
+
 static NTSTATUS runtime_start_wow64( void *module, void *entry,
                                      RTL_USER_PROCESS_PARAMETERS *params,
                                      const UNICODE_STRING *main_nt_name, BOOL autorun )
@@ -4470,6 +4542,8 @@ int main( int argc, char **argv )
     runtime_dxvk_on_add = wine_nx_config_bool( &runtime_config, "dxvk-for-new-games", 1 );
     wine_nx_swkbd_auto_enabled = config_bool( "keyboard-on-text-focus", 1, "no-swkbd-auto.txt", 1 );
     log_line( "[INIT] on-screen keyboard opens on text focus: %s", wine_nx_swkbd_auto_enabled ? "yes" : "no" );
+    runtime_fork_dlls = config_bool( "fork-dlls", 1, "no-fork-dlls.txt", 1 );
+    log_line( "[INIT] the fork's own Windows modules and FEX (fork-dlls): %s", runtime_fork_dlls ? "on" : "off" );
     if (runtime_config_moved && wine_nx_config_save( &runtime_config, CONFIG_FILE ))
         log_line( "[CONFIG] settings written to %s", CONFIG_FILE );
 #ifdef WINE_NX_MESA_SWITCH
@@ -4668,6 +4742,7 @@ int main( int argc, char **argv )
         runtime_d3d = LAUNCHER_D3D_DXVK;
         runtime_dxvk_source = DXVK_SOURCE_OFFICIAL;
         runtime_dxvk_hud = 0;
+        runtime_fork_game = 1;
 #ifdef WINE_NX_FEX
         runtime_fex = 1;
 #else
@@ -4692,6 +4767,7 @@ int main( int argc, char **argv )
             launcher_settings_read( &kv, &settings );
             horizon_fast_sync_enabled = settings.fast_sync;
             wine_nx_lazy_file_views = settings.lazy_file_views;
+            runtime_fork_game = settings.fork_dlls;
 #ifdef WINE_NX_FEX
             runtime_fex = settings.fex;
 #endif
@@ -4782,6 +4858,16 @@ int main( int argc, char **argv )
         if (length > 0 && (size_t)length < sizeof(marker) && !access( marker, F_OK ))
             wine_nx_lazy_file_views = 1;
     }
+    /* The fork's modules and FEX left out for one game: no-fork-dlls.txt in its folder. */
+    if (runtime_fork_game)
+    {
+        char marker[520];
+        const char *slash = strrchr( target, '/' );
+        int length = slash ? snprintf( marker, sizeof(marker), "%.*sno-fork-dlls.txt",
+                                       (int)(slash + 1 - target), target ) : -1;
+
+        if (length > 0 && (size_t)length < sizeof(marker) && !access( marker, F_OK )) runtime_fork_game = 0;
+    }
 
     horizon_server_profile_enabled = runtime_profile;
     open_game_log( target );
@@ -4855,6 +4941,7 @@ int main( int argc, char **argv )
     }
     log_line( "[CPU] %s", target_machine == IMAGE_FILE_MACHINE_ARM64 ? "Native ARM64" :
                          runtime_fex_window ? "FEX-2609, alias window build" : runtime_fex ? "FEX-2609" : "Box64" );
+    runtime_fork_dlls_prepare( runtime_fork_dlls && runtime_fork_game, runtime_fex_window );
     /* Before any guest code runs or its image is mapped: keep the window's
      * addresses for it and tell Box64 where it is. */
     if (window_game && target_machine == IMAGE_FILE_MACHINE_I386)

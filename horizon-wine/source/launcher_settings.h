@@ -192,6 +192,7 @@ struct launcher_settings
      * there is one), 0 any, 1 the low 4 GB of Autorun 32-bit. */
     int address_space;
     int lazy_file_views;  /* views of files read from the card on demand */
+    int fork_dlls;        /* the fork's own Windows modules and FEX; fork-dlls=0 turns them off for the game */
     int framebuffer;  /* 1: windows go to the framebuffer, 0: through the compositor */
     enum launcher_d3d_renderer d3d;
     enum dxvk_source dxvk_source;
@@ -417,6 +418,7 @@ static inline void launcher_settings_read( const struct launcher_kv *kv, struct 
          * fixed-low games; a game set to it is now Auto. */
     }
     settings->lazy_file_views = launcher_setting_state( kv, "lazy-file-views" ) == 1;
+    settings->fork_dlls = launcher_setting_state( kv, "fork-dlls" ) != 0;
     settings->framebuffer = -1;
     if (launcher_kv_get( kv, "windows", value, sizeof(value) ))
     {
@@ -504,6 +506,7 @@ static inline int launcher_settings_write( struct launcher_kv *kv, const struct 
            launcher_kv_set( kv, "address-space", settings->address_space < 0 ? NULL :
                                                  settings->address_space ? "32-bit" : "any" ) &&
            launcher_kv_set( kv, "lazy-file-views", settings->lazy_file_views ? "1" : NULL ) &&
+           launcher_kv_set( kv, "fork-dlls", settings->fork_dlls ? NULL : "0" ) &&
            launcher_kv_set( kv, "windows", settings->framebuffer < 0 ? NULL :
                                            settings->framebuffer ? "framebuffer" : "compositor" ) &&
            launcher_kv_set( kv, "d3d9", NULL ) &&

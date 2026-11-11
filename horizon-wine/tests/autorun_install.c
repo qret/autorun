@@ -16,12 +16,13 @@ static void test_managed(void)
         "wine-nx-runtime.nro", "build-manifest.json", "drive_c/dxvk64/dxgi.dll",
         "drive_c/windows/system32/ntdll.dll", "drive_c/windows/syswow64/kernel32.dll",
         "share/wine/nls/locale.nls", "share/wine/fonts/tahoma.ttf",
-        "licenses/Wine-LGPL.txt"
+        "licenses/Wine-LGPL.txt", "fork-dlls/system32/wow64.dll", "fork-dlls/fork-dlls.txt"
     };
     const char *keep[] = {
         "config/launcher.txt", "registry/user.reg", "drive_c/users/Switch/save.dat",
         "drive_c/windows/custom.ini", "drive_c/windows/system32/ntdll.dll/child",
-        "../wine-nx-runtime.nro", "drive_c/windows/system32/../ntdll.dll"
+        "../wine-nx-runtime.nro", "drive_c/windows/system32/../ntdll.dll",
+        "fork-dlls/system32/sub/wow64.dll", "fork-dlls/notes.ini", "fork-dlls/system32/readme.txt"
     };
     for (unsigned i = 0; i < sizeof(replace) / sizeof(*replace); i++) assert(managed(replace[i]));
     for (unsigned i = 0; i < sizeof(keep) / sizeof(*keep); i++) assert(!managed(keep[i]));

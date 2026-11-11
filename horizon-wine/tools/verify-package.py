@@ -51,6 +51,25 @@ if own_fex.exists():
         assert f"Name: {name}\n" in fex_exports, f"{fex_window} lacks {name}"
     assert b"WINE_NX_FEX_WINDOW_SHIFT" in own_fex.read_bytes(), f"{fex_window} is not the alias window build"
     assert (stage / "licenses/FEX-MIT.txt").is_file(), "FEX's license is not beside its module"
+# The fork's own modules (dlls/ntdll/unix/horizon_fork_dlls.h): in fork-dlls/,
+# each listed with its size in fork-dlls.txt, and nothing there unlisted.
+fork_dlls = stage / "fork-dlls"
+if fork_dlls.is_dir():
+    listing = (fork_dlls / "fork-dlls.txt").read_text()
+    assert re.search(r"^commit [0-9a-f]{10,}$", listing, re.M), "fork-dlls.txt names no commit"
+    listed = set()
+    for line in listing.splitlines():
+        if not line or line.startswith(("#", "commit ")):
+            continue
+        path, size, *needs = line.split()
+        folder, name = path.split("/")
+        assert folder in ("system32", "syswow64") and name == name.lower() and set(needs) <= {"fex"}, line
+        assert name != "ntdll.dll", "the runtime maps ntdll.dll by its path; fork-dlls cannot replace it"
+        assert (fork_dlls / path).stat().st_size == int(size), f"fork-dlls/{path} is not {size} bytes"
+        assert (dlls / "drive_c/windows" / path).is_file(), f"fork-dlls/{path} replaces no module of the DLL repository"
+        listed.add(path)
+    present = {p.relative_to(fork_dlls).as_posix() for p in fork_dlls.rglob("*") if p.is_file()} - {"fork-dlls.txt"}
+    assert present == listed, f"fork-dlls holds {sorted(present - listed)} unlisted, lacks {sorted(listed - present)}"
 
 wow64 = card("drive_c/windows/system32/wow64.dll")
 assert "Name: __wine_switch_cpu_dll" in inspect(wow64, "--coff-exports"), "Missing Switch CPU selection export"
@@ -108,5 +127,5 @@ for gone in ("run-entry.txt", "verbose.txt", "profile.txt", "framebuffer.txt", "
 assert (stage / "share/wine/nls/locale.nls").exists()
 for folder in ("drive_c/windows/fonts", "share/wine/fonts"):
     assert list((stage / folder).glob("*.ttf")), folder
-print("Autorun package: no modules of its own but the alias window FEX, setups and CPU exports against the DLL "
-      "repository, NRO and settings passed")
+print("Autorun package: no modules of its own in system32/syswow64 but its FEX builds, fork-dlls as listed, "
+      "setups and CPU exports against the DLL repository, NRO and settings passed")

@@ -402,6 +402,28 @@ else:
         print(f'{fex_window.name} staged')
     else:
         print(f'{fex_window.name} not built; fixed-low games in the alias window will use Box64')
+    # The fork's own Windows modules (tools/build-fork-dlls.sh), in fork-dlls/
+    # with their list, which names the runtime's commit: the runtime takes
+    # them only with the runtime they were built with (horizon_fork_dlls.h).
+    fork_dlls = horizon_wine / 'build-fork-dlls'
+    if (fork_dlls / 'fork-dlls.txt').is_file():
+        listing = (fork_dlls / 'fork-dlls.txt').read_text()
+        commit = re.search(r'^commit ([0-9a-f]+)$', listing, re.M).group(1)
+        nro_bytes = (stage / 'wine-nx-runtime.nro').read_bytes()
+        assert commit.encode() + b'\0' in nro_bytes, \
+            f'fork-dlls.txt is of commit {commit}, which the runtime was not built from; rebuild both'
+        for line in listing.splitlines():
+            if not line or line.startswith(('#', 'commit ')):
+                continue
+            path, size = line.split()[:2]
+            source = fork_dlls / path
+            assert source.is_file() and source.stat().st_size == int(size), f'{source} is not the size {size} listed'
+            (stage / 'fork-dlls' / path).parent.mkdir(parents=True, exist_ok=True)
+            shutil.copy2(source, stage / 'fork-dlls' / path)
+            print(f'fork-dlls/{path} staged')
+        shutil.copy2(fork_dlls / 'fork-dlls.txt', stage / 'fork-dlls/fork-dlls.txt')
+    else:
+        print('fork-dlls not built; games use the DLL repository\'s modules only')
 # The in-app updater installs only an archive with this file in it
 # (FORK_MARKER, source/autorun_install.c): the authors' runtime has no alias
 # window and would undo this fork's.
