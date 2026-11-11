@@ -48,6 +48,7 @@ flags="-std=gnu11 -Wall -Wextra -Werror -fsanitize=address,undefined -fno-omit-f
 python3 "$root/horizon-wine/tests/check_cdrom.py"
 TMPDIR="$build" python3 "$root/horizon-wine/tests/check_generals.py"
 TMPDIR="$build" python3 "$root/horizon-wine/tests/check_dxhr.py"
+TMPDIR="$build" python3 "$root/horizon-wine/tests/check_nx_edid.py"
 "${CC:-clang}" $flags "$root/horizon-wine/tests/horizon_keyboard.c" -o "$build/keyboard"
 "$build/keyboard"
 "${CC:-clang}" $flags -D__WINESRC__ -DWINE_UNIX_LIB -D_WIN64 -I"$root/include" "$root/horizon-wine/tests/horizon_completion.c" -o "$build/completion"
