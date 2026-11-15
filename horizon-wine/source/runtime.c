@@ -291,6 +291,14 @@ static Thread stall_watch_thread;
 static int log_flusher_quit;
 static pthread_t log_flusher_thread;
 static int runtime_profile;
+/* The heap's 192 MB reserve (native_heap.c), taken again every ten seconds
+ * when there is room, verbose log or not; [MEMUSE] says what the last look
+ * found. Only the log flusher touches it. */
+static struct
+{
+    size_t held, largest;
+    unsigned int given, taken;
+} runtime_reserve;
 
 static void *log_flusher( void *arg )
 {
@@ -303,6 +311,10 @@ static void *log_flusher( void *arg )
         runtime_tick_std_streams();
         if (++ticks % 25 == 0)
         {
+            /* Just before [MEMUSE], which comes every other time. */
+            if (ticks % 50 == 0)
+                runtime_reserve.held = wine_nx_native_ballast_tick( &runtime_reserve.given, &runtime_reserve.taken,
+                                                                    &runtime_reserve.largest );
 #ifdef WINE_NX_SWAP_POC
             if (__atomic_load_n( &game_swap_open, __ATOMIC_ACQUIRE ))
             {
@@ -1572,18 +1584,16 @@ static void runtime_report_interpreter(void)
             unsigned long long program = horizon_memory_program_bytes ? horizon_memory_program_bytes() : 0;
             unsigned long long vulkan = wine_nx_vulkan_live_bytes ? wine_nx_vulkan_live_bytes() : 0;
             unsigned long long cache = (unsigned long long)wine_nx_sd_cache_mb() << 20;
-            unsigned long long known = program + vulkan + cache;
-
-            unsigned int given = 0, taken = 0;
-            size_t largest = 0;
-            int held = wine_nx_native_ballast_tick( &given, &taken, &largest );
+            /* The reserve is in used too, as a block of the heap: not the rest. */
+            unsigned long long known = program + vulkan + cache + runtime_reserve.held;
 
             log_line( "[MEMUSE] used_mb=%llu program_mb=%llu vulkan_mb=%llu sdcache_mb=%llu rest_mb=%llu free_mb=%llu "
                       "largest_free_mb=%zu reserve=%s reserve_given=%u reserve_taken=%u "
                       "(rest: GPU driver, FEX code, Wine, modules, stacks; reserve: 192 MB given back when an "
                       "allocation fails)", used >> 20, program >> 20, vulkan >> 20,
-                      cache >> 20, used > known ? (used - known) >> 20 : 0, heap_free >> 20, largest >> 20,
-                      held ? "held" : "free", given, taken );
+                      cache >> 20, used > known ? (used - known) >> 20 : 0, heap_free >> 20,
+                      runtime_reserve.largest >> 20, runtime_reserve.held ? "held" : "free", runtime_reserve.given,
+                      runtime_reserve.taken );
         }
 
         /* read_mb is what the program asked for and sd_mb what the card gave:

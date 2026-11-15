@@ -250,6 +250,9 @@ struct device_memory
     D3DKMT_HANDLE mutex;
     VkSemaphore semaphore;
     UINT64 semaphore_value;
+#ifdef __SWITCH__
+    BOOL nx_elsewhere;  /* its pages counted elsewhere (nx_memory_elsewhere_bytes) */
+#endif
 };
 
 static inline struct device_memory *device_memory_from_handle( VkDeviceMemory handle )
@@ -387,13 +390,18 @@ static LONG nx_host_import_logs;
  * DXVK sub-allocates, so an allocator that churns or fails shows nowhere else. */
 static LONG nx_memory_allocs, nx_memory_frees, nx_memory_imports, nx_memory_failure_logs;
 static LONGLONG nx_memory_alloc_bytes, nx_memory_free_bytes;
+/* What of it lives in pages [MEMUSE] counts already: Wine's pages imported
+ * as host memory (the program's, in its page pools), a pointer the program
+ * gave, a handle on memory allocated here before. */
+static LONGLONG nx_memory_elsewhere_bytes;
 
-static void nx_memory_note_alloc( VkDeviceSize size, BOOL imported )
+static void nx_memory_note_alloc( VkDeviceSize size, BOOL imported, BOOL elsewhere )
 {
     const LONG allocs = __atomic_add_fetch( &nx_memory_allocs, 1, __ATOMIC_RELAXED );
     const LONGLONG bytes = __atomic_add_fetch( &nx_memory_alloc_bytes, (LONGLONG)size, __ATOMIC_RELAXED );
     LONGLONG freed;
 
+    if (elsewhere) __atomic_add_fetch( &nx_memory_elsewhere_bytes, (LONGLONG)size, __ATOMIC_RELAXED );
     if (imported) __atomic_add_fetch( &nx_memory_imports, 1, __ATOMIC_RELAXED );
     if (allocs % 256) return;
     freed = __atomic_load_n( &nx_memory_free_bytes, __ATOMIC_RELAXED );
@@ -403,11 +411,20 @@ static void nx_memory_note_alloc( VkDeviceSize size, BOOL imported )
                  (bytes - freed) >> 20, (int)__atomic_load_n( &nx_memory_imports, __ATOMIC_RELAXED ) );
 }
 
-/* The program's Vulkan memory live now ([MEMUSE], runtime.c). */
+static void nx_memory_note_free( VkDeviceSize size, BOOL elsewhere )
+{
+    __atomic_add_fetch( &nx_memory_frees, 1, __ATOMIC_RELAXED );
+    __atomic_add_fetch( &nx_memory_free_bytes, (LONGLONG)size, __ATOMIC_RELAXED );
+    if (elsewhere) __atomic_sub_fetch( &nx_memory_elsewhere_bytes, (LONGLONG)size, __ATOMIC_RELAXED );
+}
+
+/* The program's Vulkan memory live now that no other count of [MEMUSE]
+ * (runtime.c) has, so that its rest is not short by it. */
 unsigned long long wine_nx_vulkan_live_bytes(void)
 {
     LONGLONG live = __atomic_load_n( &nx_memory_alloc_bytes, __ATOMIC_RELAXED ) -
-                    __atomic_load_n( &nx_memory_free_bytes, __ATOMIC_RELAXED );
+                    __atomic_load_n( &nx_memory_free_bytes, __ATOMIC_RELAXED ) -
+                    __atomic_load_n( &nx_memory_elsewhere_bytes, __ATOMIC_RELAXED );
     return live > 0 ? live : 0;
 }
 
@@ -1616,7 +1633,8 @@ static VkResult win32u_vkAllocateMemory( VkDevice client_device, const VkMemoryA
     memory->vm_map = mapping;
     instance->p_insert_object( instance, &memory->obj.obj );
 #ifdef __SWITCH__
-    nx_memory_note_alloc( memory->size, mapping != NULL );
+    memory->nx_elsewhere = mapping || pointer_info || import_win32;
+    nx_memory_note_alloc( memory->size, mapping != NULL, memory->nx_elsewhere );
 #endif
 
     *ret = memory->obj.client.device_memory;
@@ -1670,8 +1688,7 @@ static void win32u_vkFreeMemory( VkDevice client_device, VkDeviceMemory client_m
     device->p_vkFreeMemory( device->host.device, memory->obj.host.device_memory, NULL );
     instance->p_remove_object( instance, &memory->obj.obj );
 #ifdef __SWITCH__
-    __atomic_add_fetch( &nx_memory_frees, 1, __ATOMIC_RELAXED );
-    __atomic_add_fetch( &nx_memory_free_bytes, (LONGLONG)memory->size, __ATOMIC_RELAXED );
+    nx_memory_note_free( memory->size, memory->nx_elsewhere );
 #endif
 
     if (memory->vm_map)

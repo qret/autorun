@@ -326,12 +326,12 @@ bool __wrap_os_get_available_system_memory( uint64_t *available )
 }
 
 /* Takes the reserve when the heap has room for it and some to spare; says
- * whether it is held, how often it was given back and taken, and the largest
- * free piece of the heap. */
-int wine_nx_native_ballast_tick( unsigned int *given, unsigned int *taken, size_t *largest )
+ * how much of the heap it holds (0 or all of it), how often it was given back
+ * and taken, and the largest free piece of the heap. */
+size_t wine_nx_native_ballast_tick( unsigned int *given, unsigned int *taken, size_t *largest )
 {
     uintptr_t floor, limit;
-    int held;
+    size_t held;
     __malloc_lock( _REENT );
     init_heap();
     if (!ballast && heap.blocks && free_lower_bound_locked() >= WINE_NX_BALLAST_SIZE + WINE_NX_BALLAST_MARGIN)
@@ -343,7 +343,7 @@ int wine_nx_native_ballast_tick( unsigned int *given, unsigned int *taken, size_
             ballast_taken++;
         }
     }
-    held = ballast != NULL;
+    held = ballast ? WINE_NX_BALLAST_SIZE : 0;
     *given = ballast_given;
     *taken = ballast_taken;
     floor = (uintptr_t)__real__sbrk_r( _REENT, 0 );
