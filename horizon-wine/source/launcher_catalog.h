@@ -40,8 +40,20 @@ enum launcher_address_space
     LAUNCHER_ADDRESS_UNKNOWN  /* the program could not be read */
 };
 
+/* What the launcher reads of a program's header: where it is linked, how far
+ * it reaches, and why it could not be read when it could not. */
+struct launcher_program_header
+{
+    unsigned long long image_base;
+    unsigned long long image_end;   /* image_base + SizeOfImage */
+    unsigned int machine;
+    const char *problem;            /* NULL when the header was read */
+};
+
 /* Reads the program's own header and says which it is. */
 enum launcher_address_space launcher_program_address_space( const char *path );
+enum launcher_address_space launcher_program_header_read( const char *path,
+                                                          struct launcher_program_header *header );
 
 enum launcher_catalog_result
 {

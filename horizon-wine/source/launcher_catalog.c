@@ -67,44 +67,77 @@ static unsigned long long pe_u32( const unsigned char *p )
            ((unsigned long long)p[2] << 16) | ((unsigned long long)p[3] << 24);
 }
 
-enum launcher_address_space launcher_program_address_space( const char *path )
+enum launcher_address_space launcher_program_header_read( const char *path,
+                                                          struct launcher_program_header *header )
 {
-    /* Enough for the DOS stub's one useful field and the whole PE header. */
-    unsigned char head[0x400];
-    const unsigned char *pe, *optional, *directories;
+    /* The DOS header's one useful field, then the PE header wherever it says:
+     * e_lfanew can be anywhere in the file, and a long DOS stub or Rich header
+     * puts it past the first kilobyte, all that used to be read here
+     * (Split/Second came out "unread" and went without its window). Room for
+     * the NT headers with the largest optional header, PE32+ with 16 directories. */
+    unsigned char dos[0x40], nt[4 + 20 + 240];
+    const unsigned char *optional, *directories;
     unsigned long long lfanew, image_base;
     unsigned int magic, characteristics, dll_characteristics, directory_count, relocations;
-    size_t read;
+    size_t read, available, directory_offset;
     FILE *file = fopen( path, "rb" );
 
-    if (!file) return LAUNCHER_ADDRESS_UNKNOWN;
-    read = fread( head, 1, sizeof(head), file );
+    memset( header, 0, sizeof(*header) );
+    if (!file)
+    {
+        header->problem = "the file could not be opened";
+        return LAUNCHER_ADDRESS_UNKNOWN;
+    }
+    read = fread( dos, 1, sizeof(dos), file );
+    lfanew = read == sizeof(dos) ? pe_u32( dos + 0x3c ) : 0;
+    if (read < sizeof(dos) || dos[0] != 'M' || dos[1] != 'Z')
+        header->problem = "no DOS header";
+    /* Windows itself refuses a PE header 256 MB or more into the file. */
+    else if (lfanew >= 0x10000000 || fseek( file, (long)lfanew, SEEK_SET ))
+        header->problem = "the PE header's offset is out of range";
+    else read = fread( nt, 1, sizeof(nt), file );
     fclose( file );
-    if (read < 0x40 || head[0] != 'M' || head[1] != 'Z') return LAUNCHER_ADDRESS_UNKNOWN;
-    lfanew = pe_u32( head + 0x3c );
-    /* The COFF header is 20 bytes and the smallest optional header 96. */
-    if (lfanew + 4 + 20 + 96 > read) return LAUNCHER_ADDRESS_UNKNOWN;
-    pe = head + lfanew;
-    if (pe[0] != 'P' || pe[1] != 'E' || pe[2] || pe[3]) return LAUNCHER_ADDRESS_UNKNOWN;
-    characteristics = pe_u16( pe + 4 + 18 );
-    optional = pe + 4 + 20;
-    magic = pe_u16( optional );
-    if (magic == 0x10b)        /* PE32 */
+    if (header->problem) return LAUNCHER_ADDRESS_UNKNOWN;
+    if (read < 4 + 20 || nt[0] != 'P' || nt[1] != 'E' || nt[2] || nt[3])
+    {
+        header->problem = "no PE header where the DOS header points";
+        return LAUNCHER_ADDRESS_UNKNOWN;
+    }
+    header->machine = pe_u16( nt + 4 );
+    characteristics = pe_u16( nt + 4 + 18 );
+    optional = nt + 4 + 20;
+    /* As long as the optional header says it is, and the file has it. */
+    available = pe_u16( nt + 4 + 16 );
+    if (available > read - 4 - 20) available = read - 4 - 20;
+    magic = available >= 2 ? pe_u16( optional ) : 0;
+    directory_offset = magic == 0x10b ? 96 : 112;   /* PE32, PE32+ */
+    if (magic != 0x10b && magic != 0x20b)
+    {
+        header->problem = "neither PE32 nor PE32+";
+        return LAUNCHER_ADDRESS_UNKNOWN;
+    }
+    if (available < directory_offset)
+    {
+        header->problem = "the optional header is cut short";
+        return LAUNCHER_ADDRESS_UNKNOWN;
+    }
+    if (magic == 0x10b)
     {
         image_base = pe_u32( optional + 28 );
         directory_count = (unsigned int)pe_u32( optional + 92 );
-        directories = optional + 96;
     }
-    else if (magic == 0x20b)   /* PE32+ */
+    else
     {
         image_base = pe_u32( optional + 24 ) | (pe_u32( optional + 28 ) << 32);
         directory_count = (unsigned int)pe_u32( optional + 108 );
-        directories = optional + 112;
     }
-    else return LAUNCHER_ADDRESS_UNKNOWN;
     dll_characteristics = pe_u16( optional + 70 );
-    /* Directory 5 is the base relocations. */
-    if (directories + 6 * 8 > head + read) return LAUNCHER_ADDRESS_UNKNOWN;
+    header->image_base = image_base;
+    header->image_end = image_base + pe_u32( optional + 56 );   /* SizeOfImage */
+    /* The directories there is room for, as Windows counts them; directory 5
+     * is the base relocations. */
+    directories = optional + directory_offset;
+    if (directory_count > (available - directory_offset) / 8) directory_count = (available - directory_offset) / 8;
     relocations = directory_count > 5 ? (unsigned int)pe_u32( directories + 5 * 8 + 4 ) : 0;
 
     /* It can be moved if it says where to, or if it allows being moved at all.
@@ -115,6 +148,13 @@ enum launcher_address_space launcher_program_address_space( const char *path )
     if (dll_characteristics & 0x0040) return LAUNCHER_ADDRESS_ANY;
     if (image_base >= 0x100000000ull) return LAUNCHER_ADDRESS_ANY;
     return LAUNCHER_ADDRESS_LOW;
+}
+
+enum launcher_address_space launcher_program_address_space( const char *path )
+{
+    struct launcher_program_header header;
+
+    return launcher_program_header_read( path, &header );
 }
 
 int launcher_catalog_find( const struct launcher_catalog *catalog, const char *path )

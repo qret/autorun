@@ -5390,6 +5390,14 @@ int main( int argc, char **argv )
                   label, serial >> 16, serial & 0xffff );
     }
     log_line( "[TARGET] %s", target );
+    {
+        /* Address space Auto goes by this header (launcher_catalog.c); when it
+         * is unread, a fixed-low game gets no window and fails to start. */
+        struct launcher_program_header header;
+
+        if (launcher_program_header_read( target, &header ) == LAUNCHER_ADDRESS_UNKNOWN)
+            log_line( "[IMAGE] Address space Auto cannot read this program's header: %s", header.problem );
+    }
     remove( LAUNCH_NOTE );
 
     status = runtime_target_machine( target, &target_machine );

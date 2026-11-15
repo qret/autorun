@@ -10,17 +10,18 @@
  * asks of the address space. relocations is the size of the base relocation
  * directory, stripped and dynamic the two header flags that answer the same
  * question in their own way. */
-static void write_pe( const char *path, int plus, unsigned long long image_base,
-                      unsigned int relocations, int stripped, int dynamic )
+static void write_pe_at( const char *path, unsigned int lfanew, int plus, unsigned long long image_base,
+                         unsigned int relocations, int stripped, int dynamic, unsigned int image_size )
 {
-    unsigned char image[0x400] = {0};
-    unsigned char *pe = image + 0x80, *optional = pe + 24;
+    unsigned char image[0x1000] = {0};
+    unsigned char *pe = image + lfanew, *optional = pe + 24;
     unsigned char *directories = optional + (plus ? 112 : 96);
     int base_offset = plus ? 24 : 28, base_bytes = plus ? 8 : 4;
     FILE *file;
 
+    assert( lfanew + 0x200 <= sizeof(image) );
     image[0] = 'M'; image[1] = 'Z';
-    image[0x3c] = 0x80;
+    for (int i = 0; i < 4; i++) image[0x3c + i] = (lfanew >> (8 * i)) & 0xff;
     pe[0] = 'P'; pe[1] = 'E';
     pe[4] = plus ? 0x64 : 0x4c; pe[5] = plus ? 0x86 : 0x01;   /* Machine: x86-64 or i386 */
     pe[4 + 16] = plus ? 240 : 224;                       /* SizeOfOptionalHeader */
@@ -30,11 +31,18 @@ static void write_pe( const char *path, int plus, unsigned long long image_base,
     optional[70] = dynamic ? 0x40 : 0x00;                /* IMAGE_DLLCHARACTERISTICS_DYNAMIC_BASE */
     optional[plus ? 108 : 92] = 16;                      /* NumberOfRvaAndSizes */
     for (int i = 0; i < 4; i++) directories[5 * 8 + 4 + i] = (relocations >> (8 * i)) & 0xff;
+    for (int i = 0; i < 4; i++) optional[56 + i] = (image_size >> (8 * i)) & 0xff;   /* SizeOfImage */
 
     file = fopen( path, "wb" );
     assert( file );
-    assert( fwrite( image, 1, sizeof(image), file ) == sizeof(image) );
+    assert( fwrite( image, 1, lfanew + 0x200, file ) == lfanew + 0x200 );
     assert( !fclose( file ) );
+}
+
+static void write_pe( const char *path, int plus, unsigned long long image_base,
+                      unsigned int relocations, int stripped, int dynamic )
+{
+    write_pe_at( path, 0x80, plus, image_base, relocations, stripped, dynamic, 0x10000 );
 }
 
 static void check_address_space(void)
@@ -66,6 +74,40 @@ static void check_address_space(void)
     assert( launcher_program_address_space( path ) == LAUNCHER_ADDRESS_ANY );
     write_pe( path, 1, 0x400000, 0, 0, 0 );
     assert( launcher_program_address_space( path ) == LAUNCHER_ADDRESS_LOW );
+
+    /* The PE header past the first kilobyte, after a long DOS stub or Rich
+     * header: read where e_lfanew says (Split/Second's came out "unread"). How
+     * far the image reaches comes with it. */
+    {
+        struct launcher_program_header header;
+
+        write_pe_at( path, 0x600, 0, 0x400000, 0, 0, 0, 0x847d000 );
+        assert( launcher_program_header_read( path, &header ) == LAUNCHER_ADDRESS_LOW );
+        assert( !header.problem && header.machine == 0x14c );
+        assert( header.image_base == 0x400000 && header.image_end == 0x887d000 );
+        write_pe_at( path, 0xc00, 0, 0x400000, 0x1000, 0, 0, 0x10000 );
+        assert( launcher_program_address_space( path ) == LAUNCHER_ADDRESS_ANY );
+        write_pe_at( path, 0xc00, 1, 0x400000, 0, 0, 0, 0x10000 );
+        assert( launcher_program_address_space( path ) == LAUNCHER_ADDRESS_LOW );
+
+        /* No room in the optional header for the relocation directory: none,
+         * as Windows reads it. */
+        write_pe_at( path, 0x80, 0, 0x400000, 0x1000, 0, 0, 0x10000 );
+        file = fopen( path, "r+b" );
+        assert( file && !fseek( file, 0x80 + 4 + 16, SEEK_SET ) && fputc( 96 + 5 * 8, file ) != EOF );
+        assert( !fclose( file ) );
+        assert( launcher_program_address_space( path ) == LAUNCHER_ADDRESS_LOW );
+
+        /* e_lfanew past the end of the file, and a header cut short. */
+        write_pe_at( path, 0x80, 0, 0x400000, 0, 0, 0, 0x10000 );
+        file = fopen( path, "r+b" );
+        assert( file && !fseek( file, 0x3c, SEEK_SET ) && fputc( 0xff, file ) != EOF && fputc( 0x7f, file ) != EOF );
+        assert( !fclose( file ) );
+        assert( launcher_program_header_read( path, &header ) == LAUNCHER_ADDRESS_UNKNOWN && header.problem );
+        write_pe_at( path, 0x80, 0, 0x400000, 0, 0, 0, 0x10000 );
+        assert( !truncate( path, 0x80 + 24 + 50 ) );
+        assert( launcher_program_header_read( path, &header ) == LAUNCHER_ADDRESS_UNKNOWN && header.problem );
+    }
 
     /* Not a program at all. */
     file = fopen( path, "wb" );
