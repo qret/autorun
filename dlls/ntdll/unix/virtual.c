@@ -2671,6 +2671,22 @@ static BOOL set_vprot( struct file_view *view, void *base, size_t size, BYTE vpr
 
 
 /***********************************************************************
+ *           set_vprot_failure_status
+ *
+ * The status of protections the host would not set. Out of memory (ENOMEM:
+ * on Horizon, no room to map the chunk of a reservation that a commit needs)
+ * is no memory, as Windows answers a commit it cannot back; a program short
+ * of memory frees some and asks again for that, where access denied told
+ * Gloomwood's loading thread something else, and it wrote through the NULL.
+ * Anything else stays access denied, as in Wine.
+ */
+static NTSTATUS set_vprot_failure_status( int error )
+{
+    return error == ENOMEM ? STATUS_NO_MEMORY : STATUS_ACCESS_DENIED;
+}
+
+
+/***********************************************************************
  *           set_protection
  *
  * Set page protections on a range of pages
@@ -2691,7 +2707,7 @@ static NTSTATUS set_protection( struct file_view *view, void *base, SIZE_T size,
         if ((view->protect & access) != access) return STATUS_INVALID_PAGE_PROTECTION;
     }
 
-    if (!set_vprot( view, base, size, vprot | VPROT_COMMITTED )) return STATUS_ACCESS_DENIED;
+    if (!set_vprot( view, base, size, vprot | VPROT_COMMITTED )) return set_vprot_failure_status( errno );
     return STATUS_SUCCESS;
 }
 

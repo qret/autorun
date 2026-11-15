@@ -22691,8 +22691,13 @@ static int protect_range_locked( void *addr, size_t size, int prot )
                 if (replace_reservation_mapping( mapping, chunk_start, chunk_end - chunk_start,
                                                  PROT_NONE, TRUE ))
                 {
+                    /* The caller tells no memory (ENOMEM) from other
+                     * refusals by it (set_vprot_failure_status, virtual.c). */
+                    int error = errno;
+
                     horizon_trace( "[HMAP] commit reservation failed range=%p/0x%lx prot=%#x errno=%d",
-                                   start, (unsigned long)protect_size, prot, errno );
+                                   start, (unsigned long)protect_size, prot, error );
+                    errno = error;
                     return -1;
                 }
                 /* The chunk is mapped now, so this takes the branch below. */
