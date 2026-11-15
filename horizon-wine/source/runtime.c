@@ -576,6 +576,10 @@ static int runtime_fork_game;
 /* The registry server fills in a copied game's own keys and values as it asks
  * for them (horizon_registry_fill.h) unless registry-fill=0 in its settings. */
 static int runtime_registry_fill_game = 1;
+/* A dialog box hidden behind the game's OpenGL or Vulkan surface that has one
+ * button is answered with it (dialog_answer.h, winnx_drv.c) unless dialog-ok=0
+ * in the game's settings. */
+int wine_nx_dialog_answer = 1;
 /* A 32-bit game under FEX outside the alias window, through our build of the
  * WoW64 FEX (tools/build-fex-window.sh --fork) under its own name: Carafe's
  * barrier after locked instructions and thread state the runtime can protect. */
@@ -5170,6 +5174,7 @@ int main( int argc, char **argv )
         runtime_dxvk_hud = 0;
         runtime_fork_game = 1;
         runtime_registry_fill_game = 1;
+        wine_nx_dialog_answer = 1;
 #ifdef WINE_NX_FEX
         runtime_fex = 1;
 #else
@@ -5198,6 +5203,7 @@ int main( int argc, char **argv )
             wine_nx_lazy_file_views = settings.lazy_file_views;
             runtime_fork_game = settings.fork_dlls;
             runtime_registry_fill_game = settings.registry_fill;
+            wine_nx_dialog_answer = settings.dialog_ok;
 #ifdef WINE_NX_FEX
             runtime_fex = settings.fex;
 #endif

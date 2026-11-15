@@ -32,6 +32,7 @@
 #include "wine/gdi_driver.h"
 #include "../../horizon-wine/source/compositor.h"
 #include "../../horizon-wine/source/input_events.h"
+#include "../../horizon-wine/source/dialog_answer.h"
 
 /* Framebuffer hooks implemented in the runtime (horizon-wine/source/runtime.c). */
 extern void *wine_nx_fb_lock( int *width, int *height, int *stride_px );
@@ -1081,6 +1082,60 @@ static void nx_note_dialog( HWND hwnd )
     wine_nx_runtime_trace( line );
 }
 
+/* 0 when dialog-ok=0 in the game's settings (runtime.c). */
+extern int wine_nx_dialog_answer __attribute__((weak));
+
+/* A dialog box no one sees, behind an OpenGL or Vulkan surface, that only
+ * says something is answered with its one button (dialog_answer.h): clicked,
+ * as BN_CLICKED from the button tells its dialog, after the box is shown and
+ * logged ([DIALOG]). */
+static void nx_answer_hidden_dialog( HWND hwnd )
+{
+    enum { most = 32 };
+    int kinds[most], count = 0, lone, id = 0;
+    unsigned int styles[most];
+    HWND *children, button = 0;
+    char title[160], text[96];
+
+    if (!&wine_nx_screen_has_surface || !wine_nx_screen_has_surface()) return;
+    if (&wine_nx_dialog_answer && !wine_nx_dialog_answer) return;
+    if (get_window_long( hwnd, GWL_STYLE ) & WS_CHILD) return;
+    if (get_class_long( hwnd, GCW_ATOM, FALSE ) != 32770 && !nx_class_is( hwnd, "#32770" )) return;
+    if (!(children = list_window_children( hwnd ))) return;
+    for (; children[count]; count++)
+    {
+        if (count == most)
+        {
+            free( children );
+            return;
+        }
+        kinds[count] = nx_class_is( children[count], "Static" ) ? DIALOG_CHILD_STATIC
+                     : nx_class_is( children[count], "Button" ) ? DIALOG_CHILD_BUTTON : DIALOG_CHILD_OTHER;
+        styles[count] = get_window_long( children[count], GWL_STYLE );
+    }
+    if ((lone = dialog_lone_button( kinds, styles, count )) >= 0)
+    {
+        button = children[lone];
+        id = (int)get_window_long( button, GWLP_ID );
+    }
+    free( children );
+    if (!button) return;
+    nx_window_text_utf8( button, text, sizeof(text) );
+    nx_window_text_utf8( hwnd, title, sizeof(title) );
+    NtUserPostMessage( hwnd, WM_COMMAND, MAKEWPARAM( id, BN_CLICKED ), (LPARAM)button );
+    if (&wine_nx_runtime_trace)
+    {
+        char line[400], quoted_title[160], quoted_text[96];
+
+        nx_dialog_quote( quoted_title, sizeof(quoted_title), title );
+        nx_dialog_quote( quoted_text, sizeof(quoted_text), text );
+        snprintf( line, sizeof(line), "[DIALOG] answered by the runtime: \"%s\" pressed in \"%s\", its only "
+                  "button, as an OpenGL or Vulkan surface hides the box; dialog-ok=0 in the game's settings "
+                  "leaves it waiting", quoted_text, quoted_title );
+        wine_nx_runtime_trace( line );
+    }
+}
+
 /**********************************************************************
  *           wine_nx_drv_WindowPosChanged
  *
@@ -1094,7 +1149,11 @@ void wine_nx_drv_WindowPosChanged( HWND hwnd, HWND insert_after, HWND owner_hint
     BOOL has_old_screen_rect = wine_nx_get_cached_screen_rect( hwnd, &old_screen_rect );
 
     nxdrv_trace( "[NXDRV] WindowPosChanged surface=%d swp=%x", surface ? 1 : 0, swp_flags, 0, 0 );
-    if (swp_flags & SWP_SHOWWINDOW) nx_note_dialog( hwnd );
+    if (swp_flags & SWP_SHOWWINDOW)
+    {
+        nx_note_dialog( hwnd );
+        nx_answer_hidden_dialog( hwnd );
+    }
     if (swp_flags & SWP_HIDEWINDOW)
     {
         wine_nx_note_surface_hidden( hwnd );
