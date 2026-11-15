@@ -1090,6 +1090,18 @@ static VkResult convert_device_create_info( struct vulkan_physical_device *physi
         physical_device->extensions.has_VK_EXT_swapchain_maintenance1)
         device->extensions.has_VK_EXT_swapchain_maintenance1 = 1;
 
+#ifdef __SWITCH__
+    /* An sRGB swapchain is made as a UNORM one with mutable format (nx_srgb_swapchain). */
+    if (device->extensions.has_VK_KHR_swapchain && physical_device->extensions.has_VK_KHR_swapchain_mutable_format)
+    {
+        device->extensions.has_VK_KHR_swapchain_mutable_format = 1;
+        if (physical_device->extensions.has_VK_KHR_image_format_list)
+            device->extensions.has_VK_KHR_image_format_list = 1;
+        if (physical_device->extensions.has_VK_KHR_maintenance2)
+            device->extensions.has_VK_KHR_maintenance2 = 1;
+    }
+#endif
+
     if (!(extensions = mem_alloc( pool, sizeof(device->extensions) * 8 * sizeof(*extensions) ))) return VK_ERROR_OUT_OF_HOST_MEMORY;
 #define USE_VK_EXT(x) if (device->extensions.has_ ## x) extensions[count++] = #x;
     ALL_VK_DEVICE_EXTS
@@ -2445,12 +2457,144 @@ static void win32u_vkGetPhysicalDeviceProperties2KHR( VkPhysicalDevice client_ph
     get_physical_device_properties2( physical_device, properties2, physical_device->instance->p_vkGetPhysicalDeviceProperties2KHR );
 }
 
+#ifdef __SWITCH__
+/* NVK's Switch surface offers R8G8B8A8_UNORM and B8G8R8A8_UNORM only. A program
+ * whose back buffer is sRGB then gets a UNORM swapchain, and DXVK before 2.5
+ * (and DXVK-Sarek) copies the back buffer into it through an sRGB view, which
+ * decodes, and writes the decoded values as they are: the picture is darker,
+ * with more contrast. Newer DXVK encodes them again in its copy. So the sRGB
+ * twins are offered too, after the surface's own formats, and such a swapchain
+ * is made as a UNORM one whose images also take sRGB views (mutable format):
+ * the program renders through an sRGB view, which encodes on write, and the
+ * bytes the screen shows are the ones it meant. */
+static VkFormat nx_srgb_twin( VkFormat format )
+{
+    if (format == VK_FORMAT_R8G8B8A8_UNORM) return VK_FORMAT_R8G8B8A8_SRGB;
+    if (format == VK_FORMAT_B8G8R8A8_UNORM) return VK_FORMAT_B8G8R8A8_SRGB;
+    return VK_FORMAT_UNDEFINED;
+}
+
+static VkFormat nx_unorm_twin( VkFormat format )
+{
+    if (format == VK_FORMAT_R8G8B8A8_SRGB) return VK_FORMAT_R8G8B8A8_UNORM;
+    if (format == VK_FORMAT_B8G8R8A8_SRGB) return VK_FORMAT_B8G8R8A8_UNORM;
+    return VK_FORMAT_UNDEFINED;
+}
+
+/* Appends the missing sRGB twins of the count formats; formats has room for
+ * twice as many. Returns the new count. */
+static uint32_t nx_add_srgb_twins( VkSurfaceFormatKHR *formats, uint32_t count )
+{
+    uint32_t i, j, total = count;
+
+    for (i = 0; i < count; i++)
+    {
+        VkFormat srgb = nx_srgb_twin( formats[i].format );
+
+        if (!srgb || formats[i].colorSpace != VK_COLOR_SPACE_SRGB_NONLINEAR_KHR) continue;
+        for (j = 0; j < total; j++)
+            if (formats[j].format == srgb && formats[j].colorSpace == formats[i].colorSpace) break;
+        if (j < total) continue;
+        formats[total].format = srgb;
+        formats[total++].colorSpace = formats[i].colorSpace;
+    }
+    return total;
+}
+
+/* Turns a swapchain asked in an sRGB format into a UNORM one whose images take
+ * views of both; list and view_formats become part of info's chain. A program
+ * listing view formats of its own keeps its list, which must hold the UNORM
+ * format. Returns FALSE, info unchanged, when it stays as asked. */
+static BOOL nx_srgb_swapchain( VkSwapchainCreateInfoKHR *info, VkImageFormatListCreateInfo *list,
+                               VkFormat view_formats[2] )
+{
+    const VkFormat unorm = nx_unorm_twin( info->imageFormat );
+    const VkBaseInStructure *next;
+    uint32_t i;
+
+    if (!unorm) return FALSE;
+    for (next = info->pNext; next; next = next->pNext)
+    {
+        const VkImageFormatListCreateInfo *own = (const VkImageFormatListCreateInfo *)next;
+
+        if (next->sType != VK_STRUCTURE_TYPE_IMAGE_FORMAT_LIST_CREATE_INFO) continue;
+        for (i = 0; i < own->viewFormatCount; i++) if (own->pViewFormats[i] == unorm) break;
+        if (i == own->viewFormatCount) return FALSE;
+        info->imageFormat = unorm;
+        info->flags |= VK_SWAPCHAIN_CREATE_MUTABLE_FORMAT_BIT_KHR;
+        return TRUE;
+    }
+
+    view_formats[0] = unorm;
+    view_formats[1] = info->imageFormat;
+    list->sType = VK_STRUCTURE_TYPE_IMAGE_FORMAT_LIST_CREATE_INFO;
+    list->pNext = info->pNext;
+    list->viewFormatCount = 2;
+    list->pViewFormats = view_formats;
+    info->pNext = list;
+    info->imageFormat = unorm;
+    info->flags |= VK_SWAPCHAIN_CREATE_MUTABLE_FORMAT_BIT_KHR;
+    return TRUE;
+}
+
+/* Whether the host surface itself offers format, in the sRGB color space. */
+static BOOL nx_host_surface_has_format( struct vulkan_physical_device *physical_device, VkSurfaceKHR host_surface,
+                                        VkFormat format )
+{
+    struct vulkan_instance *instance = physical_device->instance;
+    VkSurfaceFormatKHR *formats;
+    uint32_t i, count = 0;
+    BOOL found = FALSE;
+
+    if (instance->p_vkGetPhysicalDeviceSurfaceFormatsKHR( physical_device->host.physical_device, host_surface,
+                                                          &count, NULL ) || !count)
+        return FALSE;
+    if (!(formats = malloc( count * sizeof(*formats) ))) return FALSE;
+    if (instance->p_vkGetPhysicalDeviceSurfaceFormatsKHR( physical_device->host.physical_device, host_surface,
+                                                          &count, formats ) >= 0)
+        for (i = 0; i < count && !found; i++)
+            found = formats[i].format == format && formats[i].colorSpace == VK_COLOR_SPACE_SRGB_NONLINEAR_KHR;
+    free( formats );
+    return found;
+}
+#endif
+
 static VkResult win32u_vkGetPhysicalDeviceSurfaceFormatsKHR( VkPhysicalDevice client_physical_device, VkSurfaceKHR client_surface,
                                                              uint32_t *format_count, VkSurfaceFormatKHR *formats )
 {
     struct vulkan_physical_device *physical_device = vulkan_physical_device_from_handle( client_physical_device );
     struct surface *surface = surface_from_handle( client_surface );
     struct vulkan_instance *instance = physical_device->instance;
+#ifdef __SWITCH__
+    VkSurfaceFormatKHR *all;
+    uint32_t count = 0, total;
+    VkResult res;
+
+    if (physical_device->extensions.has_VK_KHR_swapchain_mutable_format)
+    {
+        if ((res = instance->p_vkGetPhysicalDeviceSurfaceFormatsKHR( physical_device->host.physical_device,
+                                                                    surface->obj.host.surface, &count, NULL )))
+            return res;
+        if (!(all = malloc( 2 * count * sizeof(*all) + 1 ))) return VK_ERROR_OUT_OF_HOST_MEMORY;
+        if ((res = instance->p_vkGetPhysicalDeviceSurfaceFormatsKHR( physical_device->host.physical_device,
+                                                                    surface->obj.host.surface, &count, all )) < 0)
+        {
+            free( all );
+            return res;
+        }
+        total = nx_add_srgb_twins( all, count );
+        res = VK_SUCCESS;
+        if (formats)
+        {
+            if (*format_count < total) res = VK_INCOMPLETE;
+            else *format_count = total;
+            memcpy( formats, all, *format_count * sizeof(*formats) );
+        }
+        else *format_count = total;
+        free( all );
+        return res;
+    }
+#endif
 
     return instance->p_vkGetPhysicalDeviceSurfaceFormatsKHR( physical_device->host.physical_device,
                                                                 surface->obj.host.surface, format_count, formats );
@@ -2464,8 +2608,21 @@ static VkResult win32u_vkGetPhysicalDeviceSurfaceFormats2KHR( VkPhysicalDevice c
     VkPhysicalDeviceSurfaceInfo2KHR surface_info_host = *surface_info;
     struct vulkan_instance *instance = physical_device->instance;
     VkResult res;
+    BOOL emulate = !instance->p_vkGetPhysicalDeviceSurfaceFormats2KHR;
 
-    if (!instance->p_vkGetPhysicalDeviceSurfaceFormats2KHR)
+#ifdef __SWITCH__
+    /* The sRGB twins come from the older function; a query with chained
+     * structures to fill is the host's alone. */
+    if (physical_device->extensions.has_VK_KHR_swapchain_mutable_format && !surface_info->pNext)
+    {
+        UINT i;
+
+        emulate = TRUE;
+        for (i = 0; formats && i < *format_count; i++) if (formats[i].pNext) emulate = FALSE;
+    }
+#endif
+
+    if (emulate)
     {
         VkSurfaceFormatKHR *surface_formats;
         UINT i;
@@ -3174,11 +3331,12 @@ static LONG nx_swapchain_logs;
 
 /* One [VKSWAP] line for each of the first swapchains: what the screen really
  * gets (present mode, image count, size and format, after this driver's
- * changes) and what the program asked for. A game that remakes its swapchain on
- * every resize stops being logged after a few. */
+ * changes) and what the program asked for; "views=unorm+srgb" marks an sRGB
+ * swapchain made as a UNORM one (nx_srgb_swapchain). A game that remakes its
+ * swapchain on every resize stops being logged after a few. */
 static void nx_vk_note_swapchain( struct vulkan_device *device, VkSwapchainKHR host_swapchain,
                                   const VkSwapchainCreateInfoKHR *asked, const VkSwapchainCreateInfoKHR *host,
-                                  BOOL scaled )
+                                  BOOL scaled, BOOL srgb_views )
 {
     const LONG count = __atomic_add_fetch( &nx_swapchain_logs, 1, __ATOMIC_RELAXED );
     uint32_t images = 0;
@@ -3190,12 +3348,12 @@ static void nx_vk_note_swapchain( struct vulkan_device *device, VkSwapchainKHR h
     }
     if (device->p_vkGetSwapchainImagesKHR( device->host.device, host_swapchain, &images, NULL )) images = 0;
     nx_vk_trace( "[VKSWAP] present mode=%s images=%u extent=%ux%u format=%s(%d); asked mode=%s images=%u "
-                 "extent=%ux%u format=%s(%d)%s",
+                 "extent=%ux%u format=%s(%d)%s%s",
                  nx_present_mode_name( host->presentMode ), images, host->imageExtent.width,
                  host->imageExtent.height, nx_format_name( host->imageFormat ), host->imageFormat,
                  nx_present_mode_name( asked->presentMode ), asked->minImageCount, asked->imageExtent.width,
                  asked->imageExtent.height, nx_format_name( asked->imageFormat ), asked->imageFormat,
-                 scaled ? " scaled" : "" );
+                 scaled ? " scaled" : "", srgb_views ? " views=unorm+srgb" : "" );
 }
 #endif
 
@@ -3216,6 +3374,11 @@ static VkResult win32u_vkCreateSwapchainKHR( VkDevice client_device, const VkSwa
 #endif
 #ifdef WINE_NX_MESA_SWITCH
     VkSwapchainPresentModesCreateInfoKHR *present_modes;
+#endif
+#ifdef __SWITCH__
+    VkImageFormatListCreateInfo nx_view_list;
+    VkFormat nx_view_formats[2];
+    BOOL nx_srgb = FALSE;
 #endif
     RECT client_rect;
     VkResult res;
@@ -3291,6 +3454,14 @@ static VkResult win32u_vkCreateSwapchainKHR( VkDevice client_device, const VkSwa
                    create_info_host.imageFormat );
     }
 
+#ifdef __SWITCH__
+    /* The scaled path reads the program's images through views of its own. */
+    if (!swapchain->fshack_dpi && device->extensions.has_VK_KHR_swapchain_mutable_format &&
+        nx_unorm_twin( create_info->imageFormat ) &&
+        !nx_host_surface_has_format( physical_device, create_info_host.surface, create_info->imageFormat ))
+        nx_srgb = nx_srgb_swapchain( &create_info_host, &nx_view_list, nx_view_formats );
+#endif
+
 #ifdef WINE_NX_MESA_SWITCH
     create_info_host.presentMode = VK_PRESENT_MODE_FIFO_KHR;
     if (nx_present_mode != VK_PRESENT_MODE_FIFO_KHR)
@@ -3340,7 +3511,7 @@ static VkResult win32u_vkCreateSwapchainKHR( VkDevice client_device, const VkSwa
         return res;
     }
 #ifdef __SWITCH__
-    nx_vk_note_swapchain( device, host_swapchain, create_info, &create_info_host, swapchain->fshack_dpi );
+    nx_vk_note_swapchain( device, host_swapchain, create_info, &create_info_host, swapchain->fshack_dpi, nx_srgb );
 #endif
 
     vulkan_object_init( &swapchain->obj.obj, host_swapchain );
