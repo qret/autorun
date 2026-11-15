@@ -56,6 +56,13 @@ typedef unsigned long long u64;
 typedef u32 Result;
 typedef u32 Handle;
 #define R_FAILED(rc) ((rc) != 0)
+#define R_MODULE(rc) ((rc) & 0x1ff)
+#define R_DESCRIPTION(rc) (((rc) >> 9) & 0x1fff)
+#define MAKERESULT(module, description) (((module) & 0x1ff) | (((description) & 0x1fff) << 9))
+#define Module_Kernel 1
+#define KernelError_ResourceExhausted 103
+#define KernelError_OutOfMemory 104
+#define KernelError_InvalidMemoryState 106
 #define WARN(...) ((void)0)
 #define horizon_trace(...) ((void)0)
 #define max(a,b) ((a) > (b) ? (a) : (b))
@@ -156,10 +163,12 @@ static int unmap_code_memory_range( void *addr, void *source, size_t size )
 {
     return host_unanchor( addr, source, size );
 }
+/* What the kernel says when it refuses an alias. */
+static Result host_alias_result = MAKERESULT( Module_Kernel, KernelError_OutOfMemory );
 static Result svcMapProcessMemory( void *dst, Handle process, u64 src, u64 size )
 {
     assert( process == 1 );
-    return host_alias( dst, (void *)(uintptr_t)src, size ) ? 1 : 0;
+    return host_alias( dst, (void *)(uintptr_t)src, size ) ? host_alias_result : 0;
 }
 static Result svcUnmapProcessMemory( void *dst, Handle process, u64 src, u64 size )
 {
@@ -611,6 +620,16 @@ int main(void)
     host_fail_alias_countdown = 0;
     assert( reservation_count == before_reservations && host_live_anchors() == before_anchors );
     check_tree();
+    /* A destination the kernel finds taken is EEXIST, which sends Wine's
+     * search elsewhere (Carafe's 0138): still nothing is left behind. */
+    host_alias_result = MAKERESULT( Module_Kernel, KernelError_InvalidMemoryState );
+    host_fail_alias_countdown = 1;
+    errno = 0;
+    assert( horizon_mmap_section( NULL, 2 * P, RW, MAP_SHARED, file, 6 * P ) == MAP_FAILED && errno == EEXIST );
+    host_fail_alias_countdown = 0;
+    host_alias_result = MAKERESULT( Module_Kernel, KernelError_OutOfMemory );
+    assert( reservation_count == before_reservations && host_live_anchors() == before_anchors );
+    check_tree();
 
     /* b loses its second page, then everything in one call across its pieces;
      * page 5's anchor goes with it and its data stays. */
@@ -640,6 +659,52 @@ int main(void)
     horizon_memfile_unref( reserved );
     assert( !mappings.root && reservation_count == (int)anchor_region_count );
     assert( !host_live_anchors() && host_pages_live == 0 );
+
+    /* The view's own address is in the tree before its anchors are placed
+     * (Carafe's 0138): with every region full and libnx finding nothing, a
+     * new anchor region is looked for in the window, and a destination held
+     * only by a libnx reservation read as free there. Double Agent's alias
+     * then overlapped its own source and the kernel refused it. */
+    {
+        char *window = host_reserve( HORIZON_ANCHOR_REGION );
+        unsigned int saved_count = anchor_region_count, i;
+        size_t saved_pool = code_pool_size;
+        __typeof__(anchor_regions) saved;
+        struct horizon_memfile *pending;
+        unsigned char *view;
+
+        memcpy( saved, anchor_regions, sizeof(saved) );
+        anchor_region_count = 0;
+        code_pool_size = code_pool_used;
+        horizon_native_window_start = window;
+        horizon_native_window_end = window + HORIZON_ANCHOR_REGION;
+        native_block_count = 0;
+        assert( (pending = horizon_memfile_alloc( 4 * P, 0, &horizon_section_ops )) );
+        view = horizon_mmap_section( window, 4 * P, RW, MAP_SHARED, pending, 0 );
+        assert( view == (unsigned char *)window );
+        assert( entry_at( view )->section_state == SECTION_ALIASED );
+        assert( (anchor = any_anchor()) && !host_ranges_overlap( anchor->addr, anchor->size, (char *)view, 4 * P ) );
+        assert( anchor_region_count == 1 && anchor_regions[0].start >= window + 4 * P );
+        view[P + 3] = 0x5a;
+        assert( horizon_memfile_pread( pending, (char *)buffer, 1, P + 3 ) == 1 && buffer[0] == 0x5a );
+        horizon_memfile_unref( pending );
+        assert( !unmap_range_locked( view, 4 * P ) );
+        assert( !host_live_anchors() && !host_alias_count && host_pages_live == 0 );
+        for (i = anchor_region_count; i--;)
+        {
+            VirtmemReservation *reservation;
+
+            for (reservation = reservations; reservation; reservation = reservation->next)
+                if (reservation->addr == anchor_regions[i].start) break;
+            assert( reservation );
+            virtmemRemoveReservation( reservation );
+        }
+        memcpy( anchor_regions, saved, sizeof(saved) );
+        anchor_region_count = saved_count;
+        code_pool_size = saved_pool;
+        horizon_native_window_start = horizon_native_window_end = NULL;
+        assert( !mappings.root && reservation_count == (int)anchor_region_count );
+    }
 
     puts( "Section views in horizon.c: Wine's fixed maps and placed maps, overlapping writes, close before unmap, "
           "PROT_NONE and back, anchors kept from others, kernel refusals and unmapping in pieces passed" );
