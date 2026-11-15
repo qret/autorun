@@ -18141,8 +18141,11 @@ static int horizon_server_handle_select( struct horizon_server_connection *conne
             {
                 thread->thread_contexts = suspend_reply.contexts;
                 thread->thread_context_count = suspend_context_count;
-                memcpy( thread->thread_contexts, suspend_contexts,
-                        suspend_context_count * sizeof(*suspend_contexts) );
+                /* A thread may bring no contexts, and memcpy from NULL is
+                 * undefined even for nothing. */
+                if (suspend_context_count)
+                    memcpy( thread->thread_contexts, suspend_contexts,
+                            suspend_context_count * sizeof(*suspend_contexts) );
                 thread->thread_context_valid = 1;
                 horizon_server_signal_changed_locked();
                 if (wine_nx_thread_signal)
