@@ -211,6 +211,156 @@ static void test_misses(void)
     assert(traced_count == before && horizon_registry_misses == HORIZON_REGISTRY_MISS_LIMIT);
     puts("Registry misses: Software only, without Windows' and Wine's branches, once each, 40 at most passed");
 }
+/* A string value's UTF-16 as ASCII, for the checks below. */
+static int payload_is(const char *text)
+{
+    unsigned int i, n = strlen(text);
+    if (payload_size != (n + 1) * 2) return 0;
+    for (i = 0; i <= n; i++) if (payload[i * 2] != (unsigned char)text[i] || payload[i * 2 + 1]) return 0;
+    return 1;
+}
+static unsigned int query_reply(unsigned int key, const char *value)
+{
+    unsigned int result = query_status(key, value);
+    return result;
+}
+/* A copied game's keys and values filled in as it asks for them
+ * (horizon_registry_fill.h): its own only, made persistent, nothing there
+ * already changed, serials not guessed. */
+static void test_fill(void)
+{
+    static const char hkcu[] = "\\Registry\\User\\S-1-5-21-0-0-0-1000\\Software\\";
+    struct horizon_registry_fill *fill = &horizon_registry_fill;
+    struct horizon_reg_key *made;
+    unsigned int mafia, machine, other, before, i;
+    char path[256], normal[64];
+
+    /* The names: generic ones and short ones are not taken; "The " is left out. */
+    assert(horizon_fill_normalize("The Witcher", 11, normal, sizeof(normal)) == 7 && !strcmp(normal, "witcher"));
+    assert(horizon_fill_normalize("Theatre", 7, normal, sizeof(normal)) == 7 && !strcmp(normal, "theatre"));
+    assert(horizon_fill_normalize("Illusion Softworks, Inc.", 24, normal, sizeof(normal)) &&
+           !strcmp(normal, "illusionsoftworksinc"));
+    assert(horizon_fill_value_kind("InstallPath") == HORIZON_FILL_FOLDER);
+    assert(horizon_fill_value_kind("Install Path") == HORIZON_FILL_FOLDER);
+    assert(horizon_fill_value_kind("Install_Dir") == HORIZON_FILL_FOLDER);
+    assert(horizon_fill_value_kind("InstallLocation") == HORIZON_FILL_FOLDER);
+    assert(horizon_fill_value_kind("ExePath") == HORIZON_FILL_EXE);
+    assert(horizon_fill_value_kind("Version") == HORIZON_FILL_VERSION);
+    assert(horizon_fill_value_kind("Language") == HORIZON_FILL_LANGUAGE);
+    assert(horizon_fill_value_kind("CDKey") == HORIZON_FILL_SECRET);
+    assert(horizon_fill_value_kind("Serial Number") == HORIZON_FILL_SECRET);
+    assert(horizon_fill_value_kind("ergc") == HORIZON_FILL_SECRET);
+    assert(horizon_fill_value_kind("Volume") == HORIZON_FILL_NONE);
+    assert(horizon_fill_value_kind("PathOfExile") == HORIZON_FILL_NONE);
+    assert(horizon_fill_program_folder("System", 6) && horizon_fill_program_folder("Binaries", 8) &&
+           !horizon_fill_program_folder("Mafia", 5));
+    horizon_fill_language("ru-RU", normal, sizeof(normal));
+    assert(!strcmp(normal, "russian"));
+    horizon_fill_language("en-US", normal, sizeof(normal));
+    assert(!strcmp(normal, "english"));
+    horizon_fill_language("xx-XX", normal, sizeof(normal));
+    assert(!normal[0]);
+    horizon_fill_language("rus", normal, sizeof(normal));
+    assert(!normal[0]);
+
+    memset(fill, 0, sizeof(*fill));
+    assert(horizon_fill_add(fill, "Mafia", 5, "ProductName", 1));
+    assert(horizon_fill_add(fill, "Illusion Softworks", 18, "CompanyName", 0));
+    assert(!horizon_fill_add(fill, "Game", 4, "the program", 1));
+    assert(!horizon_fill_add(fill, "PC", 2, "its folder", 1));
+    assert(!horizon_fill_add(fill, "MAFIA", 5, "its folder", 1));
+    assert(horizon_fill_add(fill, "witcher", 7, "the program", 1));
+    assert(fill->count == 3);
+    snprintf(fill->folder, sizeof(fill->folder), "Z:\\PC Games\\Mafia\\");
+    snprintf(fill->exe, sizeof(fill->exe), "Z:\\PC Games\\Mafia\\Game.exe");
+    snprintf(fill->version, sizeof(fill->version), "1.2");
+    snprintf(fill->language, sizeof(fill->language), "english");
+
+    /* Off: nothing is made, the miss is only a miss. */
+    traced_count = 0;
+    snprintf(path, sizeof(path), "%sIllusion Softworks\\Mafia", hkcu);
+    assert(open_status(0, path) == HORIZON_REG_NAME_NOT_FOUND);
+    assert(!traced_count);
+
+    fill->enabled = 1;
+    mafia = open_path(0, path);
+    assert(traced_count == 1 &&
+           !strcmp(traced[0], "[REGFILL] HKCU\\Software\\Illusion Softworks\\Mafia = key made "
+                              "(the game's: ProductName \"Mafia\")"));
+    assert(!horizon_registry_key(mafia, &made));
+    assert(!(made->flags & HORIZON_REG_FLAG_VOLATILE) && !(made->parent->flags & HORIZON_REG_FLAG_VOLATILE));
+    /* Made once: the next open finds it, with nothing more to say. */
+    assert(open_status(0, path) == HORIZON_REG_SUCCESS && traced_count == 1);
+
+    /* The settings Mafia quits without, known for its key. */
+    assert(query_reply(mafia, "LS3D_setup") == HORIZON_REG_SUCCESS);
+    assert(payload_size == 0x3f && payload[0] == 0x14 && payload[2] == 0x20 && payload[3] == 0x03 &&
+           payload[6] == 0x58 && payload[7] == 0x02 && payload[10] == 32 && payload[0x15] == 1 &&
+           payload[0x16] == 1 && payload[0x26] == 1 && payload[0x29] == 0x80 && payload[0x2a] == 0x3f);
+    assert(((struct horizon_get_key_value_reply *)last_reply)->type == 3);
+    assert(traced_count == 2 && strstr(traced[1], "[REGFILL] HKCU\\Software\\Illusion Softworks\\Mafia\\LS3D_setup = 63 bytes: "));
+    assert(query_reply(mafia, "InstallPath") == HORIZON_REG_SUCCESS && payload_is("Z:\\PC Games\\Mafia\\"));
+    assert(((struct horizon_get_key_value_reply *)last_reply)->type == 1);
+    assert(traced_count == 3 &&
+           !strcmp(traced[2], "[REGFILL] HKCU\\Software\\Illusion Softworks\\Mafia\\InstallPath = "
+                              "\"Z:\\PC Games\\Mafia\\\", the game's folder (the game's key: ProductName \"Mafia\")"));
+    assert(query_reply(mafia, "ExePath") == HORIZON_REG_SUCCESS && payload_is("Z:\\PC Games\\Mafia\\Game.exe"));
+    assert(query_reply(mafia, "Version") == HORIZON_REG_SUCCESS && payload_is("1.2"));
+    assert(query_reply(mafia, "Language") == HORIZON_REG_SUCCESS && payload_is("english"));
+    before = traced_count;
+    /* Asked again: there now, as the game would find it next time. */
+    assert(query_reply(mafia, "InstallPath") == HORIZON_REG_SUCCESS && traced_count == before);
+    /* A serial is not guessed, and said so once; what nothing is known of stays a miss. */
+    assert(query_reply(mafia, "CDKey") == HORIZON_REG_NAME_NOT_FOUND);
+    assert(traced_count == before + 1 && strstr(traced[before], "Mafia\\CDKey not filled: a serial or key"));
+    assert(query_reply(mafia, "CDKey") == HORIZON_REG_NAME_NOT_FOUND && traced_count == before + 1);
+    assert(query_reply(mafia, "Volume") == HORIZON_REG_NAME_NOT_FOUND && traced_count == before + 1);
+    assert(query_reply(mafia, "") == HORIZON_REG_NAME_NOT_FOUND && traced_count == before + 1);
+
+    /* A value there already stays as it is. */
+    made = horizon_reg_create_ascii(&horizon_registry, horizon_registry_hives[0], "Software\\Illusion Softworks\\Mafia");
+    assert(made);
+    {
+        static const unsigned short install[] = u"InstallPath", old[] = u"D:\\Old\\";
+        assert(!horizon_reg_set_value(&horizon_registry, made, install, sizeof(install) - 2, 1, old, sizeof(old)));
+    }
+    machine = open_path(0, "\\Registry\\Machine\\Software\\Illusion Softworks\\Mafia");
+    before = traced_count;
+    assert(query_reply(machine, "InstallPath") == HORIZON_REG_SUCCESS && payload_is("D:\\Old\\"));
+    assert(traced_count == before);
+
+    /* Others' keys: another program's, Windows', a game of the same company. */
+    static const char *const others[] = {
+        "\\Registry\\Machine\\Software\\Codemasters\\Colin McRae Rally",
+        "\\Registry\\Machine\\Software\\Microsoft\\Mafia",
+        "\\Registry\\Machine\\Software\\Wow6432Node\\Microsoft\\Mafia",
+        "\\Registry\\Machine\\Software\\AGEIA Technologies",
+        "\\Registry\\Machine\\Software\\Illusion Softworks\\Hidden & Dangerous 2",
+        "\\Registry\\Machine\\System\\Mafia",
+        "\\Registry\\Machine\\Software\\Mafiaso\\Game",
+    };
+    for (i = 0; i < sizeof(others) / sizeof(others[0]); i++)
+    {
+        assert(open_status(0, others[i]) == HORIZON_REG_NAME_NOT_FOUND);
+        assert(traced_count == before);
+    }
+    /* Under a name that only ends like Mafia's key, no settings of Mafia's. */
+    other = open_path(0, "\\Registry\\Machine\\Software\\Not Illusion Softworks\\Mafia");
+    assert(traced_count == before + 1);
+    assert(query_reply(other, "LS3D_setup") == HORIZON_REG_NAME_NOT_FOUND);
+    /* The company's own root key, which its installer makes first, and the
+     * 32-bit view; "The " left out of The Witcher's. */
+    assert(open_status(0, "\\Registry\\Machine\\Software\\Wow6432Node\\Illusion Softworks") == HORIZON_REG_SUCCESS);
+    assert(traced_count == before + 2 &&
+           strstr(traced[before + 1], "Wow6432Node\\Illusion Softworks = key made (the game's: CompanyName"));
+    assert(open_status(0, "\\Registry\\Machine\\Software\\Wow6432Node\\Illusion Softworks\\Mafia") == HORIZON_REG_SUCCESS);
+    other = open_path(0, "\\Registry\\Machine\\Software\\CD Projekt RED\\The Witcher");
+    assert(traced_count == before + 4 && strstr(traced[before + 3], "The Witcher = key made (the game's: the program \"witcher\")"));
+    assert(query_reply(other, "InstallFolder") == HORIZON_REG_SUCCESS && payload_is("Z:\\PC Games\\Mafia\\"));
+    fill->enabled = 0;
+    puts("Registry fill: a copied game's own keys and values made as it asks, persistent; others', values there "
+         "and serials left alone passed");
+}
 static const unsigned short none[1];
 static struct horizon_reg_key *open_key(struct horizon_reg_key *base, const unsigned short *path, unsigned int len)
 {
@@ -786,6 +936,7 @@ int main(void)
     fail_write = 0;
     assert(!horizon_registry_flush_key(key));
     test_misses();
+    test_fill();
     for(i=0;i<handle_count;i++) horizon_server_free_object(handles[i].object);
     test_batching();
     test_machine_identity();

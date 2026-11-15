@@ -54,7 +54,7 @@ def run(name, server_text, header_text):
     (tree / 'horizon-wine/tests').mkdir(parents=True)
     (tree / 'scratch').mkdir()
     for part in ('horizon_registry.h', 'horizon_registry_wire.h', 'horizon_registry_paths.h',
-                 'horizon_runtime_paths.h'):
+                 'horizon_runtime_paths.h', 'horizon_registry_fill.h'):
         (tree / 'dlls/ntdll/unix' / part).write_text((unix / part).read_text())
     (tree / 'dlls/ntdll/unix/horizon_registry_server.h').write_text(server_text)
     (tree / 'dlls/ntdll/unix/horizon_wic_registry.h').write_text(header_text)

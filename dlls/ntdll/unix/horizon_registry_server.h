@@ -1,6 +1,7 @@
 /* Copyright 2026 Wine-NX contributors. LGPL-2.1-or-later.
  * Included by horizon.c with the server's wire and object definitions. */
 #include <ctype.h>
+#include <stdarg.h>
 #include <strings.h>
 #include <time.h>
 #include <unistd.h>
@@ -12,6 +13,7 @@
 #define HORIZON_REGISTRY_DIR WINE_NX_RUNTIME_ROOT "/"
 #endif
 #include "horizon_registry_paths.h"
+#include "horizon_registry_fill.h"
 #include "horizon_wic_registry.h"
 
 static long long horizon_registry_now(void)
@@ -679,6 +681,121 @@ static int horizon_registry_miss_line( char *line, unsigned int size, const char
     return 1;
 }
 
+/* The game's names, folder and the rest, given by the runtime before the game
+ * starts (runtime_registry_fill_prepare) and read under the server lock:
+ * what horizon_registry_fill.h fills a copied game's missing keys with. */
+struct horizon_registry_fill horizon_registry_fill;
+#define HORIZON_REGISTRY_FILL_LIMIT 40
+static unsigned int horizon_registry_fill_lines;
+static unsigned int horizon_registry_fill_refused[16], horizon_registry_fill_refusals;
+
+/* A [REGFILL] line, at most HORIZON_REGISTRY_FILL_LIMIT a run. */
+static void horizon_registry_fill_line( char *line, unsigned int size, const char *format, ... )
+    __attribute__((format(printf, 3, 4)));
+static void horizon_registry_fill_line( char *line, unsigned int size, const char *format, ... )
+{
+    va_list args;
+    int at;
+
+    if (horizon_registry_fill_lines >= HORIZON_REGISTRY_FILL_LIMIT) return;
+    horizon_registry_fill_lines++;
+    at = snprintf( line, size, "[REGFILL] " );
+    va_start( args, format );
+    if (at > 0 && (unsigned int)at < size) vsnprintf( line + at, size - at, format, args );
+    va_end( args );
+}
+
+/* The key name names below base, each missing part made as NtCreateKey makes
+ * it, persistent, as the installer would have; *ret holds a reference. */
+static unsigned int horizon_registry_fill_create( struct horizon_reg_key *base, const unsigned short *name,
+                                                  unsigned int len, unsigned int attributes,
+                                                  struct horizon_reg_key **ret )
+{
+    struct horizon_reg_key *key;
+    unsigned int at, status = HORIZON_REG_NAME_NOT_FOUND;
+
+    *ret = NULL;
+    len &= ~1u;
+    for (at = 2; at <= len; at += 2)
+    {
+        if (at < len && (name[at / 2] != '\\' || name[at / 2 - 1] == '\\')) continue;
+        status = horizon_reg_create( &horizon_registry, base, name, at, attributes, 0, NULL, 0, &key );
+        if (status == HORIZON_REG_NAME_EXISTS) status = HORIZON_REG_SUCCESS;
+        if (status) return status;
+        if (at < len) horizon_reg_release( &horizon_registry, key );
+        else *ret = key;
+    }
+    return *ret ? HORIZON_REG_SUCCESS : status;
+}
+
+/* A key the game opened and does not have: made when it is the game's.
+ * Returns whether it was; the line says which and why. */
+static int horizon_registry_fill_key( struct horizon_reg_key *base, const unsigned short *name, unsigned int len,
+                                      unsigned int attributes, struct horizon_reg_key **ret,
+                                      char *line, unsigned int size )
+{
+    char path[480], shown[480], normal[480], why[128];
+    unsigned int at = 0, status;
+
+    if (base)
+    {
+        at = horizon_registry_trace_path( path, 0, sizeof(path), base );
+        if (at + 1 < sizeof(path)) path[at++] = '\\';
+    }
+    path[at < sizeof(path) ? at : sizeof(path) - 1] = 0;
+    horizon_registry_trace_name( path, at, sizeof(path), name, len );
+    if (!horizon_fill_owner( &horizon_registry_fill, path, shown, sizeof(shown), normal, sizeof(normal),
+                             why, sizeof(why) )) return 0;
+    if ((status = horizon_registry_fill_create( base, name, len, attributes, ret )))
+    {
+        horizon_registry_fill_line( line, size, "%s not made: status %08x (the game's: %s)", shown, status, why );
+        return 0;
+    }
+    horizon_registry_fill_line( line, size, "%s = key made (the game's: %s)", shown, why );
+    return 1;
+}
+
+/* A value the game asked for in a key of its own and does not have: written
+ * when its name, or its key, says what it holds. Returns whether it was. */
+static int horizon_registry_fill_value( struct horizon_reg_key *key, const unsigned short *value,
+                                        unsigned int value_size, char *line, unsigned int size )
+{
+    unsigned char data[1100];
+    char path[480], shown[480], normal[480], why[128], name[96], what[640];
+    unsigned int at, type = 0, bytes = 0, hash = 2166136261u, i, status;
+    int fill;
+
+    value_size &= ~1u;
+    if (!value_size) return 0;  /* the key's default value */
+    at = horizon_registry_trace_path( path, 0, sizeof(path), key );
+    path[at < sizeof(path) ? at : sizeof(path) - 1] = 0;
+    if (!horizon_fill_owner( &horizon_registry_fill, path, shown, sizeof(shown), normal, sizeof(normal),
+                             why, sizeof(why) )) return 0;
+    horizon_registry_trace_name( name, 0, sizeof(name), value, value_size );
+    fill = horizon_fill_value( &horizon_registry_fill, normal, name, &type, data, sizeof(data), &bytes,
+                               what, sizeof(what) );
+    if (fill < 0)
+    {
+        /* Named once a run, however often the game asks. */
+        for (i = 0; shown[i]; i++) hash = (hash ^ (unsigned char)tolower( (unsigned char)shown[i] )) * 16777619u;
+        for (i = 0; name[i]; i++) hash = (hash ^ (unsigned char)tolower( (unsigned char)name[i] )) * 16777619u;
+        for (i = 0; i < horizon_registry_fill_refusals; i++) if (horizon_registry_fill_refused[i] == hash) return 0;
+        if (horizon_registry_fill_refusals < sizeof(horizon_registry_fill_refused) / sizeof(horizon_registry_fill_refused[0]))
+            horizon_registry_fill_refused[horizon_registry_fill_refusals++] = hash;
+        horizon_registry_fill_line( line, size, "%s\\%s not filled: a serial or key, which cannot be guessed",
+                                    shown, name );
+        return 0;
+    }
+    if (!fill) return 0;
+    if ((status = horizon_reg_set_value( &horizon_registry, key, value, value_size, type, data, bytes )))
+    {
+        horizon_registry_fill_line( line, size, "%s\\%s not written: status %08x", shown, name, status );
+        return 0;
+    }
+    horizon_registry_fill_line( line, size, "%s\\%s = %s (the game's key: %s)", shown, name, what, why );
+    return 1;
+}
+
 static int horizon_server_handle_registry( struct horizon_server_connection *connection,
                                            const unsigned char *message,
                                            const unsigned char *data, unsigned int data_size )
@@ -697,9 +814,9 @@ static int horizon_server_handle_registry( struct horizon_server_connection *con
     unsigned char *out = NULL;
     unsigned int status, size = 0, max = header->reply_size;
     int tracing = &wine_nx_runtime_verbose && wine_nx_runtime_verbose && &wine_nx_runtime_trace;
-    char trace[512], miss[512], miss_path[480];
+    char trace[512], miss[512], miss_path[480], fill[1024];
     unsigned int trace_at = 0, miss_at;
-    trace[0] = miss[0] = 0;
+    trace[0] = miss[0] = fill[0] = 0;
     memset( &reply, 0, sizeof(reply) );
     /* Bound peer-controlled allocations; regular values can be fetched in
      * smaller buffers with the full required length returned in the reply. */
@@ -756,6 +873,11 @@ static int horizon_server_handle_registry( struct horizon_server_connection *con
             }
             trace_at = horizon_registry_trace_name( trace, trace_at, sizeof(trace), name, len );
         }
+        /* Before the game is told it is not there. */
+        if (status == HORIZON_REG_NAME_NOT_FOUND && header->req == HORIZON_REQ_OPEN_KEY &&
+            horizon_registry_fill.enabled &&
+            horizon_registry_fill_key( base, name, len, attributes, &key, fill, sizeof(fill) ))
+            status = HORIZON_REG_SUCCESS;
         if (status == HORIZON_REG_NAME_NOT_FOUND && header->req == HORIZON_REQ_OPEN_KEY &&
             horizon_registry_misses < HORIZON_REGISTRY_MISS_LIMIT)
         {
@@ -825,6 +947,10 @@ static int horizon_server_handle_registry( struct horizon_server_connection *con
             if (trace_at + 3 < sizeof(trace)) { trace[trace_at++] = ' '; trace[trace_at++] = ':'; trace[trace_at++] = ' '; }
             trace_at = horizon_registry_trace_name( trace, trace_at, sizeof(trace), (const void *)data, data_size );
         }
+        if (status == HORIZON_REG_NAME_NOT_FOUND && horizon_registry_fill.enabled &&
+            horizon_registry_fill_value( key, (const void *)data, data_size, fill, sizeof(fill) ))
+            status = horizon_reg_get_value( key, (const void *)data, data_size, &reply.value.type,
+                                            &reply.value.total, out, max, &size );
         if (status == HORIZON_REG_NAME_NOT_FOUND && horizon_registry_misses < HORIZON_REGISTRY_MISS_LIMIT)
         {
             miss_at = horizon_registry_trace_path( miss_path, 0, sizeof(miss_path), key );
@@ -872,6 +998,7 @@ done:
         wine_nx_runtime_trace( trace );
     }
     if (miss[0] && &wine_nx_runtime_trace) wine_nx_runtime_trace( miss );
+    if (fill[0] && &wine_nx_runtime_trace) wine_nx_runtime_trace( fill );
     reply.header.error = status;
     reply.header.reply_size = size;
     status = horizon_server_write_reply( connection->reply_fd, &reply, sizeof(reply), out, size );

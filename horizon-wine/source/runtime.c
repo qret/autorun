@@ -49,6 +49,8 @@ void wine_nx_runtime_trace( const char *msg );
 #include "games/left4dead.h"
 #include "games/generals.h"
 #include "games/deus_ex_hr.h"
+#include "launcher_pe.h"
+#include "horizon_registry_fill.h"
 #include "games/ff7remake.h"
 #include "fex_options.h"
 #include "dxvk_options.h"
@@ -571,6 +573,9 @@ static unsigned int runtime_window_shift;
  * its settings or no-fork-dlls.txt in its folder. */
 static int runtime_fork_dlls = 1;
 static int runtime_fork_game;
+/* The registry server fills in a copied game's own keys and values as it asks
+ * for them (horizon_registry_fill.h) unless registry-fill=0 in its settings. */
+static int runtime_registry_fill_game = 1;
 /* A 32-bit game under FEX outside the alias window, through our build of the
  * WoW64 FEX (tools/build-fex-window.sh --fork) under its own name: Carafe's
  * barrier after locked instructions and thread state the runtime can protect. */
@@ -3274,6 +3279,105 @@ static void runtime_dxhr_settings( const char *target )
               written && !kept ? " (first start)" : "", now[0], now[1], now[2], now[3], now[4] );
 }
 
+extern struct horizon_registry_fill horizon_registry_fill;  /* horizon_registry_server.h */
+
+/* What the registry server needs to fill in the keys of a game copied without
+ * its installer (horizon_registry_fill.h), before the game asks: its names,
+ * from the version resource of its program, the program's own and its
+ * folder's; the folder, which is the one above an engine's System or Binaries;
+ * its program, version and language. Zero Hour is left to
+ * runtime_generals_install_path: its base game's key would name its own
+ * folder, which the fix keeps once it is there. */
+static void runtime_registry_fill_prepare( const char *target )
+{
+    static const char *const product_keys[][2] =
+    {
+        { "ProductName", "ProductName" }, { "InternalName", "InternalName" },
+        { "OriginalFilename", "OriginalFilename" }, { "FileDescription", "FileDescription" },
+    };
+    struct horizon_registry_fill *fill = &horizon_registry_fill;
+    char dir[768], root[768], dos[768], text[256], names[512];
+    const char *name, *dot;
+    struct launcher_pe pe;
+    unsigned char *data = NULL;
+    uint32_t size = 0;
+    size_t len, at = 0, i;
+    int up;
+
+    memset( fill, 0, sizeof(*fill) );
+    if (!runtime_registry_fill_game)
+    {
+        log_line( "[REGFILL] off for this game (registry-fill=0 in its settings): its missing keys are only named "
+                  "([REGMISS])" );
+        return;
+    }
+    path_dirname( target, dir, sizeof(dir) );
+    if (generals_target( target ) && (generals_folder_kind( dir ) & GENERALS_FOLDER_ZH))
+    {
+        log_line( "[REGFILL] off for Zero Hour: its base game's key is left to the fix for Generals" );
+        return;
+    }
+    if (launcher_pe_open( &pe, target ))
+    {
+        if (launcher_pe_load_resource( &pe, LAUNCHER_RT_VERSION, -1, &data, &size ))
+        {
+            const char *company[] = { "CompanyName", NULL }, *version[] = { "ProductVersion", "FileVersion", NULL };
+
+            if (launcher_version_string( data, size, company, text, sizeof(text) ))
+                horizon_fill_add( fill, text, strlen( text ), "CompanyName", 0 );
+            for (i = 0; i < ARRAY_SIZE(product_keys); i++)
+            {
+                const char *one[] = { product_keys[i][0], NULL };
+
+                if (!launcher_version_string( data, size, one, text, sizeof(text) )) continue;
+                len = strlen( text );
+                /* Game.exe, mafia2.exe: the name without its extension. */
+                if ((dot = strrchr( text, '.' )) && !strcasecmp( dot, ".exe" )) len = dot - text;
+                horizon_fill_add( fill, text, len, product_keys[i][1], 1 );
+            }
+            if (launcher_version_string( data, size, version, text, sizeof(text) ))
+                snprintf( fill->version, sizeof(fill->version), "%s", text );
+            free( data );
+        }
+        launcher_pe_close( &pe );
+    }
+    name = path_basename( target );
+    len = (dot = strrchr( name, '.' )) ? (size_t)(dot - name) : strlen( name );
+    horizon_fill_add( fill, name, len, "the program", 1 );
+    /* The game's folder: the program's, or the one above System of The
+     * Witcher, pc of Mafia II, Binaries\Win32 of Unreal's. */
+    snprintf( root, sizeof(root), "%s", dir );
+    for (up = 0; up < 2; up++)
+    {
+        name = path_basename( root );
+        if (!horizon_fill_program_folder( name, strlen( name ) ) || name == root || name - root < 2) break;
+        root[name - root - 1] = 0;
+    }
+    name = path_basename( root );
+    horizon_fill_add( fill, name, strlen( name ), "its folder", 1 );
+    if (target_to_dos_path( root, dos, sizeof(dos) ))
+    {
+        len = strlen( dos );
+        snprintf( fill->folder, sizeof(fill->folder), "%s%s", dos, len && dos[len - 1] == '\\' ? "" : "\\" );
+    }
+    if (target_to_dos_path( target, dos, sizeof(dos) )) snprintf( fill->exe, sizeof(fill->exe), "%s", dos );
+    horizon_fill_language( runtime_locale, fill->language, sizeof(fill->language) );
+    names[0] = 0;
+    for (i = 0; i < fill->count; i++)
+        at += snprintf( names + at, at < sizeof(names) ? sizeof(names) - at : 0, "%s%s%s", i ? ", " : "",
+                        fill->names[i].name, fill->names[i].product ? "" : " (company)" );
+    if (!fill->count)
+    {
+        log_line( "[REGFILL] no name of this game to know its keys by: its missing keys are only named ([REGMISS])" );
+        return;
+    }
+    log_line( "[REGFILL] keys the game lacks are made as it asks when they are its own: %s; folder %s, version %s, "
+              "language %s; registry-fill=0 in its settings turns it off", names, fill->folder,
+              fill->version[0] ? fill->version : "unknown", fill->language[0] ? fill->language : "unknown" );
+    /* Last, with the rest in place: the server reads it under its lock. */
+    fill->enabled = 1;
+}
+
 static NTSTATUS runtime_prepare_left4dead( const char *target, const char *dos_path, int *enabled )
 {
     static const char registry_path[] = "Software\\Valve\\Steam\\ActiveProcess";
@@ -5065,6 +5169,7 @@ int main( int argc, char **argv )
         runtime_dxvk_source = DXVK_SOURCE_OFFICIAL;
         runtime_dxvk_hud = 0;
         runtime_fork_game = 1;
+        runtime_registry_fill_game = 1;
 #ifdef WINE_NX_FEX
         runtime_fex = 1;
 #else
@@ -5092,6 +5197,7 @@ int main( int argc, char **argv )
             horizon_fast_sync_enabled = settings.fast_sync;
             wine_nx_lazy_file_views = settings.lazy_file_views;
             runtime_fork_game = settings.fork_dlls;
+            runtime_registry_fill_game = settings.registry_fill;
 #ifdef WINE_NX_FEX
             runtime_fex = settings.fex;
 #endif
@@ -5502,6 +5608,7 @@ int main( int argc, char **argv )
         runtime_witcher_install_folder( target );
         runtime_generals_install_path( target );
         runtime_dxhr_settings( target );
+        runtime_registry_fill_prepare( target );
 
 #ifdef WINE_NX_AMD64
         if (target_machine == IMAGE_FILE_MACHINE_AMD64)

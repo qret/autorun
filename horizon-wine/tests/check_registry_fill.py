@@ -1,0 +1,124 @@
+#!/usr/bin/env python3
+"""The registry server's filling of a copied game's keys
+(dlls/ntdll/unix/horizon_registry_fill.h, used by horizon_registry_server.h):
+a key under Software the game asks for and lacks is made when one of its
+names names it, persistent, and a value it asks for in such a key is written
+when its name or its key says what it holds; others' keys, values already
+there and serials are left alone. Runs tests/registry_server.c (test_fill) as
+it is, then makes sure each of a few mutants of the two headers fails it, and
+that runtime.c gives the server the game's names before the game starts and
+leaves Zero Hour to its own fix.
+
+The scratch folders are left in a new temporary directory, named at the end."""
+from pathlib import Path
+import os
+import shutil
+import subprocess
+import tempfile
+
+root = Path(__file__).resolve().parents[2]
+unix = root / 'dlls/ntdll/unix'
+server = (unix / 'horizon_registry_server.h').read_text()
+fill = (unix / 'horizon_registry_fill.h').read_text()
+test = (root / 'horizon-wine/tests/registry_server.c').read_text()
+runtime = (root / 'horizon-wine/source/runtime.c').read_text()
+work = Path(tempfile.mkdtemp(prefix='registry-fill-'))
+cc = os.environ.get('CC') or shutil.which('clang') or 'cc'
+flags = ['-std=gnu11', '-Wall', '-Wextra', '-Werror', '-D__WINESRC__', '-DWINE_UNIX_LIB', '-D_WIN64',
+         '-fsanitize=address,undefined', '-fno-omit-frame-pointer', f'-I{root / "include"}']
+if 'clang' not in Path(cc).name:
+    flags += ['-Wno-misleading-indentation', '-Wno-format-truncation']
+
+# runtime.c: the names go to the server after the other games' registry fixes
+# and before the program runs; registry-fill=0 and Zero Hour keep it off.
+prepare = runtime[runtime.index('static void runtime_registry_fill_prepare'):]
+prepare = prepare[:prepare.index('\n}\n')]
+peb = runtime.index('log_line( "[PEB] image=%s nt=\\\\??\\\\%s", dos_path, dos_path );')
+dxhr = runtime.index('        runtime_dxhr_settings( target );\n', peb)
+assert runtime.index('        runtime_registry_fill_prepare( target );\n', peb) == \
+    dxhr + len('        runtime_dxhr_settings( target );\n')
+assert 'extern struct horizon_registry_fill horizon_registry_fill;' in runtime
+assert 'if (!runtime_registry_fill_game)' in prepare
+assert 'generals_folder_kind' in prepare and 'GENERALS_FOLDER_ZH' in prepare
+for key in ('"CompanyName"', '"ProductName"', '"InternalName"', '"OriginalFilename"', '"ProductVersion"'):
+    assert key in prepare, key
+assert 'fill->enabled = 1;' in prepare
+assert prepare.rindex('fill->enabled = 1;') > prepare.rindex('horizon_fill_add(')
+settings = (root / 'horizon-wine/source/launcher_settings.h').read_text()
+assert 'settings->registry_fill = launcher_setting_state( kv, "registry-fill" ) != 0;' in settings
+assert 'launcher_kv_set( kv, "registry-fill", settings->registry_fill ? NULL : "0" )' in settings
+
+
+def run(name, server_text, fill_text):
+    tree = work / name
+    (tree / 'dlls/ntdll/unix').mkdir(parents=True)
+    (tree / 'horizon-wine/tests').mkdir(parents=True)
+    (tree / 'scratch').mkdir()
+    for header in ('horizon_registry.h', 'horizon_registry_wire.h', 'horizon_registry_paths.h',
+                   'horizon_runtime_paths.h', 'horizon_wic_registry.h'):
+        (tree / 'dlls/ntdll/unix' / header).write_text((unix / header).read_text())
+    (tree / 'dlls/ntdll/unix/horizon_registry_server.h').write_text(server_text)
+    (tree / 'dlls/ntdll/unix/horizon_registry_fill.h').write_text(fill_text)
+    (tree / 'horizon-wine/tests/registry_server.c').write_text(test)
+    built = subprocess.run([cc, *flags, str(tree / 'horizon-wine/tests/registry_server.c'), '-o', str(tree / 'test')],
+                           capture_output=True, text=True)
+    # A mutant that does not build proves nothing: each must build and fail.
+    assert not built.returncode, f'{name} does not build:\n{built.stderr}'
+    env = dict(os.environ, TMPDIR=str(tree / 'scratch'), ASAN_OPTIONS='detect_leaks=0')
+    return subprocess.run([str(tree / 'test')], env=env, capture_output=True, text=True)
+
+
+result = run('original', server, fill)
+print(result.stdout, end='')
+assert result.returncode == 0, result.stderr
+assert 'Registry fill:' in result.stdout
+
+# (file, [(old, new), ...]): 's' the server, 'f' the fill header.
+mutants = {
+    'any key the game\'s': ('f', [('    return owner;\n}', '    return 1;\n}')]),
+    'the company owns its other games': ('f', [('if (!fill->names[i].product && (components > 1 || *end)) continue;',
+                                                'if (!fill->names[i].product && !components) continue;')]),
+    'Windows\' branches not left out': ('f', [('    if (horizon_fill_noise( rest )) return 0;\n', '')]),
+    'Wow6432Node not looked through': ('f', [('    if (!strncasecmp( rest, "Wow6432Node\\\\", 12 )) rest += 12;\n', '')]),
+    'The kept': ('f', [('(text[3] == \' \' || text[3] == \'_\' || text[3] == \'-\')) i = 4;', '0) i = 4;')]),
+    'generic names taken': ('f', [('if (!strcmp( name, generic[i] )) return 1;', 'if (!strcmp( name, generic[i] ) && 0) return 1;')]),
+    'off taken for on': ('both', [('    if (!fill->enabled || !normal_size) return 0;', '    if (!normal_size) return 0;'),
+                                  ('            horizon_registry_fill.enabled &&\n            horizon_registry_fill_key(',
+                                   '            horizon_registry_fill_key('),
+                                  ('        if (status == HORIZON_REG_NAME_NOT_FOUND && horizon_registry_fill.enabled &&\n',
+                                   '        if (status == HORIZON_REG_NAME_NOT_FOUND &&\n')]),
+    'values there written over': ('s', [('        if (status == HORIZON_REG_NAME_NOT_FOUND && horizon_registry_fill.enabled &&\n'
+                                         '            horizon_registry_fill_value(',
+                                         '        if (horizon_registry_fill.enabled &&\n            horizon_registry_fill_value(')]),
+    'serials guessed': ('f', [('    case HORIZON_FILL_SECRET: return -1;\n',
+                               '    case HORIZON_FILL_SECRET: text = fill->folder; kind_name = "?"; break;\n')]),
+    'serial named each time': ('s', [('if (horizon_registry_fill_refused[i] == hash) return 0;', 'if (0) return 0;')]),
+    'keys made volatile': ('s', [('horizon_reg_create( &horizon_registry, base, name, at, attributes, 0, NULL, 0, &key );',
+                                  'horizon_reg_create( &horizon_registry, base, name, at, attributes, '
+                                  'HORIZON_REG_OPTION_VOLATILE, NULL, 0, &key );')]),
+    'only the last part made': ('s', [('        if (at < len && (name[at / 2] != \'\\\\\' || name[at / 2 - 1] == \'\\\\\')) continue;\n',
+                                       '        if (at < len) continue;\n')]),
+    'Mafia\'s settings of another version': ('f', [('    0x14,                    /* the block\'s version */',
+                                                     '    0x13,                    /* the block\'s version */')]),
+    'Mafia windowed': ('f', [('    0x01,                    /* full screen */', '    0x00,                    /* full screen */')]),
+    'known value for any key ending so': ('f', [('            (key < len && normal[len - key - 1] != \'\\\\\')) continue;',
+                                                 '            0) continue;')]),
+    'folder for a version': ('f', [('    case HORIZON_FILL_VERSION: text = fill->version;', '    case HORIZON_FILL_VERSION: text = fill->folder;')]),
+    'line written under the lock': ('s', [('    if (fill[0] && &wine_nx_runtime_trace) wine_nx_runtime_trace( fill );\n', ''),
+                                          ('done:\n    pthread_mutex_unlock( &horizon_server_objects_mutex );\n',
+                                           'done:\n    if (fill[0] && &wine_nx_runtime_trace) wine_nx_runtime_trace( fill );\n'
+                                           '    pthread_mutex_unlock( &horizon_server_objects_mutex );\n')]),
+}
+for name, (which, changes) in mutants.items():
+    server_text, fill_text = server, fill
+    for old, new in changes:
+        if which == 's' or (which == 'both' and server_text.count(old)):
+            assert server_text.count(old) == 1, name
+            server_text = server_text.replace(old, new)
+        else:
+            assert fill_text.count(old) == 1, name
+            fill_text = fill_text.replace(old, new)
+    result = run(name.replace(' ', '-').replace('\'', ''), server_text, fill_text)
+    assert result.returncode != 0, f'mutant survived: {name}'
+    print(f'mutant fails as it should: {name}')
+print(f'Registry fill check passed; scratch in {work}')

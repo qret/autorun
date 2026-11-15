@@ -442,6 +442,7 @@ static void load_program_settings( struct launcher *l, struct program *p )
     p->settings.address_space = -1;  /* Auto: the header decides */
     p->settings.fex = p->settings.four_cores = 1;
     p->settings.fork_dlls = 1;  /* the fork's modules and FEX unless fork-dlls=0 */
+    p->settings.registry_fill = 1;  /* a copied game's missing keys filled in unless registry-fill=0 */
     p->settings.nvk_cached_commands = 1;
     if (launcher_program_settings_path( l->options->runtime_dir, p->path, path, sizeof(path) ) &&
         launcher_kv_load( &kv, path ))
