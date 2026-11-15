@@ -13,6 +13,9 @@
 #include "winreg.h"
 #include "winerror.h"
 #include "hidusage.h"
+#include "cfgmgr32.h"
+#include "devguid.h"
+#include "ddk/hidsdi.h"
 #include "xinput.h"
 #include "device_private.h"
 #include "wine/unixlib.h"
@@ -21,7 +24,10 @@
 static INIT_ONCE init_once = INIT_ONCE_STATIC_INIT;
 static BOOL nx_backend;
 static const GUID instance_guid = {0x4e580000,0x4155,0x544f,{0x52,0x55,0x4e,0,0,0,0,1}};
-static const WCHAR controller_name[] = L"Controller (Xbox 360 for Windows)";
+/* As Windows names an Xbox 360 pad, and as the runtime's HID gamepad does
+ * (horizon-wine/source/hid_gamepad.c): some games choose their button layout
+ * by this name. */
+static const WCHAR controller_name[] = L"Controller (XBOX 360 For Windows)";
 static const WCHAR device_key[] = L"System\\CurrentControlSet\\Enum\\HID\\VID_045E&PID_028E&IG_00\\AUTORUN";
 
 struct nx_joystick
@@ -102,6 +108,7 @@ static HRESULT nx_enum_objects( IDirectInputDevice8W *iface, const DIPROPHEADER 
                                 DWORD flags, enum_object_callback callback, void *context )
 {
     static const GUID *axes[] = { &GUID_XAxis, &GUID_YAxis, &GUID_ZAxis, &GUID_RxAxis, &GUID_RyAxis };
+    static const WCHAR *axis_names[] = { L"X Axis", L"Y Axis", L"Z Axis", L"X Rotation", L"Y Rotation" };
     struct dinput_device *impl = CONTAINING_RECORD( iface, struct dinput_device, IDirectInputDevice8W_iface );
     DIDEVICEOBJECTINSTANCEW object = { .dwSize = sizeof(object) };
     unsigned int i;
@@ -115,8 +122,10 @@ static HRESULT nx_enum_objects( IDirectInputDevice8W *iface, const DIPROPHEADER 
         object.dwFlags = i < 5 ? DIDOI_ASPECTPOSITION : 0;
         object.wUsagePage = i < 6 ? HID_USAGE_PAGE_GENERIC : HID_USAGE_PAGE_BUTTON;
         object.wUsage = i < 5 ? HID_USAGE_GENERIC_X + i : i == 5 ? HID_USAGE_GENERIC_HATSWITCH : i - 5;
-        swprintf( object.tszName, ARRAY_SIZE(object.tszName), i < 5 ? L"Axis %u" : i == 5 ? L"POV" : L"Button %u",
-                  i < 5 ? i : i - 6 );
+        /* The names Windows (and joystick_hid.c) give these HID usages. */
+        if (i < 5) lstrcpyW( object.tszName, axis_names[i] );
+        else if (i == 5) lstrcpyW( object.tszName, L"Hat Switch" );
+        else swprintf( object.tszName, ARRAY_SIZE(object.tszName), L"Button %u", i - 6 );
         if (flags != DIDFT_ALL && !(flags & DIDFT_GETTYPE(object.dwType))) continue;
         if (filter->dwHow == DIPH_BYOFFSET && filter->dwObj != object.dwOfs) continue;
         if (filter->dwHow == DIPH_BYID && (filter->dwObj & 0xffffff) != object.dwType) continue;
@@ -210,6 +219,35 @@ static HRESULT nx_unacquire( IDirectInputDevice8W *iface )
     return DI_OK;
 }
 
+/* The path of the pad's HID interface (\\?\HID#VID_045E&PID_028E&IG_00#...),
+ * once the runtime has announced it: what Windows answers DIPROP_GUIDANDPATH
+ * with, and what a game looks for "IG_" in to leave the pad to XInput. */
+static BOOL get_hid_path( WCHAR *path, DWORD size )
+{
+    WCHAR *list, *entry, upper[MAX_PATH];
+    ULONG length = 0;
+    GUID hid;
+    BOOL found = FALSE;
+
+    HidD_GetHidGuid( &hid );
+    if (CM_Get_Device_Interface_List_SizeW( &length, &hid, NULL, CM_GET_DEVICE_INTERFACE_LIST_PRESENT ) ||
+        !length || !(list = calloc( length, sizeof(WCHAR) )))
+        return FALSE;
+    if (!CM_Get_Device_Interface_ListW( &hid, NULL, list, length, CM_GET_DEVICE_INTERFACE_LIST_PRESENT ))
+    {
+        for (entry = list; *entry && !found; entry += wcslen( entry ) + 1)
+        {
+            lstrcpynW( upper, entry, ARRAY_SIZE(upper) );
+            CharUpperW( upper );
+            if (!wcsstr( upper, L"VID_045E&PID_028E&IG_" ) || wcslen( entry ) >= size) continue;
+            lstrcpyW( path, entry );
+            found = TRUE;
+        }
+    }
+    free( list );
+    return found;
+}
+
 static HRESULT nx_get_property( IDirectInputDevice8W *iface, DWORD property, DIPROPHEADER *header,
                                 const DIDEVICEOBJECTINSTANCEW *object )
 {
@@ -225,6 +263,13 @@ static HRESULT nx_get_property( IDirectInputDevice8W *iface, DWORD property, DIP
     case (DWORD_PTR)DIPROP_PRODUCTNAME:
         lstrcpyW( ((DIPROPSTRING *)header)->wsz, controller_name );
         return DI_OK;
+    case (DWORD_PTR)DIPROP_GUIDANDPATH:
+    {
+        DIPROPGUIDANDPATH *value = (DIPROPGUIDANDPATH *)header;
+        if (!get_hid_path( value->wszPath, ARRAY_SIZE(value->wszPath) )) return DIERR_UNSUPPORTED;
+        value->guidClass = GUID_DEVCLASS_HIDCLASS;
+        return DI_OK;
+    }
     }
     return DIERR_UNSUPPORTED;
 }

@@ -22,6 +22,7 @@
 
 #include <stddef.h>
 #include <stdarg.h>
+#include <string.h>
 
 #define COBJMACROS
 #include "windef.h"
@@ -45,37 +46,151 @@ static inline struct dinput *impl_from_IDirectInput8W( IDirectInput8W *iface )
     return CONTAINING_RECORD( iface, struct dinput, IDirectInput8W_iface );
 }
 
-#if defined __i386__ && defined _MSC_VER
-__declspec(naked) BOOL enum_callback_wrapper(void *callback, const void *instance, void *ref)
+#ifdef __i386__
+/* An application's callback that is not WINAPI (a cdecl one, say) returns
+ * with its arguments still on the stack, and one that keeps no register it
+ * should leaves the caller's in disorder. Windows' DirectInput survives both,
+ * so games ship such callbacks: The Wolf Among Us's EnumDevicesA callback
+ * leaves 8 bytes, and enum_devices_wtoa_callback, which clang builds to take
+ * its locals back with "addl $0x244,%esp", then returned to the address of
+ * the device instance it was enumerating. So every callback of the
+ * application is called through these: they keep ebx, esi and edi, put the
+ * stack back from ebp whatever the callback did, and say so in the log, once,
+ * when it was not as it should be. */
+void __cdecl dinput_callback_stack_note( void *callback, int bytes )
+{
+    static LONG noted;
+    char name[MAX_PATH] = "?", *base;
+    HMODULE module = NULL;
+
+    if (InterlockedCompareExchange( &noted, 1, 0 )) return;
+    if (GetModuleHandleExA( GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
+                            callback, &module ))
+        GetModuleFileNameA( module, name, sizeof(name) );
+    base = strrchr( name, '\\' );
+    MESSAGE( "[DINPUT] the program's callback at %s+%#Ix left %d bytes on the stack (it is not WINAPI); "
+             "DirectInput put its stack back, as Windows' does\n", base ? base + 1 : name,
+             (ULONG_PTR)callback - (ULONG_PTR)module, bytes );
+}
+
+#ifdef _MSC_VER
+__declspec(naked) BOOL enum_callback_wrapper( void *callback, const void *instance, void *ref )
 {
     __asm
     {
         push ebp
         mov ebp, esp
+        push ebx
+        push esi
+        push edi
         push [ebp+16]
         push [ebp+12]
         call [ebp+8]
-        leave
+        lea ecx, [ebp-12]
+        sub ecx, esp
+        je done
+        push eax
+        push ecx
+        push [ebp+8]
+        call dinput_callback_stack_note
+        add esp, 8
+        pop eax
+    done:
+        lea esp, [ebp-12]
+        pop edi
+        pop esi
+        pop ebx
+        pop ebp
         ret
     }
 }
-#elif defined __i386__ && defined __GNUC__
-extern BOOL enum_callback_wrapper(void *callback, const void *instance, void *ref);
+
+__declspec(naked) BOOL enum_callback_wrapper5( void *callback, const void *instance, void *device, DWORD flags,
+                                               DWORD remaining, void *ref )
+{
+    __asm
+    {
+        push ebp
+        mov ebp, esp
+        push ebx
+        push esi
+        push edi
+        push [ebp+28]
+        push [ebp+24]
+        push [ebp+20]
+        push [ebp+16]
+        push [ebp+12]
+        call [ebp+8]
+        lea ecx, [ebp-12]
+        sub ecx, esp
+        je done
+        push eax
+        push ecx
+        push [ebp+8]
+        call dinput_callback_stack_note
+        add esp, 8
+        pop eax
+    done:
+        lea esp, [ebp-12]
+        pop edi
+        pop esi
+        pop ebx
+        pop ebp
+        ret
+    }
+}
+#else
+#define CALLBACK_WRAPPER_ENTRY \
+    "pushl %ebp\n\t" \
+    __ASM_CFI(".cfi_adjust_cfa_offset 4\n\t") \
+    __ASM_CFI(".cfi_rel_offset %ebp,0\n\t") \
+    "movl %esp,%ebp\n\t" \
+    __ASM_CFI(".cfi_def_cfa_register %ebp\n\t") \
+    "pushl %ebx\n\t" \
+    __ASM_CFI(".cfi_rel_offset %ebx,-4\n\t") \
+    "pushl %esi\n\t" \
+    __ASM_CFI(".cfi_rel_offset %esi,-8\n\t") \
+    "pushl %edi\n\t" \
+    __ASM_CFI(".cfi_rel_offset %edi,-12\n\t")
+/* ecx: what the callback left on the stack, which only a WINAPI one takes off. */
+#define CALLBACK_WRAPPER_EXIT \
+    "call *8(%ebp)\n\t" \
+    "leal -12(%ebp),%ecx\n\t" \
+    "subl %esp,%ecx\n\t" \
+    "je 1f\n\t" \
+    "pushl %eax\n\t" \
+    "pushl %ecx\n\t" \
+    "pushl 8(%ebp)\n\t" \
+    "call " __ASM_NAME("dinput_callback_stack_note") "\n\t" \
+    "addl $8,%esp\n\t" \
+    "popl %eax\n" \
+    "1:\tleal -12(%ebp),%esp\n\t" \
+    "popl %edi\n\t" \
+    __ASM_CFI(".cfi_same_value %edi\n\t") \
+    "popl %esi\n\t" \
+    __ASM_CFI(".cfi_same_value %esi\n\t") \
+    "popl %ebx\n\t" \
+    __ASM_CFI(".cfi_same_value %ebx\n\t") \
+    "popl %ebp\n\t" \
+    __ASM_CFI(".cfi_def_cfa %esp,4\n\t") \
+    __ASM_CFI(".cfi_same_value %ebp\n\t") \
+    "ret"
+
 __ASM_GLOBAL_FUNC( enum_callback_wrapper,
-    "pushl %ebp\n\t"
-    __ASM_CFI(".cfi_adjust_cfa_offset 4\n\t")
-    __ASM_CFI(".cfi_rel_offset %ebp,0\n\t")
-    "movl %esp,%ebp\n\t"
-    __ASM_CFI(".cfi_def_cfa_register %ebp\n\t")
+    CALLBACK_WRAPPER_ENTRY
     "pushl 16(%ebp)\n\t"
     "pushl 12(%ebp)\n\t"
-    "call *8(%ebp)\n\t"
-    "leave\n\t"
-    __ASM_CFI(".cfi_def_cfa %esp,4\n\t")
-    __ASM_CFI(".cfi_same_value %ebp\n\t")
-    "ret" )
-#else
-#define enum_callback_wrapper(callback, instance, ref) (callback)((instance), (ref))
+    CALLBACK_WRAPPER_EXIT )
+
+__ASM_GLOBAL_FUNC( enum_callback_wrapper5,
+    CALLBACK_WRAPPER_ENTRY
+    "pushl 28(%ebp)\n\t"
+    "pushl 24(%ebp)\n\t"
+    "pushl 20(%ebp)\n\t"
+    "pushl 16(%ebp)\n\t"
+    "pushl 12(%ebp)\n\t"
+    CALLBACK_WRAPPER_EXIT )
+#endif
 #endif
 
 static HRESULT WINAPI dinput7_EnumDevices( IDirectInput7W *iface, DWORD type, LPDIENUMDEVICESCALLBACKW callback,
@@ -336,12 +451,32 @@ static HRESULT WINAPI dinput8_CreateDevice( IDirectInput8W *iface, const GUID *g
                                          &IID_IDirectInputDevice8W, (void **)out, outer );
 }
 
+/* The first game controller the program is shown, once, in the log: the
+ * name, identity and type it then goes by. */
+static void note_shown_controller( const DIDEVICEINSTANCEW *instance, DWORD version )
+{
+    static LONG noted;
+    char name[MAX_PATH];
+
+    if (IsEqualGUID( &instance->guidInstance, &GUID_SysMouse ) ||
+        IsEqualGUID( &instance->guidInstance, &GUID_SysKeyboard )) return;
+    if (InterlockedCompareExchange( &noted, 1, 0 )) return;
+    if (!WideCharToMultiByte( CP_UTF8, 0, instance->tszInstanceName, -1, name, sizeof(name), NULL, NULL ))
+        name[0] = 0;
+    MESSAGE( "[DINPUT] the program is shown \"%s\" VID_%04X&PID_%04X, type %#010lx, usage %02x:%02x, "
+             "instance %s, DirectInput %#06lx, from %s\n", name, LOWORD(instance->guidProduct.Data1),
+             HIWORD(instance->guidProduct.Data1), instance->dwDevType, instance->wUsagePage, instance->wUsage,
+             wine_dbgstr_guid( &instance->guidInstance ), version,
+             nx_joystick_enabled() ? "the Switch pad (joystick_nx)" : "a HID device (joystick_hid)" );
+}
+
 static BOOL try_enum_device( DWORD type, LPDIENUMDEVICESCALLBACKW callback,
-                             DIDEVICEINSTANCEW *instance, void *context, DWORD flags )
+                             DIDEVICEINSTANCEW *instance, void *context, DWORD flags, DWORD version )
 {
     if (type && (instance->dwDevType & 0xff) != type) return DIENUM_CONTINUE;
     if ((flags & DIEDFL_FORCEFEEDBACK) && IsEqualGUID( &instance->guidFFDriver, &GUID_NULL ))
         return DIENUM_CONTINUE;
+    note_shown_controller( instance, version );
     return enum_callback_wrapper( callback, instance, context );
 }
 
@@ -372,14 +507,14 @@ static HRESULT WINAPI dinput8_EnumDevices( IDirectInput8W *iface, DWORD type, LP
     if (device_class == DI8DEVCLASS_ALL || device_class == DI8DEVCLASS_POINTER)
     {
         hr = mouse_enum_device( type, flags, &instance, impl->dwVersion );
-        if (hr == DI_OK && try_enum_device( device_type, callback, &instance, context, flags ) == DIENUM_STOP)
+        if (hr == DI_OK && try_enum_device( device_type, callback, &instance, context, flags, impl->dwVersion ) == DIENUM_STOP)
             return DI_OK;
     }
 
     if (device_class == DI8DEVCLASS_ALL || device_class == DI8DEVCLASS_KEYBOARD)
     {
         hr = keyboard_enum_device( type, flags, &instance, impl->dwVersion );
-        if (hr == DI_OK && try_enum_device( device_type, callback, &instance, context, flags ) == DIENUM_STOP)
+        if (hr == DI_OK && try_enum_device( device_type, callback, &instance, context, flags, impl->dwVersion ) == DIENUM_STOP)
             return DI_OK;
     }
 
@@ -391,7 +526,7 @@ static HRESULT WINAPI dinput8_EnumDevices( IDirectInput8W *iface, DWORD type, LP
         {
             hr = native ? nx_joystick_enum_device( flags, &instance, impl->dwVersion, i++ )
                         : hid_joystick_enum_device( type, flags, &instance, impl->dwVersion, i++ );
-            if (hr == DI_OK && try_enum_device( device_type, callback, &instance, context, flags ) == DIENUM_STOP)
+            if (hr == DI_OK && try_enum_device( device_type, callback, &instance, context, flags, impl->dwVersion ) == DIENUM_STOP)
                 return DI_OK;
         }
     }
@@ -574,7 +709,8 @@ static HRESULT WINAPI dinput8_EnumDevicesBySemantics( IDirectInput8W *iface, con
         else if (FAILED(hr = IDirectInputDevice8_EnumObjects( device, enum_device_object_semantics, &object_params, DIDFT_ALL )))
             WARN( "Failed to enumerate device %p objects, hr %#lx\n", device, hr );
         else
-            ret = callback( &object_params.instance, device, object_params.flags, params.device_count, context );
+            ret = enum_callback_wrapper5( callback, &object_params.instance, device, object_params.flags,
+                                         params.device_count, context );
 
         IDirectInputDevice8_Release( device );
         if (ret == DIENUM_STOP) goto cleanup;

@@ -737,7 +737,7 @@ static BOOL enum_objects_callback( struct dinput_device *impl, UINT index, struc
         return DIENUM_CONTINUE;
 
     /* Applications may return non-zero values instead of DIENUM_CONTINUE. */
-    return params->callback( instance, params->context ) ? DIENUM_CONTINUE : DIENUM_STOP;
+    return enum_callback_wrapper( params->callback, instance, params->context ) ? DIENUM_CONTINUE : DIENUM_STOP;
 }
 
 static HRESULT WINAPI dinput_device_EnumObjects( IDirectInputDevice8W *iface, LPDIENUMDEVICEOBJECTSCALLBACKW callback,
@@ -1619,56 +1619,56 @@ static HRESULT WINAPI dinput_device_EnumEffects( IDirectInputDevice8W *iface, LP
     {
         hr = IDirectInputDevice8_GetEffectInfo( iface, &info, &GUID_ConstantForce );
         if (FAILED(hr) && hr != DIERR_DEVICENOTREG) return hr;
-        if (hr == DI_OK && callback( &info, context ) == DIENUM_STOP) return DI_OK;
+        if (hr == DI_OK && enum_callback_wrapper( callback, &info, context ) == DIENUM_STOP) return DI_OK;
     }
 
     if (type == DIEFT_ALL || type == DIEFT_RAMPFORCE)
     {
         hr = IDirectInputDevice8_GetEffectInfo( iface, &info, &GUID_RampForce );
         if (FAILED(hr) && hr != DIERR_DEVICENOTREG) return hr;
-        if (hr == DI_OK && callback( &info, context ) == DIENUM_STOP) return DI_OK;
+        if (hr == DI_OK && enum_callback_wrapper( callback, &info, context ) == DIENUM_STOP) return DI_OK;
     }
 
     if (type == DIEFT_ALL || type == DIEFT_PERIODIC)
     {
         hr = IDirectInputDevice8_GetEffectInfo( iface, &info, &GUID_Square );
         if (FAILED(hr) && hr != DIERR_DEVICENOTREG) return hr;
-        if (hr == DI_OK && callback( &info, context ) == DIENUM_STOP) return DI_OK;
+        if (hr == DI_OK && enum_callback_wrapper( callback, &info, context ) == DIENUM_STOP) return DI_OK;
 
         hr = IDirectInputDevice8_GetEffectInfo( iface, &info, &GUID_Sine );
         if (FAILED(hr) && hr != DIERR_DEVICENOTREG) return hr;
-        if (hr == DI_OK && callback( &info, context ) == DIENUM_STOP) return DI_OK;
+        if (hr == DI_OK && enum_callback_wrapper( callback, &info, context ) == DIENUM_STOP) return DI_OK;
 
         hr = IDirectInputDevice8_GetEffectInfo( iface, &info, &GUID_Triangle );
         if (FAILED(hr) && hr != DIERR_DEVICENOTREG) return hr;
-        if (hr == DI_OK && callback( &info, context ) == DIENUM_STOP) return DI_OK;
+        if (hr == DI_OK && enum_callback_wrapper( callback, &info, context ) == DIENUM_STOP) return DI_OK;
 
         hr = IDirectInputDevice8_GetEffectInfo( iface, &info, &GUID_SawtoothUp );
         if (FAILED(hr) && hr != DIERR_DEVICENOTREG) return hr;
-        if (hr == DI_OK && callback( &info, context ) == DIENUM_STOP) return DI_OK;
+        if (hr == DI_OK && enum_callback_wrapper( callback, &info, context ) == DIENUM_STOP) return DI_OK;
 
         hr = IDirectInputDevice8_GetEffectInfo( iface, &info, &GUID_SawtoothDown );
         if (FAILED(hr) && hr != DIERR_DEVICENOTREG) return hr;
-        if (hr == DI_OK && callback( &info, context ) == DIENUM_STOP) return DI_OK;
+        if (hr == DI_OK && enum_callback_wrapper( callback, &info, context ) == DIENUM_STOP) return DI_OK;
     }
 
     if (type == DIEFT_ALL || type == DIEFT_CONDITION)
     {
         hr = IDirectInputDevice8_GetEffectInfo( iface, &info, &GUID_Spring );
         if (FAILED(hr) && hr != DIERR_DEVICENOTREG) return hr;
-        if (hr == DI_OK && callback( &info, context ) == DIENUM_STOP) return DI_OK;
+        if (hr == DI_OK && enum_callback_wrapper( callback, &info, context ) == DIENUM_STOP) return DI_OK;
 
         hr = IDirectInputDevice8_GetEffectInfo( iface, &info, &GUID_Damper );
         if (FAILED(hr) && hr != DIERR_DEVICENOTREG) return hr;
-        if (hr == DI_OK && callback( &info, context ) == DIENUM_STOP) return DI_OK;
+        if (hr == DI_OK && enum_callback_wrapper( callback, &info, context ) == DIENUM_STOP) return DI_OK;
 
         hr = IDirectInputDevice8_GetEffectInfo( iface, &info, &GUID_Inertia );
         if (FAILED(hr) && hr != DIERR_DEVICENOTREG) return hr;
-        if (hr == DI_OK && callback( &info, context ) == DIENUM_STOP) return DI_OK;
+        if (hr == DI_OK && enum_callback_wrapper( callback, &info, context ) == DIENUM_STOP) return DI_OK;
 
         hr = IDirectInputDevice8_GetEffectInfo( iface, &info, &GUID_Friction );
         if (FAILED(hr) && hr != DIERR_DEVICENOTREG) return hr;
-        if (hr == DI_OK && callback( &info, context ) == DIENUM_STOP) return DI_OK;
+        if (hr == DI_OK && enum_callback_wrapper( callback, &info, context ) == DIENUM_STOP) return DI_OK;
     }
 
     return DI_OK;

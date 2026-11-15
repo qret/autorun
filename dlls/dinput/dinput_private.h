@@ -62,6 +62,18 @@ extern BOOL nx_joystick_enabled(void);
 extern HRESULT nx_joystick_enum_device( DWORD flags, DIDEVICEINSTANCEW *instance, DWORD version, int index );
 extern HRESULT nx_joystick_create_device( struct dinput *dinput, const GUID *guid, IDirectInputDevice8W **out );
 
+/* Every callback of the application is called through these (dinput.c),
+ * which on i386 survive one that is not WINAPI, as Windows' DirectInput does. */
+#ifdef __i386__
+extern BOOL enum_callback_wrapper( void *callback, const void *instance, void *ref );
+extern BOOL enum_callback_wrapper5( void *callback, const void *instance, void *device, DWORD flags,
+                                    DWORD remaining, void *ref );
+#else
+#define enum_callback_wrapper( callback, instance, ref ) (callback)( (instance), (ref) )
+#define enum_callback_wrapper5( callback, instance, device, flags, remaining, ref ) \
+    (callback)( (instance), (device), (flags), (remaining), (ref) )
+#endif
+
 struct DevicePlayer {
     GUID instance_guid;
     WCHAR username[MAX_PATH];

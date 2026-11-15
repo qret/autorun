@@ -1362,7 +1362,7 @@ static HRESULT hid_joystick_enum_created_effect_objects( IDirectInputDevice8W *i
     TRACE( "iface %p, callback %p, context %p, flags %#lx.\n", iface, callback, context, flags );
 
     LIST_FOR_EACH_ENTRY_SAFE(effect, next, &impl->effect_list, struct hid_joystick_effect, entry)
-        if (callback( &effect->IDirectInputEffect_iface, context ) != DIENUM_CONTINUE) break;
+        if (enum_callback_wrapper( callback, &effect->IDirectInputEffect_iface, context ) != DIENUM_CONTINUE) break;
 
     return DI_OK;
 }

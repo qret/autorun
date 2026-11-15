@@ -312,7 +312,7 @@ static BOOL CALLBACK enum_objects_wtoa_callback( const DIDEVICEOBJECTINSTANCEW *
     DIDEVICEOBJECTINSTANCEA instance_a = {sizeof(instance_a)};
 
     dideviceobjectinstance_wtoa( instance_w, &instance_a );
-    return params->callback( &instance_a, params->ref );
+    return enum_callback_wrapper( params->callback, &instance_a, params->ref );
 }
 
 static HRESULT WINAPI dinput_device_a_EnumObjects( IDirectInputDevice8A *iface_a, LPDIENUMDEVICEOBJECTSCALLBACKA callback,
@@ -479,7 +479,7 @@ static BOOL CALLBACK enum_effects_wtoa_callback( const DIEFFECTINFOW *info_w, vo
     DIEFFECTINFOA info_a = {sizeof(info_a)};
 
     dieffectinfo_wtoa( info_w, &info_a );
-    return params->callback( &info_a, params->ref );
+    return enum_callback_wrapper( params->callback, &info_a, params->ref );
 }
 
 static HRESULT WINAPI dinput_device_a_EnumEffects( IDirectInputDevice8A *iface_a, LPDIENUMEFFECTSCALLBACKA callback,
@@ -774,7 +774,7 @@ static BOOL CALLBACK enum_devices_wtoa_callback( const DIDEVICEINSTANCEW *instan
     DIDEVICEINSTANCEA instance_a = {sizeof(instance_a)};
 
     dideviceinstance_wtoa( instance_w, &instance_a );
-    return params->callback( &instance_a, params->ref );
+    return enum_callback_wrapper( params->callback, &instance_a, params->ref );
 }
 
 static HRESULT WINAPI dinput8_a_EnumDevices( IDirectInput8A *iface_a, DWORD type, LPDIENUMDEVICESCALLBACKA callback,
@@ -846,7 +846,7 @@ static BOOL CALLBACK enum_devices_by_semantics_wtoa_callback( const DIDEVICEINST
     DIDEVICEINSTANCEA instance_a = {sizeof(instance_a)};
 
     dideviceinstance_wtoa( instance_w, &instance_a );
-    return params->callback( &instance_a, iface_a, flags, remaining, params->ref );
+    return enum_callback_wrapper5( params->callback, &instance_a, iface_a, flags, remaining, params->ref );
 }
 
 static HRESULT WINAPI dinput8_a_EnumDevicesBySemantics( IDirectInput8A *iface_a, const char *username_a, DIACTIONFORMATA *format_a,

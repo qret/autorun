@@ -15,8 +15,14 @@ out="$horizon_wine/build-fork-dlls"
 # folder, make target, and what the module needs besides itself ("fex": the
 # fork's FEX as the CPU module). wow64.dll suspends a thread of the program
 # through BTCpuSuspendLocalThread (Carafe wine-pe 0001, 0002), which needs the
-# thread state of the fork's FEX (Carafe FEX 0023).
-modules="system32:dlls/wow64/aarch64-windows/wow64.dll:fex"
+# thread state of the fork's FEX (Carafe FEX 0023). The 32-bit dinput8.dll
+# and dinput.dll call a game's callbacks so that one that is not WINAPI does
+# not take their stack with it (dlls/dinput/dinput.c, enum_callback_wrapper);
+# the DLL repository's are the same source without that. 64-bit code has one
+# calling convention, so system32 keeps the DLL repository's.
+modules="system32:dlls/wow64/aarch64-windows/wow64.dll:fex
+syswow64:dlls/dinput8/i386-windows/dinput8.dll:
+syswow64:dlls/dinput/i386-windows/dinput.dll:"
 
 if [ -n "${WINE_NX_LLVM_MINGW:-}" ]; then
     export PATH="$WINE_NX_LLVM_MINGW/bin:$PATH"
