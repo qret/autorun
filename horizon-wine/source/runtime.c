@@ -54,6 +54,7 @@ void wine_nx_runtime_trace( const char *msg );
 #include "horizon_registry_fill.h"
 #include "games/ff7remake.h"
 #include "fex_options.h"
+#include "games/profiles.h"
 #include "dxvk_options.h"
 #include "input_profile.h"
 #include "config_json.h"
@@ -604,6 +605,10 @@ int wine_nx_runtime_verbose;
 static enum launcher_d3d_renderer runtime_d3d;
 static enum dxvk_source runtime_dxvk_source;
 static int runtime_fex;
+/* Whether the game's settings choose its translator (cpu=), and its defaults
+ * where they choose nothing (games/profiles.h). */
+static int runtime_cpu_chosen;
+static const struct game_profile *runtime_game_profile;
 /* A fixed-low game in the alias window under FEX: our build of the WoW64 FEX
  * (fex/alias-window.patch) under its own name, told log2 of the window's base. */
 static int runtime_fex_window;
@@ -5550,6 +5555,7 @@ int main( int argc, char **argv )
 #else
         runtime_fex = 0;
 #endif
+        runtime_cpu_chosen = 0;
         runtime_four_cores = 1;
         runtime_nvk_cached = 1;
         runtime_locale_setting[0] = 0;
@@ -5583,6 +5589,7 @@ int main( int argc, char **argv )
 #ifdef WINE_NX_FEX
             runtime_fex = settings.fex;
 #endif
+            runtime_cpu_chosen = settings.cpu_chosen;
 
             runtime_four_cores = settings.four_cores;
             runtime_nvk_cached = settings.nvk_cached_commands;
@@ -5718,6 +5725,15 @@ int main( int argc, char **argv )
     log_line( "[BUILD] %s", WINE_NX_RUNTIME_BUILD );
     runtime_log_versions();
     runtime_log_clocks();
+    runtime_game_profile = game_profile_find( target );
+#ifdef WINE_NX_FEX
+    /* Before the window's choice below, which may take Box64 as well. */
+    if (runtime_fex && !game_profile_fex( runtime_game_profile, runtime_cpu_chosen, runtime_fex ))
+    {
+        runtime_fex = 0;
+        log_line( "[PROFILE] %s: Box64 by default (%s)", runtime_game_profile->name, runtime_game_profile->why );
+    }
+#endif
     /* Auto with a fixed-low header, and room for the window: Box64 reaches it,
      * and FEX through our build of it when that is on the card. */
     if (alias_window_available && !low_window_available && runtime_address_space_bits() == 39 &&

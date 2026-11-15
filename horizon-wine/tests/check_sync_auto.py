@@ -103,9 +103,9 @@ header_mutants = {
                             'settings->sync_auto_horizon = 0 && launcher_kv_get( kv, "sync-auto", value, sizeof(value) ) &&'),
     'the mark taken by Standard': ('(settings->sync == LAUNCHER_SYNC_AUTO && settings->sync_auto_horizon)',
                                    'settings->sync_auto_horizon'),
-    'the mark written by the launcher': ('           launcher_kv_set( kv, "cpu", settings->fex ? NULL : "box64" ) &&',
+    'the mark written by the launcher': ('           launcher_kv_set( kv, "cpu", !settings->cpu_chosen ? NULL : settings->fex ? "fex" : "box64" ) &&',
                                          '           launcher_kv_set( kv, "sync-auto", NULL ) &&\n'
-                                         '           launcher_kv_set( kv, "cpu", settings->fex ? NULL : "box64" ) &&'),
+                                         '           launcher_kv_set( kv, "cpu", !settings->cpu_chosen ? NULL : settings->fex ? "fex" : "box64" ) &&'),
     'sync out of range written': ('        settings->sync < LAUNCHER_SYNC_AUTO || settings->sync > LAUNCHER_SYNC_HORIZON ||\n',
                                   ''),
     'Horizon kept after a pool refusal': ('    if (horizon) return !pool_refused;', '    if (horizon) return pool_refused || 1;'),

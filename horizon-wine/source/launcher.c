@@ -56,6 +56,7 @@
 #include "dxvk_releases.h"
 #include "box64_options.h"
 #include "fex_options.h"
+#include "games/profiles.h"
 #ifdef WINE_NX_SWAP_POC
 #include "launcher_swap.h"
 #include "swap_store.h"
@@ -452,6 +453,7 @@ static void load_program_settings( struct launcher *l, struct program *p )
         launcher_settings_read( &kv, &p->settings );
         p->own_files |= kv.size && file_exists( path );
     }
+    if (!p->settings.cpu_chosen) p->settings.fex = game_profile_fex( game_profile_find( p->path ), 0, 1 );
     if (launcher_args_path( p->path, path, sizeof(path) )) p->own_files |= file_exists( path );
     if (launcher_keys_path( p->path, path, sizeof(path) )) p->own_files |= file_exists( path );
     if (launcher_sibling_path( p->path, ".box64.txt", path, sizeof(path) )) p->own_files |= file_exists( path );
@@ -2943,7 +2945,8 @@ static int program_menu_run( struct launcher *l, struct program *p, char *target
             struct ui_row items[2] = {0};
             int selected;
 
-            if (action == UI_ACTION_RESET) selected = 1;
+            /* Reset is the game's default again: FEX, or Box64 by its profile. */
+            if (action == UI_ACTION_RESET) selected = game_profile_fex( game_profile_find( p->path ), 0, 1 );
             else if (action == UI_ACTION_CHOOSE)
             {
                 snprintf( items[0].label, sizeof(items[0].label), "Box64" );
@@ -2960,6 +2963,7 @@ static int program_menu_run( struct launcher *l, struct program *p, char *target
                 break;
             }
             p->settings.fex = selected;
+            p->settings.cpu_chosen = action != UI_ACTION_RESET;
             save_program_settings( l, p );
             break;
         }

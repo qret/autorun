@@ -128,12 +128,22 @@ static void test_settings( const char *dir )
     assert( !settings.fex );
     assert( launcher_settings_write( &kv, &settings ) );
     launcher_settings_read( &kv, &back );
-    assert( !back.fex );
+    assert( !back.fex && back.cpu_chosen );
+    /* FEX chosen is written, so a game's profile (games/profiles.h) cannot
+     * take it back; no choice is no cpu= at all. */
     settings.fex = 1;
+    assert( launcher_settings_write( &kv, &settings ) && strstr( kv.text, "cpu=fex\n" ) );
+    launcher_settings_read( &kv, &back );
+    assert( back.fex && back.cpu_chosen );
+    settings.cpu_chosen = 0;
+    assert( launcher_settings_write( &kv, &settings ) && !strstr( kv.text, "cpu=" ) );
+    launcher_settings_read( &kv, &back );
+    assert( back.fex && !back.cpu_chosen );
+    settings.fex = 0;
     assert( launcher_settings_write( &kv, &settings ) && !strstr( kv.text, "cpu=" ) );
     load_text( &kv, "cpu=unknown\n" );
     launcher_settings_read( &kv, &settings );
-    assert( settings.fex );
+    assert( settings.fex && settings.cpu_chosen );
     load_text( &kv, "sync=horizon\n" );
     launcher_settings_read( &kv, &settings );
     assert( settings.sync == LAUNCHER_SYNC_HORIZON && launcher_sync_horizon( &settings ) );

@@ -196,6 +196,7 @@ struct launcher_settings
     enum launcher_sync sync;
     int sync_auto_horizon;  /* Auto's mark: the next run with Horizon */
     int fex;
+    int cpu_chosen;   /* cpu= set: the translator chosen for the game, over its profile (games/profiles.h) */
     int four_cores;
     /* What the program needs of the address space (launcher_catalog.h): -1 read it
      * from the program's own header (a fixed-low one takes the alias window where
@@ -432,7 +433,8 @@ static inline void launcher_settings_read( const struct launcher_kv *kv, struct 
     }
     settings->sync_auto_horizon = launcher_kv_get( kv, "sync-auto", value, sizeof(value) ) &&
                                   !strcasecmp( value, "horizon" );
-    settings->fex = !launcher_kv_get( kv, "cpu", value, sizeof(value) ) || strcasecmp( value, "box64" );
+    settings->cpu_chosen = launcher_kv_get( kv, "cpu", value, sizeof(value) ) != NULL;
+    settings->fex = !settings->cpu_chosen || strcasecmp( value, "box64" );
     settings->four_cores = launcher_setting_state( kv, "four-cores" ) != 0;
     settings->address_space = -1;
     if (launcher_kv_get( kv, "address-space", value, sizeof(value) ))
@@ -531,7 +533,7 @@ static inline int launcher_settings_write( struct launcher_kv *kv, const struct 
            launcher_kv_set( kv, "profile", states[settings->profile + 1] ) &&
            launcher_kv_set( kv, "sync", settings->sync == LAUNCHER_SYNC_HORIZON ? "horizon" :
                                         settings->sync == LAUNCHER_SYNC_STANDARD ? "standard" : NULL ) &&
-           launcher_kv_set( kv, "cpu", settings->fex ? NULL : "box64" ) &&
+           launcher_kv_set( kv, "cpu", !settings->cpu_chosen ? NULL : settings->fex ? "fex" : "box64" ) &&
            launcher_kv_set( kv, "four-cores", settings->four_cores ? NULL : "0" ) &&
            launcher_kv_set( kv, "address-space", settings->address_space < 0 ? NULL :
                                                  settings->address_space ? "32-bit" : "any" ) &&
