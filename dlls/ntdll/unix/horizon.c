@@ -3488,6 +3488,9 @@ struct horizon_server_object
 {
     unsigned int id;
     int type;
+    /* Who made it signaled last and when ([WAIT] in a stall, horizon_server_log_waiters). */
+    unsigned int last_wake_tid;
+    unsigned long long last_wake_ns;
     unsigned int refs;
     struct horizon_sync_link *waiters;
     int manual_reset;
@@ -17639,6 +17642,11 @@ static void horizon_sync_notify_object_locked( struct horizon_server_object *obj
     if (object->type == HORIZON_SERVER_OBJECT_COMPLETION_WAIT && object->wait_port) object = object->wait_port;
     struct horizon_sync_link *link = object->waiters;
 
+    object->last_wake_tid = horizon_server_current_tid();
+#ifndef HORIZON_STANDALONE_SYNTAX
+    object->last_wake_ns = armTicksToNs( armGetSystemTick() );
+#endif
+
     horizon_sync_notify_legacy_locked();
     if (!link) return;
     do
@@ -17930,6 +17938,68 @@ static unsigned int horizon_server_async_apc_locked( struct horizon_server_conne
     memcpy( call + 16, &async->data.iosb, 8 );
     memcpy( call + 24, &result, sizeof(result) );
     return async->apc_id;
+}
+
+/* What every thread waiting in a select waits for, one [WAIT] line each:
+ * the handles, their kind, whether they are signaled, and who woke each last
+ * and how long ago. A stall (runtime.c) prints them: Megabonk's main thread
+ * waited for good on an object while every DXVK thread was idle. */
+void horizon_server_log_waiters( void (*out)( const char *line ) )
+{
+    static const char *const kinds[] = { "?", "reserve", "regkey", "event", "keyedevent", "mutex", "semaphore",
+                                         "timer", "file", "mapping", "process", "thread", "socket", "winsta",
+                                         "desktop", "msgqueue", "directory", "completion", "completionwait",
+                                         "pipe", "nsi" };
+    struct horizon_sync_waiter *waiter;
+    char line[640];
+
+    pthread_mutex_lock( &horizon_server_objects_mutex );
+    for (waiter = horizon_sync_waiters; waiter; waiter = waiter->next)
+    {
+        const struct horizon_select_request *request = waiter->request;
+        const unsigned char *select_data;
+        size_t len;
+        int op;
+
+        if (!request || !request->size) continue;
+        if (waiter->data_size >= HORIZON_APC_RESULT_SIZE + request->size) select_data = waiter->data + HORIZON_APC_RESULT_SIZE;
+        else if (waiter->data_size >= request->size) select_data = waiter->data;
+        else continue;
+        memcpy( &op, select_data, sizeof(op) );
+        len = snprintf( line, sizeof(line), "[WAIT] tid %04x %s:", waiter->connection ? waiter->connection->tid : 0,
+                        op == HORIZON_SELECT_WAIT_ALL ? "all of" : op == HORIZON_SELECT_WAIT ? "any of" : "op" );
+        if (op == HORIZON_SELECT_WAIT || op == HORIZON_SELECT_WAIT_ALL)
+        {
+            unsigned int i, count = (request->size - offsetof( struct horizon_select_wait_op, handles )) / sizeof(unsigned int);
+
+            for (i = 0; i < count && i < 8 && len < sizeof(line) - 120; i++)
+            {
+                struct horizon_server_handle_entry *entry;
+                struct horizon_server_object *object;
+                unsigned long long ago = 0;
+                unsigned int handle;
+
+                memcpy( &handle, select_data + offsetof( struct horizon_select_wait_op, handles ) + i * sizeof(handle),
+                        sizeof(handle) );
+                if (!(entry = horizon_server_find_handle_locked( handle )))
+                {
+                    len += snprintf( line + len, sizeof(line) - len, " %x=gone", handle );
+                    continue;
+                }
+                object = entry->object;
+#ifndef HORIZON_STANDALONE_SYNTAX
+                if (object->last_wake_ns) ago = (armTicksToNs( armGetSystemTick() ) - object->last_wake_ns) / 1000000;
+#endif
+                len += snprintf( line + len, sizeof(line) - len, " %x=%s#%u%s woke %04x %llu ms ago", handle,
+                                 object->type > 0 && object->type < (int)(sizeof(kinds) / sizeof(kinds[0]))
+                                     ? kinds[object->type] : "?", object->id, object->signaled ? " set" : "",
+                                 object->last_wake_tid, object->last_wake_ns ? ago : 0ull );
+            }
+        }
+        else len += snprintf( line + len, sizeof(line) - len, " %d", op );
+        out( line );
+    }
+    pthread_mutex_unlock( &horizon_server_objects_mutex );
 }
 
 static int horizon_server_handle_select( struct horizon_server_connection *connection,

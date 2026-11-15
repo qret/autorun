@@ -9,6 +9,9 @@
 #include <stdlib.h>
 #include <malloc.h>
 #include "native_heap.h"
+/* [WAIT] lines in a stall (dlls/ntdll/unix/horizon.c). */
+extern void horizon_server_log_waiters( void (*out)( const char *line ) ) __attribute__((weak));
+void wine_nx_runtime_trace( const char *msg );
 #include <string.h>
 #include <strings.h>
 #include <ctype.h>
@@ -514,6 +517,9 @@ static void stall_watch( void *arg )
         {
             log_line( "[STALL] no frame drawn for %u s; where the threads are standing", quiet * 5 );
             wine_nx_threads_report_stalled();
+            /* And what each thread waiting on an object waits for, and who
+             * woke that object last (dlls/ntdll/unix/horizon.c). */
+            if (horizon_server_log_waiters) horizon_server_log_waiters( wine_nx_runtime_trace );
             reported++;
         }
     }
