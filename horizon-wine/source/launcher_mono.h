@@ -13,5 +13,7 @@ void launcher_mono_open( struct ui *ui, const char *runtime_dir );
  * runtime names the program as it was started: its card path or C:\ path. */
 int launcher_mono_ready( struct ui *ui, const char *runtime_dir, const char *program, const char *dos,
                          const char *title );
+/* Whether the program's .exe imports mscoree.dll, directly or delay-loaded. */
+int launcher_mono_uses_dotnet( const char *program );
 
 #endif

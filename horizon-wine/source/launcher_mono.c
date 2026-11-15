@@ -2,10 +2,24 @@
 #include <string.h>
 
 #include "launcher_mono.h"
+#include "launcher_pe.h"
 #include "launcher_ui.h"
 #include "wine_mono.h"
 
 #define TITLE ".NET (Wine Mono)"
+
+/* A game that imports mscoree.dll, as UE3/UDK games with a .NET part do, is
+ * offered Mono before it first starts. */
+int launcher_mono_uses_dotnet( const char *program )
+{
+    struct launcher_pe pe;
+    int uses;
+
+    if (!program || !launcher_pe_open( &pe, program )) return 0;
+    uses = launcher_pe_imports( &pe, "mscoree.dll" );
+    launcher_pe_close( &pe );
+    return uses;
+}
 
 struct install_progress
 {
@@ -119,7 +133,10 @@ int launcher_mono_ready( struct ui *ui, const char *runtime_dir, const char *pro
     char text[1024], about[512];
     int answer;
 
-    if (!wine_mono_wanted( runtime_dir, program ) && !(dos && dos[0] && wine_mono_wanted( runtime_dir, dos )))
+    int stopped = wine_mono_wanted( runtime_dir, program ) || (dos && dos[0] && wine_mono_wanted( runtime_dir, dos ));
+
+    if (!stopped && (wine_mono_declined( runtime_dir, program ) || !launcher_mono_uses_dotnet( program ) ||
+                     wine_mono_installed( runtime_dir )))
         return 1;
     if (wine_mono_installed( runtime_dir ))
     {
@@ -127,12 +144,17 @@ int launcher_mono_ready( struct ui *ui, const char *runtime_dir, const char *pro
         return 1;
     }
     describe( runtime_dir, about, sizeof(about) );
-    snprintf( text, sizeof(text), "%s stopped the last time because it asked for .NET, and Wine Mono was not on "
-              "the card.\n\n%s", title, about );
+    if (stopped)
+        snprintf( text, sizeof(text), "%s stopped the last time because it asked for .NET, and Wine Mono was not on "
+                  "the card.\n\n%s", title, about );
+    else
+        snprintf( text, sizeof(text), "%s uses .NET (it imports mscoree.dll), and Wine Mono is not on the card."
+                  "\n\n%s", title, about );
     answer = ui_ask( ui, ".NET needed", text, hints, 3 );
     if (answer == UI_A) return install( ui, runtime_dir );
     if (answer != UI_X) return 0;
-    /* Asked again only if it stops on it again. */
+    /* Asked again only if it stops on it. */
     wine_mono_forget_wanted( runtime_dir );
+    wine_mono_decline( runtime_dir, program );
     return 1;
 }

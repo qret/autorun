@@ -11,6 +11,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <strings.h>
 
 #define LAUNCHER_PE_MAX_SECTIONS  96
 #define LAUNCHER_RES_MAX_ENTRIES  4096     /* entries read from one resource directory */
@@ -33,6 +34,8 @@ struct launcher_pe
     struct launcher_pe_section sections[LAUNCHER_PE_MAX_SECTIONS];
     unsigned int section_count;
     uint32_t resource_rva, resource_size;
+    uint32_t import_rva, delay_import_rva;
+    uint64_t image_base;
 };
 
 enum launcher_icon_kind
@@ -116,6 +119,12 @@ static inline int launcher_pe_open( struct launcher_pe *pe, const char *path )
     if (optional_size < directories_offset || !launcher_pe_read_at( pe, nt_offset, nt, 24 + optional_size )) goto fail;
 
     directory_count = launcher_u32( nt + 24 + directories_offset - 4 );
+    pe->image_base = magic == 0x10b ? launcher_u32( nt + 24 + 28 ) :
+                     launcher_u32( nt + 24 + 24 ) | (uint64_t)launcher_u32( nt + 24 + 28 ) << 32;
+    if (directory_count > 1 && directories_offset + 2 * 8 <= optional_size)
+        pe->import_rva = launcher_u32( nt + 24 + directories_offset + 1 * 8 );
+    if (directory_count > 13 && directories_offset + 14 * 8 <= optional_size)
+        pe->delay_import_rva = launcher_u32( nt + 24 + directories_offset + 13 * 8 );
     if (directory_count > 2 && directories_offset + 3 * 8 <= optional_size)
     {
         pe->resource_rva = launcher_u32( nt + 24 + directories_offset + 2 * 8 );
@@ -140,6 +149,53 @@ static inline int launcher_pe_open( struct launcher_pe *pe, const char *path )
 
 fail:
     launcher_pe_close( pe );
+    return 0;
+}
+
+/* Whether the image imports a DLL by this name, ignoring case: in its import
+ * table or its delay-load table. A delay-load descriptor of the old kind
+ * (attributes without bit 0, as Visual C++ 6 wrote them) holds addresses, not RVAs. */
+static inline int launcher_pe_imports( struct launcher_pe *pe, const char *dll )
+{
+    static const struct { int delay; unsigned int size, name; } tables[] = { { 0, 20, 12 }, { 1, 32, 4 } };
+    unsigned int t, i, s;
+
+    for (t = 0; t < 2; t++)
+    {
+        uint32_t rva = tables[t].delay ? pe->delay_import_rva : pe->import_rva;
+
+        for (i = 0; rva && i < 4096; i++)
+        {
+            unsigned char descriptor[32], zero[32] = {0};
+            char name[64];
+            uint64_t name_rva;
+            size_t length;
+
+            if (!launcher_pe_read_rva( pe, rva + i * tables[t].size, descriptor, tables[t].size ) ||
+                !memcmp( descriptor, zero, tables[t].size )) break;
+            name_rva = launcher_u32( descriptor + tables[t].name );
+            if (tables[t].delay && !(launcher_u32( descriptor ) & 1))
+            {
+                if (name_rva < pe->image_base) continue;
+                name_rva -= pe->image_base;
+            }
+            if (name_rva > 0xffffffffu) continue;
+            /* The name ends within its section; read no further than that. */
+            length = sizeof(name) - 1;
+            for (s = 0; s < pe->section_count; s++)
+            {
+                const struct launcher_pe_section *section = &pe->sections[s];
+
+                if (name_rva < section->va || name_rva - section->va >= section->raw_size) continue;
+                if (section->raw_size - (name_rva - section->va) < length)
+                    length = section->raw_size - (name_rva - section->va);
+                break;
+            }
+            if (!launcher_pe_read_rva( pe, (uint32_t)name_rva, name, length )) continue;
+            name[length] = 0;
+            if (!strcasecmp( name, dll )) return 1;
+        }
+    }
     return 0;
 }
 

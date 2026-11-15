@@ -26,6 +26,7 @@ extern void wine_nx_runtime_trace( const char *message );
 #define MONO_CHUNK 65536
 #define MONO_MARKER "autorun-wine-mono.txt"
 #define MONO_WANTED "cache/wine-mono-wanted.txt"
+#define MONO_DECLINED "cache/wine-mono-declined.txt"
 
 /* What the archive has to hash to; a test gives its own archives one. */
 static const char *mono_sha256 = WINE_MONO_SHA256;
@@ -894,4 +895,34 @@ void wine_mono_forget_wanted( const char *runtime_dir )
     char path[1024];
 
     if (wanted_path( runtime_dir, path, sizeof(path) )) remove( path );
+}
+
+int wine_mono_declined( const char *runtime_dir, const char *program )
+{
+    char path[1024], line[1024];
+    FILE *file;
+    int declined = 0;
+
+    if (!program || !runtime_dir || !join( path, sizeof(path), runtime_dir, MONO_DECLINED ) ||
+        !(file = fopen( path, "r" ))) return 0;
+    while (!declined && fgets( line, sizeof(line), file ))
+    {
+        line[strcspn( line, "\r\n" )] = 0;
+        declined = !strcasecmp( line, program );
+    }
+    fclose( file );
+    return declined;
+}
+
+void wine_mono_decline( const char *runtime_dir, const char *program )
+{
+    char path[1024], folder[1024];
+    FILE *file;
+
+    if (!program || !program[0] || wine_mono_declined( runtime_dir, program ) ||
+        !join( path, sizeof(path), runtime_dir, MONO_DECLINED ) ||
+        !join( folder, sizeof(folder), runtime_dir, "cache" ) || !make_directories( folder ) ||
+        !(file = fopen( path, "a" ))) return;
+    fprintf( file, "%s\n", program );
+    fclose( file );
 }

@@ -66,5 +66,9 @@ int wine_mono_missing_line( const char *line );
 void wine_mono_note_wanted( const char *runtime_dir, const char *program );
 int wine_mono_wanted( const char *runtime_dir, const char *program );
 void wine_mono_forget_wanted( const char *runtime_dir );
+/* A program whose import of mscoree.dll was offered Mono and started without it:
+ * not asked again before it starts, only if it stops for want of Mono. */
+void wine_mono_decline( const char *runtime_dir, const char *program );
+int wine_mono_declined( const char *runtime_dir, const char *program );
 
 #endif

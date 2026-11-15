@@ -87,6 +87,14 @@ static void check_wanted( const char *dir )
     assert( !wine_mono_wanted( dir, "sdmc:/games/DmC/DMC-DevilMayCry.exe" ) );
     wine_mono_forget_wanted( dir );
     assert( !wine_mono_wanted( dir, "sdmc:/games/Styx/StyxGame.exe" ) );
+    /* Started without it once: each game is remembered, and only that game. */
+    assert( !wine_mono_declined( dir, "sdmc:/games/Styx/StyxGame.exe" ) );
+    wine_mono_decline( dir, "sdmc:/games/Styx/StyxGame.exe" );
+    wine_mono_decline( dir, "sdmc:/games/DmC/DMC-DevilMayCry.exe" );
+    wine_mono_decline( dir, "sdmc:/games/Styx/StyxGame.exe" );
+    assert( wine_mono_declined( dir, "sdmc:/games/styx/styxgame.exe" ) );
+    assert( wine_mono_declined( dir, "sdmc:/games/DmC/DMC-DevilMayCry.exe" ) );
+    assert( !wine_mono_declined( dir, "sdmc:/games/Other/Game.exe" ) );
 }
 
 static int cancel_after = -1;
