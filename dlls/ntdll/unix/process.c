@@ -1113,6 +1113,14 @@ void fill_vm_counters( VM_COUNTERS_EX *pvmi, int unix_pid )
     }
 }
 
+#elif defined(__SWITCH__)
+
+/* The Horizon server's figures: there is no other process to ask about. */
+void fill_vm_counters( VM_COUNTERS_EX *pvmi, int unix_pid )
+{
+    horizon_fill_vm_counters( pvmi );
+}
+
 #else
 
 void fill_vm_counters( VM_COUNTERS_EX *pvmi, int unix_pid )
@@ -1595,12 +1603,21 @@ NTSTATUS WINAPI NtQueryInformationProcess( HANDLE handle, PROCESSINFOCLASS class
             {
                 struct pe_image_info pe_info;
 #ifdef __SWITCH__
-                if (handle == NtCurrentProcess())
+                /* The Horizon server sends no pe_image_info: a process handle
+                 * it accepts is one to this process. */
+                if (handle != NtCurrentProcess())
                 {
-                    memcpy( info, &main_image_info, sizeof(main_image_info) );
-                    ret = STATUS_SUCCESS;
-                    break;
+                    SERVER_START_REQ( get_process_info )
+                    {
+                        req->handle = wine_server_obj_handle( handle );
+                        ret = wine_server_call( req );
+                    }
+                    SERVER_END_REQ;
+                    if (ret) break;
                 }
+                memcpy( info, &main_image_info, sizeof(main_image_info) );
+                ret = STATUS_SUCCESS;
+                break;
 #endif
                 SERVER_START_REQ( get_process_info )
                 {
@@ -1671,6 +1688,24 @@ NTSTATUS WINAPI NtQueryInformationProcess( HANDLE handle, PROCESSINFOCLASS class
         break;
     }
 
+#ifdef __SWITCH__
+    /* Which class a program asked for and was not answered: the system call
+     * trace shows only the status. */
+    if (ret == STATUS_NOT_IMPLEMENTED || ret == STATUS_INVALID_INFO_CLASS)
+    {
+        extern void wine_nx_runtime_trace( const char *msg ) __attribute__((weak));
+        extern int wine_nx_runtime_verbose __attribute__((weak));
+
+        if (&wine_nx_runtime_trace && &wine_nx_runtime_verbose && wine_nx_runtime_verbose)
+        {
+            char buf[128];
+
+            snprintf( buf, sizeof(buf), "[PROCINFO] NtQueryInformationProcess class %u (%#x) handle %p size %u: %08x",
+                      (unsigned int)class, (unsigned int)class, handle, (unsigned int)size, ret );
+            wine_nx_runtime_trace( buf );
+        }
+    }
+#endif
     if (ret_len) *ret_len = len;
     return ret;
 }

@@ -479,6 +479,10 @@ struct horizon_fd_queue
 #define HORIZON_REQ_INIT_FIRST_THREAD 5
 #define HORIZON_REQ_INIT_THREAD 6
 #define HORIZON_REQ_TERMINATE_THREAD 8
+#define HORIZON_REQ_GET_PROCESS_INFO 9
+#define HORIZON_REQ_GET_PROCESS_DEBUG_INFO 10
+#define HORIZON_REQ_GET_PROCESS_IMAGE_NAME 11
+#define HORIZON_REQ_GET_PROCESS_VM_COUNTERS 12
 #define HORIZON_REQ_GET_THREAD_INFO 14
 #define HORIZON_REQ_GET_THREAD_TIMES 15
 #define HORIZON_REQ_SET_THREAD_INFO 16
@@ -718,6 +722,7 @@ struct horizon_fd_queue
 #define HORIZON_STATUS_NO_MORE_ENTRIES 0x8000001au
 #define HORIZON_STATUS_NOT_SAME_OBJECT 0xc00001acu
 #define HORIZON_STATUS_INVALID_CID 0xc000000bu
+#define HORIZON_STATUS_PORT_NOT_SET 0xc0000353u
 #define HORIZON_STATUS_ABANDONED_WAIT_0 0x00000080u
 #define HORIZON_CURRENT_THREAD_HANDLE 0xfffffffeu
 #define HORIZON_CURRENT_PROCESS_HANDLE 0xffffffffu
@@ -974,6 +979,7 @@ struct horizon_server_reply_header
 
 #include "horizon_registry_wire.h"
 #include "horizon_completion.h"
+#include "horizon_process_info.h"
 
 struct horizon_init_first_thread_request
 {
@@ -5638,22 +5644,52 @@ static unsigned int horizon_process_map_access( unsigned int access )
     return access;
 }
 
-unsigned int horizon_query_process_affinity( unsigned int handle, ULONG_PTR *mask )
+/* A handle to the process that may be queried, as wineserver's
+ * get_process_from_handle( handle, PROCESS_QUERY_LIMITED_INFORMATION ). Every
+ * process handle here is to this process: open_process opens no other. */
+static unsigned int horizon_server_check_process_handle( unsigned int handle )
 {
     struct horizon_server_handle_entry *entry;
     unsigned int status = HORIZON_STATUS_SUCCESS;
 
-    if (!mask) return HORIZON_STATUS_ACCESS_VIOLATION;
+    if (handle == HORIZON_CURRENT_PROCESS_HANDLE) return status;
     pthread_mutex_lock( &horizon_server_objects_mutex );
-    if (handle != HORIZON_CURRENT_PROCESS_HANDLE)
-    {
-        if (!(entry = horizon_server_find_handle_locked( handle ))) status = HORIZON_STATUS_INVALID_HANDLE;
-        else if (entry->object->type != HORIZON_SERVER_OBJECT_PROCESS) status = HORIZON_STATUS_OBJECT_TYPE_MISMATCH;
-        else if (!(entry->access & HORIZON_PROCESS_QUERY_LIMITED_INFORMATION)) status = HORIZON_STATUS_ACCESS_DENIED;
-    }
+    if (!(entry = horizon_server_find_handle_locked( handle ))) status = HORIZON_STATUS_INVALID_HANDLE;
+    else if (entry->object->type != HORIZON_SERVER_OBJECT_PROCESS) status = HORIZON_STATUS_OBJECT_TYPE_MISMATCH;
+    else if (!(entry->access & HORIZON_PROCESS_QUERY_LIMITED_INFORMATION)) status = HORIZON_STATUS_ACCESS_DENIED;
     pthread_mutex_unlock( &horizon_server_objects_mutex );
+    return status;
+}
+
+unsigned int horizon_query_process_affinity( unsigned int handle, ULONG_PTR *mask )
+{
+    unsigned int status;
+
+    if (!mask) return HORIZON_STATUS_ACCESS_VIOLATION;
+    status = horizon_server_check_process_handle( handle );
     if (!status) *mask = horizon_get_system_affinity_mask();
     return status;
+}
+
+/* The memory counters of the process, for get_process_vm_counters and for
+ * NtQueryInformationProcess on the process itself (fill_vm_counters). */
+void horizon_fill_vm_counters( VM_COUNTERS_EX *pvmi )
+{
+    static pthread_mutex_t peaks_mutex = PTHREAD_MUTEX_INITIALIZER;
+    static struct horizon_process_memory_peaks peaks;
+    struct horizon_get_process_vm_counters_reply counters;
+    unsigned long long total, used;
+
+    horizon_get_memory_info( &total, &used );
+    pthread_mutex_lock( &peaks_mutex );
+    horizon_process_vm_counters( &peaks, horizon_memory_program_bytes(), used, &counters );
+    pthread_mutex_unlock( &peaks_mutex );
+    pvmi->PeakVirtualSize = counters.peak_virtual_size;
+    pvmi->VirtualSize = counters.virtual_size;
+    pvmi->PeakWorkingSetSize = counters.peak_working_set_size;
+    pvmi->WorkingSetSize = counters.working_set_size;
+    pvmi->PagefileUsage = counters.pagefile_usage;
+    pvmi->PeakPagefileUsage = counters.peak_pagefile_usage;
 }
 
 static unsigned int horizon_server_duplicate_object_handle( unsigned int handle, unsigned int access,
@@ -7626,6 +7662,9 @@ static long long horizon_server_now(void)
     return now.QuadPart;
 }
 
+/* When the process's first thread came to the server: its start time. */
+static long long horizon_server_process_start;
+
 /* A new thread object with no handles; the caller adds the references. */
 static struct horizon_server_object *horizon_server_alloc_thread_locked( unsigned int tid, unsigned int pid )
 {
@@ -7779,6 +7818,7 @@ static int horizon_server_handle_init_first_thread( struct horizon_server_connec
     reply.session_id = 1;
     connection->pid = reply.pid;
     connection->tid = reply.tid;
+    if (!horizon_server_process_start) horizon_server_process_start = horizon_server_now();
 
     pthread_mutex_lock( &horizon_server_objects_mutex );
     if (!connection->thread &&
@@ -7960,6 +8000,82 @@ static int horizon_server_handle_open_process( struct horizon_server_connection 
         reply.handle = entry->handle;
     }
     pthread_mutex_unlock( &horizon_server_objects_mutex );
+    return horizon_server_write_reply( connection->reply_fd, &reply, sizeof(reply), NULL, 0 );
+}
+
+static int horizon_server_handle_get_process_info( struct horizon_server_connection *connection,
+                                                   const unsigned char *message )
+{
+    const struct horizon_get_process_info_request *request = (const void *)message;
+    struct horizon_get_process_info_reply reply = {0};
+
+    /* Its pe_image_info is not sent: NtQueryInformationProcess takes the
+     * image's information from main_image_info on the Switch. */
+    if (!(reply.header.error = horizon_server_check_process_handle( request->handle )))
+        horizon_process_fill_info( &reply, connection->pid, horizon_get_system_affinity_mask(),
+                                   (ULONG_PTR)peb, horizon_server_process_start, horizon_process_machine );
+    return horizon_server_write_reply( connection->reply_fd, &reply, sizeof(reply), NULL, 0 );
+}
+
+static int horizon_server_handle_get_process_debug_info( struct horizon_server_connection *connection,
+                                                         const unsigned char *message )
+{
+    const struct horizon_get_process_info_request *request = (const void *)message;
+    struct horizon_get_process_debug_info_reply reply = {0};
+
+    /* No debugger attaches to it: no debug object, and children inherit. */
+    if (!(reply.header.error = horizon_server_check_process_handle( request->handle )))
+    {
+        reply.debug_children = 1;
+        reply.header.error = HORIZON_STATUS_PORT_NOT_SET;
+    }
+    return horizon_server_write_reply( connection->reply_fd, &reply, sizeof(reply), NULL, 0 );
+}
+
+static int horizon_server_handle_get_process_image_name( struct horizon_server_connection *connection,
+                                                         const unsigned char *message )
+{
+    const struct horizon_get_process_image_name_request *request = (const void *)message;
+    struct horizon_get_process_image_name_reply reply = {0};
+    const UNICODE_STRING *path = peb && peb->ProcessParameters ? &peb->ProcessParameters->ImagePathName : NULL;
+    unsigned int len = path && path->Buffer ? path->Length / sizeof(WCHAR) : 0;
+    unsigned short *name = NULL;
+    int ret;
+
+    if (request->pid) reply.header.error = request->pid == connection->pid ? 0 : HORIZON_STATUS_INVALID_CID;
+    else reply.header.error = horizon_server_check_process_handle( request->handle );
+    if (!reply.header.error && !len) reply.header.error = HORIZON_STATUS_INVALID_HANDLE;
+    else if (!reply.header.error && !(name = malloc( (len + 4) * sizeof(*name) )))
+        reply.header.error = HORIZON_STATUS_NO_MEMORY;
+    else if (!reply.header.error)
+    {
+        reply.len = horizon_process_image_name( (const unsigned short *)path->Buffer, len, request->win32,
+                                                name, len + 4 ) * sizeof(*name);
+        if (reply.len > request->header.reply_size) reply.header.error = HORIZON_STATUS_BUFFER_TOO_SMALL;
+        else reply.header.reply_size = reply.len;
+    }
+    ret = horizon_server_write_reply( connection->reply_fd, &reply, sizeof(reply), name, reply.header.reply_size );
+    free( name );
+    return ret;
+}
+
+static int horizon_server_handle_get_process_vm_counters( struct horizon_server_connection *connection,
+                                                          const unsigned char *message )
+{
+    const struct horizon_get_process_info_request *request = (const void *)message;
+    struct horizon_get_process_vm_counters_reply reply = {0};
+    VM_COUNTERS_EX counters = {0};
+
+    if (!(reply.header.error = horizon_server_check_process_handle( request->handle )))
+    {
+        horizon_fill_vm_counters( &counters );
+        reply.peak_virtual_size = counters.PeakVirtualSize;
+        reply.virtual_size = counters.VirtualSize;
+        reply.peak_working_set_size = counters.PeakWorkingSetSize;
+        reply.working_set_size = counters.WorkingSetSize;
+        reply.pagefile_usage = counters.PagefileUsage;
+        reply.peak_pagefile_usage = counters.PeakPagefileUsage;
+    }
     return horizon_server_write_reply( connection->reply_fd, &reply, sizeof(reply), NULL, 0 );
 }
 
@@ -18772,6 +18888,18 @@ static int horizon_server_serve_one( struct horizon_server_connection *connectio
             break;
         case HORIZON_REQ_OPEN_PROCESS:
             status = horizon_server_handle_open_process( connection, message );
+            break;
+        case HORIZON_REQ_GET_PROCESS_INFO:
+            status = horizon_server_handle_get_process_info( connection, message );
+            break;
+        case HORIZON_REQ_GET_PROCESS_DEBUG_INFO:
+            status = horizon_server_handle_get_process_debug_info( connection, message );
+            break;
+        case HORIZON_REQ_GET_PROCESS_IMAGE_NAME:
+            status = horizon_server_handle_get_process_image_name( connection, message );
+            break;
+        case HORIZON_REQ_GET_PROCESS_VM_COUNTERS:
+            status = horizon_server_handle_get_process_vm_counters( connection, message );
             break;
         case HORIZON_REQ_OPEN_THREAD:
             status = horizon_server_handle_open_thread( connection, message );
