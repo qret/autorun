@@ -158,17 +158,35 @@ NTSTATUS WINAPI NtQueryInformationProcess(HANDLE handle, PROCESSINFOCLASS class,
 #undef __SWITCH__
 '''
 signal = (root / 'dlls/ntdll/unix/signal_arm64.c').read_text()
-contexts = signal[signal.index('static NTSTATUS check_current_thread_context_access('):signal.index('/* Windows leaves the wait')]
+contexts = signal[signal.index('static NTSTATUS check_current_thread_context_access('):signal.index('extern void wine_nx_call_pe_apc(')]
 context_fixture = r'''
 static TEB teb;
 #define NtCurrentTeb() (&teb)
 static WOW64_CPURESERVED cpu = {0, IMAGE_FILE_MACHINE_I386};
+static WOW64_CPURESERVED cpu_other = {0, IMAGE_FILE_MACHINE_I386};
 static I386_CONTEXT saved;
 struct thread_data {};
 static struct thread_data thread_data;
 static struct thread_data *get_thread_data(void) { return &thread_data; }
 static void *get_cpu_area(struct thread_data *data, USHORT machine) {
     assert(data == &thread_data && machine == IMAGE_FILE_MACHINE_I386); return &saved;
+}
+/* Another thread's context goes to horizon_wow64_other_context: without the
+ * fork's wow64.dll and FEX it is unsupported, with them it names that thread's
+ * CPU area, which the call then reads or writes instead of this thread's. */
+static HANDLE other_handle;
+static ACCESS_MASK other_access;
+static unsigned other_calls;
+static int other_enabled;
+static I386_CONTEXT other_saved;
+NTSTATUS horizon_wow64_other_context(HANDLE handle, ACCESS_MASK access, WOW64_CPURESERVED **cpu, void **area) {
+    other_calls++;
+    other_handle = handle;
+    other_access = access;
+    if (!other_enabled) return STATUS_NOT_IMPLEMENTED;
+    *cpu = &cpu_other;
+    *area = &other_saved;
+    return STATUS_SUCCESS;
 }
 '''
 tls_fixture = r'''
@@ -463,7 +481,19 @@ int main(void) {
     entry = horizon_server_create_handle_for_object_locked(&other);
     entry->access = THREAD_ALL_ACCESS;
     assert(NtCompareObjects(wine_server_ptr_handle(entry->handle), alias) == STATUS_NOT_SAME_OBJECT);
+    assert(!other_calls);
     assert(get_thread_wow64_context(wine_server_ptr_handle(entry->handle), &ctx, sizeof(ctx)) == STATUS_NOT_IMPLEMENTED);
+    assert(other_calls == 1 && other_handle == wine_server_ptr_handle(entry->handle) && other_access == THREAD_GET_CONTEXT);
+    other_enabled = 1;
+    other_saved.Eip = 0x00401000;
+    other_saved.SegCs = 0x23;
+    assert(!get_thread_wow64_context(other_handle, &ctx, sizeof(ctx)));
+    assert(ctx.Eip == other_saved.Eip && saved.Eip != other_saved.Eip);
+    ctx.Eip = 0x00402000;
+    assert(!set_thread_wow64_context(other_handle, &ctx, sizeof(ctx)));
+    assert(other_access == THREAD_SET_CONTEXT && other_saved.Eip == 0x00402000 && saved.Eip != 0x00402000);
+    assert(other_calls == 3);
+    other_enabled = 0;
     assert(NtQueryObject((HANDLE)0xdead, ObjectBasicInformation, &info, sizeof(info), &size) == STATUS_INVALID_HANDLE && !size);
     assert(NtQueryObject(alias, ObjectBasicInformation, &info, sizeof(info) - 1, &size) == STATUS_INFO_LENGTH_MISMATCH && !size);
     assert(NtCompareObjects((HANDLE)0xdead, (HANDLE)0xdead) == STATUS_INVALID_HANDLE);
