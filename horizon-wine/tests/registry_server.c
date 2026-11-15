@@ -334,7 +334,7 @@ static void test_fill(void)
         "\\Registry\\Machine\\Software\\Codemasters\\Colin McRae Rally",
         "\\Registry\\Machine\\Software\\Microsoft\\Mafia",
         "\\Registry\\Machine\\Software\\Wow6432Node\\Microsoft\\Mafia",
-        "\\Registry\\Machine\\Software\\AGEIA Technologies",
+        "\\Registry\\Machine\\Software\\Havok",
         "\\Registry\\Machine\\Software\\Illusion Softworks\\Hidden & Dangerous 2",
         "\\Registry\\Machine\\System\\Mafia",
         "\\Registry\\Machine\\Software\\Mafiaso\\Game",
@@ -709,6 +709,12 @@ static void test_save_and_load(void)
     for (i = 0; i < sizeof(binary); i++) binary[i] = i * 7;
     check_value(machine_key(), physx, sizeof(physx) - 2, core_path, sizeof(core_path) - 2,
                 HORIZON_REG_SZ, engine, sizeof(engine));
+    {
+        /* Mafia II looks for PhysX where AGEIA's installer put it. */
+        static const unsigned short ageia[] = u"Software\\AGEIA Technologies";
+        check_value(machine_key(), ageia, sizeof(ageia) - 2, core_path, sizeof(core_path) - 2,
+                    HORIZON_REG_SZ, engine, sizeof(engine));
+    }
     key = open_key(machine_key(), physx, sizeof(physx) - 2);
     assert(!horizon_reg_set_value(&horizon_registry, key, core_path, sizeof(core_path) - 2,
                                   HORIZON_REG_SZ, custom_engine, sizeof(custom_engine)));

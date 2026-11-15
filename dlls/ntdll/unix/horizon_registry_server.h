@@ -329,6 +329,12 @@ static unsigned int horizon_registry_init(void)
             "\"ThreadingModel\"=\"Both\"\n"
             "[Software\\\\NVIDIA Corporation\\\\PhysX\\\\Runtimes]\n"
             "\"PhysXCore Path\"=\"C:\\\\physx\\\\Engine\"\n"
+            /* What AGEIA's PhysX installer wrote. Mafia II looks for PhysX
+             * there before it starts it (its 0x1596e80: this path plus
+             * \v2.8.3\PhysXCore.dll, version 2.8.3.37 or later; ours is .43)
+             * and, finding no key, called into a PhysX it never made. */
+            "[Software\\\\AGEIA Technologies]\n"
+            "\"PhysXCore Path\"=\"C:\\\\physx\\\\Engine\"\n"
             /* What wine.inf writes at wineboot, which never runs here. Aspyr's
              * AWL.dll looks for a drive in it and, finding none, has Guitar Hero
              * III say "Windows Virtual Memory must be enabled". */
