@@ -17699,9 +17699,12 @@ static void horizon_sync_notify_object_locked( struct horizon_server_object *obj
     if (object->type == HORIZON_SERVER_OBJECT_COMPLETION_WAIT && object->wait_port) object = object->wait_port;
     struct horizon_sync_link *link = object->waiters;
 
+#ifdef __SWITCH__
+    /* For the [WAIT] lines of a stall (horizon_server_log_waiters). */
     object->last_wake_tid = horizon_server_current_tid();
 #ifndef HORIZON_STANDALONE_SYNTAX
     object->last_wake_ns = armTicksToNs( armGetSystemTick() );
+#endif
 #endif
 
     horizon_sync_notify_legacy_locked();
