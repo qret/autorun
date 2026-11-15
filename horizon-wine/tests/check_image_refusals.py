@@ -213,8 +213,12 @@ def runtime_checks(text, virtual_text):
     shown = main.index('read_first_line( LAUNCH_NOTE, launch_note, sizeof(launch_note) )')
     assert shown < main.index('.launch_error = launch_error,')
     assert 'launch_error = launch_note;' in main[shown:shown + 200]
-    started = main.index('    log_line( "[TARGET] %s", target );\n    remove( LAUNCH_NOTE );\n')
+    # A program that starts drops the note: after [TARGET] (other lines may
+    # follow it, as Address space Auto's header check does) and before its image.
+    target = main.index('    log_line( "[TARGET] %s", target );\n')
+    started = main.index('    remove( LAUNCH_NOTE );\n', target)
     assert started < main.index('    status = map_pe_image( target, &module, &view_size );')
+    assert started - target < 1200, started - target
     mapper = block('static unsigned int map_pe_image(', text)
     assert 'no image section of it' in mapper and 'no view of its image' in mapper
     view = block('static NTSTATUS map_image_into_view(', virtual_text)
