@@ -1219,6 +1219,53 @@ static inline unsigned int handle_to_index( HANDLE handle, unsigned int *entry )
     return idx % FD_CACHE_BLOCK_SIZE;
 }
 
+#ifdef __SWITCH__
+/* libsysbase has one table of 1024 descriptors for the whole process, and the
+ * cached copy of a file's descriptor holds a second slot of it for as long as
+ * the handle is open: the in-process server lets read-only files be cached
+ * (horizon_server_handle_get_handle_fd), and a game may keep hundreds of them
+ * open. A cached descriptor is never closed before its handle, since another
+ * thread may be reading through it, so instead only so many are cached: at
+ * most HORIZON_FD_CACHE_FILES, and none while a fresh descriptor's number is
+ * HORIZON_FD_CACHE_TOP or more (libsysbase gives the lowest free slot, so the
+ * table is at least that full then). The other files go to the server on each
+ * use, as they all did before. Sockets and pipes are cached whatever the count.
+ * When the server cannot duplicate a descriptor any more, the runtime ends
+ * (horizon_fd_queue_push_dup), so this keeps half the table for the rest. */
+#define HORIZON_FD_CACHE_FILES 256
+#define HORIZON_FD_CACHE_TOP   512
+static unsigned int horizon_fd_cache_files;  /* the FD_TYPE_FILE descriptors in the cache */
+
+static BOOL horizon_fd_cache_admit( int fd, enum server_fd_type type )
+{
+    extern void wine_nx_runtime_trace( const char *msg ) __attribute__((weak));
+    static LONG reported;
+    unsigned int cached;
+    char message[192];
+
+    if (type != FD_TYPE_FILE) return TRUE;
+    cached = __atomic_load_n( &horizon_fd_cache_files, __ATOMIC_RELAXED );
+    if (cached < HORIZON_FD_CACHE_FILES && fd < HORIZON_FD_CACHE_TOP)
+    {
+        __atomic_add_fetch( &horizon_fd_cache_files, 1, __ATOMIC_RELAXED );
+        return TRUE;
+    }
+    if (!__atomic_exchange_n( &reported, 1, __ATOMIC_RELAXED ) && &wine_nx_runtime_trace)
+    {
+        snprintf( message, sizeof(message), "[FDCACHE] %u file descriptors cached and a new one is number %d "
+                  "of 1024: past %u or %u, files go to the server on each use", cached, fd,
+                  HORIZON_FD_CACHE_FILES, HORIZON_FD_CACHE_TOP );
+        wine_nx_runtime_trace( message );
+    }
+    return FALSE;
+}
+
+static void horizon_fd_cache_forget( enum server_fd_type type )
+{
+    if (type == FD_TYPE_FILE) __atomic_sub_fetch( &horizon_fd_cache_files, 1, __ATOMIC_RELAXED );
+}
+#endif
+
 
 /***********************************************************************
  *           add_fd_to_cache
@@ -1298,6 +1345,9 @@ static int remove_fd_from_cache( HANDLE handle )
         union fd_cache_entry cache;
         cache.data = interlocked_xchg64( &fd_cache[entry][idx].data, 0 );
         if (cache.s.type != FD_TYPE_INVALID) fd = cache.s.fd - 1;
+#ifdef __SWITCH__
+        if (cache.data) horizon_fd_cache_forget( cache.s.type );
+#endif
     }
 
     return fd;
@@ -1355,9 +1405,18 @@ int server_get_unix_fd( HANDLE handle, unsigned int wanted_access, int *unix_fd,
                 if ((fd = wine_server_receive_fd( &fd_handle )) != -1)
                 {
                     assert( wine_server_ptr_handle(fd_handle) == handle );
+#ifdef __SWITCH__
+                    if (!reply->cacheable || !horizon_fd_cache_admit( fd, reply->type )) *needs_close = 1;
+                    else if (!add_fd_to_cache( handle, fd, reply->type, reply->access, reply->options ))
+                    {
+                        horizon_fd_cache_forget( reply->type );
+                        *needs_close = 1;
+                    }
+#else
                     *needs_close = (!reply->cacheable ||
                                     !add_fd_to_cache( handle, fd, reply->type,
                                                       reply->access, reply->options ));
+#endif
                 }
                 else ret = STATUS_TOO_MANY_OPENED_FILES;
             }

@@ -12542,7 +12542,16 @@ static int horizon_server_handle_get_handle_fd( struct horizon_server_connection
     {
         reply.type = horizon_is_null_fd( entry->object->file_fd ) ? HORIZON_FD_TYPE_CHAR
                                                                   : HORIZON_FD_TYPE_FILE;
-        reply.cacheable = 0;
+        /* The client's cached copy shares this fd's position (libsysbase's dup) and
+         * keeps the file open, and Horizon cannot rename or delete an open file.
+         * So only a file handle that can neither write nor delete is cached; a
+         * section's stays as it was. The Sims seeks in its .far archives over two
+         * million times while it loads, and each seek without the cache is a
+         * round trip to this thread. The client caches only so many of them
+         * (horizon_fd_cache_admit in server.c). */
+        reply.cacheable = entry->object->type == HORIZON_SERVER_OBJECT_FILE &&
+                          !(entry->object->file_access & 0x00010006u) && /* DELETE, WRITE_DATA, APPEND_DATA */
+                          !(entry->object->file_options & 0x00001000u);  /* FILE_DELETE_ON_CLOSE */
         reply.access = entry->object->file_access;
         reply.options = entry->object->file_options;
         horizon_server_queue_fd( entry->object->file_fd, request->handle );
