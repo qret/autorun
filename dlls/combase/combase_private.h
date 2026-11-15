@@ -161,6 +161,7 @@ HRESULT enter_apartment(struct tlsdata *data, DWORD model);
 void leave_apartment(struct tlsdata *data);
 void apartment_release(struct apartment *apt);
 struct apartment * apartment_get_current_or_mta(void);
+struct apartment * apartment_get_current_or_implicit_mta(void);
 HRESULT apartment_increment_mta_usage(CO_MTA_USAGE_COOKIE *cookie);
 void apartment_decrement_mta_usage(CO_MTA_USAGE_COOKIE cookie);
 HRESULT ensure_mta(void);

@@ -1734,7 +1734,7 @@ static HRESULT com_get_class_object(REFCLSID rclsid, DWORD clscontext,
 
     *obj = NULL;
 
-    if (!(apt = apartment_get_current_or_mta()))
+    if (!(apt = apartment_get_current_or_implicit_mta()))
     {
         ERR("apartment not initialised\n");
         return CO_E_NOTINITIALIZED;

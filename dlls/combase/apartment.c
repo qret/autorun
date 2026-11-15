@@ -631,6 +631,30 @@ struct apartment * apartment_get_current_or_mta(void)
     return apartment_get_mta();
 }
 
+/* Autorun: as apartment_get_current_or_mta, but a thread with no apartment in
+ * a process with no MTA gets one made for the process, once, as if a thread
+ * of its own had called CoInitializeEx(COINIT_MULTITHREADED) and never left.
+ * Helldivers creates XAudio2 2.6 on its main thread before any CoInitialize;
+ * on Windows such programs find an MTA made by some other thread of the
+ * process (a driver's, a runtime's), here there is none and they are refused
+ * CO_E_NOTINITIALIZED. The MTA's use count taken here is never given back. */
+struct apartment * apartment_get_current_or_implicit_mta(void)
+{
+    static CO_MTA_USAGE_COOKIE implicit_mta_cookie;
+    struct apartment *apt;
+
+    if ((apt = apartment_get_current_or_mta()))
+        return apt;
+
+    EnterCriticalSection(&apt_cs);
+    if (!implicit_mta_cookie && !mta && SUCCEEDED(apartment_increment_mta_usage(&implicit_mta_cookie)))
+        ERR("thread %04lx has no apartment and the process no MTA; one is made for the process\n",
+                GetCurrentThreadId());
+    LeaveCriticalSection(&apt_cs);
+
+    return apartment_get_current_or_mta();
+}
+
 /* The given OXID must be local to this process */
 struct apartment * apartment_findfromoxid(OXID oxid)
 {
