@@ -14,8 +14,9 @@
 # The fork build also carries Carafe's fixes for the game's own 4 GB and its
 # threads (fex/invalidation-skips-memory-without-code.patch,
 # restarted-compile-drops-stale-rip-entries.patch, smaller-call-return-stack.patch,
-# compile-buffers-sized-by-block-limit.patch); the window build takes only
-# the two above.
+# compile-buffers-sized-by-block-limit.patch) and BridgeReturn
+# (fex/bridge-leaves-as-a-return.patch: returns stop missing after each system
+# and unix call); the window build takes only the two above.
 #   WINE_NX_LLVM_MINGW=... sh horizon-wine/tools/build-fex-window.sh [--fork] [--source-only]
 # --source-only prepares the patched checkout and stops: the FEXCore tests are
 # built from it, so they test the source the module is built from.
@@ -32,7 +33,7 @@ if [ "$fork" = 1 ]; then
     build="${WINE_NX_FEX_FORK_BUILD_DIR:-$horizon_wine/toolchains/build-fex-2609-fork}"
     patches="$horizon_wine/fex/horizon.patch $fixes"
     for patch in invalidation-skips-memory-without-code restarted-compile-drops-stale-rip-entries \
-        smaller-call-return-stack compile-buffers-sized-by-block-limit; do
+        smaller-call-return-stack compile-buffers-sized-by-block-limit bridge-leaves-as-a-return; do
         patches="$patches $horizon_wine/fex/$patch.patch"
     done
     name=libwow64fex-fork.dll
