@@ -678,6 +678,29 @@ static NTSTATUS alloc_handle_list( const PS_ATTRIBUTE *handles_attr, obj_handle_
     return STATUS_SUCCESS;
 }
 
+#ifdef __SWITCH__
+#include "horizon_launch_note.h"
+
+/* Names a program that could not be started in the log, with its command
+ * line (horizon_launch_note.h). The first few only, should a program retry. */
+static void horizon_report_refused_launch( const RTL_USER_PROCESS_PARAMETERS *params,
+                                           const UNICODE_STRING *path, unsigned int status )
+{
+    extern void wine_nx_runtime_trace( const char *msg ) __attribute__((weak));
+    static unsigned int reported;
+    const UNICODE_STRING *image = params->ImagePathName.Length ? &params->ImagePathName : path;
+    char line[960];
+
+    if (!&wine_nx_runtime_trace || __atomic_fetch_add( &reported, 1, __ATOMIC_RELAXED ) >= 16) return;
+    horizon_format_refused_launch( line, sizeof(line), (const unsigned short *)image->Buffer,
+                                   image->Buffer ? image->Length / sizeof(WCHAR) : 0,
+                                   (const unsigned short *)params->CommandLine.Buffer,
+                                   params->CommandLine.Buffer ? params->CommandLine.Length / sizeof(WCHAR) : 0,
+                                   status );
+    wine_nx_runtime_trace( line );
+}
+#endif
+
 /**********************************************************************
  *           NtCreateUserProcess  (NTDLL.@)
  */
@@ -947,6 +970,9 @@ NTSTATUS WINAPI NtCreateUserProcess( HANDLE *process_handle_ptr, HANDLE *thread_
     status = STATUS_SUCCESS;
 
 done:
+#ifdef __SWITCH__
+    if (status) horizon_report_refused_launch( params, &path, status );
+#endif
     if (file_handle) NtClose( file_handle );
     if (process_info) NtClose( process_info );
     if (process_handle) NtClose( process_handle );
