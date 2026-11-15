@@ -40,9 +40,10 @@ NTSTATUS WINAPI NtCreateKey(HANDLE *key, ACCESS_MASK access, const OBJECT_ATTRIB
     struct horizon_reg_key *created;
     unsigned int status;
     (void)title; (void)class_name; (void)disposition;
-    assert(access == (KEY_CREATE_SUB_KEY | KEY_SET_VALUE));
+    /* Query rights too: other titles read the values this path creates. */
+    assert(access == (KEY_CREATE_SUB_KEY | KEY_SET_VALUE | KEY_QUERY_VALUE));
     assert(!attr->RootDirectory && attr->Attributes == OBJ_CASE_INSENSITIVE);
-    assert(!options);
+    assert(options == REG_OPTION_NON_VOLATILE);
     if (++calls == fail_create) return STATUS_ACCESS_DENIED;
     status = horizon_reg_create(&registry, NULL, attr->ObjectName->Buffer,
                                attr->ObjectName->Length, 0, options, NULL, 0, &created);

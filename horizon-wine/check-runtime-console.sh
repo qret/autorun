@@ -48,6 +48,7 @@ flags="-std=gnu11 -Wall -Wextra -Werror -fsanitize=address,undefined -fno-omit-f
 python3 "$root/horizon-wine/tests/check_cdrom.py"
 TMPDIR="$build" python3 "$root/horizon-wine/tests/check_generals.py"
 TMPDIR="$build" python3 "$root/horizon-wine/tests/check_dxhr.py"
+TMPDIR="$build" python3 "$root/horizon-wine/tests/check_prince_resolution.py"
 TMPDIR="$build" python3 "$root/horizon-wine/tests/check_registry_fill.py"
 TMPDIR="$build" python3 "$root/horizon-wine/tests/check_metadata_open.py"
 TMPDIR="$build" python3 "$root/horizon-wine/tests/check_commit_no_memory.py"
