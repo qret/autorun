@@ -636,13 +636,13 @@ unsigned int wine_nx_box64_invalidations, wine_nx_box64_marked_lookups;
 
 void wine_nx_box64_invalidate( uintptr_t addr, size_t size, int destroy )
 {
-    extern uintptr_t wine_nx_box64_window_base;
+    extern uintptr_t wine_nx_box64_window_base, wine_nx_box64_window_limit;
     uintptr_t end, pos;
 
     if (!size || !dynarec_ready) return;
     /* Blocks are keyed by the guest address; a report may give its place in
      * the alias window instead. */
-    if (wine_nx_box64_window_base && addr - wine_nx_box64_window_base < 0x8000000)
+    if (wine_nx_box64_window_base && addr - wine_nx_box64_window_base < wine_nx_box64_window_limit)
         addr -= wine_nx_box64_window_base;
     __atomic_add_fetch( &wine_nx_box64_invalidations, 1, __ATOMIC_RELAXED );
     end = size > UINTPTR_MAX - addr ? UINTPTR_MAX : addr + size;
@@ -1110,11 +1110,11 @@ extern void arm64_epilog(void);
 #define ARCH_NOP 0b11010101000000110010000000011111
 #define ARCH_UDF 0xcafe
 
-/* A block's guest code below 128 MiB is read in the alias window. */
+/* A block's guest code below the window's limit is read in the alias window. */
 static void *window_code( void *addr )
 {
-    extern uintptr_t wine_nx_box64_window_base;
-    return (uintptr_t)addr < 0x8000000 ? (char *)addr + wine_nx_box64_window_base : addr;
+    extern uintptr_t wine_nx_box64_window_base, wine_nx_box64_window_limit;
+    return (uintptr_t)addr < wine_nx_box64_window_limit ? (char *)addr + wine_nx_box64_window_base : addr;
 }
 
 static int guest_code_readable( void *addr, uintptr_t size )

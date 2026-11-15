@@ -223,6 +223,43 @@ int main(void)
         printf( "bits: status=%08x [80]=%u [4]=%#x\n", (unsigned)status, image[0x1080], (unsigned)data( 4 ) );
         assert( status == STATUS_SUCCESS && image[0x1080] == 1 && data( 4 ) == 0x105 );
     }
+    {
+        /* A window of 256 MiB, for an image past 128 MiB (low_window.h): data
+         * at 0x9000000 lives in it too, by operand, absolute address, moffs and
+         * string instruction. The code is new, so it is translated for it. */
+        static const unsigned char high[] = {
+            0xa1,0x00,0x00,0x00,0x09,        /* mov eax, [0x9000000]      moffs */
+            0xbb,0x00,0x00,0x00,0x09,        /* mov ebx, 0x9000000 */
+            0x8b,0x4b,0x04,                  /* mov ecx, [ebx+4]          base + disp8 */
+            0x01,0x4b,0x08,                  /* add [ebx+8], ecx */
+            0x89,0x05,0x0c,0x00,0x00,0x09,   /* mov [0x900000c], eax      absolute */
+            0xbe,0x00,0x00,0x00,0x09,        /* mov esi, 0x9000000 */
+            0xbf,0x10,0x00,0x00,0x09,        /* mov edi, 0x9000010 */
+            0xb9,0x02,0x00,0x00,0x00,        /* mov ecx, 2 */
+            0xf3,0xa5,                       /* rep movsd */
+            0xba,0x00,0x1f,0x40,0x00,        /* mov edx, DONE */
+            0xff,0xe2                        /* jmp edx */
+        };
+        static const ULONG high_values[] = { 11, 22, 33 };
+        ULONG *high_data;
+
+        assert( !wine_nx_box64_set_window_limit( 0x18000000 ) );   /* not a power of two */
+        assert( !wine_nx_box64_set_window_limit( 0x4000000 ) );    /* below 128 MiB */
+        assert( wine_nx_box64_set_window_limit( 0x10000000 ) );
+        high_data = mmap( (void *)(uintptr_t)(WINDOW + 0x9000000), 0x1000, PROT_READ | PROT_WRITE,
+                          MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED_NOREPLACE, -1, 0 );
+        assert( high_data == (void *)(uintptr_t)(WINDOW + 0x9000000) );
+        memcpy( high_data, high_values, sizeof(high_values) );
+        memcpy( image + 0x400, high, sizeof(high) );
+        init_context( &context, IMAGE + 0x400, STACK + 0x6000 );
+        status = wine_nx_box64_run( &context, STACK + 0x3000, &gates, &host, NULL, DONE, 1000, &executed );
+        printf( "256 MiB window: status=%08x eax=%u [8]=%u [c]=%u [10]=%u [14]=%u esi=%08x\n", (unsigned)status,
+                (unsigned)context.Eax, (unsigned)high_data[2], (unsigned)high_data[3], (unsigned)high_data[4],
+                (unsigned)high_data[5], (unsigned)context.Esi );
+        assert( status == STATUS_SUCCESS && context.Eip == DONE && context.Eax == 11 );
+        assert( high_data[2] == 55 && high_data[3] == 11 && high_data[4] == 11 && high_data[5] == 22 );
+        assert( context.Esi == 0x9000008 && context.Edi == 0x9000018 );
+    }
 #ifdef WINE_NX_BOX64_DYNAREC
     {
         /* The window code ran translated, not handed to the interpreter. */

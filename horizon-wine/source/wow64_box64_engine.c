@@ -122,11 +122,25 @@ int wine_nx_box64_translate_allowed( uintptr_t address )
     return opcode != 0x62 && opcode != 0xc4 && opcode != 0xc5;
 }
 
-/* cmake/Box64Core.cmake moves operands and code fetches below 128 MiB by the
- * base; the translator reads both while it runs, so the base stays put. */
+/* cmake/Box64Core.cmake moves operands and code fetches below the window's
+ * limit (128 MiB, or more for a larger image: low_window.h) by the base; the
+ * translator reads them while it runs, so they stay put. */
 uintptr_t wine_nx_box64_window_base;
 unsigned int wine_nx_box64_window_shift;
+uintptr_t wine_nx_box64_window_limit = UINT64_C(0x8000000);
+unsigned int wine_nx_box64_window_bits = 27;
 int wine_nx_box64_geted_raw;
+
+BOOL wine_nx_box64_set_window_limit( uintptr_t limit )
+{
+    unsigned int bits = 27;
+
+    while (bits < 31 && (UINT64_C(1) << bits) != limit) bits++;
+    if ((UINT64_C(1) << bits) != limit) return FALSE;
+    wine_nx_box64_window_limit = limit;
+    wine_nx_box64_window_bits = bits;
+    return TRUE;
+}
 
 BOOL wine_nx_box64_set_window( uintptr_t base )
 {
@@ -144,7 +158,7 @@ BOOL wine_nx_box64_set_window( uintptr_t base )
 
 static uintptr_t window_host( uintptr_t address )
 {
-    return address < 0x8000000 ? address + wine_nx_box64_window_base : address;
+    return address < wine_nx_box64_window_limit ? address + wine_nx_box64_window_base : address;
 }
 
 static NTSTATUS fetch_code_byte( struct nx_engine *engine, ULONG_PTR address, unsigned char *byte )
@@ -258,7 +272,7 @@ BOOL wine_nx_box64_handle_fault( ULONG_PTR address, ULONG access, const ARM64_NT
 
     /* A fault in the alias window is the guest's at its own address: taken off
      * before anything below asks whether the address is the guest's. */
-    if (wine_nx_box64_window_base && address - wine_nx_box64_window_base < 0x8000000)
+    if (wine_nx_box64_window_base && address - wine_nx_box64_window_base < wine_nx_box64_window_limit)
         address -= wine_nx_box64_window_base;
     if (!active_engine) return FALSE;
     guest_address = guest_address_valid( active_engine, address, 1 );

@@ -318,6 +318,16 @@ static struct range_entry *free_ranges_end;
 #ifdef __SWITCH__
 static struct range_entry horizon_free_range_exclusions[2];
 static unsigned int horizon_free_range_exclusion_count;
+
+/* Where the alias window (low_window.c) ends among the guest's addresses:
+ * 128 MiB, or a larger power of two for a larger image. Box64's, like the
+ * window's base, whichever translator runs the game. */
+static inline ULONG_PTR horizon_window_limit(void)
+{
+    extern uintptr_t wine_nx_box64_window_limit __attribute__((weak));
+
+    return &wine_nx_box64_window_limit ? wine_nx_box64_window_limit : 0x8000000;
+}
 #endif
 
 
@@ -4223,16 +4233,18 @@ static NTSTATUS map_image_view( struct file_view **view_ret, struct pe_image_inf
 
 #ifdef __SWITCH__
     /* The alias window (low_window.c): a 32-bit image that wants a base below
-     * 128 MiB and cannot move lives at window + base, and Box64 adds the window
-     * to the guest's addresses there. Its base stays the one it asked for, so it
-     * is not relocated; a pointer to it cut to 32 bits is its guest address. */
+     * the window's limit (128 MiB, or more for a larger image) and cannot move
+     * lives at window + base, and the translator adds the window to the guest's
+     * addresses there. Its base stays the one it asked for, so it is not
+     * relocated; a pointer to it cut to 32 bits is its guest address. */
     {
         extern uintptr_t wine_nx_box64_window_base __attribute__((weak));
         ULONG_PTR window = &wine_nx_box64_window_base ? wine_nx_box64_window_base : 0;
+        ULONG_PTR window_limit = horizon_window_limit();
 
         if (window && image_info->machine == IMAGE_FILE_MACHINE_I386 && !image_info->map_addr &&
             !(image_info->image_flags & IMAGE_FLAGS_ImageDynamicallyRelocated) &&
-            image_info->base >= 0x10000 && image_info->base < 0x8000000 && size <= 0x8000000 - image_info->base)
+            image_info->base >= 0x10000 && image_info->base < window_limit && size <= window_limit - image_info->base)
         {
             base = (void *)(window + (ULONG_PTR)image_info->base);
             status = map_view( view_ret, base, size, alloc_type, vprot, 0, 0, 0 );
@@ -4886,6 +4898,25 @@ void virtual_init(void)
 #endif
 
 #ifdef __SWITCH__
+    {
+        /* A window larger than 128 MiB (low_window.c) holds the guest's
+         * addresses up to its limit; the same addresses here are not the
+         * guest's, and are left unmapped so that native code handed such a
+         * pointer faults into the window. Kept as a system view, nothing of
+         * Wine's lands there and the guest's memory starts above it. */
+        extern uintptr_t wine_nx_box64_window_base __attribute__((weak));
+        ULONG_PTR limit = horizon_window_limit();
+        char *start = max( (char *)address_space_start, (char *)0x8000000 );
+        struct file_view *view;
+
+        if (&wine_nx_box64_window_base && wine_nx_box64_window_base && (char *)limit > start)
+        {
+            if (create_view( &view, start, (char *)limit - start, VPROT_SYSTEM ))
+                horizon_trace( "[VA] could not keep Wine out of the window's addresses %p-%p", start, (void *)limit );
+            else
+                horizon_trace( "[VA] the window's addresses %p-%p are the guest's only in the window", start, (void *)limit );
+        }
+    }
     horizon_reserve_guest_address_space();
 #endif
 
@@ -7798,9 +7829,9 @@ NTSTATUS WINAPI NtQueryVirtualMemory( HANDLE process, LPCVOID addr,
 
             if (!(status = get_basic_memory_info( process, addr, buffer, len, res_len )))
             {
-                if ((char *)info->BaseAddress >= window && (char *)info->BaseAddress < window + 0x8000000)
+                if ((char *)info->BaseAddress >= window && (char *)info->BaseAddress < window + horizon_window_limit())
                     info->BaseAddress = (char *)info->BaseAddress - (ULONG_PTR)window;
-                if ((char *)info->AllocationBase >= window && (char *)info->AllocationBase < window + 0x8000000)
+                if ((char *)info->AllocationBase >= window && (char *)info->AllocationBase < window + horizon_window_limit())
                     info->AllocationBase = (char *)info->AllocationBase - (ULONG_PTR)window;
             }
             return status;
@@ -8455,13 +8486,15 @@ NTSTATUS WINAPI NtResetWriteWatch( HANDLE process, PVOID base, SIZE_T size )
  */
 #ifdef __SWITCH__
 /* A guest address in the alias window (low_window.c) is reached at its base:
- * nothing else can be below 128 MiB in a 39-bit process. */
+ * nothing else can be below 128 MiB in a 39-bit process, nor, with a larger
+ * window, below its limit (virtual_init keeps Wine out of the rest). */
 static void *window_address( const void *addr )
 {
     extern uintptr_t wine_nx_box64_window_base __attribute__((weak));
     ULONG_PTR window = &wine_nx_box64_window_base ? wine_nx_box64_window_base : 0;
 
-    if (window && (ULONG_PTR)addr >= 0x10000 && (ULONG_PTR)addr < 0x8000000) return (char *)window + (ULONG_PTR)addr;
+    if (window && (ULONG_PTR)addr >= 0x10000 && (ULONG_PTR)addr < horizon_window_limit())
+        return (char *)window + (ULONG_PTR)addr;
     return (void *)addr;
 }
 

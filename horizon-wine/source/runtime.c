@@ -565,7 +565,7 @@ static int runtime_fex_window;
  * game's folder for its setup (run_game_setup_first). */
 static char runtime_extra_environment[720];
 static size_t runtime_extra_environment_size;
-static unsigned int runtime_window_shift;
+static unsigned int runtime_window_shift, runtime_window_bits;
 #define RUNTIME_FEX_WINDOW_DLL "libwow64fex-window.dll"
 /* The fork's own Windows modules and FEX (horizon_fork_dlls.h): on for every
  * game unless fork-dlls is false in config/settings.json (an older card's
@@ -1968,8 +1968,12 @@ static size_t runtime_fex_environment( const char *target, char *buffer, size_t 
     }
     if (runtime_fex_window && runtime_window_shift)
     {
+        /* log2 of the window's base, and of its size (alias_window.h). */
         int length = snprintf( buffer + used, size - used, "WINE_NX_FEX_WINDOW_SHIFT=%u", runtime_window_shift );
 
+        if (length < 0 || (size_t)length + 1 > size - used) return 0;
+        used += length + 1;
+        length = snprintf( buffer + used, size - used, "WINE_NX_FEX_WINDOW_BITS=%u", runtime_window_bits );
         if (length < 0 || (size_t)length + 1 > size - used) return 0;
         used += length + 1;
     }
@@ -2748,12 +2752,14 @@ extern void (*wine_nx_wow64_thread_start)( PRTL_THREAD_START_ROUTINE, void *, BO
 static NTSTATUS runtime_init_x86_context( TEB *teb, void *entry, void *arg )
 {
     extern uintptr_t wine_nx_box64_window_base __attribute__((weak));
+    extern uintptr_t wine_nx_box64_window_limit __attribute__((weak));
     I386_CONTEXT *ctx = get_cpu_area( get_thread_data(), IMAGE_FILE_MACHINE_I386 );
     XMM_SAVE_AREA32 fx = {0};
     uintptr_t window = &wine_nx_box64_window_base ? wine_nx_box64_window_base : 0;
+    uintptr_t window_limit = &wine_nx_box64_window_limit ? wine_nx_box64_window_limit : 0x8000000;
 
     /* An entry point in the alias window is the guest's address plus its base. */
-    if (window && (uintptr_t)entry - window < 0x8000000) entry = (void *)((uintptr_t)entry - window);
+    if (window && (uintptr_t)entry - window < window_limit) entry = (void *)((uintptr_t)entry - window);
     if (!ctx || !get_wow_teb(teb) || !pLdrSystemDllInitBlock ||
         !pLdrSystemDllInitBlock->pRtlUserThreadStart || (ULONG_PTR)entry > 0xffffffff ||
         (ULONG_PTR)arg > 0xffffffff) return STATUS_INVALID_PARAMETER;
@@ -4702,11 +4708,12 @@ static int runtime_program_needs_low( const char *program )
 }
 
 /* Whether a program goes through the alias window: Auto with a fixed-low
- * header (launcher.c, program_runs_in_window). */
+ * header whose image a window holds (launcher.c, program_runs_in_window). */
 static int runtime_program_window( const char *program )
 {
     struct launcher_kv kv;
     struct launcher_settings settings;
+    struct launcher_program_header header;
     char path[512];
 
     if (program[1] != ':' && launcher_program_settings_path( RUNTIME_DIR, program, path, sizeof(path) ) &&
@@ -4715,7 +4722,8 @@ static int runtime_program_window( const char *program )
         launcher_settings_read( &kv, &settings );
         if (settings.address_space >= 0) return 0;
     }
-    return launcher_program_address_space( program ) == LAUNCHER_ADDRESS_LOW;
+    return launcher_program_header_read( program, &header ) == LAUNCHER_ADDRESS_LOW &&
+           wine_nx_alias_window_size_for( header.image_end );
 }
 
 /* Leave the program in run-next.txt for Autorun 32-bit and ask the console for
@@ -5446,20 +5454,34 @@ int main( int argc, char **argv )
     if (window_game && target_machine == IMAGE_FILE_MACHINE_I386)
     {
         extern BOOL wine_nx_box64_set_window( uintptr_t base ) __attribute__((weak));
-        uintptr_t base = wine_nx_alias_window_reserve();
+        extern BOOL wine_nx_box64_set_window_limit( uintptr_t limit ) __attribute__((weak));
+        struct launcher_program_header header;
+        /* As large as the image needs: Cryostasis reaches 0x887d000, past
+         * 128 MiB, and got c0000018 in a window that size. */
+        uint64_t size = launcher_program_header_read( target, &header ) == LAUNCHER_ADDRESS_LOW ?
+                        wine_nx_alias_window_size_for( header.image_end ) : WINE_NX_ALIAS_WINDOW_SIZE;
+        uintptr_t base = size ? wine_nx_alias_window_reserve( size ) : 0;
 
-        /* The window's base reaches the rest of the runtime through Box64's
-         * (virtual.c, window_address), whichever translator runs the game. */
-        if (base && wine_nx_box64_set_window && wine_nx_box64_set_window( base ))
+        /* The window's base and limit reach the rest of the runtime through
+         * Box64's (virtual.c, window_address), whichever translator runs the game. */
+        if (base && wine_nx_box64_set_window && wine_nx_box64_set_window_limit &&
+            wine_nx_box64_set_window_limit( size ) && wine_nx_box64_set_window( base ))
         {
             runtime_window_shift = __builtin_ctzll( base );
-            log_line( "[WINDOW] in use (Auto, fixed-low header): guest addresses below 128 MiB live at %010llx",
-                      (unsigned long long)base );
+            runtime_window_bits = __builtin_ctzll( size );
+            log_line( "[WINDOW] in use (Auto, fixed-low header): guest addresses below %llu MiB live at %010llx; "
+                      "the image is %#llx-%#llx", (unsigned long long)(size >> 20), (unsigned long long)base,
+                      header.image_base, header.image_end );
         }
         else
         {
-            log_line( "[WINDOW] FAIL: no window for this game (base %010llx); it goes to Autorun 32-bit",
-                      (unsigned long long)base );
+            if (!size)
+                log_line( "[WINDOW] FAIL: the image is %#llx-%#llx, past the largest window (%llu MiB); "
+                          "it goes to Autorun 32-bit", header.image_base, header.image_end,
+                          (unsigned long long)(WINE_NX_ALIAS_WINDOW_MAX >> 20) );
+            else
+                log_line( "[WINDOW] FAIL: no %llu MiB window for this game (base %010llx); it goes to Autorun 32-bit",
+                          (unsigned long long)(size >> 20), (unsigned long long)base );
             launch_error = runtime_hand_over_32bit( target );
             return return_to_launcher();
         }

@@ -34,6 +34,7 @@
 #include "forwarder.h"
 #endif
 #include "launcher_catalog.h"
+#include "low_window.h"
 #include "launcher_icons.h"
 #include "launcher_list.h"
 #include "launcher_pe.h"
@@ -1991,13 +1992,18 @@ static int program_needs_low( struct program *p )
     return launcher_program_address_space( p->path ) == LAUNCHER_ADDRESS_LOW;
 }
 
-/* Auto with a fixed-low header, and this 39-bit process has room for the alias
- * window: the game runs here, its image moved by the window's base, through Box64
- * or our FEX build (runtime.c, runtime_fex_window). Autorun 32-bit is left for
- * when there is no window. */
+/* Auto with a fixed-low header whose image a window holds (up to 1 GiB,
+ * low_window.h), and this 39-bit process has room for the alias window: the
+ * game runs here, its image moved by the window's base, through Box64 or our
+ * FEX build (runtime.c, runtime_fex_window). Autorun 32-bit is left for when
+ * there is no window. */
 static int program_runs_in_window( struct launcher *l, struct program *p )
 {
-    return p->settings.address_space < 0 && launcher_program_address_space( p->path ) == LAUNCHER_ADDRESS_LOW &&
+    struct launcher_program_header header;
+
+    return p->settings.address_space < 0 &&
+           launcher_program_header_read( p->path, &header ) == LAUNCHER_ADDRESS_LOW &&
+           wine_nx_alias_window_size_for( header.image_end ) &&
            l->options->address_space_bits == 39 && l->options->alias_window;
 }
 
@@ -2550,7 +2556,8 @@ static int program_menu_run( struct launcher *l, struct program *p, char *target
         snprintf( row->value, sizeof(row->value), "%s", p->settings.lazy_file_views ? "Enabled" : "Disabled" );
 
         {
-            enum launcher_address_space needs = launcher_program_address_space( p->path );
+            struct launcher_program_header header;
+            enum launcher_address_space needs = launcher_program_header_read( p->path, &header );
 
             ADD_ROW( ROW_ADDRESS, SECTION_EMULATION, "Address space",
                      "Auto reads the game's header: one linked for a fixed address in the low 4 GB runs in this "
@@ -2562,7 +2569,9 @@ static int program_menu_run( struct launcher *l, struct program *p, char *target
                 snprintf( row->value, sizeof(row->value), "%s", p->settings.address_space ? "32-bit" : "Any" );
             else snprintf( row->value, sizeof(row->value), "Auto (%s)",
                            needs == LAUNCHER_ADDRESS_LOW ?
-                               (l->options->address_space_bits == 39 && l->options->alias_window ? "window" : "32-bit") :
+                               (program_runs_in_window( l, p ) ?
+                                    (wine_nx_alias_window_size_for( header.image_end ) > WINE_NX_ALIAS_WINDOW_SIZE ?
+                                         "large window" : "window") : "32-bit") :
                            needs == LAUNCHER_ADDRESS_ANY ? "any" : "unread" );
         }
 

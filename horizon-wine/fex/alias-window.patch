@@ -62,7 +62,7 @@ index 3ba7435..b58f9ce 100644
 +#ifdef FEX_HORIZON_ALIAS_WINDOW
 +  // A 32-bit game in Autorun's alias window has its code below 128 MiB only at
 +  // the window's base + RIP; RIP itself stays what the guest sees.
-+  if (!BlockInfo.Is64BitMode && RIP < 0x8000000 && WineNX::FEX::AliasWindowBase()) {
++  if (!BlockInfo.Is64BitMode && RIP < WineNX::FEX::AliasWindowLimit() && WineNX::FEX::AliasWindowBase()) {
 +    return DecodeStream {
 +      .InstStream = _InstStream - EntryPoint + RIP,
 +      .AdjustedInstStream = reinterpret_cast<const uint8_t*>(WineNX::FEX::AliasWindowHost(RIP)),
@@ -98,7 +98,7 @@ index 5d3bcec..c3b9522 100644
 +  // it to reach its memory at all, so it runs whatever the pass settings.
 +  if (!ctx->Config.Is64BitMode) {
 +    if (const auto Shift = WineNX::FEX::AliasWindowShift()) {
-+      InsertPass(CreateAliasWindowPass(Shift), "AliasWindow");
++      InsertPass(CreateAliasWindowPass(Shift, WineNX::FEX::AliasWindowBits()), "AliasWindow");
 +    }
 +  }
 +#endif
@@ -114,7 +114,7 @@ index 213967a..98da4b5 100644
  namespace FEXCore::IR {
  class Pass;
  
-+fextl::unique_ptr<Pass> CreateAliasWindowPass(uint8_t Shift);
++fextl::unique_ptr<Pass> CreateAliasWindowPass(uint8_t Shift, uint8_t Bits);
  fextl::unique_ptr<Pass> CreateDeadFlagCalculationEliminination();
  fextl::unique_ptr<Pass> CreateRegisterAllocationPass(const CPUIDEmu* CPUID);
  fextl::unique_ptr<Pass> CreateX87StackOptimizationPass(const HostFeatures&, OpSize GPROpSize);
@@ -149,22 +149,22 @@ index 0000000..4a8d08e
 +
 +namespace FEXCore::IR {
 +namespace {
-+  constexpr uint8_t WindowBits = 27; // 128 MiB
++  // WindowBits: log2 of the window's reach, 27 (128 MiB) or up to 30 (1 GiB).
 +
 +  class AliasWindow final : public Pass {
 +  public:
-+    explicit AliasWindow(uint8_t Shift)
-+      : Shift(Shift) {}
++    explicit AliasWindow(uint8_t Shift, uint8_t Bits)
++      : Shift(Shift), WindowBits(Bits) {}
 +    void Run(IREmitter* Emit) override;
 +
 +  private:
-+    const uint8_t Shift;
++    const uint8_t Shift, WindowBits;
 +    IREmitter* IREmit {};
 +
 +    Ref Inline(int64_t Value) {
 +      return IREmit->_InlineConstant(Value);
 +    }
-+    // 1 when Address is below 128 MiB, else 0: (((Address >> 27) - 1) >> 63)
++    // 1 when Address is below the window's limit, else 0: (((Address >> WindowBits) - 1) >> 63)
 +    Ref InWindow(Ref Address) {
 +      auto High = IREmit->_Lshr(OpSize::i64Bit, Address, Inline(WindowBits));
 +      auto Low = IREmit->_Sub(OpSize::i64Bit, High, Inline(1));
@@ -334,8 +334,8 @@ index 0000000..4a8d08e
 +  }
 +} // namespace
 +
-+fextl::unique_ptr<Pass> CreateAliasWindowPass(uint8_t Shift) {
-+  return fextl::make_unique<AliasWindow>(Shift);
++fextl::unique_ptr<Pass> CreateAliasWindowPass(uint8_t Shift, uint8_t Bits) {
++  return fextl::make_unique<AliasWindow>(Shift, Bits);
 +}
 +} // namespace FEXCore::IR
 diff --git a/Source/Windows/WOW64/Module.cpp b/Source/Windows/WOW64/Module.cpp
@@ -361,7 +361,7 @@ index 05e14a0..8765137 100644
 +  // An image in Autorun's alias window -- a fixed-low game, whose base the 64-bit
 +  // PEB records at the window's base + its address -- runs, and is tracked, at
 +  // the address the game knows.
-+  if (const auto Base = WineNX::FEX::AliasWindowBase(); Base && Address >= Base && Address < Base + 0x8000000) {
++  if (const auto Base = WineNX::FEX::AliasWindowBase(); Base && Address >= Base && Address - Base < WineNX::FEX::AliasWindowLimit()) {
 +    Address -= Base;
 +  }
 +#endif
@@ -377,7 +377,7 @@ index 05e14a0..8765137 100644
 +    // address; everything below -- code tracking, the guest's exception -- wants
 +    // the address the game knows. Nothing else is mapped in the window.
 +    if (const auto Base = WineNX::FEX::AliasWindowBase();
-+        Base && Exception->ExceptionInformation[1] >= Base && Exception->ExceptionInformation[1] < Base + 0x8000000) {
++        Base && Exception->ExceptionInformation[1] >= Base && Exception->ExceptionInformation[1] - Base < WineNX::FEX::AliasWindowLimit()) {
 +      Exception->ExceptionInformation[1] -= Base;
 +    }
 +#endif

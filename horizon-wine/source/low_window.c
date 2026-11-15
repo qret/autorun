@@ -165,9 +165,9 @@ static int alias_window_layout( struct alias_layout *layout )
     return 1;
 }
 
-static int alias_window_fits( const struct alias_layout *layout, u64 base )
+static int alias_window_fits( const struct alias_layout *layout, u64 base, u64 size )
 {
-    u64 end = base + WINE_NX_ALIAS_WINDOW_SIZE;
+    u64 end = base + size;
     unsigned int i;
 
     if (base < layout->aslr_base || end > layout->aslr_end) return 0;
@@ -179,7 +179,7 @@ static int alias_window_fits( const struct alias_layout *layout, u64 base )
 /* A base that is a power of two lets the translator add it without touching
  * the flags, which hold the guest's; any other multiple of 4 GiB still gives
  * the guest address back when a pointer is cut to 32 bits. */
-static int alias_window_choose( const struct alias_layout *layout, u64 *base, unsigned int *tried )
+static int alias_window_choose( const struct alias_layout *layout, u64 size, u64 *base, unsigned int *tried )
 {
     u64 multiple;
     unsigned int shift;
@@ -188,7 +188,7 @@ static int alias_window_choose( const struct alias_layout *layout, u64 *base, un
     for (shift = 32; shift < 39; shift++)
     {
         ++*tried;
-        if (alias_window_fits( layout, UINT64_C(1) << shift ))
+        if (alias_window_fits( layout, UINT64_C(1) << shift, size ))
         {
             *base = UINT64_C(1) << shift;
             return 1;
@@ -198,7 +198,7 @@ static int alias_window_choose( const struct alias_layout *layout, u64 *base, un
     {
         if (!(multiple & (multiple - 1))) continue;
         ++*tried;
-        if (alias_window_fits( layout, multiple << 32 ))
+        if (alias_window_fits( layout, multiple << 32, size ))
         {
             *base = multiple << 32;
             return 1;
@@ -208,20 +208,37 @@ static int alias_window_choose( const struct alias_layout *layout, u64 *base, un
 }
 
 /* The same choice as the probe, kept for good: libnx leaves reserved addresses
- * alone, so nothing else lands in the window before the guest's image does. */
-uintptr_t wine_nx_alias_window_reserve(void)
+ * alone, so nothing else lands in the window before the guest's image does. A
+ * window larger than 128 MiB also keeps the same addresses from 128 MiB up to
+ * its size outside it: they are the guest's in the window, and native code
+ * handed one must fault there (horizon.c, horizon_redirect_alias_window), not
+ * find a page of the kernel's regions, libnx's or a thread's. They are taken
+ * only when that is all free and away from the kernel's regions, as the window
+ * itself is. */
+static uintptr_t alias_reserved;
+static u64 alias_reserved_size;
+
+uintptr_t wine_nx_alias_window_reserve( uint64_t size )
 {
-    static uintptr_t reserved;
     struct alias_layout layout;
     unsigned int tried;
     u64 base = 0;
 
+    if (size < WINE_NX_ALIAS_WINDOW_SIZE || size > WINE_NX_ALIAS_WINDOW_MAX || (size & (size - 1))) return 0;
     virtmemLock();
-    if (!reserved && alias_window_layout( &layout ) && alias_window_choose( &layout, &base, &tried ) &&
-        __real_virtmemAddReservation( (void *)(uintptr_t)base, WINE_NX_ALIAS_WINDOW_SIZE ))
-        reserved = base;
+    if (!alias_reserved && alias_window_layout( &layout ) &&
+        (size == WINE_NX_ALIAS_WINDOW_SIZE ||
+         alias_window_fits( &layout, WINE_NX_ALIAS_WINDOW_SIZE, size - WINE_NX_ALIAS_WINDOW_SIZE )) &&
+        alias_window_choose( &layout, size, &base, &tried ) &&
+        __real_virtmemAddReservation( (void *)(uintptr_t)base, size ) &&
+        (size == WINE_NX_ALIAS_WINDOW_SIZE ||
+         __real_virtmemAddReservation( (void *)(uintptr_t)WINE_NX_ALIAS_WINDOW_SIZE, size - WINE_NX_ALIAS_WINDOW_SIZE )))
+    {
+        alias_reserved = base;
+        alias_reserved_size = size;
+    }
     virtmemUnlock();
-    return reserved;
+    return alias_reserved_size == size ? alias_reserved : 0;
 }
 
 int wine_nx_alias_window_probe( void (*report)( const char * ) )
@@ -239,7 +256,7 @@ int wine_nx_alias_window_probe( void (*report)( const char * ) )
         report( "[WINDOW] FAIL: the kernel did not report the address space layout" );
         return 0;
     }
-    if (!alias_window_choose( &layout, &base, &tried ))
+    if (!alias_window_choose( &layout, WINE_NX_ALIAS_WINDOW_SIZE, &base, &tried ))
     {
         virtmemUnlock();
         snprintf( message, sizeof(message), "[WINDOW] FAIL: no free base among %u candidates; "

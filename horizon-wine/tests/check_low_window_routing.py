@@ -30,14 +30,19 @@ def function(marker):
 fixture = r'''
 #include <assert.h>
 #include <stdio.h>
+#include "low_window.h"
 enum launcher_address_space { LAUNCHER_ADDRESS_LOW, LAUNCHER_ADDRESS_ANY };
 static enum launcher_address_space detected;
+static unsigned long long detected_end = 0x28f1000;
+struct launcher_program_header { unsigned long long image_base, image_end; };
 struct options { int address_space_bits, low_window, alias_window; };
 struct launcher { struct options *options; };
 struct launcher_settings { int address_space; };
 struct program { const char *path; struct launcher_settings settings; };
 static enum launcher_address_space launcher_program_address_space(const char *path)
 { (void)path; return detected; }
+static enum launcher_address_space launcher_program_header_read(const char *path, struct launcher_program_header *h)
+{ (void)path; h->image_base = 0x400000; h->image_end = detected_end; return detected; }
 '''
 fixture += function('static int program_needs_low(')
 fixture += function('static int program_runs_in_window(')
@@ -79,6 +84,14 @@ int main(void)
     p.settings.address_space = -1;
     detected = LAUNCHER_ADDRESS_LOW;
     assert(address_space_fits(&l, &p));
+    /* An image past 128 MiB still runs in a (larger) window; one past the
+     * largest window needs Autorun 32-bit. */
+    o.alias_window = 1;
+    detected_end = 0x887d000;
+    assert(address_space_fits(&l, &p) && program_runs_in_window(&l, &p));
+    detected_end = 0x50000000;
+    assert(!program_runs_in_window(&l, &p) && !address_space_fits(&l, &p));
+    detected_end = 0x28f1000;
     o.alias_window = 0;
     assert(!address_space_fits(&l, &p));
     puts("Low window: verified forwarder ID and 39-bit capability gating passed");
@@ -87,6 +100,6 @@ int main(void)
 with tempfile.TemporaryDirectory(prefix='autorun-low-window-routing-') as directory:
     directory = Path(directory)
     (directory / 'routing.c').write_text(fixture)
-    subprocess.run([os.environ.get('CC', 'cc'), '-Wall', '-Wextra', '-Werror',
+    subprocess.run([os.environ.get('CC', 'cc'), '-Wall', '-Wextra', '-Werror', '-I', str(root / 'source'),
                     str(directory / 'routing.c'), '-o', str(directory / 'routing')], check=True)
     subprocess.run([str(directory / 'routing')], check=True)

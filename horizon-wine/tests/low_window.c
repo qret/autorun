@@ -6,10 +6,11 @@
 #include "../source/low_window.c"
 
 struct VirtmemReservation { uintptr_t base; size_t size; };
-static struct VirtmemReservation reservation;
+static struct VirtmemReservation reservations[4];
+#define reservation reservations[0]
 static pthread_mutex_t mutex = PTHREAD_MUTEX_INITIALIZER;
 static u64 aslr_base, aslr_end, heap_base, occupied;
-static u64 heap_size, alias_base, alias_size, stack_base, stack_size, tls_override;
+static u64 heap_size, alias_base, alias_size, stack_base, stack_size, tls_override, occupied_low;
 static unsigned int reserved_count, find_count, mapped_count, logs;
 static int info_fail, reservation_fail, map_fail, permission_fail, query_fail;
 static void *mapped_address, *mapped_backing;
@@ -22,9 +23,9 @@ VirtmemReservation *__real_virtmemAddReservation(void *address, size_t size)
 {
     locked();
     if (reservation_fail) return NULL;
-    assert(!reserved_count++);
-    reservation = (struct VirtmemReservation){ (uintptr_t)address, size };
-    return &reservation;
+    assert(reserved_count < 4);
+    reservations[reserved_count] = (struct VirtmemReservation){ (uintptr_t)address, size };
+    return &reservations[reserved_count++];
 }
 static void *find_memory(size_t size, size_t guard)
 {
@@ -62,6 +63,8 @@ Result svcQueryMemory(MemoryInfo *info, u32 *page_info, u64 address)
     if (query_fail) return 1;
     if (mapped_address && address == (uintptr_t)mapped_address)
         *info = (MemoryInfo){ address, 0x1000, 1, mapped_perm };
+    else if (occupied_low && address < 0x100000000)
+        *info = (MemoryInfo){ 0, 0x100000000, 1, 0 };
     else *info = (MemoryInfo){ 0, WINE_NX_HOST_LIMIT, occupied ? 1 : 0, 0 };
     return 0;
 }
@@ -129,7 +132,9 @@ static void reset(u64 base, u64 end)
     alias_base = stack_base = 0x1000000000;
     alias_size = stack_size = 0x1000;
     tls_override = 0;
-    occupied = 0;
+    occupied = occupied_low = 0;
+    alias_reserved = 0;
+    alias_reserved_size = 0;
 }
 /* Heap 4-12 GiB, alias 64 GiB, stack 128 GiB, a thread-local page at 256 GiB:
  * of the powers of two only 16 GiB is left. */
@@ -143,6 +148,52 @@ static void alias_layout_with_gaps(void)
     stack_size = 0x80000000;
     tls_override = 0x4000000000;
 }
+/* An image past 128 MiB (Cryostasis: 0x400000-0x887d000) gets a window of the
+ * next power of two, and the same addresses above 128 MiB outside it are kept
+ * free, or there is no window. */
+static void larger_window_tests(void)
+{
+    assert(wine_nx_alias_window_size_for(0x28f1000) == WINE_NX_ALIAS_WINDOW_SIZE);
+    assert(wine_nx_alias_window_size_for(0x8000000) == WINE_NX_ALIAS_WINDOW_SIZE);
+    assert(wine_nx_alias_window_size_for(0x887d000) == 0x10000000);
+    assert(wine_nx_alias_window_size_for(0x10000001) == 0x20000000);
+    assert(wine_nx_alias_window_size_for(WINE_NX_ALIAS_WINDOW_MAX) == WINE_NX_ALIAS_WINDOW_MAX);
+    assert(!wine_nx_alias_window_size_for(WINE_NX_ALIAS_WINDOW_MAX + 1));
+
+    alias_layout_with_gaps();
+    assert(wine_nx_alias_window_reserve(0x10000000) == 0x400000000 && reserved_count == 2);
+    assert(reservations[0].base == 0x400000000 && reservations[0].size == 0x10000000);
+    assert(reservations[1].base == WINE_NX_ALIAS_WINDOW_SIZE &&
+           reservations[1].base + reservations[1].size == 0x10000000);
+    assert(wine_nx_alias_window_reserve(0x10000000) == 0x400000000 && reserved_count == 2);
+    /* Another size is not what was kept. */
+    assert(!wine_nx_alias_window_reserve(WINE_NX_ALIAS_WINDOW_SIZE) && reserved_count == 2);
+
+    /* Something mapped below 4 GB: the 128 MiB window is still there, a larger
+     * one is not, and nothing is reserved for it. */
+    alias_layout_with_gaps();
+    occupied_low = 1;
+    assert(!wine_nx_alias_window_reserve(0x10000000) && !reserved_count);
+    assert(wine_nx_alias_window_reserve(WINE_NX_ALIAS_WINDOW_SIZE) == 0x400000000 && reserved_count == 1);
+
+    /* The kernel's alias region from 0x13400000 (Test Drive Unlimited's launch)
+     * covers what a 512 MiB window would keep free. */
+    alias_layout_with_gaps();
+    alias_base = 0x13400000;
+    alias_size = 0x1000000000;
+    assert(!wine_nx_alias_window_reserve(0x20000000) && !reserved_count);
+    /* A thread-local page within 64 GiB of the low addresses: the kernel may put
+     * the next one there. */
+    alias_layout_with_gaps();
+    tls_override = 0x800000000;
+    assert(!wine_nx_alias_window_reserve(0x10000000) && !reserved_count);
+
+    /* Sizes that are no window's. */
+    alias_layout_with_gaps();
+    assert(!wine_nx_alias_window_reserve(0x18000000) && !wine_nx_alias_window_reserve(0x4000000) &&
+           !wine_nx_alias_window_reserve(2 * WINE_NX_ALIAS_WINDOW_MAX) && !reserved_count);
+    puts("Alias window: a larger window for a larger image, the same addresses kept free below it, or none passed");
+}
 static void alias_window_tests(void)
 {
     struct alias_layout layout;
@@ -152,15 +203,15 @@ static void alias_window_tests(void)
     alias_layout_with_gaps();
     virtmemLock();
     assert(alias_window_layout(&layout));
-    assert(alias_window_choose(&layout, &base, &tried) && base == 0x400000000 && tried == 3);
+    assert(alias_window_choose(&layout, WINE_NX_ALIAS_WINDOW_SIZE, &base, &tried) && base == 0x400000000 && tried == 3);
     /* The heap over 4-36 GiB takes 16 and 32 GiB too: the first multiple of
      * 4 GiB past it that no region holds is 36 GiB. */
     heap_size = 0x800000000;
     assert(alias_window_layout(&layout));
-    assert(alias_window_choose(&layout, &base, &tried) && base == 0x900000000);
+    assert(alias_window_choose(&layout, WINE_NX_ALIAS_WINDOW_SIZE, &base, &tried) && base == 0x900000000);
     assert(base + WINE_NX_ALIAS_WINDOW_SIZE <= tls_override - 64 * ALIAS_GIB || base >= tls_override + 64 * ALIAS_GIB);
     occupied = 1;
-    assert(!alias_window_choose(&layout, &base, &tried) && tried == 7 + 127 - 2 - 5);
+    assert(!alias_window_choose(&layout, WINE_NX_ALIAS_WINDOW_SIZE, &base, &tried) && tried == 7 + 127 - 2 - 5);
     occupied = 0;
     info_fail = 1;
     assert(!alias_window_layout(&layout));
@@ -181,9 +232,10 @@ static void alias_window_tests(void)
     assert(!wine_nx_alias_window_probe(report_window) && !mapped_address && logs == 3);
     /* The reservation keeps the probe's choice for the rest of the process, once. */
     alias_layout_with_gaps();
-    assert(wine_nx_alias_window_reserve() == 0x400000000 && reserved_count == 1);
+    assert(wine_nx_alias_window_reserve(WINE_NX_ALIAS_WINDOW_SIZE) == 0x400000000 && reserved_count == 1);
     assert(reservation.base == 0x400000000 && reservation.size == WINE_NX_ALIAS_WINDOW_SIZE);
-    assert(wine_nx_alias_window_reserve() == 0x400000000 && reserved_count == 1);
+    assert(wine_nx_alias_window_reserve(WINE_NX_ALIAS_WINDOW_SIZE) == 0x400000000 && reserved_count == 1);
+    larger_window_tests();
 #ifdef __aarch64__
     alias_layout_with_gaps();
     assert(wine_nx_alias_window_probe(report_window) && mapped_count == 2 && !mapped_address && logs == 4);

@@ -30,17 +30,18 @@ function(wine_nx_box64_write path content)
 endfunction()
 
 # The alias window (source/low_window.c): a fixed-low guest address g below
-# 128 MiB lives at wine_nx_box64_window_base + g in a 39-bit process. Code is
-# fetched through this; the base is 0 while no window is in use. A function,
-# so that a fetch like addr++ is evaluated once.
+# wine_nx_box64_window_limit (128 MiB, or a larger power of two up to 1 GiB
+# for a larger image) lives at wine_nx_box64_window_base + g in a 39-bit
+# process. Code is fetched through this; the base is 0 while no window is in
+# use. A function, so that a fetch like addr++ is evaluated once.
 set(WINE_NX_BOX64_WINDOW_HOST
-    "#ifndef WINE_NX_WINDOW_HOST\n#include <stdint.h>\nextern uintptr_t wine_nx_box64_window_base;\nstatic inline uintptr_t wine_nx_window_host(uintptr_t a) { return a < 0x8000000 ? a + wine_nx_box64_window_base : a; }\n#define WINE_NX_WINDOW_HOST(a) wine_nx_window_host((uintptr_t)(a))\n#endif\n")
+    "#ifndef WINE_NX_WINDOW_HOST\n#include <stdint.h>\nextern uintptr_t wine_nx_box64_window_base, wine_nx_box64_window_limit;\nextern unsigned int wine_nx_box64_window_bits;\nstatic inline uintptr_t wine_nx_window_host(uintptr_t a) { return a < wine_nx_box64_window_limit ? a + wine_nx_box64_window_base : a; }\n#define WINE_NX_WINDOW_HOST(a) wine_nx_window_host((uintptr_t)(a))\n#endif\n")
 
 # Emitted by translated 32-bit code: move register r into the alias window when
-# its low half is below 128 MiB (no flags touched; xR15 is scratch), and do it
-# for the operands of a string instruction before it runs.
+# its low half is below the window's limit (no flags touched; xR15 is scratch),
+# and do it for the operands of a string instruction before it runs.
 set(WINE_NX_BOX64_WINDOW_EMIT
-    "extern uintptr_t wine_nx_box64_window_base;\nextern unsigned int wine_nx_box64_window_shift;\n#define WINE_NX_WINDOW_REG(r) do { LSRw(xR15, r, 27); SUBx_U12(xR15, xR15, 1); LSRx(xR15, xR15, 63); MOVw_REG(r, r); ADDx_REG_LSL(r, r, xR15, wine_nx_box64_window_shift); } while(0)\n#define WINE_NX_WINDOW_STRING(op) do { if(rex.is32bits && !rex.is67 && wine_nx_box64_window_shift && (op)>=0xA4 && (op)<=0xAF && (op)!=0xA8 && (op)!=0xA9) { if(!rex.seg && ((op)<=0xA7 || (op)==0xAC || (op)==0xAD)) WINE_NX_WINDOW_REG(xRSI); if((op)!=0xAC && (op)!=0xAD) WINE_NX_WINDOW_REG(xRDI); } } while(0)\n")
+    "extern uintptr_t wine_nx_box64_window_base, wine_nx_box64_window_limit;\nextern unsigned int wine_nx_box64_window_shift, wine_nx_box64_window_bits;\n#define WINE_NX_WINDOW_REG(r) do { LSRw(xR15, r, wine_nx_box64_window_bits); SUBx_U12(xR15, xR15, 1); LSRx(xR15, xR15, 63); MOVw_REG(r, r); ADDx_REG_LSL(r, r, xR15, wine_nx_box64_window_shift); } while(0)\n#define WINE_NX_WINDOW_STRING(op) do { if(rex.is32bits && !rex.is67 && wine_nx_box64_window_shift && (op)>=0xA4 && (op)<=0xAF && (op)!=0xA8 && (op)!=0xA9) { if(!rex.seg && ((op)<=0xA7 || (op)==0xAC || (op)==0xAD)) WINE_NX_WINDOW_REG(xRSI); if((op)!=0xAC && (op)!=0xAD) WINE_NX_WINDOW_REG(xRDI); } } while(0)\n")
 
 function(wine_nx_add_box64_core target)
     cmake_parse_arguments(core "DYNAREC" "" "" ${ARGN})
@@ -346,7 +347,7 @@ function(wine_nx_add_box64_core target)
         "    #ifdef _WIN32\n    LDRx_U12(xR8, xEmu, offsetof(x64emu_t, win64_teb));\n    #endif"
         "    #if defined(_WIN32) || defined(WINE_NX_BOX64_X18_TLS)\n    LDRx_U12(xR8, xEmu, offsetof(x64emu_t, win64_teb));\n    #endif"
         "restore host TLS for helper calls")
-    # An operand of 32-bit code below 128 MiB lives in the alias window. The
+    # An operand of 32-bit code below the window's limit lives in the alias window. The
     # whole address is computed into a register (no displacement left for the
     # load) and then moved by the base: xR15 (x25) holds R15, which 32-bit code has
     # not got, and the flags, which hold the guest's, are not touched. An
@@ -360,15 +361,15 @@ function(wine_nx_add_box64_core target)
         "geted: no displacement left in the alias window")
     wine_nx_box64_patch(helper_source
         "                    } else\n                        MOV64y(ret, tmp);\n"
-        "                    } else if(window && (uint32_t)tmp < 0x8000000) {\n                        MOV64x(ret, (uint64_t)(uint32_t)tmp + wine_nx_box64_window_base);\n                        window_done = 1;\n                    } else\n                        MOV64y(ret, tmp);\n"
+        "                    } else if(window && (uint32_t)tmp < wine_nx_box64_window_limit) {\n                        MOV64x(ret, (uint64_t)(uint32_t)tmp + wine_nx_box64_window_base);\n                        window_done = 1;\n                    } else\n                        MOV64y(ret, tmp);\n"
         "geted: absolute SIB address in the alias window")
     wine_nx_box64_patch(helper_source
         "                } else\n                    MOV32w(ret, tmp);"
-        "                } else if(window && (uint32_t)tmp < 0x8000000) {\n                    MOV64x(ret, (uint64_t)(uint32_t)tmp + wine_nx_box64_window_base);\n                    window_done = 1;\n                } else\n                    MOV32w(ret, tmp);"
+        "                } else if(window && (uint32_t)tmp < wine_nx_box64_window_limit) {\n                    MOV64x(ret, (uint64_t)(uint32_t)tmp + wine_nx_box64_window_base);\n                    window_done = 1;\n                } else\n                    MOV32w(ret, tmp);"
         "geted: absolute address in the alias window")
     wine_nx_box64_patch(helper_source
         "    *ed = ret;\n    return addr;\n}\n\n/* setup r2 to address pointed by ED"
-        "    if(window && !window_done) {\n        uint8_t dst = IS_GPR(ret) ? ((hint>0 && hint<xRAX) ? hint : x2) : ret;\n        LSRw(xR15, ret, 27);\n        SUBx_U12(xR15, xR15, 1);\n        LSRx(xR15, xR15, 63);\n        if(dst != ret) MOVw_REG(dst, ret);\n        ADDx_REG_LSL(dst, dst, xR15, wine_nx_box64_window_shift);\n        ret = dst;\n    }\n    *ed = ret;\n    return addr;\n}\n\n/* setup r2 to address pointed by ED"
+        "    if(window && !window_done) {\n        uint8_t dst = IS_GPR(ret) ? ((hint>0 && hint<xRAX) ? hint : x2) : ret;\n        LSRw(xR15, ret, wine_nx_box64_window_bits);\n        SUBx_U12(xR15, xR15, 1);\n        LSRx(xR15, xR15, 63);\n        if(dst != ret) MOVw_REG(dst, ret);\n        ADDx_REG_LSL(dst, dst, xR15, wine_nx_box64_window_shift);\n        ret = dst;\n    }\n    *ed = ret;\n    return addr;\n}\n\n/* setup r2 to address pointed by ED"
         "geted: move an operand into the alias window")
     string(PREPEND helper_source "${WINE_NX_BOX64_WINDOW_HOST}")
     set(helper_generated "${CMAKE_CURRENT_BINARY_DIR}/${target}-dynarec_arm64_helper.c")
@@ -401,7 +402,7 @@ function(wine_nx_add_box64_core target)
         message(FATAL_ERROR "Pinned Box64 source changed: moffs address")
     endif()
     string(REPLACE "            } else {\n                MOV64y(x1, u64);\n                if(rex.seg) {"
-        "            } else {\n                if(rex.is32bits && !rex.is67 && wine_nx_box64_window_shift && (uint32_t)u64 < 0x8000000)\n                    MOV64x(x1, (uint64_t)(uint32_t)u64 + wine_nx_box64_window_base);\n                else\n                MOV64y(x1, u64);\n                if(rex.seg) {"
+        "            } else {\n                if(rex.is32bits && !rex.is67 && wine_nx_box64_window_shift && (uint32_t)u64 < wine_nx_box64_window_limit)\n                    MOV64x(x1, (uint64_t)(uint32_t)u64 + wine_nx_box64_window_base);\n                else\n                MOV64y(x1, u64);\n                if(rex.seg) {"
         opcodes_source "${opcodes_source}")
     wine_nx_box64_patch(opcodes_source "                UXTBw(x1, xRAX);\n            }\n            LDRB_REG(x1, xRBX, x1);"
         "                UXTBw(x1, xRAX);\n            }\n            if(rex.is32bits && !rex.seg && wine_nx_box64_window_shift) {\n                ADDw_REG(x1, xRBX, x1);\n                WINE_NX_WINDOW_REG(x1);\n                LDRB_U12(x1, x1, 0);\n            } else\n            LDRB_REG(x1, xRBX, x1);"
