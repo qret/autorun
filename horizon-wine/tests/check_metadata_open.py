@@ -34,7 +34,7 @@ fallback = create.index('horizon_file_metadata_only( request->access, flags )')
 assert create.index('fd = open( filename, flags, 0666 );') < fallback
 assert 'open_errno != ENOENT && horizon_file_metadata_only( request->access, flags ) &&' in create
 assert '!stat( filename, &st ) && S_ISREG( st.st_mode )' in create
-assert fallback < create.index('else if (open_errno == EIO && fsdevGetLastResult() == 0xe02)')
+assert fallback < create.index('else if (open_errno == EIO && open_result == 0xe02)')
 assert fallback > create.index('if (open_errno != EEXIST && (dir = opendir( filename )))')
 assert 'entry->object->file_shared = !is_dir && fd != -1 && !horizon_is_null_fd( fd );' in create
 security = horizon[horizon.index('static int horizon_server_handle_set_security_object('):]
