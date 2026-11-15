@@ -241,7 +241,43 @@ int main(void)
         assert(!wine_nx_native_ballast_tick(&given, &taken, &largest) && given == 1 && taken == 1);
         while (n) __wrap__free_r(_REENT, held[--n]);
         assert(wine_nx_native_ballast_tick(&given, &taken, &largest) && taken == 2 && largest);
-        assert(ballast_give(_REENT) && !heap.used);
+        assert(ballast_give(_REENT, 0) && !heap.used);
+    }
+    {
+        /* Every way in gives the reserve back when the heap fails it, realloc
+         * too, and counts the block once; a request that would not fit even
+         * then leaves it held. */
+        unsigned int given, taken;
+        size_t largest;
+        void *p, *q;
+
+        assert(wine_nx_native_ballast_tick(&given, &taken, &largest));
+        fail_allocations = 1;
+        p = __wrap__malloc_r(_REENT, 64);
+        assert(p && !ballast && !fail_allocations);
+        __wrap__free_r(_REENT, p);
+        assert(wine_nx_native_ballast_tick(&given, &taken, &largest));
+        fail_allocations = 1;
+        p = __wrap__calloc_r(_REENT, 4, 16);
+        assert(p && !ballast && !fail_allocations && !((unsigned char *)p)[63]);
+        __wrap__free_r(_REENT, p);
+        assert(wine_nx_native_ballast_tick(&given, &taken, &largest));
+        fail_allocations = 1;
+        p = __wrap__memalign_r(_REENT, 64, 256);
+        assert(p && !ballast && !fail_allocations && !((uintptr_t)p % 64));
+        __wrap__free_r(_REENT, p);
+        p = __wrap__malloc_r(_REENT, 16);
+        assert(p && wine_nx_native_ballast_tick(&given, &taken, &largest));
+        fail_allocations = 1;
+        q = __wrap__realloc_r(_REENT, p, 4096);
+        assert(q && !ballast && !fail_allocations);
+        __wrap__free_r(_REENT, q);
+        assert(!small_used);
+        assert(wine_nx_native_ballast_tick(&given, &taken, &largest));
+        fail_allocations = 1;
+        assert(!__wrap__malloc_r(_REENT, 256 * 1048576) && ballast && !fail_allocations);
+        assert(!__wrap__memalign_r(_REENT, 2097152, 256 * 1048576) && ballast);
+        assert(ballast_give(_REENT, 0) && !heap.used && !small_used);
     }
 #ifdef WINE_NX_SHADER_ALLOC_CACHE
     shader_alloc_cache_tests();

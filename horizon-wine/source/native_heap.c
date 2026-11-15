@@ -30,7 +30,7 @@ static size_t cached_small_free;
 static unsigned long long small_allocated, cached_allocated;
 static size_t small_used;
 static __thread unsigned int allocation_depth;
-static int ballast_give( struct _reent *reent );
+static int ballast_give( struct _reent *reent, size_t size );
 
 static size_t small_allocation_size( struct _reent *reent, void *pointer )
 {
@@ -52,7 +52,7 @@ retry:
 #ifdef WINE_NX_SHADER_ALLOC_CACHE
     if (!result && !allocation_depth && wine_nx_shader_alloc_trim()) goto retry;
 #endif
-    if (!result && !allocation_depth && ballast_give( reent )) return wine_nx_native_malloc( reent, size );
+    if (!result && !allocation_depth && ballast_give( reent, size )) return wine_nx_native_malloc( reent, size );
     if (!allocation_depth && result)
         __atomic_fetch_add( &small_used, small_allocation_size( reent, result ), __ATOMIC_RELAXED );
     return result;
@@ -76,7 +76,9 @@ retry:
 #ifdef WINE_NX_SHADER_ALLOC_CACHE
     if (!result && size && count <= SIZE_MAX / size && !allocation_depth && wine_nx_shader_alloc_trim()) goto retry;
 #endif
-    if (!result && !allocation_depth && ballast_give( reent )) return wine_nx_native_calloc( reent, count, size );
+    if (!result && !allocation_depth &&
+        ballast_give( reent, size && count > SIZE_MAX / size ? SIZE_MAX : count * size ))
+        return wine_nx_native_calloc( reent, count, size );
     if (!allocation_depth && result)
         __atomic_fetch_add( &small_used, small_allocation_size( reent, result ), __ATOMIC_RELAXED );
     return result;
@@ -107,9 +109,12 @@ static size_t free_lower_bound_locked(void)
 static void *ballast;
 static unsigned int ballast_given, ballast_taken;
 
-static int ballast_give_locked(void)
+/* Given back only for a request that could then fit: one larger than all
+ * that would be free (a program asking for gigabytes to see what it gets,
+ * a size gone wrong) would take the reserve and still fail. */
+static int ballast_give_locked( size_t size )
 {
-    if (!ballast) return 0;
+    if (!ballast || size > free_lower_bound_locked() + WINE_NX_BALLAST_SIZE) return 0;
     backing_free( &heap, ballast );
     __atomic_store_n( &backing_start, heap.base + (size_t)heap.bottom * BACKING_UNIT, __ATOMIC_RELEASE );
     ballast = NULL;
@@ -117,11 +122,11 @@ static int ballast_give_locked(void)
     return 1;
 }
 
-static int ballast_give( struct _reent *reent )
+static int ballast_give( struct _reent *reent, size_t size )
 {
     int given;
     __malloc_lock( reent );
-    given = ballast_give_locked();
+    given = ballast_give_locked( size );
     __malloc_unlock( reent );
     return given;
 }
@@ -185,7 +190,7 @@ retry:
 #ifdef WINE_NX_SHADER_ALLOC_CACHE
         if (!result && !allocation_depth && wine_nx_shader_alloc_trim()) goto retry;
 #endif
-        if (!result && !allocation_depth && ballast_give( reent ))
+        if (!result && !allocation_depth && ballast_give( reent, size ))
             return wine_nx_native_memalign( reent, alignment, size );
         if (!allocation_depth && result)
             __atomic_fetch_add( &small_used, small_allocation_size( reent, result ), __ATOMIC_RELAXED );
@@ -195,7 +200,7 @@ retry:
     init_heap();
     floor = (uintptr_t)__real__sbrk_r( reent, 0 );
     result = heap.blocks ? backing_alloc( &heap, floor, alignment, size ) : NULL;
-    if (!result && heap.blocks && ballast_give_locked()) result = backing_alloc( &heap, floor, alignment, size );
+    if (!result && heap.blocks && ballast_give_locked( size )) result = backing_alloc( &heap, floor, alignment, size );
     if (result)
         __atomic_store_n( &backing_start, heap.base + (size_t)heap.bottom * BACKING_UNIT, __ATOMIC_RELEASE );
     else reent->_errno = ENOMEM;
@@ -272,6 +277,10 @@ retry:
 #ifdef WINE_NX_SHADER_ALLOC_CACHE
         if (!result && size && !allocation_depth && wine_nx_shader_alloc_trim()) goto retry;
 #endif
+        /* A failed realloc keeps the old block, so it can be asked again; the
+         * malloc newlib makes inside it is too deep to give the reserve. */
+        if (!result && size && !allocation_depth && ballast_give( reent, size ))
+            return wine_nx_native_realloc( reent, pointer, size );
         if (!allocation_depth && (result || !size))
             __atomic_fetch_add( &small_used, small_allocation_size( reent, result ) - previous, __ATOMIC_RELAXED );
         return result;
