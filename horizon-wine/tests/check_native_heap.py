@@ -252,16 +252,6 @@ int main(void)
         __wrap__free_r(_REENT, low);
         assert(small_used == before);
     }
-    {
-        /* No room at the bottom: the top serves it rather than nobody. */
-        void *top;
-
-        fail_allocations = 1;
-        top = wine_nx_native_memalign_low(2097152, 4 * 1048576);
-        assert(top && owns_pointer(top) && heap.used);
-        __wrap__free_r(_REENT, top);
-        assert(!heap.used && !fail_allocations);
-    }
 #ifdef WINE_NX_SHADER_ALLOC_CACHE
     shader_alloc_cache_tests();
 #endif

@@ -216,11 +216,13 @@ void *wine_nx_native_memalign_low( size_t alignment, size_t size )
     allocation_depth++;
     result = __real__memalign_r( current, alignment, size );
     allocation_depth--;
-    /* The bottom has no room where the top has: Megabonk stood on its
-     * loading screen with 433 MB free at the top. Taken from the top
-     * then, as before, the reserve given back last. */
-    if (!result) return wine_nx_native_memalign( current, alignment, size );
-    if (!allocation_depth)
+    if (!result && !allocation_depth && ballast_give( current ))
+    {
+        allocation_depth++;
+        result = __real__memalign_r( current, alignment, size );
+        allocation_depth--;
+    }
+    if (!allocation_depth && result)
         __atomic_fetch_add( &small_used, small_allocation_size( current, result ), __ATOMIC_RELAXED );
     return result;
 }
