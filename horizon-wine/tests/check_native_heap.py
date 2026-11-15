@@ -243,15 +243,6 @@ int main(void)
         assert(wine_nx_native_ballast_tick(&given, &taken, &largest) && taken == 2 && largest);
         assert(ballast_give(_REENT) && !heap.used);
     }
-    {
-        /* The program's pages come from below, not from the GPU's top. */
-        size_t before = small_used;
-        void *low = wine_nx_native_memalign_low(2097152, 4 * 1048576);
-
-        assert(low && !owns_pointer(low) && !((uintptr_t)low & 2097151) && !heap.used && small_used > before);
-        __wrap__free_r(_REENT, low);
-        assert(small_used == before);
-    }
 #ifdef WINE_NX_SHADER_ALLOC_CACHE
     shader_alloc_cache_tests();
 #endif

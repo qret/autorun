@@ -203,30 +203,6 @@ retry:
     return result;
 }
 
-/* The program's pages (Wine's page pools, dlls/ntdll/unix/horizon_pool.h),
- * taken from the bottom of the heap with the small allocations rather than
- * from the top with the GPU's buffers: freed and taken again all the time,
- * among the GPU's buffers they left the top in pieces, and Megabonk lost its
- * GPU with 200 MB free and no piece over 63 MB ([MEMUSE]). */
-void *wine_nx_native_memalign_low( size_t alignment, size_t size )
-{
-    struct _reent *current = _REENT;
-    void *result;
-
-    allocation_depth++;
-    result = __real__memalign_r( current, alignment, size );
-    allocation_depth--;
-    if (!result && !allocation_depth && ballast_give( current ))
-    {
-        allocation_depth++;
-        result = __real__memalign_r( current, alignment, size );
-        allocation_depth--;
-    }
-    if (!allocation_depth && result)
-        __atomic_fetch_add( &small_used, small_allocation_size( current, result ), __ATOMIC_RELAXED );
-    return result;
-}
-
 #ifdef WINE_NX_SHADER_ALLOC_CACHE
 void wine_nx_native_free_cached( void *const *pointers, unsigned int count, size_t bytes )
 {
