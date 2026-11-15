@@ -2337,13 +2337,13 @@ static void fex_options_status( const char *path, char *value, size_t size )
 }
 
 static int fex_option_value( const struct launcher_kv *kv, const struct nx_fex_option *option,
-                             char *text, size_t size )
+                             const struct game_profile *profile, char *text, size_t size )
 {
     char value[64];
     int choice;
 
     if (!launcher_kv_get( kv, option->name, value, sizeof(value) ))
-        choice = option->default_choice;
+        choice = game_profile_fex_choice( profile, option );
     else if ((choice = nx_fex_option_choice( option, value )) < 0)
     {
         snprintf( text, size, "Unsupported (%s)", value );
@@ -2354,7 +2354,7 @@ static int fex_option_value( const struct launcher_kv *kv, const struct nx_fex_o
 }
 
 static int fex_option_rows( struct ui_row *rows, int *ids, int count,
-                            const struct launcher_kv *kv, int advanced )
+                            const struct launcher_kv *kv, const struct game_profile *profile, int advanced )
 {
     int i;
 
@@ -2363,7 +2363,7 @@ static int fex_option_rows( struct ui_row *rows, int *ids, int count,
         if (nx_fex_options[i].advanced != advanced) continue;
         ids[count] = i;
         snprintf( rows[count].label, sizeof(rows[count].label), "%s", nx_fex_options[i].name );
-        fex_option_value( kv, nx_fex_options + i, rows[count].value, sizeof(rows[count].value) );
+        fex_option_value( kv, nx_fex_options + i, profile, rows[count].value, sizeof(rows[count].value) );
         rows[count].help = nx_fex_options[i].help;
         rows[count].kind = UI_ROW_VALUE;
         rows[count].adjustable = 1;
@@ -2380,6 +2380,9 @@ static void fex_options_menu( struct launcher *l, struct program *p )
     struct launcher_kv kv;
     char path[768];
     int count, expanded = 0, i;
+    /* A game's profile may change an option's default: the default is what
+     * stays out of the settings, so another value can be chosen over it. */
+    const struct game_profile *profile = game_profile_find( p->path );
 
     if (!launcher_program_settings_path( l->options->runtime_dir, p->path, path, sizeof(path) ) ||
         !launcher_kv_load( &kv, path ))
@@ -2392,10 +2395,10 @@ static void fex_options_menu( struct launcher *l, struct program *p )
         const struct nx_fex_option *option;
         enum ui_action action;
         char current_text[64];
-        int current, next, set;
+        int current, next, set, standard;
 
         memset( rows, 0, sizeof(rows) );
-        count = fex_option_rows( rows, ids, 0, &kv, 0 );
+        count = fex_option_rows( rows, ids, 0, &kv, profile, 0 );
         set = fex_configured_count( &kv, 1 );
         ids[count] = -1;
         snprintf( rows[count].label, sizeof(rows[count].label), "Advanced flags" );
@@ -2404,7 +2407,7 @@ static void fex_options_menu( struct launcher *l, struct program *p )
         rows[count].kind = UI_ROW_DROPDOWN;
         rows[count].on = expanded;
         count++;
-        if (expanded) count = fex_option_rows( rows, ids, count, &kv, 1 );
+        if (expanded) count = fex_option_rows( rows, ids, count, &kv, profile, 1 );
         action = ui_list_run( &l->ui, &list, "FEX options", p->title, rows, count, 1 );
         if (action == UI_ACTION_BACK || action == UI_ACTION_QUIT) return;
         i = ids[list.selection];
@@ -2414,15 +2417,16 @@ static void fex_options_menu( struct launcher *l, struct program *p )
             continue;
         }
         option = nx_fex_options + i;
-        current = fex_option_value( &kv, option, current_text, sizeof(current_text) );
-        if (action == UI_ACTION_RESET) next = option->default_choice;
+        standard = game_profile_fex_choice( profile, option );
+        current = fex_option_value( &kv, option, profile, current_text, sizeof(current_text) );
+        if (action == UI_ACTION_RESET) next = standard;
         else
         {
-            if (current < 0) current = option->default_choice;
+            if (current < 0) current = standard;
             next = (current + (action == UI_ACTION_LEFT ? option->value_count - 1 : 1)) % option->value_count;
         }
         if (!launcher_kv_set( &kv, option->name,
-                              next == option->default_choice ? NULL : option->values[next] ) ||
+                              next == standard ? NULL : option->values[next] ) ||
             !launcher_kv_save( &kv, path ))
         {
             ui_message( &l->ui, "FEX options", "The options could not be saved." );

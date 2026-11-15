@@ -45,7 +45,7 @@ static const struct game_profile *named( const char *name )
 
 int main(void)
 {
-    const struct game_profile *witcher = named( "The Witcher" );
+    const struct game_profile *witcher = named( "The Witcher" ), *dmc = named( "DmC: Devil May Cry" );
     char path[1024], *p;
     const char *tmp = getenv( "TMPDIR" );
 
@@ -81,6 +81,18 @@ int main(void)
     assert( !find( "Witcher/System/witcher.exe.bak" ) );
     assert( !game_profile_find( "System/witcher.exe" ) );
 
+    /* DmC: Binaries\Win32\DMC-DevilMayCry.exe beside DevilGame. */
+    folder( "DmC" );
+    folder( "DmC/Binaries" );
+    folder( "DmC/Binaries/Win32" );
+    assert( !find( "DmC/Binaries/Win32/DMC-DevilMayCry.exe" ) );
+    folder( "DmC/DevilGame" );
+    assert( find( "DmC/Binaries/Win32/DMC-DevilMayCry.exe" ) == dmc );
+    assert( find( "DmC/binaries/win32/dmc-devilmaycry.exe" ) == dmc );
+    assert( !find( "DmC/Binaries/Win64/DMC-DevilMayCry.exe" ) );
+    assert( !find( "DmC/Win32/DMC-DevilMayCry.exe" ) );
+    assert( !find( "DmC/Binaries/Win32/witcher.exe" ) );
+
     /* A path longer than the helper's buffers is no game. */
     p = malloc( 4096 );
     memset( p, 'a', 4095 );
@@ -94,16 +106,33 @@ int main(void)
     assert( !game_profile_fex( witcher, 0, 0 ) );
     assert( game_profile_fex( witcher, 1, 1 ) );
     assert( !game_profile_fex( witcher, 1, 0 ) );
+    assert( game_profile_fex( dmc, 0, 1 ) );
     assert( game_profile_fex( NULL, 0, 0 ) );
     assert( !game_profile_fex( NULL, 1, 0 ) );
 
-    /* Every profile names its game, its folders and its reason. */
+    /* FEX options: DmC's TSO on, everything else as Autorun has it. */
+    assert( game_profile_fex_choice( dmc, nx_fex_options + NX_FEX_TSO ) == 1 );
+    assert( !strcmp( nx_fex_options[NX_FEX_TSO].values[game_profile_fex_choice( dmc, nx_fex_options + NX_FEX_TSO )], "1" ) );
+    for (int i = 0; i < NX_FEX_OPTION_COUNT; i++)
+    {
+        const struct nx_fex_option *option = nx_fex_options + i;
+
+        assert( game_profile_fex_choice( NULL, option ) == option->default_choice );
+        assert( game_profile_fex_choice( witcher, option ) == option->default_choice );
+        if (option->id != NX_FEX_TSO) assert( game_profile_fex_choice( dmc, option ) == option->default_choice );
+    }
+    /* Every profile names its game and its reason, and a FEX option that exists. */
     for (size_t i = 0; i < sizeof(game_profiles) / sizeof(game_profiles[0]); i++)
     {
         const struct game_profile *profile = game_profiles + i;
+        int found = !profile->fex_option;
 
         assert( profile->name[0] && profile->why[0] && profile->beside[0] && profile->folders[0] );
+        for (int k = 0; k < NX_FEX_OPTION_COUNT && !found; k++)
+            found = !strcmp( nx_fex_options[k].name, profile->fex_option ) &&
+                    nx_fex_option_choice( nx_fex_options + k, profile->fex_value ) >= 0;
+        assert( found );
     }
-    puts( "game profiles: The Witcher told by its folders, translator defaults passed" );
+    puts( "game profiles: The Witcher and DmC told by their folders, translator and FEX defaults passed" );
     return 0;
 }

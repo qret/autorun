@@ -2039,11 +2039,15 @@ static size_t runtime_fex_environment( const char *target, char *buffer, size_t 
     for (i = 0; i < NX_FEX_OPTION_COUNT; i++)
     {
         const struct nx_fex_option *option = nx_fex_options + i;
-        const char *value = nx_fex_option_default( option );
+        int standard = game_profile_fex_choice( runtime_game_profile, option );
+        const char *value = option->values[standard];
         int length;
 
         if (launcher_kv_get( &kv, option->name, configured, sizeof(configured) ) &&
             nx_fex_option_choice( option, configured ) >= 0) value = configured;
+        else if (standard != option->default_choice)
+            log_line( "[PROFILE] %s: %s=%s by default (%s)", runtime_game_profile->name, option->name, value,
+                      runtime_game_profile->why );
         length = snprintf( buffer + used, size - used, "%s=%s", option->name, value );
         if (length < 0 || (size_t)length + 1 > size - used) return 0;
         used += length + 1;

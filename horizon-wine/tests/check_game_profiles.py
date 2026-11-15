@@ -1,11 +1,12 @@
 #!/usr/bin/env python3
 """Run tests/game_profiles.c on the host against source/games/profiles.h,
 the defaults of games that stop on Autorun's own: Box64 for The Witcher,
-whose stack overflows on FEX. Then each of a few mutants of the header must
-fail the same test, and runtime.c and launcher.c must take the defaults where
-their settings choose nothing: the runtime before the window's choice of
-translator, with a [PROFILE] line, the launcher in what it shows, resets and
-writes.
+whose stack overflows on FEX, and FEX_TSOENABLED=1 for DmC: Devil May Cry,
+whose rendering thread needs x86 store order. Then each of a few mutants of
+the header must fail the same test, and runtime.c and launcher.c must take
+the defaults where their settings choose nothing: the runtime before the
+window's choice of translator and before FEX's environment, with a [PROFILE]
+line, the launcher in what it shows, resets and writes.
 
 The scratch folders are left in a new temporary directory, named at the end."""
 from pathlib import Path
@@ -33,6 +34,7 @@ def run(name, text):
     (tree / 'tests').mkdir()
     (tree / 'scratch').mkdir()
     (tree / 'source/games/profiles.h').write_text(text)
+    (tree / 'source/fex_options.h').write_text((source / 'fex_options.h').read_text())
     (tree / 'tests/game_profiles.c').write_text(test)
     build = subprocess.run([cc, *flags, str(tree / 'tests/game_profiles.c'), '-o', str(tree / 'profiles')],
                            capture_output=True, text=True)
@@ -62,8 +64,21 @@ def runtime_checks(runtime, launcher, settings):
     cpu = runtime.index('    log_line( "[CPU] %s"', window)
     params = runtime.index('        params = runtime_create_process_params( target, &main_nt_name', cpu)
     assert found < box64 < window < cpu < params
+    # FEX's environment, made with the process parameters: the profile's
+    # value where the settings have none, with its [PROFILE] line.
+    env = runtime.index('static size_t runtime_fex_environment(')
+    env_end = runtime.index('    log_line( "[FEX] TSO=%s multiblock=%s maxinst=%s"', env)
+    body = runtime[env:env_end]
+    standard = body.index('        int standard = game_profile_fex_choice( runtime_game_profile, option );\n'
+                          '        const char *value = option->values[standard];\n')
+    configured = body.index('nx_fex_option_choice( option, configured ) >= 0) value = configured;\n', standard)
+    profiled = body.index('        else if (standard != option->default_choice)\n'
+                          '            log_line( "[PROFILE] %s: %s=%s by default (%s)"', configured)
+    assert standard < configured < profiled
+    assert runtime.index('fex_environment_size = runtime_fex_environment( target, fex_environment') < params
     # The launcher: the profile's translator shown where none is chosen, reset
-    # to it, and a choice kept as one.
+    # to it, and a choice kept as one; FEX options shown, reset and left out
+    # of the settings at the profile's value.
     assert '#include "games/profiles.h"' in launcher
     load = launcher.index('static void load_program_settings(')
     after_read = launcher.index('        launcher_settings_read( &kv, &p->settings );\n', load)
@@ -75,6 +90,17 @@ def runtime_checks(runtime, launcher, settings):
                             '            p->settings.cpu_chosen = action != UI_ACTION_RESET;\n'
                             '            save_program_settings( l, p );\n', reset)
     assert chosen - reset < 1500
+    assert '        choice = game_profile_fex_choice( profile, option );\n' in launcher
+    menu = launcher.index('static void fex_options_menu(')
+    menu_body = launcher[menu:launcher.index('\n}\n', menu)]
+    assert '    const struct game_profile *profile = game_profile_find( p->path );\n' in menu_body
+    assert '        standard = game_profile_fex_choice( profile, option );\n' in menu_body
+    assert '        if (action == UI_ACTION_RESET) next = standard;\n' in menu_body
+    assert '            if (current < 0) current = standard;\n' in menu_body
+    assert 'next == standard ? NULL : option->values[next]' in menu_body
+    assert 'option->default_choice' not in menu_body
+    assert menu_body.count('fex_option_rows( rows, ids, ') == 2
+    assert menu_body.count(', &kv, profile, ') == 2
 
 
 result = run('original', header)
@@ -83,7 +109,8 @@ assert result.returncode == 0, result.stdout + result.stderr
 runtime_checks(runtime, launcher, settings)
 
 mutants = {
-    'Witcher on FEX': ('"Data", 1,', '"Data", 0,'),
+    'Witcher on FEX': ('"Data", 1, NULL, NULL,', '"Data", 0, NULL, NULL,'),
+    'DmC without TSO': ('"FEX_TSOENABLED", "1", "Unreal', '"FEX_TSOENABLED", "0", "Unreal'),
     'any folder taken': ('        if (strcasecmp( path + root, suffix )) continue;\n',
                          '        if (strcasecmp( path + root + 1 + strlen( profile->folders ), suffix + 1 + strlen( profile->folders ) )) continue;\n'),
     'names in one case only': ('if (strcasecmp( path + root, suffix ))', 'if (strcmp( path + root, suffix ))'),
@@ -95,6 +122,7 @@ mutants = {
     'a name ending in the folder taken': ('"/%s/%s", profile->folders', '"%s/%s", profile->folders'),
     'the choice not kept': ('    if (chosen) return fex;\n', '    if (chosen && fex) return fex;\n'),
     'Box64 over a choice': ('    if (chosen) return fex;\n', ''),
+    'the option not told apart': ('!strcmp( profile->fex_option, option->name ) &&', ''),
 }
 for name, (old, new) in mutants.items():
     assert header.count(old) == 1, name
@@ -107,11 +135,17 @@ source_mutants = {
     'the profile after the window': (runtime, 'runtime',
         '    runtime_game_profile = game_profile_find( target );\n#ifdef WINE_NX_FEX\n',
         '#ifdef WINE_NX_FEX\n'),
+    'FEX options as Autorun has them': (runtime, 'runtime',
+        '        const char *value = option->values[standard];\n',
+        '        const char *value = nx_fex_option_default( option );\n'),
     'the launcher shows FEX': (launcher, 'launcher',
         '    if (!p->settings.cpu_chosen) p->settings.fex = game_profile_fex( game_profile_find( p->path ), 0, 1 );\n', ''),
     'a reset kept as a choice': (launcher, 'launcher',
         '            p->settings.cpu_chosen = action != UI_ACTION_RESET;\n',
         '            p->settings.cpu_chosen = 1;\n'),
+    'TSO off left out of the settings': (launcher, 'launcher',
+        'next == standard ? NULL : option->values[next]',
+        'next == option->default_choice ? NULL : option->values[next]'),
     'FEX chosen written as nothing': (settings, 'settings',
         '!settings->cpu_chosen ? NULL : settings->fex ? "fex" : "box64"',
         'settings->fex ? NULL : "box64"'),

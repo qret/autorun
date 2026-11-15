@@ -12,6 +12,7 @@
 #include <string.h>
 #include <strings.h>
 #include <sys/stat.h>
+#include "../fex_options.h"
 
 struct game_profile
 {
@@ -20,6 +21,7 @@ struct game_profile
     const char *folders;  /* the folders it is in under the game's folder, '/' between them */
     const char *beside;   /* a folder in the game's folder */
     int box64;            /* Box64 when no CPU translator is chosen for it */
+    const char *fex_option, *fex_value;  /* a FEX option when the game's settings leave it out */
     const char *why;      /* for the log */
 };
 
@@ -27,8 +29,12 @@ static const struct game_profile game_profiles[] =
 {
     /* Box64 runs it; on FEX the guest's stack overflows as the opening video
      * ends. */
-    { "The Witcher", "witcher.exe", "System", "Data", 1,
+    { "The Witcher", "witcher.exe", "System", "Data", 1, NULL, NULL,
       "the game's stack overflows on FEX after the opening video" },
+    /* Unreal Engine 3's rendering thread reads through a null pointer on the
+     * way to the menu with FEX_TSOENABLED=0, as Dishonored's did. */
+    { "DmC: Devil May Cry", "DMC-DevilMayCry.exe", "Binaries/Win32", "DevilGame", 0,
+      "FEX_TSOENABLED", "1", "Unreal Engine 3's rendering thread needs x86 store order" },
 };
 
 static inline const struct game_profile *game_profile_find( const char *target )
@@ -62,6 +68,16 @@ static inline int game_profile_fex( const struct game_profile *profile, int chos
 {
     if (chosen) return fex;
     return !(profile && profile->box64);
+}
+
+/* An option's choice when the game's settings leave it out. */
+static inline int game_profile_fex_choice( const struct game_profile *profile, const struct nx_fex_option *option )
+{
+    int choice;
+
+    if (profile && profile->fex_option && !strcmp( profile->fex_option, option->name ) &&
+        (choice = nx_fex_option_choice( option, profile->fex_value )) >= 0) return choice;
+    return option->default_choice;
 }
 
 #endif
