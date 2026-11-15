@@ -4745,6 +4745,60 @@ static const char *runtime_hand_over_32bit( const char *program )
     return "Opening Autorun 32-bit...";
 }
 
+/* A 32-bit game in a process whose layout the kernel made poor for it: the
+ * low addresses taken by one of its regions (Test Drive Unlimited had
+ * 180 MB below 4 GB), or no room for the large window an image needs. The
+ * kernel places its regions at random when it makes a process, so a new
+ * process is a new draw: the game waits in run-next.txt (picked up first
+ * thing, main) and the application starts again, at most
+ * RUNTIME_LAYOUT_RETRIES times in a row. Returns only when it did not. */
+#define RUNTIME_LAYOUT_RETRIES 3
+#define RUNTIME_LAYOUT_RETRY_FILE WINE_NX_RUNTIME_ROOT "/layout-retries.txt"
+
+static int runtime_layout_retries(void)
+{
+    char line[16];
+
+    return read_first_line( RUNTIME_LAYOUT_RETRY_FILE, line, sizeof(line) ) ? atoi( line ) : 0;
+}
+
+static void runtime_restart_for_layout( const char *target, const char *why )
+{
+    int retries = runtime_layout_retries();
+    char line[16];
+    Result rc;
+
+    if (retries >= RUNTIME_LAYOUT_RETRIES)
+    {
+        log_line( "[VA] bad layout for this 32-bit game: %s; still after %d new processes, so it starts here anyway",
+                  why, retries );
+        remove( RUNTIME_LAYOUT_RETRY_FILE );
+        return;
+    }
+    if (appletGetAppletType() != AppletType_Application)
+    {
+        log_line( "[VA] bad layout for this 32-bit game: %s; not started as an application, so it starts here anyway",
+                  why );
+        return;
+    }
+    snprintf( line, sizeof(line), "%d", retries + 1 );
+    if (!write_line( RUNTIME_LAYOUT_RETRY_FILE, line ) || !write_line( WINE_NX_RUNTIME_ROOT "/run-next.txt", target ))
+    {
+        log_line( "[VA] bad layout for this 32-bit game: %s; could not note it for a new process", why );
+        return;
+    }
+    log_line( "[VA] bad layout for this 32-bit game: %s; starting Autorun again in a new process (%d of %d)",
+              why, retries + 1, RUNTIME_LAYOUT_RETRIES );
+    pthread_mutex_lock( &log_mutex );
+    if (log_file) fflush( log_file );
+    pthread_mutex_unlock( &log_mutex );
+    rc = appletRestartProgram( NULL, 0 );
+    /* On success the process ends in there. */
+    log_line( "[VA] the console refused a new process: rc=0x%x; the game starts here", (unsigned)rc );
+    remove( WINE_NX_RUNTIME_ROOT "/run-next.txt" );
+    remove( RUNTIME_LAYOUT_RETRY_FILE );
+}
+
 static unsigned int launcher_install_game_forwarder( const struct wine_nx_forwarder *request, const char **step )
 {
     bool installed = false;
@@ -5415,6 +5469,26 @@ int main( int argc, char **argv )
         park_forever();
     }
     main_image_info.Machine = target_machine;
+    /* Before anything of the game's: is there room for a 32-bit game in this
+     * process's low addresses? A new process is the only cure. */
+    if (target_machine == IMAGE_FILE_MACHINE_I386 && !low_window_available && runtime_address_space_bits() == 39)
+    {
+        uint64_t room = wine_nx_guest_room_below( 0x80000000 );
+
+        if (room < WINE_NX_GUEST_ROOM_MIN)
+        {
+            char why[96];
+
+            snprintf( why, sizeof(why), "%llu MB free below 2 GB", (unsigned long long)(room >> 20) );
+            runtime_restart_for_layout( target, why );
+        }
+        else
+        {
+            log_line( "[VA] %llu MB free below 2 GB for this 32-bit game", (unsigned long long)(room >> 20) );
+            /* A game in the window counts its new processes until it has one. */
+            if (!window_game && runtime_layout_retries()) remove( RUNTIME_LAYOUT_RETRY_FILE );
+        }
+    }
     /* A 32-bit game outside the window: our build of the WoW64 FEX when it is
      * on the card and the fork's modules are on for the game. */
     runtime_fex_fork = runtime_choose_fex_fork( target_machine );
@@ -5469,6 +5543,7 @@ int main( int argc, char **argv )
         {
             runtime_window_shift = __builtin_ctzll( base );
             runtime_window_bits = __builtin_ctzll( size );
+            if (runtime_layout_retries()) remove( RUNTIME_LAYOUT_RETRY_FILE );
             log_line( "[WINDOW] in use (Auto, fixed-low header): guest addresses below %llu MiB live at %010llx; "
                       "the image is %#llx-%#llx", (unsigned long long)(size >> 20), (unsigned long long)base,
                       header.image_base, header.image_end );
@@ -5480,8 +5555,19 @@ int main( int argc, char **argv )
                           "it goes to Autorun 32-bit", header.image_base, header.image_end,
                           (unsigned long long)(WINE_NX_ALIAS_WINDOW_MAX >> 20) );
             else
+            {
+                /* A large window needs free addresses above 128 MiB too, which a
+                 * new process may well have. */
+                if (size > WINE_NX_ALIAS_WINDOW_SIZE)
+                {
+                    char why[96];
+
+                    snprintf( why, sizeof(why), "no room for a %llu MiB window", (unsigned long long)(size >> 20) );
+                    runtime_restart_for_layout( target, why );
+                }
                 log_line( "[WINDOW] FAIL: no %llu MiB window for this game (base %010llx); it goes to Autorun 32-bit",
                           (unsigned long long)(size >> 20), (unsigned long long)base );
+            }
             launch_error = runtime_hand_over_32bit( target );
             return return_to_launcher();
         }

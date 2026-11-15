@@ -194,6 +194,33 @@ static void larger_window_tests(void)
            !wine_nx_alias_window_reserve(2 * WINE_NX_ALIAS_WINDOW_MAX) && !reserved_count);
     puts("Alias window: a larger window for a larger image, the same addresses kept free below it, or none passed");
 }
+/* What a 32-bit guest has left below 2 GB: a healthy launch, Test Drive
+ * Unlimited's (the alias region from 0x13400000: 180 MB), The Witcher's (from
+ * 0xa1c00000: all of the low 2 GB), and something mapped there. */
+static void guest_room_tests(void)
+{
+    reset(0x8000000, WINE_NX_HOST_LIMIT);
+    assert(wine_nx_guest_room_below(0x80000000) == 0x78000000);
+    alias_base = 0x13400000;
+    alias_size = 0x1000000000;
+    assert(wine_nx_guest_room_below(0x80000000) == 180ull << 20);
+    assert(wine_nx_guest_room_below(0x80000000) < WINE_NX_GUEST_ROOM_MIN);
+    alias_base = 0xa1c00000;
+    assert(wine_nx_guest_room_below(0x80000000) == 0x78000000);
+    assert(wine_nx_guest_room_below(0x100000000) == 0xa1c00000 - 0x8000000);
+    /* The stack region inside, and the heap across the limit. */
+    alias_base = 0x1000000000;
+    stack_base = 0x40000000;
+    stack_size = 0x10000000;
+    heap_base = 0x70000000;
+    heap_size = 0x100000000;
+    assert(wine_nx_guest_room_below(0x80000000) == 0x78000000 - 0x10000000 - 0x10000000);
+    occupied_low = 1;
+    assert(!wine_nx_guest_room_below(0x80000000));
+    info_fail = 1;
+    assert(!wine_nx_guest_room_below(0x80000000));
+    puts("Guest room: the low 2 GB less the kernel's regions and mapped memory passed");
+}
 static void alias_window_tests(void)
 {
     struct alias_layout layout;
@@ -300,4 +327,5 @@ int main(void)
 #endif
     puts("Low window: stock profiles, reservation, concurrency and failure cleanup passed");
     alias_window_tests();
+    guest_room_tests();
 }

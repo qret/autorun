@@ -46,4 +46,15 @@ int wine_nx_alias_window_probe( void (*report)( const char * ) );
  * 128 MiB the same addresses outside it; its base, or 0. */
 uintptr_t wine_nx_alias_window_reserve( uint64_t size );
 
+/* How much of 128 MiB up to limit a 32-bit guest can still have in this
+ * process: unmapped and outside the kernel's heap, alias and stack regions.
+ * Horizon places those at random when it makes the process, and nothing in it
+ * can move them; Test Drive Unlimited's launch had the 64 GiB alias region
+ * from 0x13400000 and 180 MB left. */
+uint64_t wine_nx_guest_room_below( uint64_t limit );
+/* Below this much of the low 2 GB, the 2 GB every 32-bit program can use, a
+ * 32-bit game is started again in a new process (runtime.c). Healthy launches
+ * had 1920 MB or more. */
+#define WINE_NX_GUEST_ROOM_MIN UINT64_C(0x40000000)
+
 #endif

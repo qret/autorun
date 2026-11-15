@@ -241,6 +241,48 @@ uintptr_t wine_nx_alias_window_reserve( uint64_t size )
     return alias_reserved_size == size ? alias_reserved : 0;
 }
 
+uint64_t wine_nx_guest_room_below( uint64_t limit )
+{
+    struct alias_layout layout;
+    u64 address = WINE_NX_ALIAS_WINDOW_SIZE, room = 0;
+    unsigned int i;
+
+    virtmemLock();
+    if (!alias_window_layout( &layout ))
+    {
+        virtmemUnlock();
+        return 0;
+    }
+    while (address < limit)
+    {
+        MemoryInfo info;
+        u32 page_info;
+        u64 end;
+
+        if (R_FAILED(svcQueryMemory( &info, &page_info, address )) || !info.size ||
+            info.addr > address || info.addr + info.size <= address) break;
+        end = info.addr + info.size < limit ? info.addr + info.size : limit;
+        if (info.type == MemType_Unmapped)
+        {
+            u64 free = end - address;
+
+            /* The kernel's regions read as unmapped; they are not the guest's.
+             * They do not overlap one another. */
+            for (i = 0; i < 3; i++)
+            {
+                u64 start = layout.avoid[i][0] > address ? layout.avoid[i][0] : address;
+                u64 stop = layout.avoid[i][1] < end ? layout.avoid[i][1] : end;
+
+                if (start < stop) free -= stop - start;
+            }
+            room += free;
+        }
+        address = end;
+    }
+    virtmemUnlock();
+    return room;
+}
+
 int wine_nx_alias_window_probe( void (*report)( const char * ) )
 {
     struct alias_layout layout;

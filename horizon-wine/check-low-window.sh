@@ -11,3 +11,4 @@ trap 'rm -rf "$build"' EXIT HUP INT TERM
 "$build/stacks"
 python3 "$root/horizon-wine/tests/check_low_window_routing.py"
 python3 "$root/horizon-wine/tests/check_horizon_native_view.py"
+python3 "$root/horizon-wine/tests/check_layout_retry.py"
