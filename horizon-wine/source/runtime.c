@@ -306,6 +306,49 @@ static struct
     unsigned int given, taken;
 } runtime_reserve;
 
+/* Auto sync (launcher_sync_auto_next): the program's settings file, the mark
+ * this run started with, and whether this run has written its own. The log
+ * flusher looks every five seconds and once more when it ends, so a run that
+ * reaches the limit and then hangs or is closed still leaves the mark. */
+static char runtime_settings_path[520];
+static int runtime_sync_auto, runtime_sync_auto_mark, runtime_sync_auto_written;
+
+static void runtime_sync_auto_check( void )
+{
+    unsigned int limit_reached, pool_refused;
+    struct launcher_kv kv;
+    char folder[sizeof(runtime_settings_path)], *slash;
+    int next;
+
+    if (!runtime_sync_auto || runtime_sync_auto_written || !runtime_settings_path[0]) return;
+    horizon_thread_limit_counts( &limit_reached, &pool_refused );
+    next = launcher_sync_auto_next( horizon_fast_sync_enabled, limit_reached, pool_refused );
+    if (next == runtime_sync_auto_mark) return;
+    runtime_sync_auto_written = 1;
+    /* A game on a USB drive keeps its settings in the runtime's folder, made
+     * by the launcher only when it saves one. */
+    memcpy( folder, runtime_settings_path, sizeof(folder) );
+    if ((slash = strrchr( folder, '/' )) && slash > folder)
+    {
+        *slash = 0;
+        mkdir( folder, 0777 );
+    }
+    if (!launcher_kv_load( &kv, runtime_settings_path ) || !launcher_sync_auto_store( &kv, next ) ||
+        !launcher_kv_save( &kv, runtime_settings_path ))
+    {
+        log_line( "[SYNC] Auto: could not keep %s for the next run in %s", next ? "Horizon" : "Standard",
+                  runtime_settings_path );
+        return;
+    }
+    wine_nx_sd_cache_flush();
+    if (next)
+        log_line( "[SYNC] Auto: Standard reached the thread limit (%u creations refused or waiting); "
+                  "the next run uses Horizon", limit_reached );
+    else
+        log_line( "[SYNC] Auto: the server pool could not start a worker (%u times); "
+                  "the next run uses Standard", pool_refused );
+}
+
 static void *log_flusher( void *arg )
 {
     unsigned int ticks = 0;
@@ -321,6 +364,7 @@ static void *log_flusher( void *arg )
             if (ticks % 50 == 0)
                 runtime_reserve.held = wine_nx_native_ballast_tick( &runtime_reserve.given, &runtime_reserve.taken,
                                                                     &runtime_reserve.largest );
+            runtime_sync_auto_check();
 #ifdef WINE_NX_SWAP_POC
             if (__atomic_load_n( &game_swap_open, __ATOMIC_ACQUIRE ))
             {
@@ -377,6 +421,7 @@ static void stop_log_flusher( void )
     __atomic_store_n( &log_flusher_quit, 1, __ATOMIC_RELAXED );
     pthread_join( log_flusher_thread, NULL );
     log_flusher_running = 0;
+    runtime_sync_auto_check();
 }
 
 /* Logging must not be able to stop the program. The flusher holds this lock
@@ -5246,6 +5291,9 @@ int main( int argc, char **argv )
         runtime_nvk_cached = 1;
         runtime_locale_setting[0] = 0;
         horizon_fast_sync_enabled = 0;
+        runtime_settings_path[0] = 0;
+        runtime_sync_auto = 1;
+        runtime_sync_auto_mark = runtime_sync_auto_written = 0;
 #ifdef WINE_NX_MESA_SWITCH
         wine_nx_graphics_configure( 0, 1 );
         wine_nx_upscaling_configure( 0, 0.4f );
@@ -5261,7 +5309,10 @@ int main( int argc, char **argv )
             launcher_kv_load( &kv, settings_path ))
         {
             launcher_settings_read( &kv, &settings );
-            horizon_fast_sync_enabled = settings.fast_sync;
+            horizon_fast_sync_enabled = launcher_sync_horizon( &settings );
+            runtime_sync_auto = settings.sync == LAUNCHER_SYNC_AUTO;
+            runtime_sync_auto_mark = settings.sync_auto_horizon;
+            memcpy( runtime_settings_path, settings_path, sizeof(runtime_settings_path) );
             wine_nx_lazy_file_views = settings.lazy_file_views;
             runtime_fork_game = settings.fork_dlls;
             runtime_registry_fill_game = settings.registry_fill;
@@ -5417,7 +5468,8 @@ int main( int argc, char **argv )
         }
     }
     runtime_boost_thread_limit();
-    log_line( "[SYNC] %s", horizon_fast_sync_enabled ? "Horizon queued waits" : "Standard" );
+    log_line( "[SYNC] %s%s", runtime_sync_auto ? "Auto: " : "",
+              horizon_fast_sync_enabled ? "Horizon queued waits" : "Standard" );
     wine_nx_thread_configure_cores( runtime_four_cores );
     log_line( "[SDCACHE] %s", sd_cache ? "sdmc reads cached: 128 KB chunks, 8 per file, 32 to 192 MB in all"
                                       : "no sdmc device; reads are not cached" );

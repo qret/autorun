@@ -18507,6 +18507,18 @@ static void horizon_thread_other_refused( long long left )
     if (!(refused & (refused - 1))) horizon_thread_budget_report();
 }
 
+/* What the runtime's Auto sync goes by (launcher_sync_auto_next): the thread
+ * creations that found the limit reached while the program ran, refused or
+ * made to wait for a place ([BUDGET]'s refused, others_refused and waits),
+ * and the workers the server pool could not start ([POOL]). */
+void horizon_thread_limit_counts( unsigned int *limit_reached, unsigned int *pool_refused )
+{
+    *limit_reached = __atomic_load_n( &horizon_threads_refused, __ATOMIC_RELAXED ) +
+                     __atomic_load_n( &horizon_threads_others_refused, __ATOMIC_RELAXED ) +
+                     __atomic_load_n( &horizon_threads_waits, __ATOMIC_RELAXED );
+    *pool_refused = __atomic_load_n( &horizon_server_pool.refused, __ATOMIC_RELAXED );
+}
+
 int horizon_pthread_ended( pthread_t thread )
 {
     return R_SUCCEEDED( svcWaitSynchronizationSingle( *(Handle *)thread, 0 ) );

@@ -70,7 +70,7 @@ static void test_settings( const char *dir )
 
     load_text( &kv, "" );
     launcher_settings_read( &kv, &settings );
-    assert( !settings.fast_sync && settings.fex && settings.four_cores &&
+    assert( settings.sync == LAUNCHER_SYNC_AUTO && !settings.sync_auto_horizon && settings.fex && settings.four_cores &&
             settings.d3d == LAUNCHER_D3D_DXVK );
     load_text( &kv, "four-cores=0\n" );
     launcher_settings_read( &kv, &settings );
@@ -136,15 +136,57 @@ static void test_settings( const char *dir )
     assert( settings.fex );
     load_text( &kv, "sync=horizon\n" );
     launcher_settings_read( &kv, &settings );
-    assert( settings.fast_sync );
+    assert( settings.sync == LAUNCHER_SYNC_HORIZON && launcher_sync_horizon( &settings ) );
     assert( launcher_settings_write( &kv, &settings ) );
     launcher_settings_read( &kv, &back );
-    assert( back.fast_sync );
-    settings.fast_sync = 0;
+    assert( back.sync == LAUNCHER_SYNC_HORIZON );
+    settings.sync = LAUNCHER_SYNC_STANDARD;
+    assert( launcher_settings_write( &kv, &settings ) && strstr( kv.text, "sync=standard\n" ) );
+    launcher_settings_read( &kv, &back );
+    assert( back.sync == LAUNCHER_SYNC_STANDARD && !launcher_sync_horizon( &back ) );
+    settings.sync = LAUNCHER_SYNC_AUTO;
     assert( launcher_settings_write( &kv, &settings ) && !strstr( kv.text, "sync=" ) );
+    settings.sync = 3;
+    assert( !launcher_settings_write( &kv, &settings ) );
+    settings.sync = -1;
+    assert( !launcher_settings_write( &kv, &settings ) );
     load_text( &kv, "sync=fsync\n" );
     launcher_settings_read( &kv, &settings );
-    assert( !settings.fast_sync );
+    assert( settings.sync == LAUNCHER_SYNC_AUTO && !launcher_sync_horizon( &settings ) );
+    load_text( &kv, "SYNC=Standard\n" );
+    launcher_settings_read( &kv, &settings );
+    assert( settings.sync == LAUNCHER_SYNC_STANDARD );
+
+    /* Auto's mark: the runtime's alone, kept by the launcher, taken only by Auto. */
+    load_text( &kv, "verbose=1\nsync-auto=horizon\n" );
+    launcher_settings_read( &kv, &settings );
+    assert( settings.sync == LAUNCHER_SYNC_AUTO && settings.sync_auto_horizon && launcher_sync_horizon( &settings ) );
+    settings.verbose = 0;
+    assert( launcher_settings_write( &kv, &settings ) && strstr( kv.text, "sync-auto=horizon" ) );
+    settings.sync = LAUNCHER_SYNC_STANDARD;
+    assert( !launcher_sync_horizon( &settings ) );
+    assert( launcher_settings_write( &kv, &settings ) && strstr( kv.text, "sync-auto=horizon" ) );
+    launcher_settings_read( &kv, &back );
+    assert( back.sync == LAUNCHER_SYNC_STANDARD && back.sync_auto_horizon && !launcher_sync_horizon( &back ) );
+    load_text( &kv, "sync-auto=standard\n" );
+    launcher_settings_read( &kv, &settings );
+    assert( !settings.sync_auto_horizon );
+    load_text( &kv, "sync=horizon\n" );
+    launcher_settings_read( &kv, &settings );
+    assert( !settings.sync_auto_horizon );
+    load_text( &kv, "# kept\nverbose=1\n" );
+    assert( launcher_sync_auto_store( &kv, 1 ) && !strcmp( kv.text, "# kept\nverbose=1\nsync-auto=horizon\n" ) );
+    launcher_settings_read( &kv, &settings );
+    assert( settings.sync_auto_horizon && settings.verbose == 1 );
+    assert( launcher_sync_auto_store( &kv, 0 ) && !strcmp( kv.text, "# kept\nverbose=1\n" ) );
+    launcher_settings_read( &kv, &settings );
+    assert( !settings.sync_auto_horizon );
+    /* Standard that reached the limit goes to Horizon, Horizon whose pool was
+     * refused a worker back; otherwise each stays. */
+    assert( !launcher_sync_auto_next( 0, 0, 0 ) && !launcher_sync_auto_next( 0, 0, 5 ) );
+    assert( launcher_sync_auto_next( 0, 1, 0 ) && launcher_sync_auto_next( 0, 40, 3 ) );
+    assert( launcher_sync_auto_next( 1, 0, 0 ) && launcher_sync_auto_next( 1, 40, 0 ) );
+    assert( !launcher_sync_auto_next( 1, 0, 1 ) && !launcher_sync_auto_next( 1, 40, 2 ) );
 
     assert( launcher_settings_path( "sdmc:/switch/wine/drive_c/nfsu2/SPEED2.EXE", path, sizeof(path) ) );
     assert( !strcmp( path, "sdmc:/switch/wine/drive_c/nfsu2/SPEED2.wine-nx.txt" ) );

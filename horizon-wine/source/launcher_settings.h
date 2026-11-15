@@ -178,13 +178,23 @@ enum launcher_d3d_renderer
     LAUNCHER_D3D_DXVK_VKD3D
 };
 
+/* Auto, a game's sync until one is chosen, is chosen between runs
+ * (launcher_sync_auto_next) and kept as sync-auto= by the runtime alone. */
+enum launcher_sync
+{
+    LAUNCHER_SYNC_AUTO,
+    LAUNCHER_SYNC_STANDARD,
+    LAUNCHER_SYNC_HORIZON
+};
+
 struct launcher_settings
 {
     char title[128];  /* empty: the title from the program's resources */
     int hidden;       /* left out of the library */
     int verbose;      /* verbose traces */
     int profile;      /* the sampling profiler */
-    int fast_sync;
+    enum launcher_sync sync;
+    int sync_auto_horizon;  /* Auto's mark: the next run with Horizon */
     int fex;
     int four_cores;
     /* What the program needs of the address space (launcher_catalog.h): -1 read it
@@ -412,7 +422,16 @@ static inline void launcher_settings_read( const struct launcher_kv *kv, struct 
     settings->hidden = launcher_setting_state( kv, "hidden" ) == 1;
     settings->verbose = launcher_setting_state( kv, "verbose" );
     settings->profile = launcher_setting_state( kv, "profile" );
-    settings->fast_sync = launcher_kv_get( kv, "sync", value, sizeof(value) ) && !strcasecmp( value, "horizon" );
+    /* Standard was the default, written as no sync= at all: a game set to it
+     * before Auto existed reads as Auto, which starts with Standard. */
+    settings->sync = LAUNCHER_SYNC_AUTO;
+    if (launcher_kv_get( kv, "sync", value, sizeof(value) ))
+    {
+        if (!strcasecmp( value, "horizon" )) settings->sync = LAUNCHER_SYNC_HORIZON;
+        else if (!strcasecmp( value, "standard" )) settings->sync = LAUNCHER_SYNC_STANDARD;
+    }
+    settings->sync_auto_horizon = launcher_kv_get( kv, "sync-auto", value, sizeof(value) ) &&
+                                  !strcasecmp( value, "horizon" );
     settings->fex = !launcher_kv_get( kv, "cpu", value, sizeof(value) ) || strcasecmp( value, "box64" );
     settings->four_cores = launcher_setting_state( kv, "four-cores" ) != 0;
     settings->address_space = -1;
@@ -499,6 +518,7 @@ static inline int launcher_settings_write( struct launcher_kv *kv, const struct 
 
     if (settings->d3d < LAUNCHER_D3D_WINE || settings->d3d > LAUNCHER_D3D_DXVK_VKD3D ||
         settings->address_space < -1 || settings->address_space > 1 ||
+        settings->sync < LAUNCHER_SYNC_AUTO || settings->sync > LAUNCHER_SYNC_HORIZON ||
         settings->dxvk_hud < 0 || settings->dxvk_hud >= LAUNCHER_HUD_COUNT ||
         settings->dxvk_source < 0 || settings->dxvk_source >= DXVK_SOURCE_COUNT ||
         settings->frame_limit < 0 || settings->frame_limit >= LAUNCHER_FRAME_LIMIT_COUNT ||
@@ -509,7 +529,8 @@ static inline int launcher_settings_write( struct launcher_kv *kv, const struct 
            launcher_kv_set( kv, "hidden", settings->hidden ? "1" : NULL ) &&
            launcher_kv_set( kv, "verbose", states[settings->verbose + 1] ) &&
            launcher_kv_set( kv, "profile", states[settings->profile + 1] ) &&
-           launcher_kv_set( kv, "sync", settings->fast_sync ? "horizon" : NULL ) &&
+           launcher_kv_set( kv, "sync", settings->sync == LAUNCHER_SYNC_HORIZON ? "horizon" :
+                                        settings->sync == LAUNCHER_SYNC_STANDARD ? "standard" : NULL ) &&
            launcher_kv_set( kv, "cpu", settings->fex ? NULL : "box64" ) &&
            launcher_kv_set( kv, "four-cores", settings->four_cores ? NULL : "0" ) &&
            launcher_kv_set( kv, "address-space", settings->address_space < 0 ? NULL :
@@ -540,6 +561,32 @@ static inline int launcher_settings_write( struct launcher_kv *kv, const struct 
                             launcher_upscaling_values[settings->upscaling] : NULL ) &&
            launcher_kv_set( kv, "upscaling-sharpness", settings->upscaling == 1 && settings->upscaling_sharpness != 2 ?
                             launcher_sharpness_labels[settings->upscaling_sharpness] : NULL );
+}
+
+/* Whether the program runs with Horizon sync: chosen, or Auto's mark. */
+static inline int launcher_sync_horizon( const struct launcher_settings *settings )
+{
+    return settings->sync == LAUNCHER_SYNC_HORIZON ||
+           (settings->sync == LAUNCHER_SYNC_AUTO && settings->sync_auto_horizon);
+}
+
+/* Auto's mark for the next run, from how this one went. With Standard every
+ * Windows thread has a server connection thread of its own, and a game with
+ * many threads reaches the process's 96 (Megabonk, Splinter Cell: Chaos
+ * Theory): a thread creation refused, or made to wait for a place, takes it to
+ * Horizon, which serves them all from the pool. With Horizon a worker the pool
+ * could not start takes it back to Standard. Never switched while the program
+ * runs: every wait goes by the sync it was started with. */
+static inline int launcher_sync_auto_next( int horizon, unsigned int limit_reached, unsigned int pool_refused )
+{
+    if (horizon) return !pool_refused;
+    return limit_reached != 0;
+}
+
+/* The runtime's: the mark in the program's settings, nothing else changed. */
+static inline int launcher_sync_auto_store( struct launcher_kv *kv, int horizon )
+{
+    return launcher_kv_set( kv, "sync-auto", horizon ? "horizon" : NULL );
 }
 
 #endif

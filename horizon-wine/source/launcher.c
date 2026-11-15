@@ -2576,10 +2576,15 @@ static int program_menu_run( struct launcher *l, struct program *p, char *target
         }
 
         ADD_ROW( ROW_SYNC, SECTION_EMULATION, "Synchronization",
-                 "Horizon uses direct synchronization and targeted wakeups. Standard uses server requests." );
+                 "Horizon uses direct synchronization and targeted wakeups. Standard uses server requests. "
+                 "Auto starts with Standard and takes Horizon from the next run when the game reaches the "
+                 "thread limit, and Standard again when Horizon's server threads run short." );
         row->kind = UI_ROW_DROPDOWN;
-        row->choices = 2;
-        snprintf( row->value, sizeof(row->value), "%s", p->settings.fast_sync ? "Horizon" : "Standard" );
+        row->choices = 3;
+        snprintf( row->value, sizeof(row->value), "%s",
+                  p->settings.sync == LAUNCHER_SYNC_HORIZON ? "Horizon" :
+                  p->settings.sync == LAUNCHER_SYNC_STANDARD ? "Standard" :
+                  p->settings.sync_auto_horizon ? "Auto (Horizon)" : "Auto (Standard)" );
 
         ADD_ROW( ROW_VERBOSE, SECTION_DIAGNOSTICS, "Verbose traces",
                  "Writes Wine's traces to autorun_runtime.log, which slows the program down. "
@@ -2996,17 +3001,18 @@ static int program_menu_run( struct launcher *l, struct program *p, char *target
 
         case ROW_SYNC:
         {
-            struct ui_row items[2] = {0};
+            struct ui_row items[3] = {0};
             int selected;
 
-            if (action == UI_ACTION_RESET) p->settings.fast_sync = 0;
+            if (action == UI_ACTION_RESET) p->settings.sync = LAUNCHER_SYNC_AUTO;
             else if (action == UI_ACTION_CHOOSE)
             {
-                snprintf( items[0].label, sizeof(items[0].label), "Standard" );
-                snprintf( items[1].label, sizeof(items[1].label), "Horizon" );
-                selected = ui_settings_dropdown( ui, &list, items, 2, p->settings.fast_sync );
+                snprintf( items[LAUNCHER_SYNC_AUTO].label, sizeof(items[0].label), "Auto" );
+                snprintf( items[LAUNCHER_SYNC_STANDARD].label, sizeof(items[0].label), "Standard" );
+                snprintf( items[LAUNCHER_SYNC_HORIZON].label, sizeof(items[0].label), "Horizon" );
+                selected = ui_settings_dropdown( ui, &list, items, 3, p->settings.sync );
                 if (selected < 0) break;
-                p->settings.fast_sync = selected;
+                p->settings.sync = selected;
             }
             else break;
             save_program_settings( l, p );
