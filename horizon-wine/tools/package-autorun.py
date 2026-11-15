@@ -70,7 +70,9 @@ licenses = stage / 'licenses'
 licenses.mkdir()
 for source, name in ((root / 'COPYING.LIB', 'Wine-LGPL-2.1.txt'),
                      (horizon_wine / 'vendor/box64/LICENSE', 'Box64-MIT.txt'),
-                     (horizon_wine / 'licenses/libjpeg-turbo.txt', 'libjpeg-turbo.txt')):
+                     (horizon_wine / 'licenses/libjpeg-turbo.txt', 'libjpeg-turbo.txt'),
+                     # Wine Mono is installed by the launcher (source/wine_mono.c), not packaged.
+                     (horizon_wine / 'licenses/WineMono.txt', 'WineMono.txt')):
     shutil.copy2(source, licenses / name)
 
 # --- Autorun's setup programs ------------------------------------------------

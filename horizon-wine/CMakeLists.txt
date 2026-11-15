@@ -665,6 +665,7 @@ target_sources(wine-nx-runtime PRIVATE
     source/launcher_image.c source/launcher_artwork.c source/steamgriddb.c source/autorun_update.c source/autorun_install.c
     source/launcher_update.c source/launcher_setup.c source/forwarder.c
     source/launcher_dlls.c source/horizon_dlls.c source/horizon_dlls_curl.c
+    source/launcher_mono.c source/wine_mono.c
     "${CMAKE_CURRENT_BINARY_DIR}/horizon_dll_features.h")
 # What this runtime reports to the DLL repository's manifest, read from the same
 # sources horizon-dlls/tools/build-dlls.py reads what each file requires from.
@@ -939,6 +940,8 @@ find_library(SWITCH_TURBOJPEG turbojpeg HINTS "$ENV{DEVKITPRO}/portlibs/switch/l
 find_library(SWITCH_BZ2 bz2 HINTS "$ENV{DEVKITPRO}/portlibs/switch/lib")
 find_library(SWITCH_Z z HINTS "$ENV{DEVKITPRO}/portlibs/switch/lib")
 find_library(SWITCH_ZSTD zstd HINTS "$ENV{DEVKITPRO}/portlibs/switch/lib" REQUIRED)
+# Wine Mono comes as a .tar.xz (source/wine_mono.c).
+find_library(SWITCH_LZMA lzma HINTS "$ENV{DEVKITPRO}/portlibs/switch/lib" REQUIRED)
 find_library(SWITCH_CURL curl HINTS "$ENV{DEVKITPRO}/portlibs/switch/lib")
 find_library(SWITCH_MINIZIP minizip HINTS "$ENV{DEVKITPRO}/portlibs/switch/lib" REQUIRED)
 find_library(SWITCH_MBEDTLS mbedtls HINTS "$ENV{DEVKITPRO}/portlibs/switch/lib" REQUIRED)
@@ -1033,7 +1036,7 @@ endif()
 # functions come through eglGetProcAddress, so it works over either Mesa.
 find_library(SWITCH_SDL2 SDL2 HINTS "$ENV{DEVKITPRO}/portlibs/switch/lib")
 find_library(SWITCH_SDL2_TTF SDL2_ttf HINTS "$ENV{DEVKITPRO}/portlibs/switch/lib")
-set_source_files_properties(source/launcher_game_settings.c source/launcher_input.c source/launcher.c source/launcher_catalog.c source/launcher_graphics.c source/launcher_dxvk.c source/launcher_ui.c source/launcher_audio.c source/launcher_forwarder.c source/launcher_image.c source/launcher_artwork.c source/launcher_update.c source/launcher_setup.c source/launcher_swap.c source/launcher_dlls.c source/steamgriddb.c source/dxvk_releases.c source/osk.c PROPERTIES
+set_source_files_properties(source/launcher_game_settings.c source/launcher_input.c source/launcher.c source/launcher_catalog.c source/launcher_graphics.c source/launcher_dxvk.c source/launcher_ui.c source/launcher_audio.c source/launcher_forwarder.c source/launcher_image.c source/launcher_artwork.c source/launcher_update.c source/launcher_setup.c source/launcher_swap.c source/launcher_dlls.c source/launcher_mono.c source/steamgriddb.c source/dxvk_releases.c source/osk.c PROPERTIES
     INCLUDE_DIRECTORIES "$ENV{DEVKITPRO}/portlibs/switch/include/SDL2"
     COMPILE_DEFINITIONS _REENTRANT)
 set_property(SOURCE source/launcher_update.c APPEND PROPERTY COMPILE_DEFINITIONS WINE_NX_BUILD_VERSION)
@@ -1042,7 +1045,7 @@ set_property(SOURCE source/launcher.c APPEND PROPERTY COMPILE_DEFINITIONS WINE_N
 target_link_libraries(wine-nx-runtime PRIVATE
     ${SWITCH_SDL2_TTF} ${SWITCH_SDL2}
     ${SWITCH_CURL} ${SWITCH_MBEDTLS} ${SWITCH_MBEDX509} ${SWITCH_MBEDCRYPTO} ${SWITCH_MINIZIP}
-    ${SWITCH_FREETYPE} ${SWITCH_PNG} ${SWITCH_TURBOJPEG} ${SWITCH_BZ2} ${SWITCH_Z} ${SWITCH_ZSTD} ${SWITCH_HARFBUZZ}
+    ${SWITCH_FREETYPE} ${SWITCH_PNG} ${SWITCH_TURBOJPEG} ${SWITCH_BZ2} ${SWITCH_LZMA} ${SWITCH_Z} ${SWITCH_ZSTD} ${SWITCH_HARFBUZZ}
     ${SWITCH_EGL} ${SWITCH_GLAPI} ${SWITCH_DRM_NOUVEAU} stdc++ nx m)
 
 find_program(NACPTOOL nacptool HINTS "$ENV{DEVKITPRO}/tools/bin" "/opt/devkitpro/tools/bin")

@@ -31,6 +31,7 @@
 #include "launcher_ui.h"
 #include "launcher_update.h"
 #include "launcher_dlls.h"
+#include "launcher_mono.h"
 #include "forwarder.h"
 #include "launcher_image.h"
 #include "dxvk_releases.h"
@@ -68,6 +69,14 @@ const char *launcher_dlls_describe( struct launcher_dlls *dlls, char *buffer, si
 {
     (void)dlls; (void)buffer; (void)size;
     return "The card has the Windows DLLs, up to date.";
+}
+/* Wine Mono has its own test (check_wine_mono_install.py); here no game asks for it. */
+const char *launcher_mono_status( const char *root, int *tone ) { (void)root; *tone = 0; return "Not installed"; }
+void launcher_mono_open( struct ui *ui, const char *root ) { (void)ui; (void)root; }
+int launcher_mono_ready( struct ui *ui, const char *root, const char *program, const char *dos, const char *title )
+{
+    (void)ui; (void)root; (void)program; (void)dos; (void)title;
+    return 1;
 }
 
 int launcher_platform_font( const void **data, size_t *size )

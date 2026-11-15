@@ -45,6 +45,7 @@
 #include "launcher_artwork.h"
 #include "launcher_update.h"
 #include "launcher_dlls.h"
+#include "launcher_mono.h"
 #include "launcher_setup.h"
 #include "launcher_graphics.h"
 #include "launcher_dxvk.h"
@@ -2109,6 +2110,8 @@ static int start_program( struct launcher *l, struct program *p, char *target, s
     }
     /* Autorun ships no Windows DLLs: a card without them is offered them here. */
     if (!launcher_dlls_ready( l->dlls )) return 0;
+    /* A game that stopped on .NET the last time is offered it now. */
+    if (!launcher_mono_ready( ui, l->options->runtime_dir, p->path, p->dos, p->title )) return 0;
     api = game_settings_d3d_api( l->options->runtime_dir, p->path, p->machine );
     if (api < 0)
     {
@@ -3192,7 +3195,7 @@ enum settings_row
 {
     SET_HIDDEN, SET_HIDE_MISSING, SET_DXVK_ON_ADD, SET_VERBOSE, SET_PROFILE, SET_WINDOWS,
     SET_INPUT, SET_INPUT_END = SET_INPUT + INPUT_ROW_COUNT - 1, SET_STEAMGRIDDB, SET_DOWNLOAD_COVERS,
-    SET_DLLS, SET_UPDATE, SET_SETUP, SET_REOPEN, SET_MAKE_MAIN, SET_MAKE_32BIT,
+    SET_DLLS, SET_MONO, SET_UPDATE, SET_SETUP, SET_REOPEN, SET_MAKE_MAIN, SET_MAKE_32BIT,
 #ifdef WINE_NX_SWAP_POC
     SET_SWAP_SIZE,
 #endif
@@ -3225,6 +3228,7 @@ static const struct { const char *name, *by; } credits[] =
     { "RUNTIME & TRANSLATION", NULL },
     { "Wine", "WineHQ  /  LGPL-2.1+" },
     { "Box64", "ptitSeb  /  MIT" },
+    { "Wine Mono", "Esme Povirk, the Mono project and contributors  /  MIT, LGPL-2.1" },
     { "FEX", "Ryan Houdek (Sonicadvance1) and contributors  /  MIT" },
     { "GRAPHICS", NULL },
     { "DXVK", "Philip Rebohle and contributors  /  zlib" },
@@ -3398,6 +3402,7 @@ static void settings_menu( struct launcher *l )
             [SET_DOWNLOAD_COVERS] = SET_SECTION_ARTWORK,
             [SET_REOPEN] = SET_SECTION_SYSTEM,
             [SET_DLLS] = SET_SECTION_SYSTEM,
+            [SET_MONO] = SET_SECTION_SYSTEM,
             [SET_UPDATE] = SET_SECTION_SYSTEM,
             [SET_SETUP] = SET_SECTION_SYSTEM,
             [SET_MAKE_MAIN] = SET_SECTION_SYSTEM,
@@ -3469,6 +3474,13 @@ static void settings_menu( struct launcher *l )
             rows[SET_DLLS].disabled = !l->dlls;
             rows[SET_DLLS].help = "The Windows files games run on, from Autorun's DLL repository: download, "
                                   "update and verify them.";
+            snprintf( rows[SET_MONO].label, sizeof(rows[0].label), ".NET (Wine Mono)" );
+            snprintf( rows[SET_MONO].value, sizeof(rows[0].value), "%s",
+                      launcher_mono_status( l->options->runtime_dir, &tone ) );
+            rows[SET_MONO].value_tone = tone;
+            rows[SET_MONO].kind = UI_ROW_ACTION;
+            rows[SET_MONO].adjustable = 0;
+            rows[SET_MONO].help = "The .NET some games ask for, from WineHQ: download and install it.";
         }
         snprintf( rows[SET_UPDATE].label, sizeof(rows[0].label), "Check for update" );
         rows[SET_UPDATE].kind = UI_ROW_ACTION;
@@ -3551,6 +3563,10 @@ static void settings_menu( struct launcher *l )
         case SET_REOPEN: l->options->reopen_launcher = !l->options->reopen_launcher; break;
         case SET_DLLS:
             if (action == UI_ACTION_CHOOSE) launcher_dlls_open( l->dlls );
+            ui_start_screen( ui );
+            break;
+        case SET_MONO:
+            if (action == UI_ACTION_CHOOSE) launcher_mono_open( ui, l->options->runtime_dir );
             ui_start_screen( ui );
             break;
         case SET_UPDATE:

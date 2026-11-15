@@ -58,6 +58,7 @@ void wine_nx_runtime_trace( const char *msg );
 #include "compositor.h"
 #include "osk.h"
 #include "std_stream_lines.h"
+#include "wine_mono.h"
 #include "thread_profile.h"
 #include "dxvk_releases.h"
 #include "horizon_dlls.h"
@@ -526,9 +527,25 @@ static void stall_watch( void *arg )
 }
 
 
+/* The program being run, for what its run leaves to the launcher's next one. */
+static char runtime_program[512];
+
+/* mscoree did not find Wine Mono: the program stops on it, and the log is all
+ * there is to say why. The launcher offers Mono when it is started again. */
+static void runtime_wine_mono_missing(void)
+{
+    static int noted;
+
+    if (__atomic_exchange_n( &noted, 1, __ATOMIC_RELAXED )) return;
+    log_line( "[MONO] the program asked for .NET and Wine Mono " WINE_MONO_VERSION " is not in C:\\windows\\mono: "
+              "Autorun offers it when the program is started again, or Settings > System > .NET (Wine Mono)" );
+    wine_mono_note_wanted( RUNTIME_DIR, runtime_program );
+}
+
 void wine_nx_runtime_trace( const char *msg )
 {
     log_line( "%s", msg );
+    if (wine_mono_missing_line( msg )) runtime_wine_mono_missing();
 }
 
 /* Per-operation traces (system calls, server requests, fonts, window painting)
@@ -5207,6 +5224,7 @@ int main( int argc, char **argv )
                   : windows_locale_for_console_language( runtime_console_language ) );
     }
     horizon_server_profile_enabled = runtime_profile;
+    snprintf( runtime_program, sizeof(runtime_program), "%s", target );
     open_game_log( target );
     log_line( "wine-nx-runtime: generic Wine ntdll PE loader path" );
     log_line( "[BUILD] %s", WINE_NX_RUNTIME_BUILD );
