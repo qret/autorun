@@ -265,8 +265,8 @@ runtime_mutants = {
                         '        park_forever();'),
     'no note': ('        if (!write_line( LAUNCH_NOTE, note )) log_line', '        if (!note[0]) log_line'),
     'the note not shown': ('        launch_error = launch_note;\n', ''),
-    'the note kept when a game starts': ('    log_line( "[TARGET] %s", target );\n    remove( LAUNCH_NOTE );\n',
-                                         '    log_line( "[TARGET] %s", target );\n'),
+    'the note kept when a game starts': ('header.problem );\n    }\n    remove( LAUNCH_NOTE );\n',
+                                         'header.problem );\n    }\n'),
 }
 for name, (old, new) in runtime_mutants.items():
     assert runtime.count(old) == 1, name
