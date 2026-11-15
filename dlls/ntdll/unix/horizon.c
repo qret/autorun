@@ -12218,6 +12218,7 @@ static int horizon_server_handle_create_file( struct horizon_server_connection *
         if (fd == -1)
         {
             int open_errno = errno;
+            unsigned int open_result = fsdevGetLastResult();
             DIR *dir;
 
             open_error = open_errno;
@@ -12232,9 +12233,10 @@ static int horizon_server_handle_create_file( struct horizon_server_connection *
                     if (!(stored_name = strdup( filename ))) reply.header.error = HORIZON_STATUS_NO_MEMORY;
                 }
             }
-            /* The SD card refuses to open a file for writing while it is
-             * open (FS result 0xe02, EIO in libnx), where Windows might share. */
-            else if (open_errno == EIO && fsdevGetLastResult() == 0xe02)
+            /* The SD card refuses to open a file again while it is open for
+             * writing (FS result 0xe02, EIO in libnx), where Windows might share.
+             * The result is taken before opendir() above replaces it. */
+            else if (open_errno == EIO && open_result == 0xe02)
                 reply.header.error = HORIZON_STATUS_SHARING_VIOLATION;
             else reply.header.error = horizon_server_errno_status( open_errno );
         }
