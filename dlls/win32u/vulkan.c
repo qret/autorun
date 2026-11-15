@@ -870,6 +870,20 @@ static VkResult init_physical_device( struct vulkan_physical_device *physical_de
     }
 #ifdef __SWITCH__
     extensions.has_VK_KHR_win32_keyed_mutex = 0;
+    /* Waiting for a frame to reach the screen: DXVK 2.x and 3.x pace frames
+     * and signal DXGI's frame latency object with it, and Megabonk's main
+     * thread then waited on that object for good after a minute while every
+     * DXVK thread was idle (DXVK 2.7.1 and 3.1.1). DXVK-Sarek, which
+     * enables none of these, played 12-17 minutes. Without them DXVK paces
+     * frames by its submissions. WINE_NX_PRESENT_WAIT=1 keeps them. */
+    if (!getenv( "WINE_NX_PRESENT_WAIT" ) || strcmp( getenv( "WINE_NX_PRESENT_WAIT" ), "1" ))
+    {
+        extensions.has_VK_KHR_present_wait = 0;
+        extensions.has_VK_KHR_present_wait2 = 0;
+        extensions.has_VK_KHR_present_id = 0;
+        extensions.has_VK_KHR_present_id2 = 0;
+        extensions.has_VK_NV_low_latency2 = 0;
+    }
 #else
     extensions.has_VK_KHR_win32_keyed_mutex = extensions.has_VK_KHR_timeline_semaphore &&
                                               extensions.has_VK_KHR_external_semaphore_fd;
