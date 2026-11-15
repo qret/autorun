@@ -1,0 +1,21 @@
+A block compiled again after a restart (far branches, a larger buffer)
+keeps only the RIP entries of the code it really emitted. The JIT started
+over without clearing the first attempt's RIP entries and sub-blocks, so
+RestoreRIPFromHostPC could map a host PC to the wrong x86 instruction in
+such a block: the RIP a thread is given when it is suspended in translated
+code, or takes an exception there.
+From carafe-nx/carafe runtime/patches/fex/0013-fex-restarted-compile-drops-the-first-attempts-rip-entries.patch
+(Aleksandr Semenenko, Deskri), unchanged. MIT, as the files it changes.
+
+--- a/FEXCore/Source/Interface/Core/JIT/JIT.cpp
++++ b/FEXCore/Source/Interface/Core/JIT/JIT.cpp
+@@ -878,6 +878,9 @@ CPUBackend::CompiledCode Arm64JITCore::CompileCode(uint64_t Entry, uint64_t Size
+   default: LOGMAN_MSG_A_FMT("Unhandled Arm64 restart condition!");
+   }
+ 
++  DebugData->GuestOpcodes.clear();
++  DebugData->Subblocks.clear();
++
+   uint32_t SSACount = IR->GetSSACount();
+   JumpTargets.clear();
+   CallReturnTargets.clear();
