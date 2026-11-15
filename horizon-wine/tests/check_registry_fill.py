@@ -30,13 +30,14 @@ if 'clang' not in Path(cc).name:
     flags += ['-Wno-misleading-indentation', '-Wno-format-truncation']
 
 # runtime.c: the names go to the server after the other games' registry fixes
-# and before the program runs; registry-fill=0 and Zero Hour keep it off.
+# and the values of a GOG game's install script (check_gog_script.py), and
+# before the program runs; registry-fill=0 and Zero Hour keep it off.
 prepare = runtime[runtime.index('static void runtime_registry_fill_prepare'):]
 prepare = prepare[:prepare.index('\n}\n')]
 peb = runtime.index('log_line( "[PEB] image=%s nt=\\\\??\\\\%s", dos_path, dos_path );')
-dxhr = runtime.index('        runtime_dxhr_settings( target );\n', peb)
+before = '        runtime_dxhr_settings( target );\n        runtime_gog_registry( target );\n'
 assert runtime.index('        runtime_registry_fill_prepare( target );\n', peb) == \
-    dxhr + len('        runtime_dxhr_settings( target );\n')
+    runtime.index(before, peb) + len(before)
 assert 'extern struct horizon_registry_fill horizon_registry_fill;' in runtime
 assert 'if (!runtime_registry_fill_game)' in prepare
 assert 'generals_folder_kind' in prepare and 'GENERALS_FOLDER_ZH' in prepare

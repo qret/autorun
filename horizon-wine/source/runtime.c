@@ -49,6 +49,7 @@ void wine_nx_runtime_trace( const char *msg );
 #include "games/left4dead.h"
 #include "games/generals.h"
 #include "games/deus_ex_hr.h"
+#include "games/gog_script.h"
 #include "launcher_pe.h"
 #include "horizon_registry_fill.h"
 #include "games/ff7remake.h"
@@ -3011,11 +3012,15 @@ static NTSTATUS runtime_create_registry_path( const char *path, HANDLE *key )
     HANDLE next;
     NTSTATUS status;
     size_t i, length = strlen( path );
+    int count;
 
     *key = NULL;
     if (!length || path[0] != '\\') return STATUS_OBJECT_PATH_SYNTAX_BAD;
     if (length >= ARRAY_SIZE(key_name)) return STATUS_NAME_TOO_LONG;
-    for (i = 0; i <= length; i++) key_name[i] = (unsigned char)path[i];
+    /* UTF-8, as a GOG script's keys may be (runtime_gog_registry). */
+    if ((count = generals_utf8_to_utf16( path, (uint16_t *)key_name, ARRAY_SIZE(key_name) )) < 0)
+        return STATUS_OBJECT_NAME_INVALID;
+    length = count;
     name.Buffer = key_name;
     name.MaximumLength = sizeof(key_name);
 
@@ -3332,6 +3337,264 @@ static void runtime_dxhr_settings( const char *target )
     log_line( "[DXHR] Deus Ex: Human Revolution: %u values written, %u kept%s%s; AspectRatio=%u Fullscreen=%u "
               "%ux%u DirectX11=%u", written, kept, failed ? ", some not written" : "",
               written && !kept ? " (first start)" : "", now[0], now[1], now[2], now[3], now[4] );
+}
+
+/* What runtime_gog_registry keeps while it reads one script. */
+struct runtime_gog
+{
+    const char *script, *app, *product, *locale;
+    unsigned int written, kept, keys, skipped, failed;
+    char others[160];
+};
+
+/* Whether an open key has a value of this name, in any ASCII case, without
+ * asking for it by name: a value asked for and missing is logged as one the
+ * game lacks ([REGMISS], horizon_registry_server.h). 1, 0, or -1 when the
+ * key's values cannot be read. */
+static int runtime_gog_value_present( HANDLE key, const WCHAR *name, size_t len )
+{
+    union
+    {
+        KEY_VALUE_BASIC_INFORMATION info;
+        char bytes[offsetof(KEY_VALUE_BASIC_INFORMATION, Name) + 300 * sizeof(WCHAR)];
+    } buffer;
+    NTSTATUS status;
+    ULONG index, got;
+    size_t i;
+
+    for (index = 0; index < 65536; index++)
+    {
+        status = NtEnumerateValueKey( key, index, KeyValueBasicInformation, &buffer, sizeof(buffer), &got );
+        if (status == STATUS_NO_MORE_ENTRIES) return 0;
+        if (status == STATUS_BUFFER_OVERFLOW) continue;  /* a name longer than any of a script's */
+        if (status) return -1;
+        if (buffer.info.NameLength != len * sizeof(WCHAR)) continue;
+        for (i = 0; i < len; i++)
+        {
+            WCHAR a = name[i], b = buffer.info.Name[i];
+
+            if (a >= 'A' && a <= 'Z') a += 'a' - 'A';
+            if (b >= 'A' && b <= 'Z') b += 'a' - 'A';
+            if (a != b) break;
+        }
+        if (i == len) return 1;
+    }
+    return -1;
+}
+
+static void runtime_gog_step( const struct gog_step *step, void *context )
+{
+    /* Before the game's threads: the start-up thread's alone. */
+    static struct gog_entry entry;
+    static WCHAR name[ARRAY_SIZE(entry.name)], text[ARRAY_SIZE(entry.text)];
+    struct runtime_gog *gog = context;
+    char why[160], shown[48];
+    const char *value = "(default)";
+    UNICODE_STRING value_name;
+    OBJECT_ATTRIBUTES attr;
+    const void *data;
+    ULONG size;
+    NTSTATUS status;
+    HANDLE key;
+    int kind, count, present;
+    size_t len;
+
+    kind = gog_step_entry( step, gog->locale, gog->app, gog->product, "C:\\users\\steamuser", &entry, why,
+                           sizeof(why) );
+    if (kind == GOG_STEP_OTHER)
+    {
+        const char *action = step->action[0] ? step->action : "(none)";
+        const char *at = gog->others;
+
+        for (len = strlen( action ); (at = strstr( at, action )); at += len)
+            if ((at == gog->others || at[-1] == ' ') && (!at[len] || at[len] == ',')) return;
+        len = strlen( gog->others );
+        snprintf( gog->others + len, sizeof(gog->others) - len, "%s%s", len ? ", " : "", action );
+        return;
+    }
+    if (kind == GOG_STEP_SKIP)
+    {
+        gog->skipped++;
+        log_line( "[GOGREG] step %s left out: %s (from %s)", step->name[0] ? step->name : "(no name)", why,
+                  gog->script );
+        return;
+    }
+    if (kind == GOG_STEP_KEY)
+    {
+        WCHAR path[256];
+        UNICODE_STRING path_name;
+
+        if ((count = generals_utf8_to_utf16( entry.path, (uint16_t *)path, ARRAY_SIZE(path) )) >= 0)
+        {
+            path_name.Buffer = path;
+            path_name.Length = count * sizeof(WCHAR);
+            path_name.MaximumLength = sizeof(path);
+            InitializeObjectAttributes( &attr, &path_name, OBJ_CASE_INSENSITIVE, NULL, NULL );
+            if (!NtOpenKey( &key, KEY_QUERY_VALUE, &attr ))
+            {
+                NtClose( key );
+                gog->kept++;
+                return;
+            }
+        }
+        if ((status = runtime_create_registry_path( entry.path, &key )))
+        {
+            gog->failed++;
+            log_line( "[GOGREG] %s not made: status %08x (from %s)", entry.shown, (unsigned)status, gog->script );
+            return;
+        }
+        NtClose( key );
+        gog->keys++;
+        log_line( "[GOGREG] %s made, a key alone (from %s)", entry.shown, gog->script );
+        return;
+    }
+    if (entry.name[0]) value = entry.name;
+    if ((count = generals_utf8_to_utf16( entry.name, (uint16_t *)name, ARRAY_SIZE(name) )) < 0)
+    {
+        gog->skipped++;
+        log_line( "[GOGREG] %s: a value's name that is not UTF-8 left out (from %s)", entry.shown, gog->script );
+        return;
+    }
+    value_name.Buffer = name;
+    value_name.Length = count * sizeof(WCHAR);
+    value_name.MaximumLength = sizeof(name);
+    if (entry.type == GOG_REG_DWORD || entry.type == GOG_REG_QWORD)
+    {
+        snprintf( shown, sizeof(shown), "%llu (%s)", (unsigned long long)entry.number,
+                  entry.type == GOG_REG_DWORD ? "dword" : "qword" );
+        data = &entry.number;  /* little-endian: a dword is its first four bytes */
+        size = entry.type == GOG_REG_DWORD ? sizeof(DWORD) : sizeof(ULONGLONG);
+    }
+    else
+    {
+        if ((count = generals_utf8_to_utf16( entry.text, (uint16_t *)text, ARRAY_SIZE(text) )) < 0)
+        {
+            gog->skipped++;
+            log_line( "[GOGREG] %s\\%s: data that is not UTF-8 left out (from %s)", entry.shown, value, gog->script );
+            return;
+        }
+        snprintf( shown, sizeof(shown), "%s", entry.type == GOG_REG_EXPAND_SZ ? " (expand)" : "" );
+        data = text;
+        size = (count + 1) * sizeof(WCHAR);
+    }
+    if ((status = runtime_create_registry_path( entry.path, &key )))
+    {
+        gog->failed++;
+        log_line( "[GOGREG] %s not opened: status %08x (from %s)", entry.shown, (unsigned)status, gog->script );
+        return;
+    }
+    if ((present = runtime_gog_value_present( key, name, value_name.Length / sizeof(WCHAR) )))
+    {
+        NtClose( key );
+        if (present < 0)
+        {
+            gog->failed++;
+            log_line( "[GOGREG] %s\\%s: the key's values not read, left alone (from %s)", entry.shown, value,
+                      gog->script );
+            return;
+        }
+        gog->kept++;
+        log_line( "[GOGREG] %s\\%s kept: the registry has it already (from %s)", entry.shown, value, gog->script );
+        return;
+    }
+    status = NtSetValueKey( key, &value_name, 0, entry.type, data, size );
+    NtClose( key );
+    if (status)
+    {
+        gog->failed++;
+        log_line( "[GOGREG] %s\\%s not written: status %08x (from %s)", entry.shown, value, (unsigned)status,
+                  gog->script );
+        return;
+    }
+    gog->written++;
+    if (entry.type == GOG_REG_DWORD || entry.type == GOG_REG_QWORD)
+        log_line( "[GOGREG] %s\\%s = %s (from %s)", entry.shown, value, shown, gog->script );
+    else log_line( "[GOGREG] %s\\%s = \"%s\"%s (from %s)", entry.shown, value, entry.text, shown, gog->script );
+}
+
+/* A game from GOG copied to the card never ran its install script,
+ * goggame-<id>.script in its folder (games/gog_script.h), and lacks the
+ * registry values its setRegistry steps write: Spore's data folder, Tomb
+ * Raider: Anniversary's InstallPath. Before the game starts, the scripts in
+ * its program's folder, or the one above System or bin as for
+ * runtime_registry_fill_prepare, are read, and what they write is written
+ * where the registry lacks it; a value there already, whatever its data, is
+ * kept. This comes before runtime_registry_fill_prepare, which names the
+ * game's keys to the registry server: a value from the script is the one
+ * GOG's installer writes, not one guessed from its name. registry-fill=0 in
+ * the game's settings turns both off. */
+static void runtime_gog_registry( const char *target )
+{
+    static char names[GOG_SCRIPT_MAX_FILES][GOG_SCRIPT_NAME];
+    char folder[768], app[768], file[1024], product[64];
+    struct runtime_gog gog;
+    const char *leaf;
+    char *text;
+    long size;
+    FILE *f;
+    int count, up, i, steps;
+    size_t len;
+
+    path_dirname( target, folder, sizeof(folder) );
+    for (up = 0; !(count = gog_script_find( folder, names, GOG_SCRIPT_MAX_FILES )); up++)
+    {
+        leaf = path_basename( folder );
+        if (up == 2 || !horizon_fill_program_folder( leaf, strlen( leaf ) ) || leaf == folder || leaf - folder < 2)
+            return;
+        folder[leaf - folder - 1] = 0;
+    }
+    if (!runtime_registry_fill_game)
+    {
+        log_line( "[GOGREG] off for this game (registry-fill=0 in its settings): %s%s not read", names[0],
+                  count > 1 ? " and the others" : "" );
+        return;
+    }
+    if (!target_to_dos_path( folder, app, sizeof(app) ))
+    {
+        log_line( "[GOGREG] %s left alone: its folder %s has no Windows path", names[0], folder );
+        return;
+    }
+    /* {app} is the folder without a trailing backslash: scripts write {app}\Data. */
+    len = strlen( app );
+    if (len > 3 && app[len - 1] == '\\') app[len - 1] = 0;
+    for (i = 0; i < count; i++)
+    {
+        snprintf( file, sizeof(file), "%s/%s", folder, names[i] );
+        if (!(f = fopen( file, "rb" )))
+        {
+            log_line( "[GOGREG] %s not opened", names[i] );
+            continue;
+        }
+        size = fseek( f, 0, SEEK_END ) ? -1 : ftell( f );
+        if (size < 0 || size > (long)GOG_SCRIPT_MAX_BYTES || fseek( f, 0, SEEK_SET ) ||
+            !(text = malloc( size + 1 )))
+        {
+            fclose( f );
+            log_line( "[GOGREG] %s left alone: %ld bytes, a script has at most %u", names[i], size,
+                      GOG_SCRIPT_MAX_BYTES );
+            continue;
+        }
+        len = fread( text, 1, size, f );
+        fclose( f );
+        text[len] = 0;
+        if (gog_script_parse( text, len, product, sizeof(product), NULL, NULL ) < 0)
+        {
+            free( text );
+            log_line( "[GOGREG] %s left alone: not JSON with a list of actions", names[i] );
+            continue;
+        }
+        memset( &gog, 0, sizeof(gog) );
+        gog.script = names[i];
+        gog.app = app;
+        gog.product = product;
+        gog.locale = runtime_locale;
+        steps = gog_script_parse( text, len, product, sizeof(product), runtime_gog_step, &gog );
+        free( text );
+        log_line( "[GOGREG] %s: product %s, %d steps, {app} = %s; %u values written, %u kept, %u keys made, "
+                  "%u left out, %u failed%s%s", names[i], product[0] ? product : "unknown", steps, app,
+                  gog.written, gog.kept, gog.keys, gog.skipped, gog.failed,
+                  gog.others[0] ? "; other steps, not run: " : "", gog.others );
+    }
 }
 
 extern struct horizon_registry_fill horizon_registry_fill;  /* horizon_registry_server.h */
@@ -5782,6 +6045,7 @@ int main( int argc, char **argv )
         runtime_witcher_install_folder( target );
         runtime_generals_install_path( target );
         runtime_dxhr_settings( target );
+        runtime_gog_registry( target );
         runtime_registry_fill_prepare( target );
 
 #ifdef WINE_NX_AMD64
