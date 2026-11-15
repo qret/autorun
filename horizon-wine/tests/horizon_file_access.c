@@ -133,6 +133,29 @@ int main(void)
             free(path);
         }
     }
-    puts("Horizon file access: generic mappings, write/seek, append-only, read-only, directory opens, disposition, rename checks, scan end status, path matching and entry names passed");
+    /* Opens for a file's security or attributes only (SetFileSecurity's,
+     * Splinter Cell: Chaos Theory's 00160000), and the rights to set it. */
+    assert(horizon_file_metadata_only(READ_CONTROL | WRITE_DAC | SYNCHRONIZE, O_RDONLY));
+    assert(horizon_file_metadata_only(WRITE_OWNER | FILE_READ_ATTRIBUTES | FILE_WRITE_ATTRIBUTES, O_RDONLY | O_CREAT));
+    assert(horizon_file_metadata_only(0, O_RDONLY));
+    assert(!horizon_file_metadata_only(READ_CONTROL | FILE_READ_DATA, O_RDONLY));
+    assert(!horizon_file_metadata_only(READ_CONTROL | FILE_WRITE_DATA, O_WRONLY));
+    assert(!horizon_file_metadata_only(FILE_APPEND_DATA, O_WRONLY | O_APPEND));
+    assert(!horizon_file_metadata_only(FILE_EXECUTE, O_RDONLY));
+    assert(!horizon_file_metadata_only(DELETE | READ_CONTROL, O_RDONLY));
+    assert(!horizon_file_metadata_only(GENERIC_READ, O_RDONLY));
+    assert(!horizon_file_metadata_only(GENERIC_WRITE, O_WRONLY));
+    assert(!horizon_file_metadata_only(GENERIC_ALL, O_RDWR));
+    assert(!horizon_file_metadata_only(READ_CONTROL | WRITE_DAC, O_RDONLY | O_TRUNC));
+    assert(!horizon_file_metadata_only(READ_CONTROL | WRITE_DAC, O_RDONLY | O_CREAT | O_EXCL));
+    assert(horizon_security_set_access(DACL_SECURITY_INFORMATION) == WRITE_DAC);
+    assert(horizon_security_set_access(OWNER_SECURITY_INFORMATION) == WRITE_OWNER);
+    assert(horizon_security_set_access(GROUP_SECURITY_INFORMATION) == WRITE_OWNER);
+    assert(horizon_security_set_access(LABEL_SECURITY_INFORMATION) == WRITE_OWNER);
+    assert(horizon_security_set_access(SACL_SECURITY_INFORMATION) == ACCESS_SYSTEM_SECURITY);
+    assert(horizon_security_set_access(DACL_SECURITY_INFORMATION | OWNER_SECURITY_INFORMATION) ==
+           (WRITE_DAC | WRITE_OWNER));
+    assert(!horizon_security_set_access(0));
+    puts("Horizon file access: generic mappings, write/seek, append-only, read-only, directory opens, disposition, rename checks, scan end status, path matching, entry names, metadata-only opens and security rights passed");
     return 0;
 }

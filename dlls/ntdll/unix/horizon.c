@@ -622,6 +622,7 @@ struct horizon_fd_queue
 #define HORIZON_REQ_GET_THREAD_INPUT 189
 #define HORIZON_REQ_GET_KEY_STATE 191
 #define HORIZON_REQ_SET_KEY_STATE 192
+#define HORIZON_REQ_SET_SECURITY_OBJECT 233
 #define HORIZON_REQ_SET_FOREGROUND_WINDOW 193
 #define HORIZON_REQ_SET_FOCUS_WINDOW 194
 #define HORIZON_REQ_SET_ACTIVE_WINDOW 195
@@ -2722,6 +2723,20 @@ struct horizon_set_key_state_request
 _Static_assert( HORIZON_REQ_SET_KEY_STATE == REQ_set_key_state &&
                 sizeof(struct horizon_set_key_state_request) == sizeof(struct set_key_state_request),
                 "set_key_state wire layout" );
+#endif
+
+struct horizon_set_security_object_request
+{
+    struct horizon_server_request_header header;
+    unsigned int handle;
+    unsigned int security_info;
+    char pad[4];
+};
+
+#ifndef HORIZON_STANDALONE_SYNTAX
+_Static_assert( HORIZON_REQ_SET_SECURITY_OBJECT == REQ_set_security_object &&
+                sizeof(struct horizon_set_security_object_request) == sizeof(struct set_security_object_request),
+                "set_security_object wire layout" );
 #endif
 
 struct horizon_set_foreground_window_request
@@ -12144,6 +12159,7 @@ static int horizon_server_handle_create_file( struct horizon_server_connection *
     int is_dir = 0;
     int fd = -1;
     int open_error = 0;
+    struct stat st;
 
     memset( &reply, 0, sizeof(reply) );
     /* DELETE_ON_CLOSE requires DELETE access, not merely a writable fd. */
@@ -12233,6 +12249,15 @@ static int horizon_server_handle_create_file( struct horizon_server_connection *
                     if (!(stored_name = strdup( filename ))) reply.header.error = HORIZON_STATUS_NO_MEMORY;
                 }
             }
+            /* An open for the file's security or attributes only, which
+             * Windows gives whoever has the file open and the card may refuse
+             * (horizon_file_metadata_only): a handle without a descriptor,
+             * which no sharing counts, as SetFileSecurity needs. */
+            else if (open_errno != ENOENT && horizon_file_metadata_only( request->access, flags ) &&
+                     !stat( filename, &st ) && S_ISREG( st.st_mode ))
+            {
+                if (!(stored_name = strdup( filename ))) reply.header.error = HORIZON_STATUS_NO_MEMORY;
+            }
             /* The SD card refuses to open a file again while it is open for
              * writing (FS result 0xe02, EIO in libnx), where Windows might share.
              * The result is taken before opendir() above replaces it. */
@@ -12255,7 +12280,7 @@ static int horizon_server_handle_create_file( struct horizon_server_connection *
             entry->object->file_is_dir = is_dir;
             entry->object->file_sharing = request->sharing;
             /* Every open of NUL is its own; none of them shares or refuses. */
-            entry->object->file_shared = !is_dir && !horizon_is_null_fd( fd );
+            entry->object->file_shared = !is_dir && fd != -1 && !horizon_is_null_fd( fd );
             reply.handle = entry->handle;
             stored_name = NULL;
             fd = -1;
@@ -12276,6 +12301,27 @@ static int horizon_server_handle_create_file( struct horizon_server_connection *
     free( stored_name );
     free( filename );
     return horizon_server_write_reply( connection->reply_fd, &reply, sizeof(reply), NULL, 0 );
+}
+
+/* SetFileSecurity, SetNamedSecurityInfo: the card keeps no owners or
+ * permissions, so what a handle with the rights for it sets is taken and
+ * kept nowhere, as wineserver keeps of a file only what its mode bits say.
+ * Splinter Cell: Chaos Theory sets a saved game's after writing it. */
+static int horizon_server_handle_set_security_object( struct horizon_server_connection *connection,
+                                                      const unsigned char *message )
+{
+    const struct horizon_set_security_object_request *request = (const void *)message;
+    struct horizon_server_handle_entry *entry;
+    unsigned int status = HORIZON_STATUS_SUCCESS, needed = horizon_security_set_access( request->security_info );
+
+    pthread_mutex_lock( &horizon_server_objects_mutex );
+    if (!(entry = horizon_server_find_handle_locked( request->handle ))) status = HORIZON_STATUS_INVALID_HANDLE;
+    else if (entry->object->type == HORIZON_SERVER_OBJECT_FILE && (entry->object->file_access & needed) != needed)
+        status = HORIZON_STATUS_ACCESS_DENIED;
+    pthread_mutex_unlock( &horizon_server_objects_mutex );
+    horizon_trace( "[HZFILE] set_security handle=%08x info=%x status=%08x\n", request->handle,
+                   request->security_info, status );
+    return horizon_server_write_status( connection->reply_fd, status );
 }
 
 /* SetEndOfFile: extractors pre-size their output files this way. libnx maps
@@ -19151,6 +19197,9 @@ static int horizon_server_serve_one( struct horizon_server_connection *connectio
             break;
         case HORIZON_REQ_SET_KEY_STATE:
             status = horizon_server_handle_set_key_state( connection, message, request_data, header->request_size );
+            break;
+        case HORIZON_REQ_SET_SECURITY_OBJECT:
+            status = horizon_server_handle_set_security_object( connection, message );
             break;
         default:
         {

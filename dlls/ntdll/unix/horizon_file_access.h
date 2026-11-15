@@ -50,6 +50,36 @@ static inline int horizon_file_access_mode( unsigned int access )
     return flags;
 }
 
+/* An open that asks for none of the file's data: no reading, writing,
+ * appending, executing or deleting, only its security, attributes or
+ * synchronization, as SetFileSecurity opens with READ_CONTROL|WRITE_DAC, and
+ * nothing to create or truncate. Windows opens that whoever has the file open,
+ * and checks no sharing for it; the SD card refuses even to read a file open
+ * for writing (FS result 0xe02, EIO in libnx), and refused Splinter Cell:
+ * Chaos Theory each saved game and its settings this way (c000000d). */
+static inline int horizon_file_metadata_only( unsigned int access, int flags )
+{
+    unsigned int mapped = horizon_file_map_access( access );
+
+    /* FILE_READ_DATA, WRITE_DATA, APPEND_DATA, EXECUTE; DELETE */
+    if (mapped & (0x0001u | 0x0002u | 0x0004u | 0x0020u | 0x00010000u)) return 0;
+    return !(flags & (O_TRUNC | O_EXCL));
+}
+
+/* The rights a handle needs to set the parts of a security descriptor
+ * security_info names, as wineserver's set_security_object asks for them:
+ * WRITE_OWNER for its owner, group or label, WRITE_DAC for the DACL,
+ * ACCESS_SYSTEM_SECURITY for the SACL. */
+static inline unsigned int horizon_security_set_access( unsigned int security_info )
+{
+    unsigned int access = 0;
+
+    if (security_info & (0x1u | 0x2u | 0x10u)) access |= 0x00080000u; /* OWNER|GROUP|LABEL -> WRITE_OWNER */
+    if (security_info & 0x4u) access |= 0x00040000u;                  /* DACL -> WRITE_DAC */
+    if (security_info & 0x8u) access |= 0x01000000u;                  /* SACL -> ACCESS_SYSTEM_SECURITY */
+    return access;
+}
+
 /* Status for opening an existing directory without FILE_DIRECTORY_FILE, as
  * wineserver's open_fd decides: CreateFileW with backup semantics may open a
  * directory, FILE_NON_DIRECTORY_FILE refuses one, and a disposition that would
