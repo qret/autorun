@@ -42,11 +42,25 @@ fixture = r'''
 #include "horizon_threads.h"
 #define TRACE(...) ((void)0)
 ''' + definitions + '\n' + structures + r'''
+typedef uint32_t Handle;
+typedef union { uint64_t x; uint32_t w; } CpuRegister;
+typedef union { __uint128_t v; double d; } FpuRegister;
+typedef struct {
+    CpuRegister cpu_gprs[29]; uint64_t fp, lr, sp; CpuRegister pc; uint32_t psr;
+    FpuRegister fpu_gprs[32]; uint32_t fpcr, fpsr; uint64_t tpidr;
+} ThreadContext;
+enum { ThreadActivity_Runnable, ThreadActivity_Paused };
 struct horizon_server_object {
     struct horizon_thread_state thread;
     struct context_data *thread_contexts;
+    struct context_data *frozen_context;
+    Handle frozen;
+    struct context_data *held_contexts;
+    unsigned held_count;
+    int held, held_changed;
     unsigned thread_context_count;
     int thread_context_valid;
+    int ending;
 };
 struct horizon_server_connection { int reply_fd; struct horizon_server_object *thread; void *direct_reply; };
 struct horizon_user_apc { unsigned size; unsigned char call[HORIZON_APC_CALL_SIZE]; };
@@ -83,12 +97,79 @@ static struct horizon_user_apc *horizon_server_take_user_apc_locked(void *t) { (
 static void horizon_report_user_apc(const char *m, unsigned tid, unsigned size, unsigned status) { (void)m; (void)tid; (void)size; (void)status; }
 static void horizon_server_update_timers_locked(void) {}
 static unsigned horizon_server_select_status(const void *r, const void *d, unsigned s) { (void)r; (void)d; (void)s; return STATUS_TIMEOUT; }
+/* The runtime's half of a stop (thread_profile.c, check_thread_stop_word.py):
+ * the stop word, a hold in a system call and the wake of a waiting server. */
+static int stop_word, hold_available, hold_calls, stop_calls, released, signalled;
+static uint64_t released_pc;
+static pthread_mutex_t word_mutex = PTHREAD_MUTEX_INITIALIZER;
+static pthread_cond_t word_changed = PTHREAD_COND_INITIALIZER;
+static const int kernel_frame;
+static void wine_nx_runtime_trace(const char *line) { (void)line; }
+static uint64_t armGetSystemTick(void) { return 0; }
+static uint64_t armTicksToNs(uint64_t tick) { return tick; }
+static __thread int horizon_server_pool_worker, horizon_server_pool_blocked;
+static void horizon_server_pool_blocking_locked(void) { assert(0); }
+static unsigned svcSetThreadActivity(Handle handle, int activity) { (void)handle; (void)activity; assert(0); return 0; }
 NTSTATUS WINAPI NtQueryPerformanceCounter(LARGE_INTEGER *n, LARGE_INTEGER *p) { (void)p; n->QuadPart = 0; return 0; }
 NTSTATUS WINAPI NtQuerySystemTime(LARGE_INTEGER *n) { n->QuadPart = 0; return 0; }
 '''
 fixture += legacy_sync_support(source)
+# The stop machinery: its flags, doorbell, report, WoW64 test, the runtime's
+# weak hooks and freeze/hold/release/wait, up to the #endif after the wait.
+stop_start = source.index('#define HORIZON_STOP_SUSPEND')
+stop_end = source.index('#endif', source.index('static void horizon_server_wait_thread_locked('))
+fixture += source[stop_start:stop_end] + '#endif\n'
+# The runtime's hooks, defined after their weak declarations above.
+fixture += r'''
+int wine_nx_thread_stop_request(const void *teb, unsigned tid, int set, int clear, int code, Handle *handle) {
+    (void)teb; (void)tid; (void)code; assert(!handle);
+    stop_calls++;
+    stop_word = (stop_word | set) & ~clear;
+    return 1;
+}
+int wine_nx_thread_hold(const void *teb, unsigned tid, const void **frame, int *changed) {
+    (void)teb; (void)tid;
+    hold_calls++;
+    if (!hold_available) return 0;
+    *frame = &kernel_frame;
+    *changed = 0;
+    return 1;
+}
+void wine_nx_thread_release(const void *teb, unsigned tid, const void *changed) {
+    (void)teb; (void)tid;
+    released++;
+    released_pc = changed ? ((const struct context_data *)changed)->ctl.arm64_regs.pc : 0;
+}
+int wine_nx_thread_state(const void *teb, unsigned tid, const void **frame) {
+    (void)teb; (void)tid; *frame = NULL; return stop_word;
+}
+void wine_nx_thread_wait_change(const void *teb, unsigned tid, int observed) {
+    (void)teb; (void)tid; (void)observed;
+    pthread_mutex_lock(&word_mutex);
+    while (!signalled) pthread_cond_wait(&word_changed, &word_mutex);
+    signalled = 0;
+    pthread_mutex_unlock(&word_mutex);
+}
+void wine_nx_thread_signal(const void *teb, unsigned tid) {
+    (void)teb; (void)tid;
+    pthread_mutex_lock(&word_mutex);
+    signalled = 1;
+    pthread_cond_broadcast(&word_changed);
+    pthread_mutex_unlock(&word_mutex);
+}
+void wine_nx_kernel_context(const void *frame, CONTEXT *context) {
+    assert(frame == &kernel_frame); memset(context, 0, sizeof(*context));
+}
+unsigned int horizon_contexts_to_server(struct context_data contexts[2], CONTEXT *context) {
+    (void)context;
+    memset(contexts, 0, 2 * sizeof(*contexts));
+    contexts[0].machine = IMAGE_FILE_MACHINE_ARM64;
+    contexts[0].flags = SERVER_CTX_CONTROL | SERVER_CTX_INTEGER;
+    contexts[0].ctl.arm64_regs.pc = 0xabc0;
+    return 1;
+}
+'''
 functions = '\n'.join(block(source, name) for name in (
-    'static void horizon_server_set_suspend_doorbell_locked(',
     'static int horizon_server_handle_resume_thread(',
     'static int horizon_server_handle_suspend_thread(',
     'static void horizon_server_merge_context(',
@@ -120,12 +201,19 @@ static void suspend(void) {
     struct horizon_suspend_thread_request request = {.handle = 1};
     assert(!horizon_server_handle_suspend_thread(&control, (void *)&request) && !reply_status());
 }
+static void *get_context_thread(void *arg) {
+    struct horizon_get_thread_context_request get = {.handle = 1, .machine = IMAGE_FILE_MACHINE_ARM64,
+                                                    .flags = SERVER_CTX_CONTROL};
+    (void)arg;
+    assert(!horizon_server_handle_get_thread_context(&control, (void *)&get));
+    return NULL;
+}
 static void resume(void) {
     struct horizon_resume_thread_request request = {.handle = 1};
     assert(!horizon_server_handle_resume_thread(&control, (void *)&request) && !reply_status());
 }
 int main(void) {
-    pthread_t thread;
+    pthread_t thread, getter;
     struct horizon_get_thread_context_request get = {.handle = 1, .machine = IMAGE_FILE_MACHINE_ARM64,
                                                     .flags = SERVER_CTX_CONTROL};
     struct horizon_set_thread_context_request set = {.handle = 1};
@@ -135,14 +223,18 @@ int main(void) {
     target.thread.teb = (uintptr_t)&teb;
     teb.ChpeV2CpuAreaInfo = &area;
     area.SuspendDoorbell = &doorbell;
+    /* A 32-bit thread without the fork's wow64.dll and FEX: not asked through
+     * the stop word, held or paused; it stops only in a server wait, with the
+     * contexts it gives there (none: unsupported). */
+    teb.WowTebOffset = 0x2000;
     for (unsigned count = 0; count <= 2; ++count) {
         suspend(); suspend();
-        assert(doorbell == 1 && !target.thread_context_valid);
+        /* ResumeThread only clears the stop word's request: it was never set. */
+        assert(!doorbell && !stop_word && !hold_calls && !target.thread_context_valid);
         assert(!pthread_create(&thread, NULL, select_thread, (void *)(uintptr_t)count));
-        pthread_mutex_lock(&horizon_server_objects_mutex);
-        while (!target.thread_context_valid) pthread_cond_wait(&changed, &horizon_server_objects_mutex);
-        pthread_mutex_unlock(&horizon_server_objects_mutex);
+        /* GetThreadContext waits until the thread has stopped. */
         assert(!horizon_server_handle_get_thread_context(&control, (void *)&get));
+        assert(target.thread_context_valid && !hold_calls);
         assert(reply_status() == (count ? STATUS_SUCCESS : STATUS_NOT_SUPPORTED));
         if (count) {
             returned = (void *)replies[0].data;
@@ -153,9 +245,9 @@ int main(void) {
             assert(!reply_status());
         }
         resume();
-        assert(target.thread.suspend == 1 && doorbell && target.thread_context_valid);
+        assert(target.thread.suspend == 1 && target.thread_context_valid);
         resume();
-        assert(!doorbell && !pthread_join(thread, NULL));
+        assert(!pthread_join(thread, NULL));
         assert(!target.thread_contexts && !target.thread_context_valid && !target.thread_context_count);
         if (count) {
             assert(replies[1].size == HORIZON_APC_CALL_SIZE + count * sizeof(struct context_data));
@@ -164,10 +256,75 @@ int main(void) {
             if (count == 2) assert(returned[1].ctl.i386_regs.eip == 0x12340000);
         }
     }
+    assert(!stop_word && released == 3 && !released_pc);
+    stop_calls = 0;
+    /* With them it is asked as a 64-bit thread is. */
+    horizon_wow64_suspend_enabled = 1;
+    suspend();
+    assert(stop_calls == 1 && stop_word == HORIZON_STOP_SUSPEND && doorbell == 1 && hold_calls == 1);
+    resume();
+    assert(stop_calls == 2 && !stop_word && !doorbell && released == 4);
+    horizon_wow64_suspend_enabled = 0;
+    teb.WowTebOffset = 0;
+    stop_calls = hold_calls = released = 0;
+
+    /* A 64-bit thread in emulated code: the stop word and the ARM64EC doorbell;
+     * it stops at its safe point, a server wait with its contexts, and wakes a
+     * GetThreadContext that waits on the stop word. Nested suspend. */
+    for (unsigned count = 1; count <= 2; ++count) {
+        suspend(); suspend();
+        assert(doorbell == 1 && stop_word == HORIZON_STOP_SUSPEND && stop_calls == 1 && hold_calls == 1);
+        assert(!target.thread_context_valid && !target.held);
+        assert(!pthread_create(&getter, NULL, get_context_thread, NULL));
+        assert(!pthread_create(&thread, NULL, select_thread, (void *)(uintptr_t)count));
+        assert(!pthread_join(getter, NULL));
+        assert(target.thread_context_valid && reply_status() == STATUS_SUCCESS);
+        returned = (void *)replies[0].data;
+        assert(returned->ctl.arm64_regs.pc == 0x12345678 && returned->flags == SERVER_CTX_CONTROL);
+        update.ctl.arm64_regs.pc = 0x33333333;
+        assert(!horizon_server_handle_set_thread_context(&control, (void *)&set, (void *)&update, sizeof(update)));
+        assert(!reply_status() && !target.held_changed);
+        resume();
+        assert(target.thread.suspend == 1 && doorbell && stop_word && target.thread_context_valid);
+        resume();
+        assert(!doorbell && !stop_word && stop_calls == 2 && !pthread_join(thread, NULL));
+        assert(!target.thread_contexts && !target.thread_context_valid && !target.thread_context_count);
+        assert(replies[1].size == HORIZON_APC_CALL_SIZE + count * sizeof(struct context_data));
+        returned = (void *)(replies[1].data + HORIZON_APC_CALL_SIZE);
+        assert(returned->ctl.arm64_regs.pc == 0x33333333);
+        if (count == 2) assert(returned[1].ctl.i386_regs.eip == 0x12340000);
+        assert(released == 1 && !released_pc);
+        stop_calls = hold_calls = released = 0;
+    }
+
+    /* A 64-bit thread inside a system call: held there at once with the
+     * registers of the call; SetThreadContext takes effect when it leaves. */
+    hold_available = 1;
+    for (int change = 0; change <= 1; ++change) {
+        suspend(); suspend();
+        assert(hold_calls == 1 && target.held && target.thread_context_valid && target.thread_context_count == 1);
+        assert(!horizon_server_handle_get_thread_context(&control, (void *)&get) && !reply_status());
+        returned = (void *)replies[0].data;
+        assert(returned->ctl.arm64_regs.pc == 0xabc0 && returned->flags == SERVER_CTX_CONTROL);
+        if (change) {
+            update.ctl.arm64_regs.pc = 0x44444444;
+            assert(!horizon_server_handle_set_thread_context(&control, (void *)&set, (void *)&update, sizeof(update)));
+            assert(!reply_status() && target.held_changed);
+        }
+        resume();
+        assert(target.held && !released);
+        resume();
+        assert(!target.held && !target.held_changed && !target.thread_context_valid && !target.thread_contexts);
+        assert(!doorbell && !stop_word && released == 1 && released_pc == (change ? 0x44444444u : 0));
+        stop_calls = hold_calls = released = 0;
+    }
+    hold_available = 0;
+    free(target.held_contexts);
+    target.held_contexts = NULL;
     suspend(); resume();
     select_thread((void *)1);
     assert(!target.thread_contexts && !target.thread_context_valid);
-    puts("Horizon suspend: safe-point contexts, nested suspend/resume and unavailable contexts passed");
+    puts("Horizon suspend: WoW64 server-wait stops, safe-point contexts, holds in a system call, nested suspend/resume and unavailable contexts passed");
 }
 '''
 
@@ -183,6 +340,10 @@ resume_test = r'''
 #include "winbase.h"
 #include "winternl.h"
 #define __SWITCH__
+#ifndef __aarch64__
+/* The guard runs on the Switch: an ARM64 context, also on an x86-64 host. */
+#define CONTEXT ARM64_NT_CONTEXT
+#endif
 static TEB teb;
 #undef NtCurrentTeb
 #define NtCurrentTeb() (&teb)
