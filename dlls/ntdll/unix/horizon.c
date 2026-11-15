@@ -17952,8 +17952,19 @@ void horizon_server_log_waiters( void (*out)( const char *line ) )
                                          "pipe", "nsi" };
     struct horizon_sync_waiter *waiter;
     char line[640];
+    int tries;
 
-    pthread_mutex_lock( &horizon_server_objects_mutex );
+    /* Not lock: a stall may be someone holding this lock, and then the log
+     * would stop too. Saying so is the finding. */
+    for (tries = 0; pthread_mutex_trylock( &horizon_server_objects_mutex ); tries++)
+    {
+        if (tries == 20)
+        {
+            out( "[WAIT] the server's object lock has been held for over 200 ms; waits not listed" );
+            return;
+        }
+        usleep( 10000 );
+    }
     for (waiter = horizon_sync_waiters; waiter; waiter = waiter->next)
     {
         const struct horizon_select_request *request = waiter->request;
