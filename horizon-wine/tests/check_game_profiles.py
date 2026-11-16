@@ -2,7 +2,8 @@
 """Run tests/game_profiles.c on the host against source/games/profiles.h,
 the defaults of games that stop on Autorun's own: Box64 for The Witcher,
 whose stack overflows on FEX, and FEX_TSOENABLED=1 for DmC: Devil May Cry,
-whose rendering thread needs x86 store order. Then each of a few mutants of
+whose rendering thread needs x86 store order, FEX_SMCCHECKS=mtrack for a
+Unity game on Mono, which runs several times faster with it. Then each of a few mutants of
 the header must fail the same test, and runtime.c and launcher.c must take
 the defaults where their settings choose nothing: the runtime before the
 window's choice of translator and before FEX's environment, with a [PROFILE]
@@ -123,6 +124,8 @@ mutants = {
     'the choice not kept': ('    if (chosen) return fex;\n', '    if (chosen && fex) return fex;\n'),
     'Box64 over a choice': ('    if (chosen) return fex;\n', ''),
     'the option not told apart': ('!strcmp( profile->fex_option, option->name ) &&', ''),
+    'Unity without page tracking': ('"FEX_SMCCHECKS", "mtrack",', '"FEX_SMCCHECKS", "none",'),
+    'IL2CPP taken for Mono': ('    if (game_profile_file( path, folder, "GameAssembly.dll" )) return 0;\n', ''),
 }
 for name, (old, new) in mutants.items():
     assert header.count(old) == 1, name

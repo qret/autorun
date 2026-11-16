@@ -45,7 +45,8 @@ static const struct game_profile *named( const char *name )
 
 int main(void)
 {
-    const struct game_profile *witcher = named( "The Witcher" ), *dmc = named( "DmC: Devil May Cry" );
+    const struct game_profile *witcher = named( "The Witcher" ), *dmc = named( "DmC: Devil May Cry" ),
+                              *unity = named( "Unity on Mono" );
     char path[1024], *p;
     const char *tmp = getenv( "TMPDIR" );
 
@@ -93,6 +94,45 @@ int main(void)
     assert( !find( "DmC/Win32/DMC-DevilMayCry.exe" ) );
     assert( !find( "DmC/Binaries/Win32/witcher.exe" ) );
 
+    /* Unity on Mono: <game>.exe beside <game>_Data and Mono's runtime, as
+     * BALDI and CloverPit are laid out; IL2CPP's players are left alone. */
+    folder( "Baldi" );
+    file( "Baldi/BALDI.exe" );
+    folder( "Baldi/MonoBleedingEdge" );
+    folder( "Baldi/MonoBleedingEdge/EmbedRuntime" );
+    file( "Baldi/MonoBleedingEdge/EmbedRuntime/mono-2.0-bdwgc.dll" );
+    assert( !find( "Baldi/BALDI.exe" ) );
+    folder( "Baldi/BALDI_Data" );
+    assert( find( "Baldi/BALDI.exe" ) == unity );
+    assert( find( "Baldi/BALDI.EXE" ) == unity );
+    snprintf( path, sizeof(path), "%s/Baldi\\BALDI.exe", root );
+    assert( game_profile_find( path ) == unity );
+    assert( !find( "Baldi/Other.exe" ) );
+    assert( !find( "Baldi/BALDI.dll" ) );
+    assert( !find( "Baldi/BALDI" ) );
+    folder( "Old" );
+    folder( "Old/Game_Data" );
+    folder( "Old/Game_Data/Mono" );
+    assert( !find( "Old/Game.exe" ) );
+    file( "Old/Game_Data/Mono/mono.dll" );
+    assert( find( "Old/Game.exe" ) == unity );
+    /* MonoBleedingEdge holds only Mono's settings in an IL2CPP player. */
+    folder( "Il2cpp" );
+    folder( "Il2cpp/Game_Data" );
+    folder( "Il2cpp/MonoBleedingEdge" );
+    folder( "Il2cpp/MonoBleedingEdge/etc" );
+    assert( !find( "Il2cpp/Game.exe" ) );
+    folder( "Il2cpp/MonoBleedingEdge/EmbedRuntime" );
+    file( "Il2cpp/MonoBleedingEdge/EmbedRuntime/mono-2.0-bdwgc.dll" );
+    file( "Il2cpp/GameAssembly.dll" );
+    assert( !find( "Il2cpp/Game.exe" ) );
+    folder( "Dir" );
+    folder( "Dir/Game_Data" );
+    folder( "Dir/MonoBleedingEdge" );
+    folder( "Dir/MonoBleedingEdge/EmbedRuntime" );
+    folder( "Dir/MonoBleedingEdge/EmbedRuntime/mono-2.0-bdwgc.dll" );
+    assert( !find( "Dir/Game.exe" ) );
+
     /* A path longer than the helper's buffers is no game. */
     p = malloc( 4096 );
     memset( p, 'a', 4095 );
@@ -107,12 +147,17 @@ int main(void)
     assert( game_profile_fex( witcher, 1, 1 ) );
     assert( !game_profile_fex( witcher, 1, 0 ) );
     assert( game_profile_fex( dmc, 0, 1 ) );
+    assert( game_profile_fex( unity, 0, 1 ) );
     assert( game_profile_fex( NULL, 0, 0 ) );
     assert( !game_profile_fex( NULL, 1, 0 ) );
 
-    /* FEX options: DmC's TSO on, everything else as Autorun has it. */
+    /* FEX options: DmC's TSO on, Unity's SMC checks tracking pages,
+     * everything else as Autorun has it. */
     assert( game_profile_fex_choice( dmc, nx_fex_options + NX_FEX_TSO ) == 1 );
     assert( !strcmp( nx_fex_options[NX_FEX_TSO].values[game_profile_fex_choice( dmc, nx_fex_options + NX_FEX_TSO )], "1" ) );
+    assert( !strcmp( nx_fex_options[NX_FEX_SMC].values[game_profile_fex_choice( unity, nx_fex_options + NX_FEX_SMC )], "mtrack" ) );
+    assert( strcmp( nx_fex_option_default( nx_fex_options + NX_FEX_SMC ), "mtrack" ) );
+    assert( game_profile_fex_choice( unity, nx_fex_options + NX_FEX_TSO ) == nx_fex_options[NX_FEX_TSO].default_choice );
     for (int i = 0; i < NX_FEX_OPTION_COUNT; i++)
     {
         const struct nx_fex_option *option = nx_fex_options + i;
@@ -127,12 +172,15 @@ int main(void)
         const struct game_profile *profile = game_profiles + i;
         int found = !profile->fex_option;
 
-        assert( profile->name[0] && profile->why[0] && profile->beside[0] && profile->folders[0] );
+        assert( profile->name[0] && profile->why[0] );
+        assert( !profile->program || (profile->beside[0] && profile->folders[0]) );
+        assert( profile->program || i == sizeof(game_profiles) / sizeof(game_profiles[0]) - 1 );
         for (int k = 0; k < NX_FEX_OPTION_COUNT && !found; k++)
             found = !strcmp( nx_fex_options[k].name, profile->fex_option ) &&
                     nx_fex_option_choice( nx_fex_options + k, profile->fex_value ) >= 0;
         assert( found );
     }
-    puts( "game profiles: The Witcher and DmC told by their folders, translator and FEX defaults passed" );
+    puts( "game profiles: The Witcher and DmC told by their folders, Unity on Mono by its runtime, "
+          "translator and FEX defaults passed" );
     return 0;
 }

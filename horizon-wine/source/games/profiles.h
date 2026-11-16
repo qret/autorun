@@ -4,7 +4,8 @@
 /* Defaults for games known to stop on Autorun's own, taken only where the
  * game's settings choose nothing else. A game is told by its program's name,
  * the folders that program sits in under the game's folder, and a folder of
- * the game's beside them, so another program of that name is left alone.
+ * the game's beside them, so another program of that name is left alone;
+ * a Unity game on Mono by the runtime it carries (game_profile_unity_mono).
  * The launcher shows these defaults and the runtime takes them, writing a
  * [PROFILE] line for each. */
 
@@ -17,7 +18,7 @@
 struct game_profile
 {
     const char *name;     /* the game, for the log */
-    const char *program;  /* the program's file name, in any case */
+    const char *program;  /* the program's file name, in any case; NULL for a Unity player on Mono */
     const char *folders;  /* the folders it is in under the game's folder, '/' between them */
     const char *beside;   /* a folder in the game's folder */
     int box64;            /* Box64 when no CPU translator is chosen for it */
@@ -35,7 +36,45 @@ static const struct game_profile game_profiles[] =
      * way to the menu with FEX_TSOENABLED=0, as Dishonored's did. */
     { "DmC: Devil May Cry", "DMC-DevilMayCry.exe", "Binaries/Win32", "DevilGame", 0,
       "FEX_TSOENABLED", "1", "Unreal Engine 3's rendering thread needs x86 store order" },
+    /* Any Unity game whose scripts Mono compiles as it runs: with page
+     * tracking FEX ran BALDI at 42-52 FPS instead of 3-7 and CloverPit at 28
+     * instead of 1. Last, so a game's own profile wins. */
+    { "Unity on Mono", NULL, NULL, NULL, 0, "FEX_SMCCHECKS", "mtrack",
+      "Mono's compiled code ran several times faster with page tracking" },
 };
+
+/* A file, not a folder, at <directory><name>. */
+static inline int game_profile_file( const char *directory, int length, const char *name )
+{
+    char path[1024];
+    struct stat st;
+    int n = snprintf( path, sizeof(path), "%.*s%s", length, directory, name );
+
+    return n >= 0 && (size_t)n < sizeof(path) && !stat( path, &st ) && S_ISREG( st.st_mode );
+}
+
+/* A Unity player run by Mono: <game>.exe beside its <game>_Data folder and a
+ * Mono runtime, MonoBleedingEdge/EmbedRuntime/mono-2.0-bdwgc.dll since Unity
+ * 2017, <game>_Data/Mono/mono.dll before it. IL2CPP's players, with
+ * GameAssembly.dll beside them, compile their scripts ahead and are left
+ * alone, as is any other program in the folder. */
+static inline int game_profile_unity_mono( const char *path )
+{
+    const char *slash = strrchr( path, '/' ), *dot;
+    char data[1024], mono[1024];
+    struct stat st;
+    int folder, stem, n;
+
+    if (!slash || !(dot = strrchr( slash, '.' )) || strcasecmp( dot, ".exe" )) return 0;
+    folder = slash + 1 - path;
+    stem = dot - slash - 1;
+    n = snprintf( data, sizeof(data), "%.*s%.*s_Data", folder, path, stem, slash + 1 );
+    if (stem <= 0 || n < 0 || (size_t)n >= sizeof(data) || stat( data, &st ) || !S_ISDIR( st.st_mode )) return 0;
+    if (game_profile_file( path, folder, "GameAssembly.dll" )) return 0;
+    if (game_profile_file( path, folder, "MonoBleedingEdge/EmbedRuntime/mono-2.0-bdwgc.dll" )) return 1;
+    n = snprintf( mono, sizeof(mono), "%.*s_Data/Mono/mono.dll", stem, slash + 1 );
+    return n >= 0 && (size_t)n < sizeof(mono) && game_profile_file( path, folder, mono );
+}
 
 static inline const struct game_profile *game_profile_find( const char *target )
 {
@@ -48,9 +87,15 @@ static inline const struct game_profile *game_profile_find( const char *target )
     for (i = 0; i < sizeof(game_profiles) / sizeof(game_profiles[0]); i++)
     {
         const struct game_profile *profile = game_profiles + i;
-        int n = snprintf( suffix, sizeof(suffix), "/%s/%s", profile->folders, profile->program );
+        int n;
         size_t root;
 
+        if (!profile->program)
+        {
+            if (game_profile_unity_mono( path )) return profile;
+            continue;
+        }
+        n = snprintf( suffix, sizeof(suffix), "/%s/%s", profile->folders, profile->program );
         if (n < 0 || (size_t)n >= sizeof(suffix) || (size_t)n > length) continue;
         root = length - n;
         if (strcasecmp( path + root, suffix )) continue;
