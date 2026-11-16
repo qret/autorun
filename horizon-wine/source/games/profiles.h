@@ -36,6 +36,10 @@ static const struct game_profile game_profiles[] =
      * way to the menu with FEX_TSOENABLED=0, as Dishonored's did. */
     { "DmC: Devil May Cry", "DMC-DevilMayCry.exe", "Binaries/Win32", "DevilGame", 0,
       "FEX_TSOENABLED", "1", "Unreal Engine 3's rendering thread needs x86 store order" },
+    /* The same read through a null pointer, at exe+0x402a9b, as the splash
+     * screen ends. */
+    { "Styx: Master of Shadows", "StyxGame.exe", "Binaries/Win64", "Engine", 0,
+      "FEX_TSOENABLED", "1", "Unreal Engine 3's rendering thread needs x86 store order" },
     /* Any Unity game whose scripts Mono compiles as it runs: with page
      * tracking FEX ran BALDI at 42-52 FPS instead of 3-7 and CloverPit at 28
      * instead of 1. Last, so a game's own profile wins. */

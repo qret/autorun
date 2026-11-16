@@ -46,7 +46,7 @@ static const struct game_profile *named( const char *name )
 int main(void)
 {
     const struct game_profile *witcher = named( "The Witcher" ), *dmc = named( "DmC: Devil May Cry" ),
-                              *unity = named( "Unity on Mono" );
+                              *styx = named( "Styx: Master of Shadows" ), *unity = named( "Unity on Mono" );
     char path[1024], *p;
     const char *tmp = getenv( "TMPDIR" );
 
@@ -93,6 +93,17 @@ int main(void)
     assert( !find( "DmC/Binaries/Win64/DMC-DevilMayCry.exe" ) );
     assert( !find( "DmC/Win32/DMC-DevilMayCry.exe" ) );
     assert( !find( "DmC/Binaries/Win32/witcher.exe" ) );
+
+    /* Styx: Binaries\Win64\StyxGame.exe, its config read from ..\..\Engine. */
+    folder( "Styx" );
+    folder( "Styx/Binaries" );
+    folder( "Styx/Binaries/Win64" );
+    assert( !find( "Styx/Binaries/Win64/StyxGame.exe" ) );
+    folder( "Styx/Engine" );
+    assert( find( "Styx/Binaries/Win64/StyxGame.exe" ) == styx );
+    assert( find( "Styx/binaries/win64/styxgame.exe" ) == styx );
+    assert( !find( "Styx/Binaries/Win32/StyxGame.exe" ) );
+    assert( game_profile_fex_choice( styx, nx_fex_options + NX_FEX_TSO ) == 1 );
 
     /* Unity on Mono: <game>.exe beside <game>_Data and Mono's runtime, as
      * BALDI and CloverPit are laid out; IL2CPP's players are left alone. */
@@ -180,7 +191,7 @@ int main(void)
                     nx_fex_option_choice( nx_fex_options + k, profile->fex_value ) >= 0;
         assert( found );
     }
-    puts( "game profiles: The Witcher and DmC told by their folders, Unity on Mono by its runtime, "
+    puts( "game profiles: The Witcher, DmC and Styx told by their folders, Unity on Mono by its runtime, "
           "translator and FEX defaults passed" );
     return 0;
 }
