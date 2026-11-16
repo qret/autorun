@@ -208,6 +208,8 @@ with tempfile.TemporaryDirectory(prefix="wine-nx-cores-") as tmp:
     assert affinity, "enum nx_shader_affinity"
     # Registering a thread also gives it its stop word (1e42dbec, SuspendThread).
     stop = "static __thread volatile int *wine_nx_stop_word;\nstatic __thread struct nx_prof_thread *self_thread;\n"
+    # And notes its native stack for [MEMUSE] (check_memuse.py).
+    stop += "static size_t nx_thread_own_stack(void) { return 1 << 20; }\n"
     c.write_text(fixture + affinity.group(0) + definition("nx_prof_thread", True) + stop + globals_ + functions + test)
     subprocess.run(["clang", "-Wall", "-Wextra", "-Werror", "-pthread", "-fsanitize=address,undefined",
                     "-I" + str(root / "horizon-wine/source"), str(c), "-o", str(exe)], check=True)
