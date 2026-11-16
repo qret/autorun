@@ -64,6 +64,7 @@ void wine_nx_runtime_trace( const char *msg );
 #include "std_stream_lines.h"
 #include "wine_mono.h"
 #include "thread_profile.h"
+#include "stall_rules.h"
 #include "dxvk_releases.h"
 #include "horizon_dlls.h"
 #include "horizon_dll_features.h"
@@ -92,6 +93,12 @@ C_ASSERT( FIELD_OFFSET( TEB, TlsSlots[WOW64_TLS_CPURESERVED] ) == NX_PROF_TEB_CP
 C_ASSERT( sizeof(WOW64_CPURESERVED) == NX_PROF_CPU_CONTEXT && TYPE_ALIGNMENT( I386_CONTEXT ) <= NX_PROF_CPU_CONTEXT );
 C_ASSERT( FIELD_OFFSET( I386_CONTEXT, Ebp ) == NX_PROF_I386_EBP );
 C_ASSERT( FIELD_OFFSET( I386_CONTEXT, Esp ) == NX_PROF_I386_ESP );
+C_ASSERT( FIELD_OFFSET( I386_CONTEXT, Eip ) == NX_PROF_I386_EIP );
+C_ASSERT( FIELD_OFFSET( WOW64_CPURESERVED, Machine ) == NX_PROF_CPU_MACHINE );
+C_ASSERT( IMAGE_FILE_MACHINE_I386 == NX_PROF_MACHINE_I386 );
+/* FEX's slots, counted down from the last (thread_profile.h). */
+C_ASSERT( FIELD_OFFSET( TEB, TlsSlots[WOW64_TLS_MAX_NUMBER - 3] ) == NX_PROF_TEB_FEX_THREAD );
+C_ASSERT( FIELD_OFFSET( TEB, TlsSlots[WOW64_TLS_MAX_NUMBER - 2] ) == NX_PROF_TEB_FEX_CONTROL );
 
 u32 __nx_applet_type = AppletType_Application;
 size_t __nx_heap_size = 256 * 1024 * 1024;
@@ -307,6 +314,10 @@ static struct
     size_t held, largest;
     unsigned int given, taken;
 } runtime_reserve;
+/* The last [MEMUSE]'s free_mb= and largest_free_mb=, for a crash report
+ * (wine_nx_native_crash), which must not take the heap's lock to ask again. */
+static unsigned int runtime_memuse_free_mb, runtime_memuse_largest_mb;
+static int runtime_memuse_seen;
 
 /* Auto sync (launcher_sync_auto_next): the program's settings file, the mark
  * this run started with, and whether this run has written its own. The log
@@ -539,21 +550,57 @@ static void open_game_log( const char *target )
     log_line( "[LOG] this run is kept in %s", path );
 }
 
+/* The threads' report, after its first line: where each one stands and,
+ * for those waiting on an object, what for and who woke that object last
+ * (dlls/ntdll/unix/horizon.c). */
+static void stall_dump( void )
+{
+    wine_nx_threads_report_stalled();
+    if (horizon_server_log_waiters) horizon_server_log_waiters( wine_nx_runtime_trace );
+}
+
+/* What the program has read, opened and looked up so far: [PROGRESS] reads=,
+ * sd_reads=, cache_hits=, sd_stats=, stat_hits= and the USB drive's. Not
+ * sd_writes=, which the log alone keeps growing. */
+static unsigned int runtime_io_count( void )
+{
+    extern unsigned int wine_nx_file_reads __attribute__((weak));
+    extern unsigned int wine_nx_sd_reads, wine_nx_sd_hits, wine_nx_sd_stats, wine_nx_sd_stat_hits;
+    extern unsigned int wine_nx_usb_reads __attribute__((weak));
+    extern unsigned int wine_nx_usb_cache_hits __attribute__((weak));
+
+    return (&wine_nx_file_reads ? __atomic_load_n( &wine_nx_file_reads, __ATOMIC_RELAXED ) : 0) +
+           __atomic_load_n( &wine_nx_sd_reads, __ATOMIC_RELAXED ) +
+           __atomic_load_n( &wine_nx_sd_hits, __ATOMIC_RELAXED ) +
+           __atomic_load_n( &wine_nx_sd_stats, __ATOMIC_RELAXED ) +
+           __atomic_load_n( &wine_nx_sd_stat_hits, __ATOMIC_RELAXED ) +
+           (&wine_nx_usb_reads ? __atomic_load_n( &wine_nx_usb_reads, __ATOMIC_RELAXED ) : 0) +
+           (&wine_nx_usb_cache_hits ? __atomic_load_n( &wine_nx_usb_cache_hits, __ATOMIC_RELAXED ) : 0);
+}
+
+static void runtime_crash_watch( unsigned int step );
+
 static void stall_watch( void *arg )
 {
     extern unsigned int wine_nx_gl_swaps __attribute__((weak));
     extern unsigned int wine_nx_vk_presents __attribute__((weak));
-    unsigned int quiet = 0, last_frames = ~0u, reported = 0;
+    unsigned int quiet = 0, last_frames = ~0u, reported = 0, running = 0, slices = 0;
+    struct stall_reads reads;
 
     (void)arg;
+    memset( &reads, 0, sizeof(reads) );
     while (!__atomic_load_n( (int *)&stall_watch_quit, __ATOMIC_RELAXED ))
     {
-        unsigned int frames;
+        unsigned int frames, still;
         int i;
 
-        /* Five seconds, in slices, so quitting does not wait for them. */
+        /* Five seconds, in slices, so quitting does not wait for them; a
+         * crash is looked after every second (runtime_crash_watch). */
         for (i = 0; i < 50 && !__atomic_load_n( (int *)&stall_watch_quit, __ATOMIC_RELAXED ); i++)
+        {
             svcSleepThread( 100000000LL );
+            if (++slices % 10 == 0) runtime_crash_watch( 1 );
+        }
         frames = __atomic_load_n( &wine_nx_fb_frames, __ATOMIC_RELAXED ) +
                  (&wine_nx_gl_swaps ? __atomic_load_n( &wine_nx_gl_swaps, __ATOMIC_RELAXED ) : 0) +
                  wine_nx_compositor_frames_fast() +
@@ -566,11 +613,18 @@ static void stall_watch( void *arg )
         if (quiet >= 2 && reported < 3)
         {
             log_line( "[STALL] no frame drawn for %u s; where the threads are standing", quiet * 5 );
-            wine_nx_threads_report_stalled();
-            /* And what each thread waiting on an object waits for, and who
-             * woke that object last (dlls/ntdll/unix/horizon.c). */
-            if (horizon_server_log_waiters) horizon_server_log_waiters( wine_nx_runtime_trace );
+            stall_dump();
             reported++;
+        }
+        /* Frames drawn while nothing is read, once a program runs (stall_rules.h). */
+        if (!main_module) continue;
+        still = stall_reads_step( &reads, running, 5, frames, runtime_io_count() );
+        running += 5;
+        if (still)
+        {
+            log_line( "[STALL] frames are drawn but nothing has been read for %u s; where the threads are standing",
+                      still );
+            stall_dump();
         }
     }
 }
@@ -1031,6 +1085,8 @@ static uint64_t runtime_keys_delivered[INPUT_KEY_WORDS];
 static int runtime_wheel[2];
 
 void wine_nx_leave_process( const char *why );
+void wine_nx_native_crash( unsigned int status, unsigned long long pc, unsigned long long address, const void *teb );
+void wine_nx_crash_park( const void *teb );
 void wine_nx_request_quit( const char *why );
 extern void wine_nx_hid_poll( void ) __attribute__((weak));
 
@@ -1692,6 +1748,11 @@ static void runtime_report_interpreter(void)
             unsigned long long cache = (unsigned long long)wine_nx_sd_cache_mb() << 20;
             /* The reserve is in used too, as a block of the heap: not the rest. */
             unsigned long long known = program + vulkan + cache + runtime_reserve.held;
+
+            __atomic_store_n( &runtime_memuse_free_mb, (unsigned int)(heap_free >> 20), __ATOMIC_RELAXED );
+            __atomic_store_n( &runtime_memuse_largest_mb, (unsigned int)(runtime_reserve.largest >> 20),
+                              __ATOMIC_RELAXED );
+            __atomic_store_n( &runtime_memuse_seen, 1, __ATOMIC_RELEASE );
 
             log_line( "[MEMUSE] used_mb=%llu program_mb=%llu vulkan_mb=%llu sdcache_mb=%llu rest_mb=%llu free_mb=%llu "
                       "largest_free_mb=%zu reserve=%s reserve_given=%u reserve_taken=%u "
@@ -4477,6 +4538,121 @@ void wine_nx_leave_process( const char *why )
     leave_cleanly();
     svcExitProcess();
     __builtin_unreachable();
+}
+
+/***********************************************************************
+ * A crash in native code
+ *
+ * __libnx_exception_handler (dlls/ntdll/unix/horizon.c) parks a thread whose
+ * fault nothing handles: returning would only take the fault again, and libnx
+ * would then end the process before the log is written. Before it parks, it
+ * calls wine_nx_native_crash, which says why in the log and, while a program
+ * runs, leaves the launcher a note and has the stall watch end the run
+ * (stall_rules.h): the program goes back to the launcher, which shows the note,
+ * or, if its threads will not all stop, the process is closed with the log
+ * written out and the note shown at the next start.
+ */
+static volatile int runtime_crash_pending;
+static char runtime_crash_note[400];
+static struct stall_crash runtime_crash;
+
+void wine_nx_native_crash( unsigned int status, unsigned long long pc, unsigned long long address, const void *teb )
+{
+    static int crashed;
+    unsigned int refused, given, free_mb, largest_mb, tid = 0;
+    size_t refused_size = 0;
+    char where[64], thread[64], x86[1000];
+    int measured, low;
+    MemoryInfo info;
+    u32 page;
+
+    refused = wine_nx_native_heap_refusals( &refused_size );
+    given = __atomic_load_n( &runtime_reserve.given, __ATOMIC_RELAXED );
+    measured = __atomic_load_n( &runtime_memuse_seen, __ATOMIC_ACQUIRE );
+    free_mb = __atomic_load_n( &runtime_memuse_free_mb, __ATOMIC_RELAXED );
+    largest_mb = __atomic_load_n( &runtime_memuse_largest_mb, __ATOMIC_RELAXED );
+    low = stall_crash_memory_low( refused, given, free_mb, largest_mb, measured );
+    /* Offsets into wine-nx-runtime.elf, as [PROF] gives them. */
+    if (R_SUCCEEDED( svcQueryMemory( &info, &page, (u64)(uintptr_t)&wine_nx_native_crash ) ) &&
+        pc - info.addr < info.size)
+        snprintf( where, sizeof(where), "wine-nx-runtime.elf+%#llx", pc - info.addr );
+    else snprintf( where, sizeof(where), "%#llx", pc );
+    if (teb)
+    {
+        tid = HandleToULong( ((const TEB *)teb)->ClientId.UniqueThread );
+        snprintf( thread, sizeof(thread), "Windows thread %04x", tid );
+    }
+    else snprintf( thread, sizeof(thread), "a thread of the runtime or the graphics driver" );
+    log_line( "[CRASH] native code failed at %s (status %08x, address %#llx) on %s; that thread is stopped",
+              where, status, address, thread );
+    if (low)
+        log_line( "[CRASH] memory had probably run out: %u allocations refused (the last of %zu KB), the 192 MB "
+                  "reserve given back %u times; at the last [MEMUSE] %u MB free, %u MB of it in one piece",
+                  refused, refused_size >> 10, given, free_mb, largest_mb );
+    else if (measured)
+        log_line( "[CRASH] memory looked sufficient: no allocation refused; at the last [MEMUSE] %u MB free, %u MB "
+                  "of it in one piece", free_mb, largest_mb );
+    if (teb && wine_nx_guest_x86_here( teb, x86, sizeof(x86) ))
+        log_line( "[CRASH] thread %04x's %s", tid, x86 );
+    if (!main_module || wine_nx_quit_requested)
+    {
+        log_line( "[CRASH] no program is running; the thread stays stopped" );
+        return;
+    }
+    /* The first crash ends the run; the others only say where they were. */
+    if (__atomic_exchange_n( &crashed, 1, __ATOMIC_SEQ_CST )) return;
+    stall_crash_note( runtime_crash_note, sizeof(runtime_crash_note),
+                      runtime_program[0] ? path_basename( runtime_program ) : "The game", status, low, free_mb,
+                      largest_mb );
+    log_line( "[CRASH] the game is being closed: Autorun goes back to the launcher, which says why" );
+    __atomic_store_n( &runtime_crash_pending, 1, __ATOMIC_RELEASE );
+}
+
+/* The crashed thread, from its parking loop in the exception handler, about
+ * once a second. One of the program's own is counted among the threads a quit
+ * waits for, and one that never arrives makes the quit give up: it stops with
+ * them (wine_nx_quit_point) and ends when they do. Not the thread that started
+ * the program, whose quit point would jump out of the handler to main, nor a
+ * thread of the runtime's own, which the quit does not wait for. */
+void wine_nx_crash_park( const void *teb )
+{
+    if (!teb || !wine_nx_quit_requested) return;
+    if (log_main_thread_set && pthread_equal( pthread_self(), log_main_thread )) return;
+    wine_nx_quit_point();
+}
+
+/* Writes out what the log and the card still hold, and ends the process. */
+static void runtime_close_now( void )
+{
+    if (log_lock_bounded())
+    {
+        if (log_file) fflush( log_file );
+        if (game_log_file) fflush( game_log_file );
+        pthread_mutex_unlock( &log_mutex );
+    }
+    wine_nx_sd_cache_flush();
+    svcExitProcess();
+}
+
+/* From the stall watch, every `step` seconds. */
+static void runtime_crash_watch( unsigned int step )
+{
+    switch (stall_crash_step( &runtime_crash, step, __atomic_load_n( &runtime_crash_pending, __ATOMIC_ACQUIRE ),
+                              __atomic_load_n( (int *)&wine_nx_quit_requested, __ATOMIC_SEQ_CST ),
+                              __atomic_load_n( (int *)&quit_go, __ATOMIC_SEQ_CST ) ))
+    {
+    case STALL_CRASH_WAIT:
+        return;
+    case STALL_CRASH_ASK_QUIT:
+        if (!write_line( LAUNCH_NOTE, runtime_crash_note )) log_line( "[FAIL] could not leave a note for the launcher" );
+        wine_nx_request_quit( "a crash in native code" );
+        return;
+    case STALL_CRASH_CLOSE:
+        log_line( "[EXIT] the program did not get back to the launcher after the crash; closing the process "
+                  "(the launcher shows why at the next start)" );
+        runtime_close_now();
+        return;
+    }
 }
 
 /* Every thread the program left has to end before the loader takes over. Waits

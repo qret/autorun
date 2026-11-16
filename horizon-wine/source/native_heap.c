@@ -32,6 +32,26 @@ static size_t small_used;
 static __thread unsigned int allocation_depth;
 static int ballast_give( struct _reent *reent, size_t size );
 
+/* What a crash report says of the heap: Styx's shader compiler wrote
+ * through the NULL it was given, and only the count tells that apart from a
+ * fault of its own. */
+static unsigned int refusals;
+static size_t refused_size;
+
+static void note_refusal( size_t size )
+{
+    __atomic_store_n( &refused_size, size, __ATOMIC_RELAXED );
+    __atomic_add_fetch( &refusals, 1, __ATOMIC_RELEASE );
+}
+
+unsigned int wine_nx_native_heap_refusals( size_t *last )
+{
+    unsigned int count = __atomic_load_n( &refusals, __ATOMIC_ACQUIRE );
+
+    *last = __atomic_load_n( &refused_size, __ATOMIC_RELAXED );
+    return count;
+}
+
 static size_t small_allocation_size( struct _reent *reent, void *pointer )
 {
     /* Newlib's usable size excludes one word of the allocated chunk. */
@@ -55,6 +75,7 @@ retry:
     if (!result && !allocation_depth && ballast_give( reent, size )) return wine_nx_native_malloc( reent, size );
     if (!allocation_depth && result)
         __atomic_fetch_add( &small_used, small_allocation_size( reent, result ), __ATOMIC_RELAXED );
+    else if (!allocation_depth && size) note_refusal( size );
     return result;
 }
 
@@ -81,6 +102,8 @@ retry:
         return wine_nx_native_calloc( reent, count, size );
     if (!allocation_depth && result)
         __atomic_fetch_add( &small_used, small_allocation_size( reent, result ), __ATOMIC_RELAXED );
+    else if (!allocation_depth && count && size)
+        note_refusal( count > SIZE_MAX / size ? SIZE_MAX : count * size );
     return result;
 }
 
@@ -194,6 +217,7 @@ retry:
             return wine_nx_native_memalign( reent, alignment, size );
         if (!allocation_depth && result)
             __atomic_fetch_add( &small_used, small_allocation_size( reent, result ), __ATOMIC_RELAXED );
+        else if (!allocation_depth && size) note_refusal( size );
         return result;
     }
     __malloc_lock( reent );
@@ -203,7 +227,11 @@ retry:
     if (!result && heap.blocks && ballast_give_locked( size )) result = backing_alloc( &heap, floor, alignment, size );
     if (result)
         __atomic_store_n( &backing_start, heap.base + (size_t)heap.bottom * BACKING_UNIT, __ATOMIC_RELEASE );
-    else reent->_errno = ENOMEM;
+    else
+    {
+        reent->_errno = ENOMEM;
+        note_refusal( size );
+    }
     __malloc_unlock( reent );
     return result;
 }
@@ -283,6 +311,7 @@ retry:
             return wine_nx_native_realloc( reent, pointer, size );
         if (!allocation_depth && (result || !size))
             __atomic_fetch_add( &small_used, small_allocation_size( reent, result ) - previous, __ATOMIC_RELAXED );
+        else if (!allocation_depth) note_refusal( size );
         return result;
     }
     if (!size) { __wrap__free_r( reent, pointer ); return NULL; }

@@ -44,6 +44,8 @@ extern void  wine_nx_pointer_set_pos( int x, int y );
 extern void  wine_nx_pointer_follow( int x, int y );
 extern void  wine_nx_cursor_show( int visible );
 extern void  wine_nx_runtime_trace( const char *msg ) __attribute__((weak));
+/* horizon-wine/source/thread_profile.c: where this thread's x86 code is. */
+extern size_t wine_nx_guest_x86_here( const void *teb, char *buf, size_t size ) __attribute__((weak));
 extern int   wine_nx_runtime_verbose __attribute__((weak));
 /* Whether the runtime's OpenGL compositor presents the screen instead of the
  * framebuffer (starting it on the first call); each window surface then feeds
@@ -1080,6 +1082,14 @@ static void nx_note_dialog( HWND hwnd )
     snprintf( line + len, sizeof(line) - len, "\"%s", &wine_nx_screen_has_surface && wine_nx_screen_has_surface()
               ? " (not on the screen: an OpenGL or Vulkan surface has it)" : "" );
     wine_nx_runtime_trace( line );
+    /* Who showed it: MessageBox shows its box on the thread that called it,
+     * so the game's code that asked is on this thread's x86 stack -- DmC's
+     * "Pure virtual function being called" came from its RenderingThread. */
+    if (&wine_nx_guest_x86_here && wine_nx_guest_x86_here( NtCurrentTeb(), text, sizeof(text) ))
+    {
+        snprintf( line, sizeof(line), "[DIALOG] shown by thread %04x, %s", (unsigned int)GetCurrentThreadId(), text );
+        wine_nx_runtime_trace( line );
+    }
 }
 
 /* 0 when dialog-ok=0 in the game's settings (runtime.c). */
