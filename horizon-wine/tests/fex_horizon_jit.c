@@ -9,9 +9,36 @@ static void *test_calloc(size_t count, size_t size)
     if (fail_metadata && !--fail_metadata) return NULL;
     return calloc(count, size);
 }
+/* An arena's block of the heap is asked for without the heap's reserve
+ * (native_heap.c, wine_nx_native_ballast_keep). */
+static unsigned int keep_depth, backing_calls;
+static void *test_aligned_alloc(size_t alignment, size_t size)
+{
+    assert(keep_depth == 1);
+    ++backing_calls;
+    return aligned_alloc(alignment, size);
+}
 #define calloc test_calloc
+#define aligned_alloc test_aligned_alloc
 #include "../source/fex_jit.c"
+#undef aligned_alloc
 #undef calloc
+void wine_nx_native_ballast_keep(int keep)
+{
+    if (keep) ++keep_depth;
+    else { assert(keep_depth); --keep_depth; }
+}
+
+/* [MEMUSE]'s counts match the arenas and buffers there are. */
+static void check_counts(void)
+{
+    size_t held = 0, handed = 0, mapped;
+    unsigned int count = 0, counted;
+    for (struct fex_jit_arena *arena = arenas; arena; arena = arena->next)
+        if (arena->backing) { held += arena->size; ++count; }
+    for (struct fex_jit_mapping *mapping = mappings; mapping; mapping = mapping->next) handed += mapping->size;
+    assert(wine_nx_fex_code_bytes(&mapped, &counted) == held && mapped == handed && counted == count && !keep_depth);
+}
 
 enum { OBJECT_COUNT = 128, RESERVATION_COUNT = 256 };
 static struct { size_t size; void *rw, *rx; } objects[OBJECT_COUNT];
@@ -146,7 +173,9 @@ int main(void)
     assert(!wine_nx_fex_jit_create(16 * mb, &rx[1], &rw));
     assert(!wine_nx_fex_jit_create(32 * mb, &rx[2], &rw));
     for (unsigned int i = 3; i < 16; ++i) assert(!wine_nx_fex_jit_create(64 * mb, &rx[i], &rw));
-    assert(live == 10 && peak == 10);
+    assert(live == 10 && peak == 10 && backing_calls == 10);
+    check_counts();
+    assert(wine_nx_fex_code_bytes(NULL, NULL) >= 32 * mb + 14 * 64 * mb);
     for (struct fex_jit_arena *arena = arenas; arena; arena = arena->next)
         assert(arena->size <= FEX_ARENA_MAX_SIZE);
     object_limit = live;
@@ -164,9 +193,12 @@ int main(void)
                    (uintptr_t)rx[j] + wine_nx_fex_jit_size(rx[j]) <= (uintptr_t)rx[i]);
     }
     assert(!wine_nx_fex_jit_release() && !live && !reservation_size && !arenas);
+    check_counts();
     for (unsigned int i = 0; i < 96; ++i) assert(!wine_nx_fex_jit_create(4096, &rx[i], &rw));
+    check_counts();
     assert(live == 1);
     for (unsigned int i = 0; i < 96; i += 2) assert(!wine_nx_fex_jit_close(rx[i]));
+    check_counts();
     for (unsigned int i = 0; i < 96; i += 2)
     {
         assert(!wine_nx_fex_jit_create(4096, &extra, &rw) && extra == rx[i]);
@@ -203,6 +235,7 @@ int main(void)
     assert(wine_nx_fex_jit_create(mb, &extra, &rw) == ENOMEM && !extra && !rw && live == 1);
     assert(reservation_size == 2 * (FEX_ARENA_FIRST_SIZE + FEX_ARENA_LARGE_ALIGNMENT + 65536));
     assert(!mappings && arenas && !arenas->ready && !arenas->users);
+    check_counts();
     assert(!wine_nx_fex_jit_create(mb, &extra, &rw) && live == 2);
     assert(!wine_nx_fex_jit_release() && !live && !reservation_size && !arenas);
     for (unsigned int op = CodeMapOperation_UnmapOwner; op <= CodeMapOperation_UnmapSlave; ++op)
@@ -223,6 +256,7 @@ int main(void)
     capacity = arenas->size;
     fail_close = 1;
     assert(wine_nx_fex_jit_release() == capacity && live == 1 && mappings && !mappings->next);
+    check_counts();
     assert(wine_nx_fex_jit_size(rx[0]) == mb && !wine_nx_fex_jit_size(rx[2]));
     assert(!wine_nx_fex_jit_create(mb, &extra, &rw) && live == 2);
     assert(!wine_nx_fex_jit_release() && !live && !reservation_size && !mappings);
@@ -268,5 +302,8 @@ int main(void)
     assert(arenas->size == FEX_JIT_MAX_SIZE &&
            arenas->reservation_size == FEX_JIT_MAX_SIZE + 2 * 65536);
     assert(!wine_nx_fex_jit_release() && !live && !reservation_size);
-    puts("FEX Horizon JIT: pooled buffers, object limits, hole reuse, aligned aliases, mapping-resource retries and failure cleanup passed");
+    check_counts();
+    assert(!wine_nx_fex_code_bytes(NULL, NULL));
+    puts("FEX Horizon JIT: pooled buffers, object limits, hole reuse, aligned aliases, mapping-resource retries, "
+         "failure cleanup, arenas without the heap's reserve and their counts passed");
 }

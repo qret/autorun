@@ -22,5 +22,7 @@ size_t wine_nx_native_heap_free_exact(void);
 void wine_nx_native_heap_note_small_allocation( size_t size );
 void wine_nx_native_heap_stats( struct wine_nx_native_heap_stats *stats );
 size_t wine_nx_native_ballast_tick( unsigned int *given, unsigned int *taken, size_t *largest );
+void wine_nx_native_ballast_keep( int keep );
+void wine_nx_native_ballast_info( size_t *last_request, unsigned int *kept );
 
 #endif

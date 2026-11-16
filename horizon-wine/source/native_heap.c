@@ -107,19 +107,52 @@ static size_t free_lower_bound_locked(void)
 #define WINE_NX_BALLAST_MARGIN (128 * (size_t)1048576)
 #endif
 static void *ballast;
-static unsigned int ballast_given, ballast_taken;
+static unsigned int ballast_given, ballast_taken, ballast_kept;
+static size_t ballast_last_request;
+/* Set by a caller whose failure costs only time, around its allocation:
+ * FEX's code arenas (fex_jit.c), which halve their size and, at the least,
+ * have FEX clear its code cache and translate again. The reserve went to
+ * whichever request failed first, and a 128 MB arena asked for ahead of need
+ * could take all 192 MB a moment before the game's pages or the GPU driver
+ * needed them. */
+static __thread unsigned int ballast_keep_depth;
 
 /* Given back only for a request that could then fit: one larger than all
  * that would be free (a program asking for gigabytes to see what it gets,
- * a size gone wrong) would take the reserve and still fail. */
+ * a size gone wrong) would take the reserve and still fail. Nor for a
+ * request made under wine_nx_native_ballast_keep, which is only counted. */
 static int ballast_give_locked( size_t size )
 {
     if (!ballast || size > free_lower_bound_locked() + WINE_NX_BALLAST_SIZE) return 0;
+    if (ballast_keep_depth)
+    {
+        ballast_kept++;
+        return 0;
+    }
     backing_free( &heap, ballast );
     __atomic_store_n( &backing_start, heap.base + (size_t)heap.bottom * BACKING_UNIT, __ATOMIC_RELEASE );
     ballast = NULL;
     ballast_given++;
+    ballast_last_request = size;
     return 1;
+}
+
+/* Between keep(1) and keep(0) on this thread, a failed allocation does not
+ * take the reserve; calls nest. */
+void wine_nx_native_ballast_keep( int keep )
+{
+    if (keep) ballast_keep_depth++;
+    else if (ballast_keep_depth) ballast_keep_depth--;
+}
+
+/* For [MEMUSE]: the size of the request the reserve last went to, and how
+ * often a request under wine_nx_native_ballast_keep was refused it. */
+void wine_nx_native_ballast_info( size_t *last_request, unsigned int *kept )
+{
+    __malloc_lock( _REENT );
+    *last_request = ballast_last_request;
+    *kept = ballast_kept;
+    __malloc_unlock( _REENT );
 }
 
 static int ballast_give( struct _reent *reent, size_t size )

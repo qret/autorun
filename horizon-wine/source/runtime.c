@@ -1686,14 +1686,41 @@ static void runtime_report_interpreter(void)
             unsigned long long cache = (unsigned long long)wine_nx_sd_cache_mb() << 20;
             /* The reserve is in used too, as a block of the heap: not the rest. */
             unsigned long long known = program + vulkan + cache + runtime_reserve.held;
+            unsigned long long rest = used > known ? used - known : 0;
+            /* The rest taken apart where it can be counted, every field after
+             * those the log parsers read: the code memory of
+             * FEX's arenas (and what of it FEX was handed) and of Box64's,
+             * the native stacks of the threads the profiler lists, and what
+             * is left -- the GPU driver, Wine, modules, other threads. Then
+             * the size of the request the reserve last went to and how often
+             * FEX's arenas were refused it (native_heap.c). */
+            size_t fex_mapped = 0, reserve_request = 0;
+            unsigned int fex_arenas = 0, stack_threads = 0, reserve_kept = 0;
+            unsigned long long fex_code = 0, box64_code = 0, stacks, counted;
 
+#ifdef WINE_NX_FEX
+            fex_code = wine_nx_fex_code_bytes( &fex_mapped, &fex_arenas );
+#endif
+#ifdef WINE_NX_BOX64_DYNAREC
+            {
+                extern uint64_t wine_nx_box64_arena_bytes;
+                box64_code = __atomic_load_n( &wine_nx_box64_arena_bytes, __ATOMIC_RELAXED );
+            }
+#endif
+            stacks = wine_nx_thread_stack_bytes( &stack_threads );
+            counted = fex_code + box64_code + stacks;
+            wine_nx_native_ballast_info( &reserve_request, &reserve_kept );
             log_line( "[MEMUSE] used_mb=%llu program_mb=%llu vulkan_mb=%llu sdcache_mb=%llu rest_mb=%llu free_mb=%llu "
                       "largest_free_mb=%zu reserve=%s reserve_given=%u reserve_taken=%u "
-                      "(rest: GPU driver, FEX code, Wine, modules, stacks; reserve: 192 MB given back when an "
-                      "allocation fails)", used >> 20, program >> 20, vulkan >> 20,
-                      cache >> 20, used > known ? (used - known) >> 20 : 0, heap_free >> 20,
+                      "fex_code_mb=%llu fex_mapped_mb=%llu fex_arenas=%u box64_code_mb=%llu stacks_mb=%llu "
+                      "stack_threads=%u other_mb=%llu reserve_last_kb=%llu reserve_kept=%u "
+                      "(rest: FEX and Box64 code, stacks, other: GPU driver, Wine, modules; reserve: 192 MB given "
+                      "back when an allocation fails, not for FEX code)", used >> 20, program >> 20, vulkan >> 20,
+                      cache >> 20, rest >> 20, heap_free >> 20,
                       runtime_reserve.largest >> 20, runtime_reserve.held ? "held" : "free", runtime_reserve.given,
-                      runtime_reserve.taken );
+                      runtime_reserve.taken, fex_code >> 20, (unsigned long long)fex_mapped >> 20, fex_arenas,
+                      box64_code >> 20, stacks >> 20, stack_threads, rest > counted ? (rest - counted) >> 20 : 0,
+                      (unsigned long long)reserve_request >> 10, reserve_kept );
         }
 
         /* read_mb is what the program asked for and sd_mb what the card gave:

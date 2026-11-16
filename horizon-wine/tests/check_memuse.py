@@ -8,8 +8,11 @@ reserve, a block of the heap, out of the rest. The reserve is taken again by
 the log flusher every ten seconds, verbose log or not, not by the
 non-verbose report alone. mesa-switch reads NOUVEAU_HORIZON_BO_CACHE_MB in MB
 when it makes a device (nouveau_horizon_device_bo_cache_init), so the runtime
-sets it before the game starts, keeping a value set before it. The counting
-code is cut out of the sources and run; mutants of it must fail."""
+sets it before the game starts, keeping a value set before it. The rest is
+taken apart after the fields the log parsers read: FEX's and
+Box64's code memory, the native stacks of the threads the profiler lists
+(thread_profile.c) and what is left, then where the reserve last went. The
+counting code is cut out of the sources and run; mutants of it must fail."""
 from pathlib import Path
 import os
 import re
@@ -78,7 +81,10 @@ def runtime_memuse(runtime):
     reserve = re.search(r'^static struct\n\{\n    size_t held, largest;\n.*?^\} runtime_reserve;\n',
                         runtime, re.M | re.S).group(0)
     unit = r'''
+#define WINE_NX_FEX
+#define WINE_NX_BOX64_DYNAREC
 #include <assert.h>
+#include <stdint.h>
 #include <stdio.h>
 #include <string.h>
 struct mallinfo { size_t arena, fordblks; };
@@ -88,6 +94,13 @@ char *fake_heap_start = (char *)0x100000000ull, *fake_heap_end = (char *)(0x1000
 __attribute__((weak)) unsigned long long horizon_memory_program_bytes(void) { return 1500ull << 20; }
 __attribute__((weak)) unsigned long long wine_nx_vulkan_live_bytes(void) { return 400ull << 20; }
 unsigned int wine_nx_sd_cache_mb( void ) { return 64; }
+/* The rest taken apart: FEX's arenas 112 MB (40 handed out), Box64's 16, stacks. */
+static unsigned long long stack_total = 50ull << 20;
+size_t wine_nx_fex_code_bytes( size_t *mapped, unsigned int *arenas_held )
+{ *mapped = 40ull << 20; *arenas_held = 3; return 112ull << 20; }
+size_t wine_nx_thread_stack_bytes( unsigned int *threads ) { *threads = 50; return stack_total; }
+void wine_nx_native_ballast_info( size_t *last_request, unsigned int *kept ) { *last_request = 4608ull << 10; *kept = 2; }
+uint64_t wine_nx_box64_arena_bytes = 16ull << 20;
 static char line[1024];
 #define log_line(...) snprintf( line, sizeof(line), __VA_ARGS__ )
 ''' + reserve + r'''
@@ -100,13 +113,23 @@ int main(void)
     /* used: 3200 - (100 + 200) = 2900; known 1500 + 400 + 64 (+ 192 held). */
     report();
     assert( strstr( line, "used_mb=2900 " ) && strstr( line, " rest_mb=936 " ) && strstr( line, "reserve=free" ) );
+    /* What the log parsers read stays first, the rest's parts after. */
+    assert( strstr( line, "[MEMUSE] used_mb=2900 program_mb=1500 vulkan_mb=400 sdcache_mb=64 rest_mb=936 free_mb=300 "
+                          "largest_free_mb=0 reserve=free reserve_given=0 reserve_taken=0 fex_code_mb=" ) == line );
+    assert( strstr( line, " reserve_taken=0 fex_code_mb=112 fex_mapped_mb=40 fex_arenas=3 box64_code_mb=16 "
+                          "stacks_mb=50 stack_threads=50 other_mb=758 reserve_last_kb=4608 reserve_kept=2 (" ) );
+    assert( strstr( line, "reserve: 192 MB given back when an allocation fails" ) );
     runtime_reserve.held = 192ull << 20;
     runtime_reserve.largest = 300ull << 20;
     runtime_reserve.given = 2;
     runtime_reserve.taken = 3;
     report();
     assert( strstr( line, " rest_mb=744 " ) && strstr( line, "largest_free_mb=300 " ) &&
-            strstr( line, "reserve=held reserve_given=2 reserve_taken=3 " ) );
+            strstr( line, "reserve=held reserve_given=2 reserve_taken=3 " ) && strstr( line, " other_mb=566 " ) );
+    /* Parts counted beyond the rest leave nothing, not a wrapped number. */
+    stack_total = 900ull << 20;
+    report();
+    assert( strstr( line, " stacks_mb=900 " ) && strstr( line, " other_mb=0 " ) );
     puts( line );
     return 0;
 }
@@ -137,7 +160,57 @@ def compiles_and_runs(name, unit):
 
 
 vulkan = (root / 'dlls/win32u/vulkan.c').read_text()
+def thread_stacks(profile):
+    """stacks_mb: the native stacks libnx allocated for the threads the
+    profiler lists (thread_profile.c), noted as each registers."""
+    register = function(profile, 'void wine_nx_thread_register( char kind, unsigned int tid, void *teb )')
+    assert 'registry[slot].stack = nx_thread_own_stack();' in register
+    return r'''
+#include <assert.h>
+#include <pthread.h>
+#include <stddef.h>
+typedef unsigned int Handle;
+typedef struct { Handle handle; int owns_stack_mem; void *stack_mem; size_t stack_sz; } Thread;
+static Thread current;
+static Thread *threadGetSelf(void) { return &current; }
+#define NX_PROF_MAX_THREADS 4
+static pthread_mutex_t registry_mutex = PTHREAD_MUTEX_INITIALIZER;
+static struct { Handle handle; size_t stack; } registry[NX_PROF_MAX_THREADS];
+''' + function(profile, 'static size_t nx_thread_own_stack( void )') + \
+        function(profile, 'size_t wine_nx_thread_stack_bytes( unsigned int *threads )') + r'''
+int main(void)
+{
+    unsigned int threads;
+    current = (Thread){ .owns_stack_mem = 1, .stack_sz = 1 << 20 };
+    registry[0] = (typeof(registry[0])){ 7, nx_thread_own_stack() };
+    /* A stack its creator gave was not taken by libnx: not counted. */
+    current = (Thread){ .owns_stack_mem = 0, .stack_sz = 4 << 20 };
+    registry[2] = (typeof(registry[0])){ 9, nx_thread_own_stack() };
+    /* A slot let go keeps its old size; it is not a thread. */
+    registry[3] = (typeof(registry[0])){ 0, 1 << 20 };
+    assert( wine_nx_thread_stack_bytes( &threads ) == 1 << 20 && threads == 2 );
+    return 0;
+}
+'''
+
+
+profile = (root / 'horizon-wine/source/thread_profile.c').read_text()
 runtime = (root / 'horizon-wine/source/runtime.c').read_text()
+assert compiles_and_runs('stacks', thread_stacks(profile)), 'thread stacks'
+for name, (old, new) in {
+    'stack its creator gave counted': ('self && self->owns_stack_mem ? self->stack_sz : 0;', 'self ? self->stack_sz : 0;'),
+    'empty slots counted': ('        if (!registry[i].handle) continue;\n        bytes += registry[i].stack;',
+                            '        bytes += registry[i].stack;'),
+}.items():
+    assert profile.count(old) == 1, name
+    assert not compiles_and_runs('stacks-mutant', thread_stacks(profile.replace(old, new))), f'mutant survived: {name}'
+    print(f'mutant fails as it should: {name}')
+try:
+    thread_stacks(profile.replace('        registry[slot].stack = nx_thread_own_stack();\n', ''))
+except AssertionError:
+    print('mutant fails as it should: stack not noted as a thread registers')
+else:
+    raise AssertionError('mutant survived: stack not noted as a thread registers')
 assert compiles_and_runs('vulkan', vulkan_counts(vulkan)), 'Vulkan counts'
 vulkan_sites(vulkan)
 assert compiles_and_runs('memuse', runtime_memuse(runtime)), '[MEMUSE] line'
@@ -173,6 +246,11 @@ for name, (old, new) in {
 
 memuse_mutants = {
     'reserve in the rest': ('cache + runtime_reserve.held;', 'cache;'),
+    'stacks left in other': ('fex_code + box64_code + stacks;', 'fex_code + box64_code;'),
+    'Box64 code left in other': ('fex_code + box64_code + stacks;', 'fex_code + stacks;'),
+    'other wraps below zero': ('rest > counted ? (rest - counted) >> 20 : 0,', '(rest - counted) >> 20,'),
+    'FEX handed out for held': ('fex_code >> 20, (unsigned long long)fex_mapped >> 20,',
+                                '(unsigned long long)fex_mapped >> 20, fex_code >> 20,'),
     'largest not reported': ('runtime_reserve.largest >> 20,', '(size_t)0,'),
 }
 for name, (old, new) in memuse_mutants.items():
