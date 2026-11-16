@@ -21,7 +21,9 @@
  * the version of its resource, the console's language; a few values whose
  * data no name tells are known for their key (horizon_fill_known). Serials,
  * CD keys and the like are not guessed, only named in the log. Nothing there
- * already is changed, nor anything outside the game's keys. */
+ * already is changed, nor anything outside the game's keys. A Unity player's
+ * key, which its app.info names, is the game's too, and the quality level it
+ * asks for there and has not saved is the first ([UNITY] lines). */
 
 #include <stdio.h>
 #include <string.h>
@@ -56,7 +58,28 @@ struct horizon_registry_fill
     char exe[520];       /* Windows form */
     char version[64];    /* empty: the resource has none */
     char language[32];   /* empty: unknown */
+    /* A Unity player's key, HKCU\Software\<company>\<product> from its
+     * app.info (horizon_fill_unity): normalized as horizon_fill_owner gives
+     * it, and as written there for the log. Empty: no Unity player. */
+    char unity[2 * HORIZON_FILL_NAME + 2];
+    char unity_shown[2 * HORIZON_FILL_NAME + 2];
 };
+
+/* The value a Unity player keeps its quality level in, the index of one of
+ * the levels in its Quality settings: PlayerPrefs' "UnityGraphicsQuality"
+ * with the suffix "_h" and the djb2 hash of the name, h = h * 33 ^ c from
+ * 5381 (horizon_fill_unity_hash). The first level, 0, is as a rule the
+ * lowest; Unity's own templates start at "Very Low" or "Fastest", with
+ * textures at half size. */
+#define HORIZON_FILL_UNITY_QUALITY "UnityGraphicsQuality"
+
+static inline unsigned int horizon_fill_unity_hash( const char *name )
+{
+    unsigned int hash = 5381;
+
+    while (*name) hash = hash * 33 ^ (unsigned char)*name++;
+    return hash;
+}
 
 /* A name as it is compared: letters and digits only, lower case, a leading
  * "The " left out ("The Witcher" is the key of witcher.exe); other bytes of
@@ -122,6 +145,32 @@ static inline int horizon_fill_add( struct horizon_registry_fill *fill, const ch
     snprintf( fill->names[fill->count].why, sizeof(fill->names[0].why), "%s \"%.*s\"", source, (int)len, text );
     fill->names[fill->count].product = product;
     fill->count++;
+    return 1;
+}
+
+/* A Unity player's app.info, text of two lines, its company's name and its
+ * product's as in its Player settings: the key its PlayerPrefs, quality level
+ * among them, live in. Returns whether it named one. */
+static inline int horizon_fill_unity( struct horizon_registry_fill *fill, const char *text, size_t len )
+{
+    char company[HORIZON_FILL_NAME], product[HORIZON_FILL_NAME];
+    const char *end = memchr( text, '\n', len ), *second;
+    size_t first, rest;
+
+    fill->unity[0] = fill->unity_shown[0] = 0;
+    if (!end) return 0;
+    first = end - text;
+    second = end + 1;
+    rest = len - first - 1;
+    if (first && text[first - 1] == '\r') first--;
+    if ((end = memchr( second, '\n', rest ))) rest = end - second;
+    if (rest && second[rest - 1] == '\r') rest--;
+    if (memchr( text, '\\', first ) || memchr( second, '\\', rest ) ||
+        !horizon_fill_normalize( text, first, company, sizeof(company) ) ||
+        !horizon_fill_normalize( second, rest, product, sizeof(product) )) return 0;
+    snprintf( fill->unity, sizeof(fill->unity), "%s\\%s", company, product );
+    snprintf( fill->unity_shown, sizeof(fill->unity_shown), "%.*s\\%.*s", (int)(first < 60 ? first : 60), text,
+              (int)(rest < 60 ? rest : 60), second );
     return 1;
 }
 
@@ -211,6 +260,12 @@ static inline int horizon_fill_owner( const struct horizon_registry_fill *fill, 
             owner = 1;
             snprintf( why, why_size, "%s", fill->names[i].why );
         }
+    }
+    /* A Unity player's own key, whatever its program is called. */
+    if (!owner && fill->unity[0] && !strcmp( hive, "HKCU\\Software\\" ) && !strcmp( normal, fill->unity ))
+    {
+        owner = 1;
+        snprintf( why, why_size, "app.info of its Unity player, \"%s\"", fill->unity_shown );
     }
     return owner;
 }
@@ -348,16 +403,33 @@ static inline unsigned int horizon_fill_wide( const char *text, unsigned short *
 }
 
 /* What to write for a value the game's key lacks: 1 with its type, data and
- * size and what it is, -1 for a serial or key, which is not guessed, 0 for a
- * value nothing is known of. */
+ * size and what it is (2 for a Unity player's quality level), -1 for a serial
+ * or key, which is not guessed, 0 for a value nothing is known of. */
 static inline int horizon_fill_value( const struct horizon_registry_fill *fill, const char *normal, const char *value,
                                       unsigned int *type, unsigned char *data, unsigned int max, unsigned int *size,
                                       char *what, size_t what_size )
 {
     const struct horizon_fill_known *known = horizon_fill_find_known( normal, value );
     const char *text = NULL, *kind_name = NULL;
+    char quality[48];
 
     *size = 0;
+    /* A Unity player with no quality level saved starts at the one its build
+     * chose, as a rule one of the highest; 64-bit Unity games ran out of
+     * the heap's 3 GB with their textures. The first
+     * level, which every player has, takes the least. A level the player
+     * chose is there and is not asked for. */
+    snprintf( quality, sizeof(quality), "%s_h%u", HORIZON_FILL_UNITY_QUALITY,
+              horizon_fill_unity_hash( HORIZON_FILL_UNITY_QUALITY ) );
+    if (fill->unity[0] && !strcmp( normal, fill->unity ) && !strcasecmp( value, quality ) && max >= 4)
+    {
+        memset( data, 0, 4 );
+        *type = 4;  /* REG_DWORD */
+        *size = 4;
+        snprintf( what, what_size, "0 (REG_DWORD): the first of its quality levels, as a rule the lowest, "
+                  "for less memory; the game's menu still changes it" );
+        return 2;
+    }
     if (known)
     {
         if (known->size > max) return 0;

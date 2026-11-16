@@ -4,7 +4,9 @@
 a key under Software the game asks for and lacks is made when one of its
 names names it, persistent, and a value it asks for in such a key is written
 when its name or its key says what it holds; others' keys, values already
-there and serials are left alone. Runs tests/registry_server.c (test_fill) as
+there and serials are left alone. A Unity player's key, named by its
+app.info, is the game's, and the quality level it lacks there is the first
+(DWORD 0, a [UNITY] line). Runs tests/registry_server.c (test_fill) as
 it is, then makes sure each of a few mutants of the two headers fails it, and
 that runtime.c gives the server the game's names before the game starts and
 leaves Zero Hour to its own fix.
@@ -44,6 +46,15 @@ assert 'generals_folder_kind' in prepare and 'GENERALS_FOLDER_ZH' in prepare
 for key in ('"CompanyName"', '"ProductName"', '"InternalName"', '"OriginalFilename"', '"ProductVersion"'):
     assert key in prepare, key
 assert 'fill->enabled = 1;' in prepare
+# A Unity player's key from its app.info, read once the fill is on, before
+# it is enabled, and enough alone when no other name was found.
+unity = runtime[runtime.index('static void runtime_unity_quality('):]
+unity = unity[:unity.index('\n}\n')]
+assert 'if (!game_profile_unity_player( target, data, sizeof(data) )) return;' in unity
+assert 'snprintf( path, sizeof(path), "%s/app.info", data );' in unity
+assert 'if (!horizon_fill_unity( fill, text, len ))' in unity
+assert prepare.index('if (!runtime_registry_fill_game)') < prepare.index('    runtime_unity_quality( target, fill );\n') < \
+    prepare.index('    if (!fill->count && !fill->unity[0])\n') < prepare.rindex('fill->enabled = 1;')
 assert prepare.rindex('fill->enabled = 1;') > prepare.rindex('horizon_fill_add(')
 settings = (root / 'horizon-wine/source/launcher_settings.h').read_text()
 assert 'settings->registry_fill = launcher_setting_state( kv, "registry-fill" ) != 0;' in settings
@@ -105,6 +116,18 @@ mutants = {
     'known value for any key ending so': ('f', [('            (key < len && normal[len - key - 1] != \'\\\\\')) continue;',
                                                  '            0) continue;')]),
     'folder for a version': ('f', [('    case HORIZON_FILL_VERSION: text = fill->version;', '    case HORIZON_FILL_VERSION: text = fill->folder;')]),
+    'Unity hash added, not xored': ('f', [('    while (*name) hash = hash * 33 ^ (unsigned char)*name++;',
+                                          '    while (*name) hash = hash * 33 + (unsigned char)*name++;')]),
+    'Unity quality the highest': ('f', [('        memset( data, 0, 4 );\n', '        memset( data, 0xff, 4 );\n')]),
+    'Unity quality as a string': ('f', [('        *type = 4;  /* REG_DWORD */', '        *type = 1;')]),
+    'Unity quality in any key': ('f', [('    if (fill->unity[0] && !strcmp( normal, fill->unity ) && !strcasecmp( value, quality ) && max >= 4)',
+                                        '    if (fill->unity[0] && !strcasecmp( value, quality ) && max >= 4)')]),
+    'Unity key in the machine\'s hive': ('f', [('!strcmp( hive, "HKCU\\\\Software\\\\" ) && ', '')]),
+    'Unity key not owned': ('f', [('    if (!owner && fill->unity[0] && ', '    if (0 && fill->unity[0] && ')]),
+    'Unity product line taken whole': ('f', [('    if ((end = memchr( second, \'\\n\', rest ))) rest = end - second;\n', '')]),
+    'Unity one line taken': ('f', [('    if (!end) return 0;\n    first = end - text;',
+                                    '    if (!end) end = text + len;\n    first = end - text;')]),
+    'Unity line tagged as the others': ('s', [('fill > 1 ? "[UNITY]" : "[REGFILL]"', '"[REGFILL]"')]),
     'line written under the lock': ('s', [('    if (fill[0] && &wine_nx_runtime_trace) wine_nx_runtime_trace( fill );\n', ''),
                                           ('done:\n    pthread_mutex_unlock( &horizon_server_objects_mutex );\n',
                                            'done:\n    if (fill[0] && &wine_nx_runtime_trace) wine_nx_runtime_trace( fill );\n'

@@ -126,6 +126,18 @@ mutants = {
     'the option not told apart': ('!strcmp( profile->fex_option, option->name ) &&', ''),
     'Unity without page tracking': ('"FEX_SMCCHECKS", "mtrack",', '"FEX_SMCCHECKS", "none",'),
     'IL2CPP taken for Mono': ('    if (game_profile_file( path, folder, "GameAssembly.dll" )) return 0;\n', ''),
+    'Unity player without its data folder': (
+        '    if (stem <= 0 || n < 0 || (size_t)n >= size || stat( data, &st ) || !S_ISDIR( st.st_mode )) return 0;',
+        '    if (stem <= 0 || n < 0 || (size_t)n >= size) return 0;'),
+    'Unity player without UnityPlayer.dll': (
+        '    return game_profile_file( path, folder, "UnityPlayer.dll" ) || game_profile_file( path, folder, "GameAssembly.dll" ) ||',
+        '    return game_profile_file( path, folder, "GameAssembly.dll" ) ||'),
+    'Unity player without IL2CPP': (
+        ' || game_profile_file( path, folder, "GameAssembly.dll" ) ||\n           game_profile_unity_mono( path );',
+        ' ||\n           game_profile_unity_mono( path );'),
+    'Unity player\'s backslashes kept': ("path[i] = (target[i] == '\\\\') ? '/' : target[i];", 'path[i] = target[i];'),
+    'Unity player any program': (
+        '           game_profile_unity_mono( path );\n}', '           1;\n}'),
 }
 for name, (old, new) in mutants.items():
     assert header.count(old) == 1, name

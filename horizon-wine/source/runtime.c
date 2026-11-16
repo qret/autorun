@@ -3635,6 +3635,34 @@ static void runtime_gog_registry( const char *target )
 
 extern struct horizon_registry_fill horizon_registry_fill;  /* horizon_registry_server.h */
 
+/* A Unity player's key, from <game>_Data/app.info, for the registry server to
+ * give a missing quality level the first one (horizon_fill_value). */
+static void runtime_unity_quality( const char *target, struct horizon_registry_fill *fill )
+{
+    char data[1024], path[1100], text[2 * HORIZON_FILL_NAME * 4 + 8];
+    size_t len;
+    FILE *f;
+
+    if (!game_profile_unity_player( target, data, sizeof(data) )) return;
+    snprintf( path, sizeof(path), "%s/app.info", data );
+    if (!(f = fopen( path, "rb" )))
+    {
+        log_line( "[UNITY] no app.info in %s: its quality level is left to it", data );
+        return;
+    }
+    len = fread( text, 1, sizeof(text) - 1, f );
+    fclose( f );
+    text[len] = 0;
+    if (!horizon_fill_unity( fill, text, len ))
+    {
+        log_line( "[UNITY] %s names no company and product: its quality level is left to it", path );
+        return;
+    }
+    log_line( "[UNITY] HKCU\\Software\\%s (app.info): a quality level it asks for and has not saved is set to 0, "
+              "the first, as a rule the lowest; one chosen in the game is kept; registry-fill=0 turns it off",
+              fill->unity_shown );
+}
+
 /* What the registry server needs to fill in the keys of a game copied without
  * its installer (horizon_registry_fill.h), before the game asks: its names,
  * from the version resource of its program, the program's own and its
@@ -3716,11 +3744,12 @@ static void runtime_registry_fill_prepare( const char *target )
     }
     if (target_to_dos_path( target, dos, sizeof(dos) )) snprintf( fill->exe, sizeof(fill->exe), "%s", dos );
     horizon_fill_language( runtime_locale, fill->language, sizeof(fill->language) );
+    runtime_unity_quality( target, fill );
     names[0] = 0;
     for (i = 0; i < fill->count; i++)
         at += snprintf( names + at, at < sizeof(names) ? sizeof(names) - at : 0, "%s%s%s", i ? ", " : "",
                         fill->names[i].name, fill->names[i].product ? "" : " (company)" );
-    if (!fill->count)
+    if (!fill->count && !fill->unity[0])
     {
         log_line( "[REGFILL] no name of this game to know its keys by: its missing keys are only named ([REGMISS])" );
         return;

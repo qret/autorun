@@ -36,6 +36,14 @@ static const struct game_profile *find( const char *name )
     return game_profile_find( path );
 }
 
+static int unity_player( const char *name, char *data, size_t size )
+{
+    char path[1024];
+
+    snprintf( path, sizeof(path), "%s/%s", root, name );
+    return game_profile_unity_player( path, data, size );
+}
+
 static const struct game_profile *named( const char *name )
 {
     for (size_t i = 0; i < sizeof(game_profiles) / sizeof(game_profiles[0]); i++)
@@ -140,6 +148,40 @@ int main(void)
     folder( "Dir/MonoBleedingEdge/EmbedRuntime" );
     folder( "Dir/MonoBleedingEdge/EmbedRuntime/mono-2.0-bdwgc.dll" );
     assert( !find( "Dir/Game.exe" ) );
+
+    /* Any Unity player, for its quality level (runtime_unity_quality):
+     * Mono's, IL2CPP's, one with UnityPlayer.dll; its <game>_Data back. */
+    {
+        char data[1024], small[8];
+        size_t length;
+
+        assert( unity_player( "Baldi/BALDI.exe", data, sizeof(data) ) );
+        length = strlen( data );
+        assert( length > 16 && !strcmp( data + length - 16, "Baldi/BALDI_Data" ) );
+        snprintf( path, sizeof(path), "%s/Baldi\\BALDI.exe", root );
+        assert( game_profile_unity_player( path, data, sizeof(data) ) && !strcmp( data + strlen( data ) - 16, "Baldi/BALDI_Data" ) );
+        assert( !game_profile_unity_player( path, small, sizeof(small) ) );
+        assert( unity_player( "Old/Game.exe", data, sizeof(data) ) );
+        assert( unity_player( "Il2cpp/Game.exe", data, sizeof(data) ) );
+        assert( !unity_player( "Baldi/Other.exe", data, sizeof(data) ) );
+        assert( !unity_player( "Baldi/BALDI.dll", data, sizeof(data) ) );
+        assert( !unity_player( "Dir/Game.exe", data, sizeof(data) ) );
+        folder( "Player" );
+        folder( "Player/Game_Data" );
+        assert( !unity_player( "Player/Game.exe", data, sizeof(data) ) );
+        folder( "Player/UnityPlayer.dll" );
+        assert( !unity_player( "Player/Game.exe", data, sizeof(data) ) );
+        folder( "Player2" );
+        file( "Player2/UnityPlayer.dll" );
+        file( "Player2/Game_Data" );
+        assert( !unity_player( "Player2/Game.exe", data, sizeof(data) ) );
+        folder( "Player3" );
+        folder( "Player3/Game_Data" );
+        file( "Player3/UnityPlayer.dll" );
+        assert( unity_player( "Player3/Game.exe", data, sizeof(data) ) );
+        /* Not a profile: IL2CPP and UnityPlayer.dll alone leave FEX as it is. */
+        assert( !find( "Player3/Game.exe" ) );
+    }
 
     /* A path longer than the helper's buffers is no game. */
     p = malloc( 4096 );

@@ -211,6 +211,12 @@ static void test_misses(void)
     assert(traced_count == before && horizon_registry_misses == HORIZON_REGISTRY_MISS_LIMIT);
     puts("Registry misses: Software only, without Windows' and Wine's branches, once each, 40 at most passed");
 }
+/* Nothing made or written since line from: misses named at most. */
+static int no_fill_since(unsigned int from)
+{
+    for (; from < traced_count; from++) if (strncmp(traced[from], "[REGMISS] ", 10)) return 0;
+    return 1;
+}
 /* A string value's UTF-16 as ASCII, for the checks below. */
 static int payload_is(const char *text)
 {
@@ -358,8 +364,80 @@ static void test_fill(void)
     assert(traced_count == before + 4 && strstr(traced[before + 3], "The Witcher = key made (the game's: the program \"witcher\")"));
     assert(query_reply(other, "InstallFolder") == HORIZON_REG_SUCCESS && payload_is("Z:\\PC Games\\Mafia\\"));
     fill->enabled = 0;
+
+    /* A Unity player: PlayerPrefs' names carry "_h" and the djb2 hash of the
+     * name, as BALDI and CloverPit asked for them and
+     * as Unity's documentation names DeckBase_h3232628825. */
+    assert(horizon_fill_unity_hash(HORIZON_FILL_UNITY_QUALITY) == 1669003810u);
+    assert(horizon_fill_unity_hash("DeckBase") == 3232628825u);
+    assert(horizon_fill_unity_hash("Screenmanager Resolution Width") == 182942802u);
+    assert(horizon_fill_unity_hash("NotifChecked") == 2720808280u);
+    /* app.info: the company's line, then the product's. */
+    memset(fill, 0, sizeof(*fill));
+    assert(!horizon_fill_unity(fill, "Panik Arcade", 12) && !fill->unity[0]);
+    assert(!horizon_fill_unity(fill, "\nCloverPit", 10) && !fill->unity[0]);
+    assert(!horizon_fill_unity(fill, "Panik\\Arcade\nCloverPit", 22) && !fill->unity[0]);
+    assert(horizon_fill_unity(fill, "Panik Arcade\r\nCloverPit\r\n", 25));
+    assert(!strcmp(fill->unity, "panikarcade\\cloverpit") && !strcmp(fill->unity_shown, "Panik Arcade\\CloverPit"));
+    assert(horizon_fill_unity(fill, "Basically Games\nBaldi's Basics Plus", 35));
+    assert(!strcmp(fill->unity, "basicallygames\\baldisbasicsplus") &&
+           !strcmp(fill->unity_shown, "Basically Games\\Baldi's Basics Plus"));
+    /* Its key is the game's whatever the program is called (BALDI.exe names
+     * no part of it); the quality level it lacks is the first, a DWORD 0. */
+    fill->enabled = 1;
+    traced_count = 0;
+    snprintf(path, sizeof(path), "%sBasically Games\\Baldi's Basics Plus", hkcu);
+    other = open_path(0, path);
+    assert(traced_count == 1 &&
+           !strcmp(traced[0], "[REGFILL] HKCU\\Software\\Basically Games\\Baldi's Basics Plus = key made (the game's: "
+                              "app.info of its Unity player, \"Basically Games\\Baldi's Basics Plus\")"));
+    assert(query_reply(other, "UnityGraphicsQuality_h1669003810") == HORIZON_REG_SUCCESS);
+    assert(((struct horizon_get_key_value_reply *)last_reply)->type == 4 && payload_size == 4 &&
+           !payload[0] && !payload[1] && !payload[2] && !payload[3]);
+    assert(traced_count == 2 &&
+           strstr(traced[1], "[UNITY] HKCU\\Software\\Basically Games\\Baldi's Basics Plus\\"
+                             "UnityGraphicsQuality_h1669003810 = 0 (REG_DWORD): the first of its quality levels") ==
+               traced[1]);
+    before = traced_count;
+    /* Its other preferences, and the name without the hash, are its own. */
+    assert(query_reply(other, "UnityGraphicsQuality") == HORIZON_REG_NAME_NOT_FOUND);
+    assert(query_reply(other, "Screenmanager Resolution Width_h182942802") == HORIZON_REG_NAME_NOT_FOUND);
+    assert(no_fill_since(before));
+    /* Another key of the game's, by its program's name: no quality level. */
+    assert(horizon_fill_add(fill, "BALDI", 5, "the program", 1));
+    snprintf(path, sizeof(path), "%sBaldi", hkcu);
+    other = open_path(0, path);
+    assert(traced_count == before + 1 && strstr(traced[before], "Baldi = key made (the game's: the program"));
+    assert(query_reply(other, "UnityGraphicsQuality_h1669003810") == HORIZON_REG_NAME_NOT_FOUND);
+    before = traced_count;
+    assert(no_fill_since(before));
+    /* A level the player chose is kept. */
+    made = horizon_reg_create_ascii(&horizon_registry, horizon_registry_hives[1], "Software\\Panik Arcade\\CloverPit");
+    assert(made);
+    {
+        static const unsigned short quality[] = u"UnityGraphicsQuality_h1669003810";
+        static const unsigned int three = 3;
+        assert(!horizon_reg_set_value(&horizon_registry, made, quality, sizeof(quality) - 2, 4, &three, 4));
+    }
+    assert(horizon_fill_unity(fill, "Panik Arcade\nCloverPit\n", 23));
+    snprintf(path, sizeof(path), "%sPanik Arcade\\CloverPit", hkcu);
+    other = open_path(0, path);
+    assert(query_reply(other, "UnityGraphicsQuality_h1669003810") == HORIZON_REG_SUCCESS &&
+           payload_size == 4 && payload[0] == 3 && no_fill_since(before));
+    /* Not the machine's key of that name, a key below it nor the company's. */
+    assert(open_status(0, "\\Registry\\Machine\\Software\\Panik Arcade\\CloverPit") == HORIZON_REG_NAME_NOT_FOUND);
+    snprintf(path, sizeof(path), "%sPanik Arcade\\CloverPit\\Saves", hkcu);
+    assert(open_status(0, path) == HORIZON_REG_NAME_NOT_FOUND);
+    snprintf(path, sizeof(path), "%sPanik Arcade Two", hkcu);
+    assert(open_status(0, path) == HORIZON_REG_NAME_NOT_FOUND && no_fill_since(before));
+    /* Off, nothing: another player's key stays a miss. */
+    fill->enabled = 0;
+    assert(horizon_fill_unity(fill, "Ved\nMegabonk", 12));
+    snprintf(path, sizeof(path), "%sVed\\Megabonk", hkcu);
+    assert(open_status(0, path) == HORIZON_REG_NAME_NOT_FOUND && no_fill_since(before));
+    memset(fill, 0, sizeof(*fill));
     puts("Registry fill: a copied game's own keys and values made as it asks, persistent; others', values there "
-         "and serials left alone passed");
+         "and serials left alone; a Unity player's missing quality level the first passed");
 }
 static const unsigned short none[1];
 static struct horizon_reg_key *open_key(struct horizon_reg_key *base, const unsigned short *path, unsigned int len)

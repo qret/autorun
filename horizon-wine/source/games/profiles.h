@@ -79,6 +79,31 @@ static inline int game_profile_unity_mono( const char *path )
     return n >= 0 && (size_t)n < sizeof(mono) && game_profile_file( path, folder, mono );
 }
 
+/* Any Unity player, Mono's or IL2CPP's: <game>.exe beside its <game>_Data
+ * folder and UnityPlayer.dll (Unity 2017.2 on), GameAssembly.dll (IL2CPP)
+ * or a Mono runtime (game_profile_unity_mono, which an older player with
+ * its engine in the program has). data gets <game>_Data, in '/' form, where
+ * app.info names the registry key its settings go to (runtime.c,
+ * runtime_unity_quality). */
+static inline int game_profile_unity_player( const char *target, char *data, size_t size )
+{
+    char path[1024];
+    const char *slash, *dot;
+    size_t length = strlen( target ), i;
+    struct stat st;
+    int folder, stem, n;
+
+    if (length >= sizeof(path)) return 0;
+    for (i = 0; i <= length; i++) path[i] = (target[i] == '\\') ? '/' : target[i];
+    if (!(slash = strrchr( path, '/' )) || !(dot = strrchr( slash, '.' )) || strcasecmp( dot, ".exe" )) return 0;
+    folder = slash + 1 - path;
+    stem = dot - slash - 1;
+    n = snprintf( data, size, "%.*s%.*s_Data", folder, path, stem, slash + 1 );
+    if (stem <= 0 || n < 0 || (size_t)n >= size || stat( data, &st ) || !S_ISDIR( st.st_mode )) return 0;
+    return game_profile_file( path, folder, "UnityPlayer.dll" ) || game_profile_file( path, folder, "GameAssembly.dll" ) ||
+           game_profile_unity_mono( path );
+}
+
 static inline const struct game_profile *game_profile_find( const char *target )
 {
     char path[1024], suffix[256], beside[1024];
