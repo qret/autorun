@@ -19988,6 +19988,10 @@ extern __thread volatile int *wine_nx_stop_word;
 extern void wine_nx_stop_end( void );
 extern const void *wine_nx_kernel_enter( const void *frame );
 extern int wine_nx_in_runtime_code( uint64_t address ) __attribute__((weak));
+/* runtime.c: says why a parked thread stopped and ends the run. */
+extern void wine_nx_native_crash( unsigned int status, unsigned long long pc, unsigned long long address,
+                                  const void *teb ) __attribute__((weak));
+extern void wine_nx_crash_park( const void *teb ) __attribute__((weak));
 
 /* A thread asked to end (TerminateThread) ends at an exception only in the
  * program's code (a translated block's suspend doorbell among them). In the
@@ -20248,8 +20252,24 @@ unhandled_exception:
         snprintf( buf, sizeof(buf), "[EXC] unhandled status=0x%08x; parking thread", (unsigned)status );
         wine_nx_runtime_trace( buf );
         /* Park rather than returning: libnx's exception_returnentry would
-         * svcBreak and kill the process before stdio buffers flush. */
-        for (;;) svcSleepThread( 1000ULL * 1000ULL * 1000ULL );
+         * svcBreak and kill the process before stdio buffers flush. The run
+         * ends all the same, with a reason a player can read: Styx sat on a
+         * still screen for good once Mesa's shader compiler wrote through a
+         * NULL from malloc and its thread was parked here (runtime.c). */
+        {
+            struct thread_data *crashed = get_thread_data();
+            const void *teb = crashed ? crashed->teb : NULL;
+
+            if (wine_nx_native_crash)
+                wine_nx_native_crash( (unsigned)status, (unsigned long long)ctx->pc.x,
+                                      (unsigned long long)ctx->far.x, teb );
+            for (;;)
+            {
+                /* A thread of the program stops with the others then. */
+                if (wine_nx_crash_park) wine_nx_crash_park( teb );
+                svcSleepThread( 1000ULL * 1000ULL * 1000ULL );
+            }
+        }
     }
 
 #if defined(__aarch64__)

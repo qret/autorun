@@ -77,6 +77,9 @@ def runtime_memuse(runtime):
     b = runtime.index('        /* read_mb is what the program asked for', a)
     reserve = re.search(r'^static struct\n\{\n    size_t held, largest;\n.*?^\} runtime_reserve;\n',
                         runtime, re.M | re.S).group(0)
+    # What a crash report reads back without the heap's lock (wine_nx_native_crash).
+    reserve += re.search(r'^static unsigned int runtime_memuse_free_mb, runtime_memuse_largest_mb;\n'
+                         r'static int runtime_memuse_seen;\n', runtime, re.M).group(0)
     unit = r'''
 #include <assert.h>
 #include <stdio.h>
@@ -100,6 +103,7 @@ int main(void)
     /* used: 3200 - (100 + 200) = 2900; known 1500 + 400 + 64 (+ 192 held). */
     report();
     assert( strstr( line, "used_mb=2900 " ) && strstr( line, " rest_mb=936 " ) && strstr( line, "reserve=free" ) );
+    assert( runtime_memuse_seen && runtime_memuse_free_mb == 300 && runtime_memuse_largest_mb == 0 );
     runtime_reserve.held = 192ull << 20;
     runtime_reserve.largest = 300ull << 20;
     runtime_reserve.given = 2;
@@ -107,6 +111,7 @@ int main(void)
     report();
     assert( strstr( line, " rest_mb=744 " ) && strstr( line, "largest_free_mb=300 " ) &&
             strstr( line, "reserve=held reserve_given=2 reserve_taken=3 " ) );
+    assert( runtime_memuse_largest_mb == 300 );
     puts( line );
     return 0;
 }
