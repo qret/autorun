@@ -1748,19 +1748,46 @@ static void runtime_report_interpreter(void)
             unsigned long long cache = (unsigned long long)wine_nx_sd_cache_mb() << 20;
             /* The reserve is in used too, as a block of the heap: not the rest. */
             unsigned long long known = program + vulkan + cache + runtime_reserve.held;
+            unsigned long long rest = used > known ? used - known : 0;
+            /* The rest taken apart where it can be counted, every field after
+             * those the log parsers read: the code memory of
+             * FEX's arenas (and what of it FEX was handed) and of Box64's,
+             * the native stacks of the threads the profiler lists, and what
+             * is left -- the GPU driver, Wine, modules, other threads. Then
+             * the size of the request the reserve last went to and how often
+             * FEX's arenas were refused it (native_heap.c). */
+            size_t fex_mapped = 0, reserve_request = 0;
+            unsigned int fex_arenas = 0, stack_threads = 0, reserve_kept = 0;
+            unsigned long long fex_code = 0, box64_code = 0, stacks, counted;
 
             __atomic_store_n( &runtime_memuse_free_mb, (unsigned int)(heap_free >> 20), __ATOMIC_RELAXED );
             __atomic_store_n( &runtime_memuse_largest_mb, (unsigned int)(runtime_reserve.largest >> 20),
                               __ATOMIC_RELAXED );
             __atomic_store_n( &runtime_memuse_seen, 1, __ATOMIC_RELEASE );
 
+#ifdef WINE_NX_FEX
+            fex_code = wine_nx_fex_code_bytes( &fex_mapped, &fex_arenas );
+#endif
+#ifdef WINE_NX_BOX64_DYNAREC
+            {
+                extern uint64_t wine_nx_box64_arena_bytes;
+                box64_code = __atomic_load_n( &wine_nx_box64_arena_bytes, __ATOMIC_RELAXED );
+            }
+#endif
+            stacks = wine_nx_thread_stack_bytes( &stack_threads );
+            counted = fex_code + box64_code + stacks;
+            wine_nx_native_ballast_info( &reserve_request, &reserve_kept );
             log_line( "[MEMUSE] used_mb=%llu program_mb=%llu vulkan_mb=%llu sdcache_mb=%llu rest_mb=%llu free_mb=%llu "
                       "largest_free_mb=%zu reserve=%s reserve_given=%u reserve_taken=%u "
-                      "(rest: GPU driver, FEX code, Wine, modules, stacks; reserve: 192 MB given back when an "
-                      "allocation fails)", used >> 20, program >> 20, vulkan >> 20,
-                      cache >> 20, used > known ? (used - known) >> 20 : 0, heap_free >> 20,
+                      "fex_code_mb=%llu fex_mapped_mb=%llu fex_arenas=%u box64_code_mb=%llu stacks_mb=%llu "
+                      "stack_threads=%u other_mb=%llu reserve_last_kb=%llu reserve_kept=%u "
+                      "(rest: FEX and Box64 code, stacks, other: GPU driver, Wine, modules; reserve: 192 MB given "
+                      "back when an allocation fails, for FEX code only at 16 MB)", used >> 20, program >> 20, vulkan >> 20,
+                      cache >> 20, rest >> 20, heap_free >> 20,
                       runtime_reserve.largest >> 20, runtime_reserve.held ? "held" : "free", runtime_reserve.given,
-                      runtime_reserve.taken );
+                      runtime_reserve.taken, fex_code >> 20, (unsigned long long)fex_mapped >> 20, fex_arenas,
+                      box64_code >> 20, stacks >> 20, stack_threads, rest > counted ? (rest - counted) >> 20 : 0,
+                      (unsigned long long)reserve_request >> 10, reserve_kept );
         }
 
         /* read_mb is what the program asked for and sd_mb what the card gave:
@@ -3687,6 +3714,34 @@ static void runtime_gog_registry( const char *target )
 
 extern struct horizon_registry_fill horizon_registry_fill;  /* horizon_registry_server.h */
 
+/* A Unity player's key, from <game>_Data/app.info, for the registry server to
+ * give a missing quality level the first one (horizon_fill_value). */
+static void runtime_unity_quality( const char *target, struct horizon_registry_fill *fill )
+{
+    char data[1024], path[1100], text[2 * HORIZON_FILL_NAME * 4 + 8];
+    size_t len;
+    FILE *f;
+
+    if (!game_profile_unity_player( target, data, sizeof(data) )) return;
+    snprintf( path, sizeof(path), "%s/app.info", data );
+    if (!(f = fopen( path, "rb" )))
+    {
+        log_line( "[UNITY] no app.info in %s: its quality level is left to it", data );
+        return;
+    }
+    len = fread( text, 1, sizeof(text) - 1, f );
+    fclose( f );
+    text[len] = 0;
+    if (!horizon_fill_unity( fill, text, len ))
+    {
+        log_line( "[UNITY] %s names no company and product: its quality level is left to it", path );
+        return;
+    }
+    log_line( "[UNITY] HKCU\\Software\\%s (app.info): a quality level it asks for and has not saved is set to 0, "
+              "the first, as a rule the lowest; one chosen in the game is kept; registry-fill=0 turns it off",
+              fill->unity_shown );
+}
+
 /* What the registry server needs to fill in the keys of a game copied without
  * its installer (horizon_registry_fill.h), before the game asks: its names,
  * from the version resource of its program, the program's own and its
@@ -3768,11 +3823,12 @@ static void runtime_registry_fill_prepare( const char *target )
     }
     if (target_to_dos_path( target, dos, sizeof(dos) )) snprintf( fill->exe, sizeof(fill->exe), "%s", dos );
     horizon_fill_language( runtime_locale, fill->language, sizeof(fill->language) );
+    runtime_unity_quality( target, fill );
     names[0] = 0;
     for (i = 0; i < fill->count; i++)
         at += snprintf( names + at, at < sizeof(names) ? sizeof(names) - at : 0, "%s%s%s", i ? ", " : "",
                         fill->names[i].name, fill->names[i].product ? "" : " (company)" );
-    if (!fill->count)
+    if (!fill->count && !fill->unity[0])
     {
         log_line( "[REGFILL] no name of this game to know its keys by: its missing keys are only named ([REGMISS])" );
         return;

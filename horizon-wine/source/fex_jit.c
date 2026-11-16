@@ -43,17 +43,46 @@ static struct fex_jit_mapping
 static size_t next_arena_size = FEX_ARENA_FIRST_SIZE;
 static pthread_mutex_t mapping_lock = PTHREAD_MUTEX_INITIALIZER;
 static int close_arena( struct fex_jit_arena *arena );
+/* For [MEMUSE] (runtime.c), which reads them without the lock: the code
+ * memory the arenas hold -- on the Switch a block of the heap each -- how
+ * many there are, and how much of it FEX has been handed. Changed under
+ * mapping_lock. */
+static size_t arena_bytes, mapped_bytes;
+static unsigned int arena_count;
+
+static void note_arena( size_t size, int added )
+{
+    if (added)
+    {
+        __atomic_add_fetch( &arena_bytes, size, __ATOMIC_RELAXED );
+        __atomic_add_fetch( &arena_count, 1, __ATOMIC_RELAXED );
+    }
+    else
+    {
+        __atomic_sub_fetch( &arena_bytes, size, __ATOMIC_RELAXED );
+        __atomic_sub_fetch( &arena_count, 1, __ATOMIC_RELAXED );
+    }
+}
+
+size_t wine_nx_fex_code_bytes( size_t *mapped, unsigned int *arenas_held )
+{
+    if (mapped) *mapped = __atomic_load_n( &mapped_bytes, __ATOMIC_RELAXED );
+    if (arenas_held) *arenas_held = __atomic_load_n( &arena_count, __ATOMIC_RELAXED );
+    return __atomic_load_n( &arena_bytes, __ATOMIC_RELAXED );
+}
 
 #ifdef __SWITCH__
 extern void *horizon_reserve_native_code( size_t size, void **token );
 extern void horizon_release_native_code( void *token );
 extern void horizon_get_address_space_limits( void **start, void **limit );
+extern void wine_nx_native_ballast_keep( int keep ) __attribute__((weak));  /* native_heap.c */
 
 static Result create_code_arena( struct fex_jit_arena *arena, size_t size, size_t alignment, const char **stage )
 {
     void *rw, *rx;
     Handle handle;
     Result rc = MAKERESULT( Module_Kernel, KernelError_OutOfMemory );
+    int keep;
 
     *stage = "syscalls";
     if (!envIsSyscallHinted(0x4b) || !envIsSyscallHinted(0x4c))
@@ -71,12 +100,24 @@ static Result create_code_arena( struct fex_jit_arena *arena, size_t size, size_
     if (!rx) goto failed;
     arena->rx = (void *)(((uintptr_t)rx + 4096 + alignment - 1) & ~(uintptr_t)(alignment - 1));
     *stage = "backing";
+    /* Not with the heap's reserve while it is larger than the least FEX
+     * takes: an arena refused is asked for at half the size (create_arena),
+     * and FEX, refused more code memory, clears its code cache and
+     * translates again -- slower, where the reserve kept for the game's
+     * memory and the GPU driver's may be what keeps the game running. At
+     * 16 MB, FEX's first code buffer after such a clear, a refusal stops
+     * FEX ("Couldn't allocate code buffer"), and the reserve goes: the arena
+     * takes 16 MB of its 192, the rest is the heap's again. */
+    keep = size > FEX_ARENA_FIRST_SIZE && wine_nx_native_ballast_keep;
+    if (keep) wine_nx_native_ballast_keep( 1 );
     arena->backing = aligned_alloc( alignment, size );
+    if (keep) wine_nx_native_ballast_keep( 0 );
     if (!arena->backing)
     {
         rc = MAKERESULT( Module_Libnx, LibnxError_OutOfMemory );
         goto failed;
     }
+    note_arena( size, 1 );
     *stage = "create";
     rc = svcCreateCodeMemory( &handle, arena->backing, size );
     if (R_SUCCEEDED(rc))
@@ -171,6 +212,7 @@ static struct fex_jit_arena *create_arena( size_t size )
         arena->rw = write;
         arena->rx = exec;
         arena->size = capacity;
+        note_arena( capacity, 1 );
     }
 #endif
     arena->ready = 1;
@@ -253,6 +295,7 @@ done:
         {
             mapping->next = mappings;
             mappings = mapping;
+            __atomic_add_fetch( &mapped_bytes, mapping->size, __ATOMIC_RELAXED );
         }
         else free( mapping );
     }
@@ -281,6 +324,7 @@ static int close_arena( struct fex_jit_arena *arena )
         if (R_FAILED(svcCloseHandle( arena->handle ))) return EIO;
         arena->handle = INVALID_HANDLE;
     }
+    if (arena->backing) note_arena( arena->size, 0 );
     free( arena->backing );
     if (arena->rx_reservation) horizon_release_native_code( arena->rx_reservation );
     if (arena->rw_reservation) horizon_release_native_code( arena->rw_reservation );
@@ -288,6 +332,7 @@ static int close_arena( struct fex_jit_arena *arena )
     int write_error = munmap( arena->rw, arena->size );
     int exec_error = munmap( arena->rx, arena->size );
     if (write_error || exec_error) return EIO;
+    note_arena( arena->size, 0 );
 #endif
     memset( arena, 0, sizeof(*arena) );
     return 0;
@@ -319,6 +364,7 @@ int wine_nx_fex_jit_close( void *rx )
         if (!(error = close_mapping( mapping )))
         {
             *entry = next;
+            __atomic_sub_fetch( &mapped_bytes, mapping->size, __ATOMIC_RELAXED );
             free( mapping );
         }
         break;
@@ -375,6 +421,7 @@ size_t wine_nx_fex_jit_release(void)
         else
         {
             *entry = next;
+            __atomic_sub_fetch( &mapped_bytes, mapping->size, __ATOMIC_RELAXED );
             free( mapping );
         }
     }

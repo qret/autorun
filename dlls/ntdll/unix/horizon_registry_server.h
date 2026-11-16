@@ -695,17 +695,20 @@ struct horizon_registry_fill horizon_registry_fill;
 static unsigned int horizon_registry_fill_lines;
 static unsigned int horizon_registry_fill_refused[16], horizon_registry_fill_refusals;
 
-/* A [REGFILL] line, at most HORIZON_REGISTRY_FILL_LIMIT a run. */
-static void horizon_registry_fill_line( char *line, unsigned int size, const char *format, ... )
-    __attribute__((format(printf, 3, 4)));
-static void horizon_registry_fill_line( char *line, unsigned int size, const char *format, ... )
+/* A [REGFILL] line, or [UNITY] for a Unity player's quality level, at most
+ * HORIZON_REGISTRY_FILL_LIMIT a run. */
+static void horizon_registry_fill_line_tagged( char *line, unsigned int size, const char *tag, const char *format, ... )
+    __attribute__((format(printf, 4, 5)));
+#define horizon_registry_fill_line( line, size, ... ) \
+    horizon_registry_fill_line_tagged( line, size, "[REGFILL]", __VA_ARGS__ )
+static void horizon_registry_fill_line_tagged( char *line, unsigned int size, const char *tag, const char *format, ... )
 {
     va_list args;
     int at;
 
     if (horizon_registry_fill_lines >= HORIZON_REGISTRY_FILL_LIMIT) return;
     horizon_registry_fill_lines++;
-    at = snprintf( line, size, "[REGFILL] " );
+    at = snprintf( line, size, "%s ", tag );
     va_start( args, format );
     if (at > 0 && (unsigned int)at < size) vsnprintf( line + at, size - at, format, args );
     va_end( args );
@@ -798,7 +801,8 @@ static int horizon_registry_fill_value( struct horizon_reg_key *key, const unsig
         horizon_registry_fill_line( line, size, "%s\\%s not written: status %08x", shown, name, status );
         return 0;
     }
-    horizon_registry_fill_line( line, size, "%s\\%s = %s (the game's key: %s)", shown, name, what, why );
+    horizon_registry_fill_line_tagged( line, size, fill > 1 ? "[UNITY]" : "[REGFILL]",
+                                       "%s\\%s = %s (the game's key: %s)", shown, name, what, why );
     return 1;
 }
 

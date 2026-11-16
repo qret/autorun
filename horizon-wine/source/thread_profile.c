@@ -79,6 +79,7 @@ struct nx_prof_thread
     const void * volatile changed_contexts;
     uint64_t end_since;         /* system tick when it was asked to end */
     unsigned int end_reports;   /* [TERMINATE] still running lines given for it */
+    size_t stack;               /* the native stack libnx took from the heap for it ([MEMUSE]) */
 };
 
 /* horizon.c: a moved Wine thread's server connection thread follows it. */
@@ -308,6 +309,36 @@ static uint64_t thread_ticks( Handle handle )
     return 0;
 }
 
+/* The stack libnx allocated for the calling thread, 0 for one its creator
+ * gave: a Wine thread's is kernel_stack_size, 1 MB (unix_private.h), taken
+ * from the heap by threadCreate beside its reent and TLS. */
+static size_t nx_thread_own_stack( void )
+{
+    Thread *self = threadGetSelf();
+
+    return self && self->owns_stack_mem ? self->stack_sz : 0;
+}
+
+/* For [MEMUSE] (runtime.c): the native stacks of the threads listed here --
+ * the program's, the server's connection threads and the compositor; the
+ * GPU driver's, the audio's and the runtime's own are not -- and how many. */
+size_t wine_nx_thread_stack_bytes( unsigned int *threads )
+{
+    size_t bytes = 0;
+    unsigned int i, count = 0;
+
+    pthread_mutex_lock( &registry_mutex );
+    for (i = 0; i < NX_PROF_MAX_THREADS; i++)
+    {
+        if (!registry[i].handle) continue;
+        bytes += registry[i].stack;
+        count++;
+    }
+    pthread_mutex_unlock( &registry_mutex );
+    *threads = count;
+    return bytes;
+}
+
 void wine_nx_thread_register( char kind, unsigned int tid, void *teb )
 {
     Handle handle = threadGetCurHandle();
@@ -334,6 +365,7 @@ void wine_nx_thread_register( char kind, unsigned int tid, void *teb )
         registry[slot].teb = (uintptr_t)teb;
         registry[slot].fixed = affinity_fixed;
         registry[slot].last_ticks = registry[slot].balance_ticks = thread_ticks( handle );
+        registry[slot].stack = nx_thread_own_stack();
         wine_nx_stop_word = registry[slot].stop;
         self_thread = &registry[slot];
         if (kind == 'c')

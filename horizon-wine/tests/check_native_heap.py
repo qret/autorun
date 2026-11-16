@@ -279,6 +279,47 @@ int main(void)
         assert(!__wrap__memalign_r(_REENT, 2097152, 256 * 1048576) && ballast);
         assert(ballast_give(_REENT, 0) && !heap.used && !small_used);
     }
+    {
+        /* A request made under wine_nx_native_ballast_keep -- FEX's code
+         * arenas -- fails without the reserve, which stays for the next
+         * request outside it; keeps nest, and the size of the request the
+         * reserve went to is noted. */
+        unsigned int given, taken, kept;
+        size_t largest, last;
+        void *held[32], *p;
+        unsigned int n = 0;
+
+        assert(wine_nx_native_ballast_tick(&given, &taken, &largest));
+        wine_nx_native_ballast_keep(1);
+        wine_nx_native_ballast_keep(1);
+        fail_allocations = 1;
+        assert(!__wrap__malloc_r(_REENT, 64) && ballast && !fail_allocations);
+        wine_nx_native_ballast_keep(0);
+        fail_allocations = 1;
+        assert(!__wrap__calloc_r(_REENT, 2, 32) && ballast && !fail_allocations);
+        /* An arena's block, from the aligned heap, until the heap is full. */
+        while (n < 32 && (held[n] = __wrap__memalign_r(_REENT, 2097152, 8 * 1048576))) n++;
+        assert(ballast && n * 8 <= 128 - 32);
+        wine_nx_native_ballast_keep(0);
+        wine_nx_native_ballast_info(&last, &kept);
+        assert(kept == 3);
+        /* Outside it the reserve goes, to a block that fits then. */
+        p = __wrap__memalign_r(_REENT, 2097152, 8 * 1048576);
+        assert(p && !ballast);
+        wine_nx_native_ballast_info(&last, &kept);
+        assert(last == 8 * 1048576 && kept == 3);
+        __wrap__free_r(_REENT, p);
+        while (n) __wrap__free_r(_REENT, held[--n]);
+        wine_nx_native_ballast_keep(0);  /* one too many does not wrap */
+        assert(wine_nx_native_ballast_tick(&given, &taken, &largest));
+        fail_allocations = 1;
+        p = __wrap__malloc_r(_REENT, 64);
+        assert(p && !ballast);
+        wine_nx_native_ballast_info(&last, &kept);
+        assert(last == 64 && kept == 3);
+        __wrap__free_r(_REENT, p);
+        assert(!heap.used && !small_used);
+    }
 #ifdef WINE_NX_SHADER_ALLOC_CACHE
     shader_alloc_cache_tests();
 #endif
@@ -293,10 +334,30 @@ if os.environ.get('SHADER_ALLOC_CACHE') == '1':
 #include "shader_alloc_cache.c"
 '''
     source += (root / 'tests/shader_alloc_cache.c').read_text()
-with tempfile.TemporaryDirectory(prefix='autorun-native-heap-') as tmp:
-    unit, binary = Path(tmp) / 'heap.c', Path(tmp) / 'heap'
-    unit.write_text(fixture.replace('/* IMPLEMENTATION */', source))
+work = Path(tempfile.mkdtemp(prefix='autorun-native-heap-'))
+
+
+def run(name, text):
+    unit, binary = work / (name + '.c'), work / name
+    unit.write_text(fixture.replace('/* IMPLEMENTATION */', text))
     subprocess.run([os.environ.get('CC', 'clang'), '-std=gnu11', '-O1', '-Wall', '-Wextra', '-Werror', '-pthread',
                     '-fsanitize=' + os.environ.get('SANITIZE', 'address,undefined'), *cache_flags,
                     '-I', str(root / 'source'), str(unit), '-o', str(binary)], check=True)
-    subprocess.run([str(binary)], check=True)
+    return subprocess.run([str(binary)], capture_output=True, text=True).returncode
+
+
+assert run('heap', source) == 0, 'native heap'
+print('native heap: allocation, reserve and its keep passed')
+# The reserve kept from FEX's code arenas (fex_jit.c); each mutant must fail.
+mutants = {
+    'keep ignored': ('    if (ballast_keep_depth)\n    {\n', '    if (0)\n    {\n'),
+    'keeps do not nest': ('    if (keep) ballast_keep_depth++;', '    if (keep) ballast_keep_depth = 1;'),
+    'one keep(0) too many wraps': ('    else if (ballast_keep_depth) ballast_keep_depth--;', '    else ballast_keep_depth--;'),
+    'request the reserve went to not noted': ('    ballast_last_request = size;\n', ''),
+    'refusals not counted': ('        ballast_kept++;\n', ''),
+}
+for name, (old, new) in mutants.items():
+    assert source.count(old) == 1, name
+    assert run('mutant', source.replace(old, new)) != 0, f'mutant survived: {name}'
+    print(f'mutant fails as it should: {name}')
+print(f'native heap check passed; scratch in {work}')
