@@ -38,6 +38,7 @@
 #ifdef __SWITCH__
 # include "horizon_mman.h"
 # include "horizon_runtime_paths.h"
+# include "horizon_fork_dlls.h"
 #else
 # include <sys/mman.h>
 #endif
@@ -1390,6 +1391,18 @@ NTSTATUS load_builtin( struct pe_mapping_info *pe_mapping, USHORT machine,
     enum loadorder loadorder = get_load_order( &pe_mapping->nt_name, is_system_dir, pe_mapping );
 
     if (loadorder == LO_DISABLED) return STATUS_DLL_NOT_FOUND;
+
+#ifdef __SWITCH__
+    {
+        /* file.c, horizon_fork_dll_redirect: the file found is the fork's
+         * build; the DLL repository's builtin is the one it replaces. */
+        extern struct horizon_fork_dlls horizon_fork_dlls;
+
+        if (is_system_dir && horizon_fork_dlls_find_nt( &horizon_fork_dlls, (const unsigned short *)pe_mapping->nt_name.Buffer,
+                                                        pe_mapping->nt_name.Length / sizeof(WCHAR) ) >= 0)
+            return STATUS_IMAGE_ALREADY_LOADED;
+    }
+#endif
 
     if (pe_mapping->image.wine_builtin)
     {

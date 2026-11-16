@@ -199,6 +199,22 @@ int main( void )
     assert( horizon_fork_dlls_find( &set, CARD "/drive_c/windows", CARD "/drive_c/game/system32/wow64.dll" ) < 0 );
     assert( horizon_fork_dlls_find( &set, CARD "/drive_c/windows", CARD "/drive_c/windowsx/system32/wow64.dll" ) < 0 );
 
+    /* The module an NT name names, for the loader's builtin swap. */
+    {
+        static const char list2[] = "commit ab\nsystem32/wow64.dll 4096 fex\nsyswow64/dinput8.dll 4096\n";
+#define NT(s) (const unsigned short *)u##s, sizeof(u##s) / 2 - 1
+        assert( !horizon_fork_dlls_parse( list2, sizeof(list2) - 1, &set ) );
+        assert( horizon_fork_dlls_find_nt( &set, NT("\\??\\C:\\windows\\syswow64\\dinput8.dll") ) == 1 );
+        assert( horizon_fork_dlls_find_nt( &set, NT("\\??\\C:\\Windows\\SysWOW64\\DINPUT8.DLL") ) == 1 );
+        assert( horizon_fork_dlls_find_nt( &set, NT("\\??\\C:\\windows\\system32\\wow64.dll") ) == 0 );
+        assert( horizon_fork_dlls_find_nt( &set, NT("\\??\\C:\\windows\\system32\\dinput8.dll") ) < 0 );
+        assert( horizon_fork_dlls_find_nt( &set, NT("\\??\\C:\\windows\\syswow64\\dinput8.dll.bak") ) < 0 );
+        assert( horizon_fork_dlls_find_nt( &set, NT("\\??\\C:\\windows\\syswow64\\dinput.dll") ) < 0 );
+        assert( horizon_fork_dlls_find_nt( &set, NT("dinput8.dll") ) < 0 );
+#undef NT
+        assert( !horizon_fork_dlls_parse( list, sizeof(list) - 1, &set ) );
+    }
+
     /* Opens that only read. */
     assert( horizon_fork_dlls_read_only( 0x80100000u /* GENERIC_READ | SYNCHRONIZE */, 1, 0x20 ) );
     assert( horizon_fork_dlls_read_only( 0x120089u, 3, 0 ) );
@@ -337,6 +353,10 @@ parts = {'HEADER': plain_header, 'REDIRECT': redirect, 'PREPARE': prepare, 'CHOO
 mutants = [
     ('a name compared with its case', 'HEADER',
      'while (*want && horizon_fork_dlls_lower( *have ) == *want)', 'while (*want && *have == *want)'),
+    ('an NT name compared with its case', 'HEADER',
+     'horizon_fork_dlls_lower( (char)c ) != *want', '(char)c != *want'),
+    ('an NT name taken by its name alone', 'HEADER', "++slashes == 2) break;\n    if (slashes != 2)",
+     "++slashes == 1) break;\n    if (slashes != 1)"),
     ('an open that deletes counts as reading', 'HEADER', "0x00010000u /* DELETE */ | ", ''),
     ('a list without a commit is taken', 'HEADER', '    if (!set->commit[0]) goto bad;\n', ''),
     ('a module of another size is taken', 'PREPARE', ' || (unsigned long long)st.st_size != dll->size', ''),

@@ -171,6 +171,41 @@ static inline int horizon_fork_dlls_find( const struct horizon_fork_dlls *set, c
     return -1;
 }
 
+/* The fork module an NT name such as \??\C:\windows\syswow64\dinput8.dll
+ * names, or -1: only its last folder and its name count. The module loader
+ * (loader.c, load_builtin) asks it of a Wine builtin found in a system
+ * folder: such a file is swapped for the DLL repository's builtin of the same
+ * name, and a fork module, which the open has already put in its place, must
+ * be kept. The 32-bit dinput8.dll of an early build never ran for that: The Wolf Among Us
+ * died at the same dinput8.dll+0xbff8 as before its fix. */
+static inline int horizon_fork_dlls_find_nt( const struct horizon_fork_dlls *set, const unsigned short *name,
+                                             size_t len )
+{
+    size_t start, slashes = 0;
+    unsigned int i;
+
+    if (!set || !set->count || !name) return -1;
+    for (start = len; start; start--)
+        if (name[start - 1] == '\\' && ++slashes == 2) break;
+    if (slashes != 2) return -1;
+    for (i = 0; i < set->count; i++)
+    {
+        const char *want = set->dlls[i].path;
+        size_t at = start;
+
+        while (*want && at < len)
+        {
+            unsigned short c = name[at] == '\\' ? '/' : name[at];
+
+            if (c >= 0x80 || horizon_fork_dlls_lower( (char)c ) != *want) break;
+            want++;
+            at++;
+        }
+        if (!*want && at == len) return i;
+    }
+    return -1;
+}
+
 /* Whether an open only reads an existing file: a module is loaded so
  * (GENERIC_READ, FILE_OPEN). One that may write, delete or create keeps the
  * DLL repository's file, so an installer copying over a system module still
