@@ -1092,7 +1092,7 @@ extern int wine_nx_dialog_answer __attribute__((weak));
 static void nx_answer_hidden_dialog( HWND hwnd )
 {
     enum { most = 32 };
-    int kinds[most], count = 0, lone, id = 0;
+    int kinds[most], ids[most], count = 0, lone, id = 0, crt = 0;
     unsigned int styles[most];
     HWND *children, button = 0;
     char title[160], text[96];
@@ -1112,16 +1112,20 @@ static void nx_answer_hidden_dialog( HWND hwnd )
         kinds[count] = nx_class_is( children[count], "Static" ) ? DIALOG_CHILD_STATIC
                      : nx_class_is( children[count], "Button" ) ? DIALOG_CHILD_BUTTON : DIALOG_CHILD_OTHER;
         styles[count] = get_window_long( children[count], GWL_STYLE );
+        ids[count] = (int)get_window_long( children[count], GWLP_ID );
     }
-    if ((lone = dialog_lone_button( kinds, styles, count )) >= 0)
+    nx_window_text_utf8( hwnd, title, sizeof(title) );
+    if ((lone = dialog_lone_button( kinds, styles, count )) < 0 &&
+        (lone = dialog_crt_error_ok( title, kinds, styles, ids, count )) >= 0)
+        crt = 1;
+    if (lone >= 0)
     {
         button = children[lone];
-        id = (int)get_window_long( button, GWLP_ID );
+        id = ids[lone];
     }
     free( children );
     if (!button) return;
     nx_window_text_utf8( button, text, sizeof(text) );
-    nx_window_text_utf8( hwnd, title, sizeof(title) );
     NtUserPostMessage( hwnd, WM_COMMAND, MAKEWPARAM( id, BN_CLICKED ), (LPARAM)button );
     if (&wine_nx_runtime_trace)
     {
@@ -1129,9 +1133,10 @@ static void nx_answer_hidden_dialog( HWND hwnd )
 
         nx_dialog_quote( quoted_title, sizeof(quoted_title), title );
         nx_dialog_quote( quoted_text, sizeof(quoted_text), text );
-        snprintf( line, sizeof(line), "[DIALOG] answered by the runtime: \"%s\" pressed in \"%s\", its only "
-                  "button, as an OpenGL or Vulkan surface hides the box; dialog-ok=0 in the game's settings "
-                  "leaves it waiting", quoted_text, quoted_title );
+        snprintf( line, sizeof(line), "[DIALOG] answered by the runtime: \"%s\" pressed in \"%s\", %s, as an "
+                  "OpenGL or Vulkan surface hides the box; dialog-ok=0 in the game's settings leaves it waiting",
+                  quoted_text, quoted_title,
+                  crt ? "a C runtime error that ends the program (Cancel would start a debugger)" : "its only button" );
         wine_nx_runtime_trace( line );
     }
 }

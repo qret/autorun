@@ -31,6 +31,11 @@ assert 'if (&wine_nx_dialog_answer && !wine_nx_dialog_answer) return;' in answer
 assert 'if (get_window_long( hwnd, GWL_STYLE ) & WS_CHILD) return;' in answer
 assert 'get_class_long( hwnd, GCW_ATOM, FALSE ) != 32770' in answer
 assert 'dialog_lone_button( kinds, styles, count )' in answer
+# A C runtime's error box, OK and Cancel, is answered with OK only when it has
+# no lone button, and its log line says so.
+assert answer.index('dialog_lone_button( kinds, styles, count )') < \
+    answer.index('dialog_crt_error_ok( title, kinds, styles, ids, count )')
+assert 'a C runtime error that ends the program' in answer
 assert 'NtUserPostMessage( hwnd, WM_COMMAND, MAKEWPARAM( id, BN_CLICKED ), (LPARAM)button );' in answer
 assert '[DIALOG] answered by the runtime' in answer
 assert '''    if (swp_flags & SWP_SHOWWINDOW)
@@ -95,7 +100,26 @@ int main(void)
     /* A check box is a choice, not a button to press. */
     assert( dialog_lone_button( check + 1, check_styles + 1, 1 ) == 0 );
     assert( dialog_lone_button( check + 2, check_styles + 2, 1 ) == -1 );
-    puts( "Hidden dialog boxes: one push button answered; choices, input and other controls left to wait passed" );
+    /* DmC's box: "Wine C++ Runtime Library", text, OK (id 1) and Cancel (id 2);
+     * Microsoft's title; OK hidden; another title; no OK id; a check box id 1. */
+    int crt[] = { S, B, B };
+    unsigned int crt_styles[] = { V, V | 1, V };
+    int crt_ids[] = { -1, 1, 2 };
+    int crt_hidden_ids[] = { -1, 3, 1 };
+    unsigned int crt_hidden_styles[] = { V, V | 1, 0 };
+    unsigned int crt_check_styles[] = { V, V | 3, V };
+    int crt_no_ok[] = { -1, 6, 7 };
+    assert( dialog_crt_error_ok( "Wine C++ Runtime Library", crt, crt_styles, crt_ids, N(crt) ) == 1 );
+    assert( dialog_crt_error_ok( "Microsoft Visual C++ Runtime Library", crt, crt_styles, crt_ids, N(crt) ) == 1 );
+    assert( dialog_crt_error_ok( "Wine C++ Runtime Library", crt, crt_hidden_styles, crt_hidden_ids, N(crt) ) == -1 );
+    assert( dialog_crt_error_ok( "Message", crt, crt_styles, crt_ids, N(crt) ) == -1 );
+    assert( dialog_crt_error_ok( "C++ Runtime Library notes", crt, crt_styles, crt_ids, N(crt) ) == -1 );
+    assert( dialog_crt_error_ok( "Wine C++ Runtime Library", crt, crt_styles, crt_no_ok, N(crt) ) == -1 );
+    assert( dialog_crt_error_ok( "Wine C++ Runtime Library", crt, crt_check_styles, crt_ids, N(crt) ) == -1 );
+    assert( dialog_crt_error_ok( NULL, crt, crt_styles, crt_ids, N(crt) ) == -1 );
+    assert( dialog_crt_error_ok( "Library", crt, crt_styles, crt_ids, N(crt) ) == -1 );
+    puts( "Hidden dialog boxes: one push button answered, a C runtime error with OK; "
+          "choices, input and other controls left to wait passed" );
     return 0;
 }
 '''
@@ -125,6 +149,11 @@ mutants = {
     'check boxes taken for buttons': ('if (type > 1 || lone >= 0) return -1;', 'if (type > 3 || lone >= 0) return -1;'),
     'frames refused': ('        if (type == 7) continue;  /* BS_GROUPBOX, a frame */\n', ''),
     'the last button pressed': ('        lone = i;\n', '        lone = count - 1;\n'),
+    'any long title a C runtime': ('if (title_length < length || strcmp( title + title_length - length, crt )) return -1;',
+                                   'if (title_length < length) return -1;'),
+    'Cancel pressed': ('ids[i] == DIALOG_IDOK)', 'ids[i] != DIALOG_IDOK)'),
+    'hidden OK pressed': ('kinds[i] == DIALOG_CHILD_BUTTON && (styles[i] & DIALOG_WS_VISIBLE) &&',
+                          'kinds[i] == DIALOG_CHILD_BUTTON &&'),
 }
 for name, (old, new) in mutants.items():
     assert header.count(old) == 1, name

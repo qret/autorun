@@ -516,6 +516,17 @@ BOOL WINAPI DllMain( HINSTANCE inst, DWORD reason, void *reserved )
     switch(reason)
     {
       case DLL_PROCESS_ATTACH:
+    {
+        /* Autorun: the DLL repository builds this module from the same source
+         * without this line, so the log tells which one a game runs, the
+         * fork's with the callback guard (enum_callback_wrapper) or the other.
+         * The Wolf Among Us died at its device callback with the fork's
+         * dinput8.dll opened and no other [DINPUT] line in its log. */
+        char name[MAX_PATH] = "?";
+
+        GetModuleFileNameA( inst, name, sizeof(name) );
+        MESSAGE( "[DINPUT] the fork's %s (callback guard) is loaded at %p\n", name, inst );
+    }
         DisableThreadLibraryCalls(inst);
         DINPUT_instance = inst;
         register_di_em_win_class();
