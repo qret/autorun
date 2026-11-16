@@ -414,6 +414,17 @@ else:
         print(f'{fex_fork.name} staged')
     else:
         print(f'{fex_fork.name} not built; 32-bit games outside the window will use the DLL repository\'s FEX')
+    # Its ARM64EC build for 64-bit games (tools/build-fex-window.sh --arm64ec),
+    # under its own name beside the DLL repository's libarm64ecfex.dll; without
+    # it they use that one.
+    fex_arm64ec = horizon_wine / 'toolchains/build-fex-2609-arm64ec/libarm64ecfex-fork.dll'
+    if fex_arm64ec.is_file():
+        (stage / 'drive_c/windows/system32').mkdir(parents=True, exist_ok=True)
+        shutil.copy2(fex_arm64ec, stage / 'drive_c/windows/system32' / fex_arm64ec.name)
+        shutil.copy2(fex_arm64ec.parent / 'FEX-MIT.txt', licenses / 'FEX-MIT.txt')
+        print(f'{fex_arm64ec.name} staged')
+    else:
+        print(f'{fex_arm64ec.name} not built; 64-bit games will use the DLL repository\'s FEX')
     # The fork's own Windows modules (tools/build-fork-dlls.sh), in fork-dlls/
     # with their list, which names the runtime's commit: the runtime takes
     # them only with the runtime they were built with (horizon_fork_dlls.h).

@@ -34,16 +34,18 @@ def card(path):
 
 assert (dlls / "horizon-dlls/manifest.json").is_file(), f"{dlls} is not the DLL repository's card tree"
 # The Windows modules in system32 and syswow64 are the DLL repository's; the
-# package brings none of its own there but its WoW64 FEX builds, under names
-# of their own: for games in the alias window, and for the other 32-bit games.
+# package brings none of its own there but its FEX builds, under names of
+# their own: for games in the alias window, for the other 32-bit games, and
+# the ARM64EC one for 64-bit games.
 fex_window = "libwow64fex-window.dll"
 fex_fork = "libwow64fex-fork.dll"
+fex_arm64ec = "libarm64ecfex-fork.dll"
 for folder in ("drive_c/windows/system32", "drive_c/windows/syswow64", "drive_c/dxvk", "drive_c/dxvk64",
                "drive_c/vkd3d64"):
     if (stage / folder).is_dir():
         own = [p.name for p in (stage / folder).iterdir()
                if p.suffix.lower() in (".dll", ".drv", ".acm", ".ax", ".ocx", ".sys", ".cpl", ".tlb")
-               and not (folder == "drive_c/windows/system32" and p.name in (fex_window, fex_fork))]
+               and not (folder == "drive_c/windows/system32" and p.name in (fex_window, fex_fork, fex_arm64ec))]
         assert not own, f"{folder} in the package holds modules the DLL repository provides: {own[:8]}"
 for name, window in ((fex_window, True), (fex_fork, False)):
     own_fex = stage / "drive_c/windows/system32" / name
@@ -55,6 +57,16 @@ for name, window in ((fex_window, True), (fex_fork, False)):
         assert f"Name: {export}\n" in fex_exports, f"{name} lacks {export}"
     assert (b"WINE_NX_FEX_WINDOW_SHIFT" in own_fex.read_bytes()) == window, \
         f"{name} is {'not ' if window else ''}the alias window build"
+    assert (stage / "licenses/FEX-MIT.txt").is_file(), "FEX's license is not beside its module"
+# The ARM64EC one stands in for the DLL repository's libarm64ecfex.dll
+# (runtime.c, runtime_prepare_arm64ec): it exports all that one does.
+own_fex = stage / "drive_c/windows/system32" / fex_arm64ec
+if own_fex.exists():
+    assert not (dlls / "drive_c/windows/system32" / fex_arm64ec).exists(), f"the DLL repository has a {fex_arm64ec} too"
+    names = lambda path: set(re.findall(r"^  Name: (.+)$", inspect(path, "--coff-exports"), re.M))
+    missing = names(dlls / "drive_c/windows/system32/libarm64ecfex.dll") - names(own_fex)
+    assert not missing, f"{fex_arm64ec} lacks {sorted(missing)[:8]}"
+    assert b"WINE_NX_FEX_WINDOW_SHIFT" not in own_fex.read_bytes(), f"{fex_arm64ec} is the alias window build"
     assert (stage / "licenses/FEX-MIT.txt").is_file(), "FEX's license is not beside its module"
 # The fork's own modules (dlls/ntdll/unix/horizon_fork_dlls.h): in fork-dlls/,
 # each listed with its size in fork-dlls.txt, and nothing there unlisted.

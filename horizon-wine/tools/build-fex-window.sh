@@ -17,12 +17,22 @@
 # compile-buffers-sized-by-block-limit.patch) and BridgeReturn
 # (fex/bridge-leaves-as-a-return.patch: returns stop missing after each system
 # and unix call); the window build takes only the two above.
-#   WINE_NX_LLVM_MINGW=... sh horizon-wine/tools/build-fex-window.sh [--fork] [--source-only]
+# --arm64ec builds the ARM64EC FEX for 64-bit games, libarm64ecfex-fork.dll
+# (runtime.c, runtime_fex_arm64ec_fork), from the fork's checkout and patches
+# (Carafe builds only the WoW64 one; this is ours). The DLL
+# repository's libarm64ecfex.dll has horizon.patch alone, so no barrier after
+# locked instructions (Styx: its rendering thread reads a stale pointer at
+# TSO=0). Two of the fork's patches do nothing for ARM64EC: only WoW64
+# suspends a thread through its thread state, and BridgeReturn is for 32-bit
+# code under WoW64. They are kept so that both modules are of one source.
+#   WINE_NX_LLVM_MINGW=... sh horizon-wine/tools/build-fex-window.sh [--fork|--arm64ec] [--source-only]
 # --source-only prepares the patched checkout and stops: the FEXCore tests are
 # built from it, so they test the source the module is built from.
 set -eu
 fork=0
+arm64ec=0
 [ "${1:-}" != --fork ] || { fork=1; shift; }
+[ "${1:-}" != --arm64ec ] || { fork=1; arm64ec=1; shift; }
 source_only=0
 [ "${1:-}" != --source-only ] || source_only=1
 horizon_wine="$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)"
@@ -37,18 +47,25 @@ if [ "$fork" = 1 ]; then
         patches="$patches $horizon_wine/fex/$patch.patch"
     done
     name=libwow64fex-fork.dll
+    triple=aarch64-w64-mingw32 target=wow64fex built=libwow64fex.dll
+    if [ "$arm64ec" = 1 ]; then
+        build="${WINE_NX_FEX_ARM64EC_BUILD_DIR:-$horizon_wine/toolchains/build-fex-2609-arm64ec}"
+        name=libarm64ecfex-fork.dll
+        triple=arm64ec-w64-mingw32 target=arm64ecfex built=libarm64ecfex.dll
+    fi
 else
     source_dir="${WINE_NX_FEX_WINDOW_DIR:-$horizon_wine/toolchains/fex-2609-window}"
     build="${WINE_NX_FEX_WINDOW_BUILD_DIR:-$horizon_wine/toolchains/build-fex-2609-window}"
     patches="$horizon_wine/fex/horizon.patch $horizon_wine/fex/alias-window.patch $fixes"
     name=libwow64fex-window.dll
+    triple=aarch64-w64-mingw32 target=wow64fex built=libwow64fex.dll
 fi
 
 if [ -n "${WINE_NX_LLVM_MINGW:-}" ]; then
     export PATH="$WINE_NX_LLVM_MINGW/bin:$PATH"
 fi
 tools="git"
-[ "$source_only" = 1 ] || tools="git cmake ninja python3 aarch64-w64-mingw32-clang aarch64-w64-mingw32-clang++"
+[ "$source_only" = 1 ] || tools="git cmake ninja python3 $triple-clang $triple-clang++"
 for tool in $tools; do
     command -v "$tool" >/dev/null || { echo "Missing $tool; set WINE_NX_LLVM_MINGW." >&2; exit 1; }
 done
@@ -82,12 +99,12 @@ source_dir="$(CDPATH= cd -- "$source_dir" && pwd)"
 
 cmake -S "$source_dir" -B "$build" -G Ninja \
     -DCMAKE_TOOLCHAIN_FILE="$source_dir/Data/CMake/toolchain_mingw.cmake" \
-    -DMINGW_TRIPLE=aarch64-w64-mingw32 -DCMAKE_BUILD_TYPE=Release \
+    -DMINGW_TRIPLE="$triple" -DCMAKE_BUILD_TYPE=Release \
     -DOVERRIDE_VERSION=FEX-2609 -DOVERRIDE_HASH="$revision" \
     -DENABLE_LTO=OFF -DBUILD_TESTING=OFF -DBUILD_FEXCONFIG=OFF \
     -DENABLE_JEMALLOC_GLIBC_ALLOC=OFF -DENABLE_OFFLINE_TELEMETRY=OFF -DTUNE_CPU=none \
     -DFEX_HORIZON=ON -DFEX_HORIZON_ABI_DIR="$horizon_wine/fex" >/dev/null
-cmake --build "$build" --target wow64fex -j "${WINE_NX_JOBS:-4}"
-cp "$build/Bin/libwow64fex.dll" "$build/$name"
+cmake --build "$build" --target "$target" -j "${WINE_NX_JOBS:-4}"
+cp "$build/Bin/$built" "$build/$name"
 cp "$source_dir/LICENSE" "$build/FEX-MIT.txt"
 echo "$build/$name"

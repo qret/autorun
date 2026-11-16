@@ -636,6 +636,12 @@ int wine_nx_dialog_answer = 1;
  * barrier after locked instructions and thread state the runtime can protect. */
 static int runtime_fex_fork;
 #define RUNTIME_FEX_FORK_DLL "libwow64fex-fork.dll"
+/* A 64-bit game under FEX, through our build of the ARM64EC FEX
+ * (tools/build-fex-window.sh --arm64ec) under its own name: the fork's FEX
+ * patches, Carafe's barrier after locked instructions above all, which the
+ * DLL repository's libarm64ecfex.dll lacks. */
+static int runtime_fex_arm64ec_fork;
+#define RUNTIME_FEX_ARM64EC_FORK_DLL "libarm64ecfex-fork.dll"
 extern struct horizon_fork_dlls horizon_fork_dlls;  /* dlls/ntdll/unix/file.c */
 extern unsigned int horizon_fork_dlls_opened;
 extern int horizon_wow64_suspend_enabled;          /* dlls/ntdll/unix/horizon.c */
@@ -2919,6 +2925,18 @@ static int runtime_choose_fex_fork( USHORT machine )
     return 0;
 }
 
+/* Whether a game runs with the fork's ARM64EC FEX (libarm64ecfex-fork.dll):
+ * a 64-bit one under FEX, with the fork's modules on (fork-dlls=0 gives it
+ * the DLL repository's FEX back), and the file on the card. */
+static int runtime_choose_fex_arm64ec_fork( USHORT machine )
+{
+    if (!runtime_fex || machine != IMAGE_FILE_MACHINE_AMD64 || !runtime_fork_dlls || !runtime_fork_game)
+        return 0;
+    if (!access( WINE_SYSTEM_DIR "/" RUNTIME_FEX_ARM64EC_FORK_DLL, R_OK )) return 1;
+    log_line( "[CPU] no " RUNTIME_FEX_ARM64EC_FORK_DLL " on the card; the DLL repository's FEX runs this game" );
+    return 0;
+}
+
 /* Whether the fork's module path opened from fork-dlls (file.c). */
 static int runtime_fork_dll_opened( const char *path )
 {
@@ -3799,7 +3817,10 @@ static NTSTATUS runtime_prepare_arm64ec(void)
 {
     static const char key_path[] = "\\Registry\\Machine\\Software\\Microsoft\\Wow64\\amd64";
     WCHAR cpu_name[32];
-    const char *cpu_module = runtime_fex ? "libarm64ecfex.dll" : "winebox64ec.dll";
+    /* ntdll's load_arm64ec_module loads the module this value names from
+     * system32 (at most 43 characters). */
+    const char *cpu_module = !runtime_fex ? "winebox64ec.dll" :
+                             runtime_fex_arm64ec_fork ? RUNTIME_FEX_ARM64EC_FORK_DLL : "libarm64ecfex.dll";
     unsigned int i;
     UNICODE_STRING value = {0};
     HMODULE ntdll = NULL;
@@ -5827,11 +5848,14 @@ int main( int argc, char **argv )
     /* A 32-bit game outside the window: our build of the WoW64 FEX when it is
      * on the card and the fork's modules are on for the game. */
     runtime_fex_fork = runtime_choose_fex_fork( target_machine );
+    /* A 64-bit game: our build of the ARM64EC FEX, on the same terms. */
+    runtime_fex_arm64ec_fork = runtime_choose_fex_arm64ec_fork( target_machine );
     if (runtime_fex)
     {
 #ifdef WINE_NX_FEX
         const char *cpu_module = target_machine == IMAGE_FILE_MACHINE_AMD64 ?
-                                 WINE_SYSTEM_DIR "/libarm64ecfex.dll" :
+                                 (runtime_fex_arm64ec_fork ? WINE_SYSTEM_DIR "/" RUNTIME_FEX_ARM64EC_FORK_DLL :
+                                                             WINE_SYSTEM_DIR "/libarm64ecfex.dll") :
                                  runtime_fex_window ? WINE_SYSTEM_DIR "/" RUNTIME_FEX_WINDOW_DLL :
                                  runtime_fex_fork ? WINE_SYSTEM_DIR "/" RUNTIME_FEX_FORK_DLL :
                                  WINE_SYSTEM_DIR "/libwow64fex.dll";
@@ -5856,6 +5880,7 @@ int main( int argc, char **argv )
     log_line( "[CPU] %s", target_machine == IMAGE_FILE_MACHINE_ARM64 ? "Native ARM64" :
                          runtime_fex_window ? "FEX-2609, alias window build" :
                          runtime_fex_fork ? "FEX-2609, fork build (" RUNTIME_FEX_FORK_DLL ")" :
+                         runtime_fex_arm64ec_fork ? "FEX-2609, fork build (" RUNTIME_FEX_ARM64EC_FORK_DLL ")" :
                          runtime_fex ? "FEX-2609" : "Box64" );
     runtime_fork_dlls_prepare( runtime_fork_dlls && runtime_fork_game, runtime_fex_window || runtime_fex_fork );
     /* Before any guest code runs or its image is mapped: keep the window's

@@ -7,9 +7,11 @@ C:\\windows\\system32\\<listed name> for reading gets the fork's file and says
 so once in the log (file.c, horizon_fork_dll_redirect), an open that may
 write keeps the DLL repository's; a 32-bit game outside the alias window runs
 the fork's FEX when the file is there and the fork's modules are on for it
-(runtime.c, runtime_choose_fex_fork); 32-bit threads are suspended through the
-fork's wow64.dll only when it really was opened from fork-dlls and the FEX is
-the fork's (runtime_wow64_suspend_choose).
+(runtime.c, runtime_choose_fex_fork), and a 64-bit one under FEX the fork's
+ARM64EC FEX on the same terms (runtime_choose_fex_arm64ec_fork), named to
+ntdll in the registry (runtime_prepare_arm64ec); 32-bit threads are suspended
+through the fork's wow64.dll only when it really was opened from fork-dlls and
+the FEX is the fork's (runtime_wow64_suspend_choose).
 
 Then each of a few mutants of that code must fail the same test."""
 from pathlib import Path
@@ -61,6 +63,21 @@ assert 'launcher_kv_set( kv, "fork-dlls", settings->fork_dlls ? NULL : "0" )' in
 prepare_wow64 = function(loader, 'NTSTATUS wine_nx_loader_prepare_wow64')
 assert 'fex == 3 ? L"libwow64fex-fork.dll" : fex == 2 ? L"libwow64fex-window.dll" :' in prepare_wow64
 assert '{ "libwow64fex-fork.dll", wine_nx_fex_unix_funcs },' in virtual
+# The ARM64EC FEX: chosen before its path is checked and before ntdll is told
+# its name, which it reads from the registry into a 64-character path
+# (loader.c, load_arm64ec_module) after the runtime copied it into cpu_name.
+assert '{ "libarm64ecfex-fork.dll", wine_nx_fex_unix_funcs },' in virtual
+assert '#define RUNTIME_FEX_ARM64EC_FORK_DLL "libarm64ecfex-fork.dll"' in runtime
+assert main.index('runtime_fex_arm64ec_fork = runtime_choose_fex_arm64ec_fork( target_machine );') < \
+    main.index('(runtime_fex_arm64ec_fork ? WINE_SYSTEM_DIR "/" RUNTIME_FEX_ARM64EC_FORK_DLL :') < \
+    main.index('runtime_fex_arm64ec_fork ? "FEX-2609, fork build (" RUNTIME_FEX_ARM64EC_FORK_DLL ")" :') < \
+    main.index('status = runtime_prepare_arm64ec();')
+arm64ec = function(runtime, 'static NTSTATUS runtime_prepare_arm64ec')
+assert 'runtime_fex_arm64ec_fork ? RUNTIME_FEX_ARM64EC_FORK_DLL : "libarm64ecfex.dll";' in arm64ec
+assert 'WCHAR cpu_name[32];' in arm64ec and len('libarm64ecfex-fork.dll') < 32
+load = function(loader, 'static void load_arm64ec_module')
+assert r'WCHAR module[64] = L"C:\\windows\\system32\\xtajit64.dll";' in load
+assert len('C:\\windows\\system32\\' + 'libarm64ecfex-fork.dll') < 64
 # The server lets a 32-bit thread be held and paused only with the fork's
 # halves, and still never ends one from outside.
 assert 'return horizon_server_is_wow64( object ) && !horizon_wow64_suspend_enabled;' in \
@@ -81,6 +98,7 @@ for name in ('NTSTATUS get_thread_wow64_context', 'NTSTATUS set_thread_wow64_con
 redirect = function(file_c, 'static void horizon_fork_dll_redirect')
 prepare = function(runtime, 'static void runtime_fork_dlls_prepare')
 choose = function(runtime, 'static int runtime_choose_fex_fork')
+choose64 = function(runtime, 'static int runtime_choose_fex_arm64ec_fork')
 opened = function(runtime, 'static int runtime_fork_dll_opened')
 suspend = function(runtime, 'static void runtime_wow64_suspend_choose')
 plain_header = header.split('#define __WINE_HORIZON_FORK_DLLS_H', 1)[1].rsplit('#endif', 1)[0]
@@ -103,6 +121,7 @@ typedef unsigned short USHORT;
 #define WINE_NX_RUNTIME_WINDOWS CARD "/drive_c/windows"
 #define WINE_SYSTEM_DIR WINE_NX_RUNTIME_WINDOWS "/system32"
 #define RUNTIME_FEX_FORK_DLL "libwow64fex-fork.dll"
+#define RUNTIME_FEX_ARM64EC_FORK_DLL "libarm64ecfex-fork.dll"
 #define AUTORUN_COMMIT "1c8f943f7c"
 
 HEADER
@@ -129,6 +148,7 @@ static int runtime_fex, runtime_fex_window, runtime_fex_fork, runtime_fork_dlls,
 REDIRECT
 PREPARE
 CHOOSE
+ECPICK
 OPENED
 SUSPEND
 
@@ -316,6 +336,25 @@ int main( void )
     assert( !runtime_choose_fex_fork( IMAGE_FILE_MACHINE_I386 ) );
     runtime_fex = 1;
 
+    /* The fork's ARM64EC FEX for a 64-bit game, on the same terms. */
+    logged[0] = 0;
+    assert( !runtime_choose_fex_arm64ec_fork( IMAGE_FILE_MACHINE_AMD64 ) &&
+            strstr( logged, "no libarm64ecfex-fork.dll on the card; the DLL repository's FEX" ) );
+    assert( !runtime_choose_fex_arm64ec_fork( IMAGE_FILE_MACHINE_I386 ) );  /* the WoW64 one is there */
+    put( "drive_c/windows/system32/libarm64ecfex-fork.dll", block, 16 );
+    assert( runtime_choose_fex_arm64ec_fork( IMAGE_FILE_MACHINE_AMD64 ) );
+    assert( !runtime_choose_fex_arm64ec_fork( IMAGE_FILE_MACHINE_I386 ) );
+    assert( runtime_choose_fex_fork( IMAGE_FILE_MACHINE_I386 ) && !runtime_choose_fex_fork( IMAGE_FILE_MACHINE_AMD64 ) );
+    runtime_fork_game = 0;
+    assert( !runtime_choose_fex_arm64ec_fork( IMAGE_FILE_MACHINE_AMD64 ) );
+    runtime_fork_game = 1;
+    runtime_fork_dlls = 0;
+    assert( !runtime_choose_fex_arm64ec_fork( IMAGE_FILE_MACHINE_AMD64 ) );
+    runtime_fork_dlls = 1;
+    runtime_fex = 0;
+    assert( !runtime_choose_fex_arm64ec_fork( IMAGE_FILE_MACHINE_AMD64 ) );
+    runtime_fex = 1;
+
     /* 32-bit suspension: the fork's wow64.dll opened and the fork's FEX. */
     card_list( list );
     runtime_fork_dlls_prepare( 1, 1 );
@@ -336,7 +375,7 @@ int main( void )
     assert( horizon_wow64_suspend_enabled );
     count = 0;
     (void)count;
-    puts( "fork-dlls: list, opens, FEX choice and 32-bit suspension passed" );
+    puts( "fork-dlls: list, opens, FEX choice (32- and 64-bit) and 32-bit suspension passed" );
     return 0;
 }
 '''
@@ -350,7 +389,7 @@ def build_source(parts):
 
 
 parts = {'HEADER': plain_header, 'REDIRECT': redirect, 'PREPARE': prepare, 'CHOOSE': choose,
-         'OPENED': opened, 'SUSPEND': suspend}
+         'ECPICK': choose64, 'OPENED': opened, 'SUSPEND': suspend}
 mutants = [
     ('a name compared with its case', 'HEADER',
      'while (*want && horizon_fork_dlls_lower( *have ) == *want)', 'while (*want && *have == *want)'),
@@ -367,6 +406,10 @@ mutants = [
     ('an open that writes is redirected', 'REDIRECT',
      '!horizon_fork_dlls_read_only( access, disposition, options ) ||', ''),
     ('the window game takes the fork FEX', 'CHOOSE', 'runtime_fex_window || ', ''),
+    ('a 32-bit game takes the ARM64EC fork FEX', 'ECPICK', 'machine != IMAGE_FILE_MACHINE_AMD64 || ', ''),
+    ('the ARM64EC fork FEX with fork-dlls=0', 'ECPICK', ' || !runtime_fork_game', ''),
+    ('the ARM64EC fork FEX without its file', 'ECPICK',
+     'if (!access( WINE_SYSTEM_DIR "/" RUNTIME_FEX_ARM64EC_FORK_DLL, R_OK )) return 1;', 'return 1;'),
     ("suspension without the fork's wow64.dll", 'SUSPEND',
      '&&\n                                    runtime_fork_dll_opened( "system32/wow64.dll" )', ''),
 ]

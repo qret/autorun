@@ -85,6 +85,8 @@ if [ "$x86" = 0 ]; then
     # AMD64 runtime's build configured.
     step "Building the fork's FEX and Windows modules"
     sh "$hw/tools/build-fex-window.sh" --fork
+    # Its ARM64EC build for 64-bit games, from the same checkout.
+    sh "$hw/tools/build-fex-window.sh" --arm64ec
     sh "$hw/tools/build-fork-dlls.sh"
 fi
 if [ "$x86" = 1 ]; then
