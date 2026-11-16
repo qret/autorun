@@ -58,6 +58,10 @@ void wine_nx_thread_parked( int parked );
 /* Where every thread is standing: for a program that has stopped making progress
  * without stopping. One line each, with the frames that could be walked. */
 void wine_nx_threads_report_stalled( void );
+/* Where the calling thread's x86 code stands, if it is a 32-bit WoW64 thread
+ * inside a system call: "x86 at module+offset < callers | stack: ...", or
+ * nothing (0) for any other. teb is the thread's own (64-bit) TEB. */
+size_t wine_nx_guest_x86_here( const void *teb, char *buf, size_t size );
 /* Writes which threads have not stopped, by id and kind. */
 void wine_nx_threads_report_unparked( void );
 /* Called by a thread whose cores the program chose; the balancer leaves it. */
@@ -201,18 +205,172 @@ static inline unsigned int nx_prof_x86_callers( uint32_t esp, uint32_t ebp, uint
 /* The frame chain alone, for a thread inside translated code, where Box64 keeps
  * the guest's ESP and EBP in x14 and x15 and the words at esp are not return
  * addresses in the middle of a function. */
+static inline unsigned int nx_prof_x86_frames_moved( uint32_t esp, uint32_t ebp, uint64_t lo, uint64_t hi,
+                                                     uint64_t delta, uint32_t (*read)( uint64_t ), uint32_t *out,
+                                                     unsigned int max );
+
 static inline unsigned int nx_prof_x86_frames( uint32_t esp, uint32_t ebp, uint64_t lo, uint64_t hi,
                                                uint32_t (*read)( uint64_t ), uint32_t *out, unsigned int max )
+{
+    return nx_prof_x86_frames_moved( esp, ebp, lo, hi, 0, read, out, max );
+}
+
+/* The same for a stack the runtime reaches delta bytes above its guest
+ * addresses, as a fixed-low game's alias window puts it: lo and hi are guest
+ * addresses, and each word is read at its guest address plus delta. */
+static inline unsigned int nx_prof_x86_frames_moved( uint32_t esp, uint32_t ebp, uint64_t lo, uint64_t hi,
+                                                     uint64_t delta, uint32_t (*read)( uint64_t ), uint32_t *out,
+                                                     unsigned int max )
 {
     unsigned int n = 0;
 
     while (n < max && ebp >= lo && ebp >= esp && (uint64_t)ebp + 8 <= hi && !(ebp & 3))
     {
-        uint32_t next = read( ebp ), ret = read( (uint64_t)ebp + 4 );
+        uint32_t next = read( ebp + delta ), ret = read( (uint64_t)ebp + 4 + delta );
 
         if (ret && (!n || out[n - 1] != ret)) out[n++] = ret;
         if (next <= ebp) break;
         ebp = next;
+    }
+    return n;
+}
+
+/* Where a 32-bit WoW64 thread's x86 code stands, for the stall report, the
+ * crash report and [DIALOG] (thread_profile.c, nx_guest_*).
+ *
+ * The CPU area starts with its Flags and Machine. Box64 (dlls/winebox64,
+ * wow64_box64_bridge.c) keeps the thread's context there and, at each system
+ * call or unix call, publishes the continuation before making it: eip is the
+ * return into the ntdll stub and esp is past that return address. FEX writes
+ * the CPU area only when asked (a suspend, a context change), so a thread
+ * waiting in a system call there shows registers from long before. FEX's own
+ * state is exact instead whenever the thread is outside translated code
+ * (FEX-2609: Source/Windows/WOW64/Module.cpp, TLS::Slot and ControlBits;
+ * FEXCore's CPUState and InternalThreadState): the TEB's WoW64 TLS slot
+ * MAX_NUMBER - 3 holds the thread's InternalThreadState, whose first member
+ * points at its CpuStateFrame in the same allocation; slot MAX_NUMBER - 2 is
+ * the control word, IN_JIT while translated code runs (rip is then not kept)
+ * and WOW_CPU_AREA_DIRTY while the CPU area is the newer of the two. Its
+ * HandleSyscallImpl sets rip and esp to the continuation before it clears
+ * IN_JIT, as Box64 does. The frame's CPUState has rip at 24 and the 16
+ * general registers from 32, esp the fourth and ebp the fifth. As Carafe
+ * reads them (its patches 0122-0124). runtime.c checks the TEB offsets and
+ * the I386_CONTEXT fields against Wine's headers;
+ * tests/check_guest_x86.py checks the FEX ones against FEX's sources when the
+ * toolchain is unpacked. */
+#define NX_PROF_CPU_MACHINE     2
+#define NX_PROF_MACHINE_I386    0x14c
+#define NX_PROF_I386_EIP        0xb8
+#define NX_PROF_TEB_FEX_THREAD  0x1500
+#define NX_PROF_TEB_FEX_CONTROL 0x1508
+#define NX_PROF_FEX_IN_JIT      1u
+#define NX_PROF_FEX_AREA_DIRTY  4u
+#define NX_PROF_FEX_THREAD_SPAN 0x10000
+#define NX_PROF_FEX_RIP         24
+#define NX_PROF_FEX_GREGS       32
+#define NX_PROF_FEX_REG_ESP     4
+#define NX_PROF_FEX_REG_EBP     5
+
+/* Reads of another thread's memory: every read is checked with readable first. */
+struct nx_prof_memory
+{
+    int (*readable)( uint64_t address, uint64_t size );
+    uint64_t (*read64)( uint64_t address );
+    uint32_t (*read32)( uint64_t address );
+};
+
+enum nx_prof_x86_where
+{
+    NX_PROF_X86_UNKNOWN,   /* not a 32-bit WoW64 thread, or its state did not hold together */
+    NX_PROF_X86_IN_JIT,    /* FEX is running translated code, which keeps no exact address */
+    NX_PROF_X86_FEX,       /* at a system call or unix call, from FEX's own state */
+    NX_PROF_X86_CPU_AREA,  /* from the CPU area at Box64's last gate */
+    NX_PROF_X86_FEX_AREA,  /* from the CPU area, newer than FEX's state: not at a gate */
+};
+
+struct nx_prof_x86_regs
+{
+    uint32_t eip, esp, ebp;
+};
+
+static inline enum nx_prof_x86_where nx_prof_guest_x86( uint64_t teb, const struct nx_prof_memory *mem,
+                                                        struct nx_prof_x86_regs *regs )
+{
+    uint64_t cpu, context, thread, frame;
+    uint32_t control;
+
+    if (!teb || !mem->readable( teb + NX_PROF_TEB_CPU_AREA, 8 )) return NX_PROF_X86_UNKNOWN;
+    cpu = mem->read64( teb + NX_PROF_TEB_CPU_AREA );
+    if (!cpu || (cpu & 3) || !mem->readable( cpu, NX_PROF_CPU_CONTEXT + NX_PROF_I386_ESP + 4 ))
+        return NX_PROF_X86_UNKNOWN;
+    if ((mem->read32( cpu ) >> 16) != NX_PROF_MACHINE_I386) return NX_PROF_X86_UNKNOWN;
+    context = cpu + NX_PROF_CPU_CONTEXT;
+    if (mem->readable( teb + NX_PROF_TEB_FEX_THREAD, 16 ) && (thread = mem->read64( teb + NX_PROF_TEB_FEX_THREAD )))
+    {
+        control = mem->read32( teb + NX_PROF_TEB_FEX_CONTROL );
+        if (control & NX_PROF_FEX_IN_JIT) return NX_PROF_X86_IN_JIT;
+        if (!(control & NX_PROF_FEX_AREA_DIRTY))
+        {
+            if ((thread & 7) || !mem->readable( thread, 8 )) return NX_PROF_X86_UNKNOWN;
+            frame = mem->read64( thread );
+            if (frame <= thread || frame - thread >= NX_PROF_FEX_THREAD_SPAN || (frame & 7) ||
+                !mem->readable( frame, NX_PROF_FEX_GREGS + (NX_PROF_FEX_REG_EBP + 1) * 8 ))
+                return NX_PROF_X86_UNKNOWN;
+            regs->eip = (uint32_t)mem->read64( frame + NX_PROF_FEX_RIP );
+            regs->esp = (uint32_t)mem->read64( frame + NX_PROF_FEX_GREGS + NX_PROF_FEX_REG_ESP * 8 );
+            regs->ebp = (uint32_t)mem->read64( frame + NX_PROF_FEX_GREGS + NX_PROF_FEX_REG_EBP * 8 );
+            /* Back into translated code while it was read: none of it holds. */
+            return mem->read32( teb + NX_PROF_TEB_FEX_CONTROL ) == control ? NX_PROF_X86_FEX : NX_PROF_X86_UNKNOWN;
+        }
+        regs->eip = mem->read32( context + NX_PROF_I386_EIP );
+        regs->esp = mem->read32( context + NX_PROF_I386_ESP );
+        regs->ebp = mem->read32( context + NX_PROF_I386_EBP );
+        return NX_PROF_X86_FEX_AREA;
+    }
+    regs->eip = mem->read32( context + NX_PROF_I386_EIP );
+    regs->esp = mem->read32( context + NX_PROF_I386_ESP );
+    regs->ebp = mem->read32( context + NX_PROF_I386_EBP );
+    return NX_PROF_X86_CPU_AREA;
+}
+
+/* Whether the eight bytes before a return address (code[7] the last) end in
+ * a call: E8 rel32, or FF /2 through a register, [reg], [reg+disp8],
+ * [reg+disp32], [disp32], or a SIB byte with each displacement. */
+static inline int nx_prof_x86_after_call( const uint8_t code[8] )
+{
+    unsigned int rm;
+
+    if (code[3] == 0xe8) return 1;
+    if (code[6] == 0xff)
+    {
+        rm = code[7];
+        if ((rm & 0xf8) == 0xd0) return 1;
+        if ((rm & 0xf8) == 0x10 && (rm & 7) != 4 && (rm & 7) != 5) return 1;
+    }
+    if (code[5] == 0xff && (code[6] == 0x14 || ((code[6] & 0xf8) == 0x50 && (code[6] & 7) != 4))) return 1;
+    if (code[4] == 0xff && code[5] == 0x54) return 1;
+    if (code[2] == 0xff && (code[3] == 0x15 || ((code[3] & 0xf8) == 0x90 && (code[3] & 7) != 4))) return 1;
+    if (code[1] == 0xff && code[2] == 0x94) return 1;
+    return 0;
+}
+
+/* Return addresses on an x86 stack whose code keeps no frame pointer, as
+ * most games' and the CRT's: each of the words copied from it (words[0] the
+ * one at esp) that is_return takes for one, those already in out[0..n)
+ * skipped. Returns the new count. */
+static inline unsigned int nx_prof_x86_scan( const uint32_t *words, unsigned int count,
+                                             int (*is_return)( uint32_t address ), uint32_t *out,
+                                             unsigned int n, unsigned int max )
+{
+    unsigned int i, j;
+
+    for (i = 0; i < count && n < max; i++)
+    {
+        uint32_t word = words[i];
+
+        if (word < 0x10000 || !is_return( word )) continue;
+        for (j = 0; j < n && out[j] != word; j++) continue;
+        if (j == n) out[n++] = word;
     }
     return n;
 }

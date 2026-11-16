@@ -396,7 +396,7 @@ typedef unsigned Handle;
 typedef int Result;
 typedef struct { struct { uint64_t x; } pc; uint64_t sp, lr; } ThreadContext;
 enum { ThreadActivity_Paused, ThreadActivity_Runnable };
-static struct { Handle handle; unsigned tid; char kind; } registry[] = {{1, 4, 'w'}, {2, 8, 's'}};
+static struct { Handle handle; unsigned tid; char kind; uint64_t teb; } registry[] = {{1, 4, 'w', 0x7000}, {2, 8, 's', 0}};
 static pthread_mutex_t profile_mutex = PTHREAD_MUTEX_INITIALIZER;
 static unsigned names, logs, paused;
 static int failure;
@@ -430,6 +430,21 @@ static void wine_nx_runtime_trace(const char *line) {
     assert(!paused && !pthread_mutex_trylock(&profile_mutex));
     pthread_mutex_unlock(&profile_mutex); logs++;
 }
+/* The x86 side: read while paused, named once running and unlocked. */
+#define NX_GUEST_STACK_WORDS 4
+enum nx_prof_x86_where { NX_PROF_X86_UNKNOWN, NX_PROF_X86_FEX };
+struct nx_guest_where { enum nx_prof_x86_where where; };
+static unsigned guest_reads, guest_formats;
+static void guest_read(uint64_t teb, const ThreadContext *ctx, struct nx_guest_where *w, uint32_t *stack, unsigned max) {
+    (void)ctx; (void)stack; (void)max;
+    assert(paused && teb == 0x7000); w->where = NX_PROF_X86_FEX; guest_reads++;
+}
+static int guest_format(struct nx_guest_where *w, const uint32_t *stack, char *line, int len) {
+    (void)w; (void)stack; (void)line;
+    assert(!paused && !pthread_mutex_trylock(&profile_mutex));
+    pthread_mutex_unlock(&profile_mutex); guest_formats++;
+    return len;
+}
 ''' + block(profile, 'void wine_nx_threads_report_stalled(') + r'''
 int main(void) {
     for (failure = 0; failure < 3; ++failure) {
@@ -438,6 +453,7 @@ int main(void) {
         pthread_mutex_unlock(&profile_mutex);
     }
     assert(names == 4 && logs == 5);
+    assert(guest_reads == 1 && guest_formats == 2);
 }
 '''
 
