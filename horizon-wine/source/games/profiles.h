@@ -32,12 +32,11 @@ static const struct game_profile game_profiles[] =
      * ends. */
     { "The Witcher", "witcher.exe", "System", "Data", 1, NULL, NULL,
       "the game's stack overflows on FEX after the opening video" },
-    /* Unreal Engine 3's rendering thread reads through a null pointer on the
-     * way to the menu with FEX_TSOENABLED=0, as Dishonored's did. */
-    { "DmC: Devil May Cry", "DMC-DevilMayCry.exe", "Binaries/Win32", "DevilGame", 0,
-      "FEX_TSOENABLED", "1", "Unreal Engine 3's rendering thread needs x86 store order" },
-    /* The same read through a null pointer, at exe+0x402a9b, as the splash
-     * screen ends. */
+    /* Its Unreal Engine 3 rendering thread reads through a null pointer, at
+     * exe+0x402a9b, as the splash screen ends with FEX_TSOENABLED=0, and
+     * loads its menu with 1. DmC: Devil May Cry, on the
+     * same engine, fell earlier with 1 than with 0, so this is the game's,
+     * not the engine's. */
     { "Styx: Master of Shadows", "StyxGame.exe", "Binaries/Win64", "Engine", 0,
       "FEX_TSOENABLED", "1", "Unreal Engine 3's rendering thread needs x86 store order" },
     /* Any Unity game whose scripts Mono compiles as it runs: with page

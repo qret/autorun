@@ -19,8 +19,13 @@ out="$horizon_wine/build-fork-dlls"
 # and dinput.dll call a game's callbacks so that one that is not WINAPI does
 # not take their stack with it (dlls/dinput/dinput.c, enum_callback_wrapper);
 # the DLL repository's are the same source without that. 64-bit code has one
-# calling convention, so system32 keeps the DLL repository's.
+# calling convention, so system32 keeps the DLL repository's. The ARM64X
+# combase.dll puts a thread that creates a COM object before any CoInitialize
+# into an implicit MTA, as Windows does once some thread made one
+# (dlls/combase/combase.c, 8c325ff0): Helldivers asks for XAudio2 that way.
+# Only system32's for now, the 64-bit game it was made for.
 modules="system32:dlls/wow64/aarch64-windows/wow64.dll:fex
+system32:dlls/combase/aarch64-windows/combase.dll:
 syswow64:dlls/dinput8/i386-windows/dinput8.dll:
 syswow64:dlls/dinput/i386-windows/dinput.dll:"
 
