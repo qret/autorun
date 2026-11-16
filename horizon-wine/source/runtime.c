@@ -1715,7 +1715,7 @@ static void runtime_report_interpreter(void)
                       "fex_code_mb=%llu fex_mapped_mb=%llu fex_arenas=%u box64_code_mb=%llu stacks_mb=%llu "
                       "stack_threads=%u other_mb=%llu reserve_last_kb=%llu reserve_kept=%u "
                       "(rest: FEX and Box64 code, stacks, other: GPU driver, Wine, modules; reserve: 192 MB given "
-                      "back when an allocation fails, not for FEX code)", used >> 20, program >> 20, vulkan >> 20,
+                      "back when an allocation fails, for FEX code only at 16 MB)", used >> 20, program >> 20, vulkan >> 20,
                       cache >> 20, rest >> 20, heap_free >> 20,
                       runtime_reserve.largest >> 20, runtime_reserve.held ? "held" : "free", runtime_reserve.given,
                       runtime_reserve.taken, fex_code >> 20, (unsigned long long)fex_mapped >> 20, fex_arenas,

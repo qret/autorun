@@ -110,11 +110,11 @@ static void *ballast;
 static unsigned int ballast_given, ballast_taken, ballast_kept;
 static size_t ballast_last_request;
 /* Set by a caller whose failure costs only time, around its allocation:
- * FEX's code arenas (fex_jit.c), which halve their size and, at the least,
- * have FEX clear its code cache and translate again. The reserve went to
- * whichever request failed first, and a 128 MB arena asked for ahead of need
- * could take all 192 MB a moment before the game's pages or the GPU driver
- * needed them. */
+ * FEX's code arenas larger than its least (fex_jit.c), which halve their
+ * size or have FEX clear its code cache and translate again. The reserve
+ * went to whichever request failed first, and a 128 MB arena asked for ahead
+ * of need could take most of it a moment before the game's pages or the GPU
+ * driver needed it. */
 static __thread unsigned int ballast_keep_depth;
 
 /* Given back only for a request that could then fit: one larger than all

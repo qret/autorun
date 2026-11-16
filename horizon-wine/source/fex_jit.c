@@ -82,6 +82,7 @@ static Result create_code_arena( struct fex_jit_arena *arena, size_t size, size_
     void *rw, *rx;
     Handle handle;
     Result rc = MAKERESULT( Module_Kernel, KernelError_OutOfMemory );
+    int keep;
 
     *stage = "syscalls";
     if (!envIsSyscallHinted(0x4b) || !envIsSyscallHinted(0x4c))
@@ -99,13 +100,18 @@ static Result create_code_arena( struct fex_jit_arena *arena, size_t size, size_
     if (!rx) goto failed;
     arena->rx = (void *)(((uintptr_t)rx + 4096 + alignment - 1) & ~(uintptr_t)(alignment - 1));
     *stage = "backing";
-    /* Not with the heap's reserve: an arena refused is asked for at half the
-     * size (create_arena), and at the least FEX clears its code cache and
+    /* Not with the heap's reserve while it is larger than the least FEX
+     * takes: an arena refused is asked for at half the size (create_arena),
+     * and FEX, refused more code memory, clears its code cache and
      * translates again -- slower, where the reserve kept for the game's
-     * memory and the GPU driver's may be what keeps the game running. */
-    if (wine_nx_native_ballast_keep) wine_nx_native_ballast_keep( 1 );
+     * memory and the GPU driver's may be what keeps the game running. At
+     * 16 MB, FEX's first code buffer after such a clear, a refusal stops
+     * FEX ("Couldn't allocate code buffer"), and the reserve goes: the arena
+     * takes 16 MB of its 192, the rest is the heap's again. */
+    keep = size > FEX_ARENA_FIRST_SIZE && wine_nx_native_ballast_keep;
+    if (keep) wine_nx_native_ballast_keep( 1 );
     arena->backing = aligned_alloc( alignment, size );
-    if (wine_nx_native_ballast_keep) wine_nx_native_ballast_keep( 0 );
+    if (keep) wine_nx_native_ballast_keep( 0 );
     if (!arena->backing)
     {
         rc = MAKERESULT( Module_Libnx, LibnxError_OutOfMemory );

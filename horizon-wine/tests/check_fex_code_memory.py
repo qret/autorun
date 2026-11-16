@@ -1,9 +1,10 @@
 #!/usr/bin/env python3
 """FEX's code arenas and the heap's reserve (horizon-wine/source/fex_jit.c,
-native_heap.c): an arena's block of the heap is asked for between
-wine_nx_native_ballast_keep(1) and (0), so a refused arena halves its size or
-has FEX clear its code cache instead of taking the 192 MB the game's memory and
-the GPU driver are kept; and the counts [MEMUSE] gives as fex_code_mb,
+native_heap.c): an arena's block of the heap larger than 16 MB is asked for
+between wine_nx_native_ballast_keep(1) and (0), so a refused arena halves its
+size or has FEX clear its code cache instead of taking the 192 MB the game's
+memory and the GPU driver are kept; one of 16 MB, without which FEX stops, may
+take it; and the counts [MEMUSE] gives as fex_code_mb,
 fex_mapped_mb and fex_arenas follow the arenas and buffers there are, through
 every failure path. Runs tests/fex_horizon_jit.c, the Switch side with the
 kernel's calls faked, on this host, then makes sure each of a few mutants of
@@ -45,8 +46,12 @@ assert result.returncode == 0, result.stdout + result.stderr
 print(result.stdout, end='')
 
 mutants = {
-    'arena takes the reserve': ('    if (wine_nx_native_ballast_keep) wine_nx_native_ballast_keep( 1 );\n', ''),
-    'reserve kept from the thread after': ('    if (wine_nx_native_ballast_keep) wine_nx_native_ballast_keep( 0 );\n', ''),
+    'arena takes the reserve': ('    if (keep) wine_nx_native_ballast_keep( 1 );\n', ''),
+    'reserve kept from the thread after': ('    if (keep) wine_nx_native_ballast_keep( 0 );\n', ''),
+    'every arena takes the reserve': ('    keep = size > FEX_ARENA_FIRST_SIZE && wine_nx_native_ballast_keep;',
+                                      '    keep = 0;'),
+    'FEX stopped for want of 16 MB': ('    keep = size > FEX_ARENA_FIRST_SIZE && wine_nx_native_ballast_keep;',
+                                      '    keep = !!wine_nx_native_ballast_keep;'),
     'arena freed still counted': ('    if (arena->backing) note_arena( arena->size, 0 );\n', ''),
     'arena counted before its block': ('    note_arena( size, 1 );\n', ''),
     'closed buffer still handed out': (

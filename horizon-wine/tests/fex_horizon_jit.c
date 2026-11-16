@@ -10,11 +10,13 @@ static void *test_calloc(size_t count, size_t size)
     return calloc(count, size);
 }
 /* An arena's block of the heap is asked for without the heap's reserve
- * (native_heap.c, wine_nx_native_ballast_keep). */
-static unsigned int keep_depth, backing_calls;
+ * (native_heap.c, wine_nx_native_ballast_keep), but for the least, 16 MB,
+ * without which FEX stops. */
+static unsigned int keep_depth, backing_calls, least_calls;
 static void *test_aligned_alloc(size_t alignment, size_t size)
 {
-    assert(keep_depth == 1);
+    assert(keep_depth == (size > 16u * 1024 * 1024));
+    least_calls += !keep_depth;
     ++backing_calls;
     return aligned_alloc(alignment, size);
 }
@@ -173,7 +175,7 @@ int main(void)
     assert(!wine_nx_fex_jit_create(16 * mb, &rx[1], &rw));
     assert(!wine_nx_fex_jit_create(32 * mb, &rx[2], &rw));
     for (unsigned int i = 3; i < 16; ++i) assert(!wine_nx_fex_jit_create(64 * mb, &rx[i], &rw));
-    assert(live == 10 && peak == 10 && backing_calls == 10);
+    assert(live == 10 && peak == 10 && backing_calls == 10 && least_calls == 1);
     check_counts();
     assert(wine_nx_fex_code_bytes(NULL, NULL) >= 32 * mb + 14 * 64 * mb);
     for (struct fex_jit_arena *arena = arenas; arena; arena = arena->next)
