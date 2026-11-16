@@ -316,7 +316,7 @@ struct range_entry
 static struct range_entry *free_ranges;
 static struct range_entry *free_ranges_end;
 #ifdef __SWITCH__
-static struct range_entry horizon_free_range_exclusions[2];
+static struct range_entry horizon_free_range_exclusions[3];  /* two kernel regions, the window */
 static unsigned int horizon_free_range_exclusion_count;
 
 /* Where the alias window (low_window.c) ends among the guest's addresses:
@@ -4915,6 +4915,17 @@ void virtual_init(void)
                 horizon_trace( "[VA] could not keep Wine out of the window's addresses %p-%p", start, (void *)limit );
             else
                 horizon_trace( "[VA] the window's addresses %p-%p are the guest's only in the window", start, (void *)limit );
+            /* The view alone does not do it: register_view takes a view out of
+             * the free ranges only inside a reserved area, and the guest's are
+             * made after this, from those ranges. Cryostasis (256 MiB) had its
+             * TEB at 0x8038000, its heap at 0x8080000 and its stack below
+             * 0x82c0000, all inside the window, where the translator reads the
+             * window instead: the first fs: read faulted at 0xfcb, and the
+             * handler, reading fs:0, faulted again for ever. */
+            assert( horizon_free_range_exclusion_count < ARRAY_SIZE(horizon_free_range_exclusions) );
+            horizon_free_range_exclusions[horizon_free_range_exclusion_count].base = start;
+            horizon_free_range_exclusions[horizon_free_range_exclusion_count++].end = (char *)limit;
+            free_ranges_exclude( start, (char *)limit - start );
         }
     }
     horizon_reserve_guest_address_space();
