@@ -207,6 +207,7 @@ int main( void )
         assert( horizon_fork_dlls_find_nt( &set, NT("\\??\\C:\\windows\\syswow64\\dinput8.dll") ) == 1 );
         assert( horizon_fork_dlls_find_nt( &set, NT("\\??\\C:\\Windows\\SysWOW64\\DINPUT8.DLL") ) == 1 );
         assert( horizon_fork_dlls_find_nt( &set, NT("\\??\\C:\\windows\\system32\\wow64.dll") ) == 0 );
+        assert( horizon_fork_dlls_find_nt( &set, NT("\\??\\Z:\\switch\\wine\\fork-dlls\\syswow64\\dinput8.dll") ) == 1 );
         assert( horizon_fork_dlls_find_nt( &set, NT("\\??\\C:\\windows\\system32\\dinput8.dll") ) < 0 );
         assert( horizon_fork_dlls_find_nt( &set, NT("\\??\\C:\\windows\\syswow64\\dinput8.dll.bak") ) < 0 );
         assert( horizon_fork_dlls_find_nt( &set, NT("\\??\\C:\\windows\\syswow64\\dinput.dll") ) < 0 );

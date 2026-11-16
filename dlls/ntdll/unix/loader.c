@@ -1395,11 +1395,13 @@ NTSTATUS load_builtin( struct pe_mapping_info *pe_mapping, USHORT machine,
 #ifdef __SWITCH__
     {
         /* file.c, horizon_fork_dll_redirect: the file found is the fork's
-         * build; the DLL repository's builtin is the one it replaces. */
+         * build; the DLL repository's builtin is the one it replaces. The
+         * name may be the one asked for (C:\windows\syswow64\...) or the
+         * fork's own folder (fork-dlls\syswow64\...): both end the same. */
         extern struct horizon_fork_dlls horizon_fork_dlls;
 
-        if (is_system_dir && horizon_fork_dlls_find_nt( &horizon_fork_dlls, (const unsigned short *)pe_mapping->nt_name.Buffer,
-                                                        pe_mapping->nt_name.Length / sizeof(WCHAR) ) >= 0)
+        if (horizon_fork_dlls_find_nt( &horizon_fork_dlls, (const unsigned short *)pe_mapping->nt_name.Buffer,
+                                       pe_mapping->nt_name.Length / sizeof(WCHAR) ) >= 0)
             return STATUS_IMAGE_ALREADY_LOADED;
     }
 #endif
