@@ -1884,6 +1884,7 @@ static const char *nx_cxx_type_name( const EXCEPTION_RECORD *rec )
 static void nx_trace_raised_exception( const EXCEPTION_RECORD *rec )
 {
     extern void wine_nx_runtime_trace( const char *msg ) __attribute__((weak));
+    extern size_t wine_nx_guest_x86_here( const void *teb, char *buf, size_t size ) __attribute__((weak));
     static unsigned int traced;
     char buffer[320];
 
@@ -1897,6 +1898,19 @@ static void nx_trace_raised_exception( const EXCEPTION_RECORD *rec )
               (unsigned long)rec->ExceptionInformation[0], (unsigned long)rec->ExceptionInformation[1],
               (unsigned long)rec->ExceptionInformation[2], nx_cxx_type_name( rec ) );
     wine_nx_runtime_trace( buffer );
+    /* A fault in a 32-bit game says where its own x86 code was: The Wolf
+     * Among Us executed its stack (08B8F4E8, the main thread's) and the log
+     * held only Wine's handler afterwards. */
+    if ((rec->ExceptionCode & 0xf0000000) == 0xc0000000 && &wine_nx_guest_x86_here)
+    {
+        char x86[200];
+
+        if (wine_nx_guest_x86_here( NtCurrentTeb(), x86, sizeof(x86) ))
+        {
+            snprintf( buffer, sizeof(buffer), "[SEH] tid=%04x x86 %s", (unsigned int)GetCurrentThreadId(), x86 );
+            wine_nx_runtime_trace( buffer );
+        }
+    }
 }
 #endif
 

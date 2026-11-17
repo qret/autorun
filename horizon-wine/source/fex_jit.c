@@ -16,7 +16,12 @@
 
 #define FEX_JIT_MAX_SIZE (64u * 1024 * 1024)
 #define FEX_ARENA_FIRST_SIZE (16u * 1024 * 1024)
-#define FEX_ARENA_MAX_SIZE (128u * 1024 * 1024)
+/* FEX asks for code chunks of 16, 32 and at most 64 MB (fex/code_storage.h,
+ * MaxChunk): an arena larger than the largest chunk only holds an empty tail.
+ * At 128 MB the early logs showed 240 MB of arenas for 112 MB of code (Styx,
+ * DmC, Fears to Fathom) and 368 for 240 (CloverPit), memory those games ran
+ * out of. */
+#define FEX_ARENA_MAX_SIZE (64u * 1024 * 1024)
 #define FEX_ARENA_LARGE_ALIGNMENT (2u * 1024 * 1024)
 
 static struct fex_jit_arena

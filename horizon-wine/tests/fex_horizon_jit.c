@@ -175,13 +175,20 @@ int main(void)
     assert(!wine_nx_fex_jit_create(16 * mb, &rx[1], &rw));
     assert(!wine_nx_fex_jit_create(32 * mb, &rx[2], &rw));
     for (unsigned int i = 3; i < 16; ++i) assert(!wine_nx_fex_jit_create(64 * mb, &rx[i], &rw));
-    assert(live == 10 && peak == 10 && backing_calls == 10 && least_calls == 1);
+    /* 16 KB, 16, 32 and thirteen 64 MB chunks: arenas of 16, 32 and 64, then
+     * one 64 MB arena per chunk, as FEX_ARENA_MAX_SIZE is its largest chunk. */
+    if (!(live == 16 && peak == 16 && backing_calls == 16 && least_calls == 1))
+        printf("live %u peak %u backing %u least %u\n", (unsigned)live, (unsigned)peak, (unsigned)backing_calls,
+               (unsigned)least_calls);
+    assert(live == 16 && peak == 16 && backing_calls == 16 && least_calls == 1);
     check_counts();
     assert(wine_nx_fex_code_bytes(NULL, NULL) >= 32 * mb + 14 * 64 * mb);
     for (struct fex_jit_arena *arena = arenas; arena; arena = arena->next)
         assert(arena->size <= FEX_ARENA_MAX_SIZE);
     object_limit = live;
-    assert(!wine_nx_fex_jit_create(64 * mb, &packed, &rw) && live == object_limit);
+    /* At the object limit a chunk still packs into an arena's free space: the
+     * 64 MB arena holding the 32 MB chunk has 32 MB left. */
+    assert(!wine_nx_fex_jit_create(16 * mb, &packed, &rw) && live == object_limit);
     assert(wine_nx_fex_jit_create(64 * mb, &extra, &rw) == ENOMEM && !extra && !rw);
     assert(!wine_nx_fex_jit_close(packed));
     object_limit = 32;
@@ -294,7 +301,8 @@ int main(void)
         assert(wine_nx_fex_jit_create(64 * mb, &extra, &rw) == ENOMEM);
         assert(wine_nx_fex_jit_create(32 * mb, &extra, &rw) == ENOMEM);
         assert(!wine_nx_fex_jit_create(16 * mb, &extra, &rw));
-        assert(arenas->size == 16 * mb && live == 1 && resource_failures == 3);
+        /* 64 and 32 MB refused once each: no 128 MB try above the largest chunk. */
+        assert(arenas->size == 16 * mb && live == 1 && resource_failures == 2);
         assert(!wine_nx_fex_jit_release() && !live && !reservation_size);
     }
     map_limit = FEX_ARENA_MAX_SIZE;
