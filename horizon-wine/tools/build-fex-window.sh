@@ -9,14 +9,18 @@
 # the other 32-bit games (runtime.c, runtime_fex_fork), in a checkout and
 # build folder of its own. Both carry Carafe's FEX fixes the fork takes:
 # fex/thread-state-in-virtual-memory.patch (SuspendThread of a 32-bit thread
-# in translated code, with the fork's wow64.dll) and
-# fex/locked-instructions-are-full-barriers.patch (lost wakeups on the A57).
+# in translated code, with the fork's wow64.dll),
+# fex/locked-instructions-are-full-barriers.patch (lost wakeups on the A57) and
+# fex/invalidation-skips-memory-without-code.patch (a ReadFile, a free or a
+# flush of memory that holds no translated code takes no invalidation lock:
+# Cryostasis reads a few bytes at a time while loading, and each read dropped
+# code in every thread). The window's game addresses are what FEX tracks and
+# what a ReadFile names, so the check holds there as well.
 # The fork build also carries Carafe's fixes for the game's own 4 GB and its
-# threads (fex/invalidation-skips-memory-without-code.patch,
-# restarted-compile-drops-stale-rip-entries.patch, smaller-call-return-stack.patch,
-# compile-buffers-sized-by-block-limit.patch) and BridgeReturn
-# (fex/bridge-leaves-as-a-return.patch: returns stop missing after each system
-# and unix call); the window build takes only the two above.
+# threads (fex/restarted-compile-drops-stale-rip-entries.patch,
+# smaller-call-return-stack.patch, compile-buffers-sized-by-block-limit.patch)
+# and BridgeReturn (fex/bridge-leaves-as-a-return.patch: returns stop missing
+# after each system and unix call); the window build takes only the three above.
 # --arm64ec builds the ARM64EC FEX for 64-bit games, libarm64ecfex-fork.dll
 # (runtime.c, runtime_fex_arm64ec_fork), from the fork's checkout and patches
 # (Carafe builds only the WoW64 one; this is ours). The DLL
@@ -38,11 +42,12 @@ source_only=0
 horizon_wine="$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)"
 revision=395b132f346b1a45def246d10c52245edba1ef02
 fixes="$horizon_wine/fex/thread-state-in-virtual-memory.patch $horizon_wine/fex/locked-instructions-are-full-barriers.patch"
+fixes="$fixes $horizon_wine/fex/invalidation-skips-memory-without-code.patch"
 if [ "$fork" = 1 ]; then
     source_dir="${WINE_NX_FEX_FORK_DIR:-$horizon_wine/toolchains/fex-2609-fork}"
     build="${WINE_NX_FEX_FORK_BUILD_DIR:-$horizon_wine/toolchains/build-fex-2609-fork}"
     patches="$horizon_wine/fex/horizon.patch $fixes"
-    for patch in invalidation-skips-memory-without-code restarted-compile-drops-stale-rip-entries \
+    for patch in restarted-compile-drops-stale-rip-entries \
         smaller-call-return-stack compile-buffers-sized-by-block-limit bridge-leaves-as-a-return; do
         patches="$patches $horizon_wine/fex/$patch.patch"
     done
