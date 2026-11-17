@@ -4190,6 +4190,20 @@ unsigned int horizon_get_processor_count(void)
     return count ? count : 1;
 }
 
+/* NtGetCurrentProcessorNumber: the kernel's answer, one system call. Without
+ * sched_getcpu Wine asked the server for the thread's Windows affinity, 0x7
+ * unless the program set one, and gave its lowest bit, so always processor 0,
+ * at 16-35 us a call: Mafia II asks up to 10,000 times a second. Counted for
+ * [SYNC] lock's cpu_number. */
+unsigned long long wine_nx_processor_number_calls;
+
+unsigned int horizon_get_current_processor_number(void)
+{
+    __atomic_add_fetch( &wine_nx_processor_number_calls, 1, __ATOMIC_RELAXED );
+    return horizon_thread_processor_index( horizon_get_system_affinity_mask(), svcGetCurrentProcessorNumber(),
+                                           horizon_get_processor_count() );
+}
+
 /* There is no sysinfo or /proc/meminfo on Horizon. The memory this process may
  * use is the meaningful "physical memory" for Windows programs, which size
  * caches, dictionaries and thread counts from GlobalMemoryStatusEx. */

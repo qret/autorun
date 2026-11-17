@@ -114,6 +114,25 @@ static inline unsigned int horizon_thread_suspend( struct horizon_thread_state *
     return 0;
 }
 
+/* GetCurrentProcessorNumber: the core a thread is on, numbered as the program
+ * sees its processors, the set bits of the system mask from 0 (count of them).
+ * Core 3 lies outside that mask (graphics workers at priority 63) and is given
+ * a number in range all the same: programs index per-processor data by it, and
+ * any processor a thread could have been on is a correct answer. */
+static inline unsigned int horizon_thread_processor_index( unsigned long long system_mask, unsigned int core,
+                                                           unsigned int count )
+{
+    unsigned long long below;
+
+    if (!count) return 0;
+    if (core < 64 && (system_mask >> core) & 1)
+    {
+        below = system_mask & ((1ull << core) - 1);
+        return (unsigned int)__builtin_popcountll( below );
+    }
+    return core % count;
+}
+
 struct horizon_mutex_state
 {
     unsigned int owner;  /* owning tid, 0 when free */

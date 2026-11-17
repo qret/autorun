@@ -3034,6 +3034,9 @@ ULONG WINAPI NtGetCurrentProcessorNumber(void)
 {
     ULONG processor;
 
+#ifdef __SWITCH__
+    return horizon_get_current_processor_number();
+#endif
 #if defined(HAVE_SCHED_GETCPU)
     int res = sched_getcpu();
     if (res >= 0) return res;

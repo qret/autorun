@@ -27,6 +27,7 @@ extern unsigned int horizon_query_process_affinity( unsigned int handle, ULONG_P
 extern void horizon_fill_vm_counters( VM_COUNTERS_EX *pvmi );
 extern ULONG_PTR horizon_get_current_thread_affinity(void);
 extern unsigned int horizon_get_processor_count(void);
+extern unsigned int horizon_get_current_processor_number(void);
 extern unsigned int horizon_registry_make_session_key( const char *path );
 /* The runtime's thread profiler (horizon-wine/source/thread_profile.c); weak,
  * since the ntdll test executables link without the runtime. */
