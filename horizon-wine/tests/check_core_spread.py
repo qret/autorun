@@ -163,6 +163,7 @@ fixture = r'''
 #include <string.h>
 #include "thread_profile.h"
 #include "core_spread.h"
+#include "horizon_sync_lock.h"
 typedef uint64_t u64;
 typedef uint32_t u32, Handle, Result;
 typedef int32_t s32;
@@ -423,11 +424,12 @@ def section(source, start, end):
 def runtime_part(name, source):
     text = fixture + section(source, 'enum nx_shader_affinity', '/* horizon.c:') + globals_
     text += ''.join(definition(source, f) for f in (
-        '__wrap_svcSetThreadCoreMask', 'wine_nx_thread_configure_spread', 'offload_thread_locked',
-        'restore_thread_locked', 'migrate_shader_locked', 'wine_nx_thread_set_name'))
+        '__wrap_svcSetThreadCoreMask', 'wine_nx_thread_configure_spread', 'offload_claimed_locked',
+        'offload_thread_locked', 'restore_claimed_locked', 'restore_thread_locked', 'migrate_shader_locked',
+        'wine_nx_thread_set_name'))
     text += section(source, '/* Thread spreading (core_spread.h): how idle', '/* Threads start pinned round-robin')
     text += definition(source, 'wine_nx_thread_balance') + scenarios
-    exe = build('runtime-' + name, {'test.c': text}, ['-pthread'])
+    exe = build('runtime-' + name, {'test.c': text}, ['-pthread', f'-I{root / "dlls/ntdll/unix"}'])
     failed = []
     for scenario in ('off-core-3', 'back-to-core-3', 'spread-off', 'four-cores-off', 'balancer-off', 'peak',
                      'main-core'):

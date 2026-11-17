@@ -703,6 +703,9 @@ extern int horizon_wow64_suspend_enabled;          /* dlls/ntdll/unix/horizon.c 
 static int runtime_four_cores;
 /* thread-spread=0 in the game's settings: the balancer alone (core_spread.h). */
 static int runtime_thread_spread;
+/* lock-boost=0 in the game's settings: lock waits at the threads' own priority
+ * (horizon_sync_lock.h, thread_profile.c). */
+static int runtime_lock_boost;
 /* NVK's command buffers and upload streams CPU-cached (nvk-cached-commands in
  * the program's settings, on unless turned off): mesa-switch reads
  * NVK_SWITCH_CPU_WRITE_MEM_UNCACHED each time a Vulkan device is made
@@ -5853,6 +5856,7 @@ int main( int argc, char **argv )
         runtime_cpu_chosen = 0;
         runtime_four_cores = 1;
         runtime_thread_spread = 1;
+        runtime_lock_boost = 1;
         runtime_nvk_cached = 1;
         runtime_locale_setting[0] = 0;
         horizon_fast_sync_enabled = 0;
@@ -5889,6 +5893,7 @@ int main( int argc, char **argv )
 
             runtime_four_cores = settings.four_cores;
             runtime_thread_spread = settings.thread_spread;
+            runtime_lock_boost = settings.lock_boost;
             runtime_nvk_cached = settings.nvk_cached_commands;
             if (!launcher_kv_get( &kv, "locale", runtime_locale_setting, sizeof(runtime_locale_setting) ))
                 runtime_locale_setting[0] = 0;
@@ -6048,6 +6053,7 @@ int main( int argc, char **argv )
               horizon_fast_sync_enabled ? "Horizon queued waits" : "Standard" );
     wine_nx_thread_configure_cores( runtime_four_cores );
     wine_nx_thread_configure_spread( runtime_thread_spread );
+    wine_nx_lock_boost_configure( runtime_lock_boost );
     log_line( "[SDCACHE] %s", sd_cache ? "sdmc reads cached: 128 KB chunks, 8 per file, 32 to 192 MB in all"
                                       : "no sdmc device; reads are not cached" );
     if (wine_nx_lazy_file_views)

@@ -197,13 +197,14 @@ Result __wrap_svcSignalToAddress( void *addr, u32 type, s32 value, s32 count )
     return rc;
 }
 
-extern Result __real_svcArbitrateLock( u32, u32 *, u32 );
+/* The lock boost (thread_profile.c) calls the kernel. */
+extern Result wine_nx_lock_boost_arbitrate_lock( u32, u32 *, u32 );
 Result __wrap_svcArbitrateLock( u32 owner, u32 *addr, u32 self )
 {
     struct horizon_swap_pin pin;
     Result rc;
     if (horizon_swap_pin_begin( &pin, addr, sizeof(*addr) )) return pin_error();
-    rc = __real_svcArbitrateLock( owner, addr, self );
+    rc = wine_nx_lock_boost_arbitrate_lock( owner, addr, self );
     horizon_swap_pin_end( &pin );
     return rc;
 }
@@ -219,7 +220,7 @@ Result __wrap_svcArbitrateUnlock( u32 *addr )
     return rc;
 }
 
-extern Result __real_svcWaitProcessWideKeyAtomic( u32 *, u32 *, u32, u64 );
+extern Result wine_nx_lock_boost_wait_key( u32 *, u32 *, u32, u64 );
 Result __wrap_svcWaitProcessWideKeyAtomic( u32 *key, u32 *tag, u32 self, u64 timeout )
 {
     struct horizon_swap_pin pins[2];
@@ -228,7 +229,7 @@ Result __wrap_svcWaitProcessWideKeyAtomic( u32 *key, u32 *tag, u32 self, u64 tim
     if (horizon_swap_pin_begin( &pins[1], tag, sizeof(*tag) )) rc = pin_error();
     else
     {
-        rc = __real_svcWaitProcessWideKeyAtomic( key, tag, self, timeout );
+        rc = wine_nx_lock_boost_wait_key( key, tag, self, timeout );
         horizon_swap_pin_end( &pins[1] );
     }
     horizon_swap_pin_end( &pins[0] );

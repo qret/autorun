@@ -28,6 +28,7 @@
 
 #include "thread_profile.h"
 #include "core_spread.h"
+#include "horizon_sync_lock.h"
 
 #define NX_PROF_MAX_THREADS  128
 #define WINE_NX_STOP_SUSPEND 1
@@ -52,6 +53,9 @@ extern unsigned int wine_nx_server_request_count __attribute__((weak));
 extern unsigned int wine_nx_server_calls[] __attribute__((weak));
 extern unsigned long long wine_nx_server_ticks[] __attribute__((weak));
 extern const char *wine_nx_server_names[] __attribute__((weak));
+/* dlls/ntdll/unix/horizon.c: the server's object lock and NtGetCurrentProcessorNumber. */
+extern struct nx_sync_lock_stats wine_nx_sync_lock_stats __attribute__((weak));
+extern unsigned long long wine_nx_processor_number_calls __attribute__((weak));
 
 enum nx_shader_affinity
 {
@@ -73,6 +77,7 @@ struct nx_prof_thread
     int spread;                 /* a graphics worker taken off core 3 (core_spread.h) */
     int main;                   /* the game's main thread: the first Wine thread registered */
     unsigned int spread_hold;   /* balancer rounds before it moves again */
+    int boost;                  /* who sets its priority now (horizon_sync_lock.h) */
     char name[32];
     s32 app_core, app_priority;
     u64 app_mask;
@@ -143,6 +148,109 @@ Result __wrap_svcSetThreadCoreMask( Handle handle, s32 core, u32 mask )
     return __real_svcSetThreadCoreMask( handle, core, mask & ~8u );
 }
 
+/* The lock boost (horizon_sync_lock.h): every libnx mutex and condition
+ * variable that has to wait in the kernel goes through svcArbitrateLock or
+ * svcWaitProcessWideKeyAtomic, wrapped here at link time. On unless a game's
+ * settings say lock-boost=0. */
+static int lock_boost_enabled;
+struct nx_lock_boost_stats wine_nx_lock_boost_stats;
+
+void wine_nx_lock_boost_configure( int enabled )
+{
+    u64 priorities = 0;
+
+    /* A process whose main.npdm does not allow 58 never gets it. */
+    if (enabled && (R_FAILED( svcGetInfo( &priorities, InfoType_PriorityMask, CUR_PROCESS_HANDLE, 0 ) ) ||
+                    !(priorities & (1ull << NX_LOCK_BOOST_TO))))
+    {
+        wine_nx_runtime_trace( "[SYNC] lock boost unavailable: this process may not use priority 58" );
+        enabled = 0;
+    }
+    else wine_nx_runtime_trace( enabled ? "[SYNC] lock boost on: a thread at priority 59 waits for a lock at 58 "
+                                          "(lock-boost=0 turns it off)"
+                                        : "[SYNC] lock boost off (lock-boost=0)" );
+    __atomic_store_n( &lock_boost_enabled, enabled, __ATOMIC_RELAXED );
+}
+
+/* Before a wait for a lock: 1 if the thread now waits at 58. Nothing here may
+ * take a lock. The word is claimed before the priority is read, or the
+ * balancer could give 63 in between and the wait take it for 59. A thread the
+ * profiler does not know (self_thread NULL), one of Mesa's say, is never given
+ * a priority by the balancer and needs no claim. */
+static inline __attribute__((always_inline)) int lock_boost_begin( void )
+{
+    struct nx_prof_thread *thread = self_thread;
+    int enabled = __atomic_load_n( &lock_boost_enabled, __ATOMIC_RELAXED );
+    s32 priority;
+
+    __atomic_add_fetch( &wine_nx_lock_boost_stats.waits, 1, __ATOMIC_RELAXED );
+    if (!enabled) return 0;
+    if (thread && !nx_lock_boost_claim( &thread->boost, NX_LOCK_BOOST_WAITING )) return 0;
+    if (R_FAILED( svcGetThreadPriority( &priority, CUR_THREAD_HANDLE ) ) ||
+        !nx_lock_boost_wanted( enabled, priority ) ||
+        R_FAILED( svcSetThreadPriority( CUR_THREAD_HANDLE, NX_LOCK_BOOST_TO ) ))
+    {
+        if (thread) nx_lock_boost_release( &thread->boost );
+        return 0;
+    }
+    __atomic_add_fetch( &wine_nx_lock_boost_stats.boosted, 1, __ATOMIC_RELAXED );
+    return 1;
+}
+
+/* The wait is over: the thread holds the lock, or gave up on a timeout. */
+static inline __attribute__((always_inline)) void lock_boost_end( int boosted )
+{
+    struct nx_prof_thread *thread = self_thread;
+
+    if (!boosted) return;
+    svcSetThreadPriority( CUR_THREAD_HANDLE, NX_LOCK_BOOST_FROM );
+    if (thread) nx_lock_boost_release( &thread->boost );
+}
+
+extern Result __real_svcArbitrateLock( u32 owner, u32 *addr, u32 self );
+extern Result __real_svcWaitProcessWideKeyAtomic( u32 *key, u32 *tag, u32 self, u64 timeout );
+
+static inline __attribute__((always_inline)) Result lock_boost_arbitrate_lock( u32 owner, u32 *addr, u32 self )
+{
+    int boosted = lock_boost_begin();
+    Result rc = __real_svcArbitrateLock( owner, addr, self );
+
+    lock_boost_end( boosted );
+    return rc;
+}
+
+static inline __attribute__((always_inline)) Result lock_boost_wait_key( u32 *key, u32 *tag, u32 self, u64 timeout )
+{
+    int boosted = lock_boost_begin();
+    Result rc = __real_svcWaitProcessWideKeyAtomic( key, tag, self, timeout );
+
+    lock_boost_end( boosted );
+    return rc;
+}
+
+#ifdef WINE_NX_SWAP_POC
+/* swap_native.c wraps the two for its own reason and calls these. */
+Result wine_nx_lock_boost_arbitrate_lock( u32 owner, u32 *addr, u32 self )
+{
+    return lock_boost_arbitrate_lock( owner, addr, self );
+}
+
+Result wine_nx_lock_boost_wait_key( u32 *key, u32 *tag, u32 self, u64 timeout )
+{
+    return lock_boost_wait_key( key, tag, self, timeout );
+}
+#else
+Result __wrap_svcArbitrateLock( u32 owner, u32 *addr, u32 self )
+{
+    return lock_boost_arbitrate_lock( owner, addr, self );
+}
+
+Result __wrap_svcWaitProcessWideKeyAtomic( u32 *key, u32 *tag, u32 self, u64 timeout )
+{
+    return lock_boost_wait_key( key, tag, self, timeout );
+}
+#endif
+
 int wine_nx_four_cores_available( void )
 {
     u64 cores, priorities;
@@ -169,11 +277,11 @@ void wine_nx_thread_configure_spread( int enabled )
                                    : "[CORES] thread spread off (thread-spread=0)" );
 }
 
-static int offload_thread_locked( struct nx_prof_thread *thread )
+static int offload_claimed_locked( struct nx_prof_thread *thread )
 {
-    if (!four_cores_enabled || thread->fixed || thread->helper) return 0;
     if (R_FAILED( svcGetThreadCoreMask( &thread->app_core, &thread->app_mask, thread->handle ) ) ||
         R_FAILED( svcGetThreadPriority( &thread->app_priority, thread->handle ) )) return -1;
+    if (thread->kind == 'w') thread->app_priority = nx_lock_boost_base( thread->app_priority );
     if (R_FAILED( __real_svcSetThreadCoreMask( thread->handle, 3, 8 ) )) return -1;
     if (R_FAILED( svcSetThreadPriority( thread->handle, 63 ) ))
     {
@@ -184,7 +292,19 @@ static int offload_thread_locked( struct nx_prof_thread *thread )
     return 1;
 }
 
-static int restore_thread_locked( struct nx_prof_thread *thread, s32 core, u32 mask )
+/* A thread waiting for a lock at 58 (the lock boost) is not moved this time. */
+static int offload_thread_locked( struct nx_prof_thread *thread )
+{
+    int moved;
+
+    if (!four_cores_enabled || thread->fixed || thread->helper) return 0;
+    if (!nx_lock_boost_claim( &thread->boost, NX_LOCK_BOOST_SETTING )) return -1;
+    moved = offload_claimed_locked( thread );
+    nx_lock_boost_release( &thread->boost );
+    return moved;
+}
+
+static int restore_claimed_locked( struct nx_prof_thread *thread, s32 core, u32 mask )
 {
     if (thread->helper && R_FAILED( svcSetThreadPriority( thread->handle, thread->app_priority ) )) return 0;
     if (R_FAILED( svcSetThreadCoreMask( thread->handle, core, mask ) ))
@@ -197,6 +317,18 @@ static int restore_thread_locked( struct nx_prof_thread *thread, s32 core, u32 m
     if (thread->teb && &horizon_follow_thread_cores)
         horizon_follow_thread_cores( (void *)(uintptr_t)thread->teb, mask );
     return 1;
+}
+
+/* A helper runs at 63 and is not boosted, but it is at its old priority for
+ * a moment before its cores change back, and at 63 again if they cannot. */
+static int restore_thread_locked( struct nx_prof_thread *thread, s32 core, u32 mask )
+{
+    int helper = thread->helper, restored;
+
+    if (helper && !nx_lock_boost_claim( &thread->boost, NX_LOCK_BOOST_SETTING )) return 0;
+    restored = restore_claimed_locked( thread, core, mask );
+    if (helper) nx_lock_boost_release( &thread->boost );
+    return restored;
 }
 
 static int migrate_shader_locked( struct nx_prof_thread *thread )
@@ -883,7 +1015,7 @@ static void record( struct nx_prof_target *target, const ThreadContext *ctx, int
     uintptr_t pc = ctx->pc.x;
     uint32_t sites[2] = { NX_PROF_NO_SITE, NX_PROF_NO_SITE };
     int native = in_runtime( pc ), svc = -1;
-    unsigned int i, n = 0;
+    unsigned int i, n = 0, wrapped = 0;
     enum nx_prof_kind kind;
     uint64_t key;
 
@@ -892,7 +1024,13 @@ static void record( struct nx_prof_target *target, const ThreadContext *ctx, int
     kind = nx_prof_classify( translated, native, svc );
     if (kind == NX_PROF_X86) key = x86 & ~0x1full;
     else if (kind == NX_PROF_IMAGE) key = pc & ~0xffull;
-    else if (kind == NX_PROF_SVC) key = nx_prof_svc_key( svc, ctx->lr - runtime_base );
+    else if (kind == NX_PROF_SVC)
+    {
+        /* A lock wait's stub is called by the lock boost's wrapper: keyed by
+         * the wrapper's caller (mutexLock, condvarWaitTimeout), as before it. */
+        if (nx_prof_svc_wrapped( svc ) && count > 1 && callers[0] == ctx->lr) wrapped = 1;
+        key = nx_prof_svc_key( svc, (wrapped ? callers[1] : ctx->lr) - runtime_base );
+    }
     else key = (pc - runtime_base) & ~0x1full;
     target->samples++;
     target->kinds[kind]++;
@@ -915,7 +1053,7 @@ static void record( struct nx_prof_target *target, const ThreadContext *ctx, int
 
     /* The two calls outside the sample's own function: a system call's key
      * already names the stub's caller. */
-    for (i = kind == NX_PROF_SVC && count && callers[0] == ctx->lr ? 1 : 0; i < count && n < 2; i++)
+    for (i = kind == NX_PROF_SVC && count && callers[0] == ctx->lr ? 1 + wrapped : 0; i < count && n < 2; i++)
     {
         if (!in_runtime( callers[i] )) break;
         sites[n++] = (uint32_t)(callers[i] - runtime_base);
@@ -1453,6 +1591,39 @@ static void server_report( void )
     wine_nx_runtime_trace( line );
 }
 
+/* [SYNC] lock, profiler or not: the server's object lock since the last
+ * report (horizon_sync_lock.h), the libnx lock waits and how many of them
+ * waited at 58 (the lock boost), and the calls for the processor number. */
+static void sync_report( u64 interval )
+{
+    static struct nx_sync_lock_stats last;
+    static unsigned long long last_waits, last_boosted, last_cpu;
+    struct nx_sync_lock_stats lock = {0};
+    unsigned long long waits = __atomic_load_n( &wine_nx_lock_boost_stats.waits, __ATOMIC_RELAXED );
+    unsigned long long boosted = __atomic_load_n( &wine_nx_lock_boost_stats.boosted, __ATOMIC_RELAXED );
+    unsigned long long cpu = &wine_nx_processor_number_calls
+                             ? __atomic_load_n( &wine_nx_processor_number_calls, __ATOMIC_RELAXED ) : 0;
+    char line[NX_PROF_LINE + 24];
+
+    if (&wine_nx_sync_lock_stats) nx_sync_lock_since( &wine_nx_sync_lock_stats, &last, &lock );
+    waits -= last_waits;
+    boosted -= last_boosted;
+    cpu -= last_cpu;
+    last_waits += waits;
+    last_boosted += boosted;
+    last_cpu += cpu;
+    if (!interval) return;
+    appendf( line, 0, "[SYNC] lock %llus: taken=%llu waited=%llu wait_ms=%llu wait_max_us=%llu held_ms=%llu "
+             "held_max_us=%llu libnx_waits=%llu boosted=%llu boost=%s cpu_number=%llu",
+             (unsigned long long)armTicksToNs( interval ) / 1000000000ull, lock.taken, lock.waited,
+             (unsigned long long)armTicksToNs( lock.wait_ticks ) / 1000000,
+             (unsigned long long)armTicksToNs( lock.wait_max ) / 1000,
+             (unsigned long long)armTicksToNs( lock.held_ticks ) / 1000000,
+             (unsigned long long)armTicksToNs( lock.held_max ) / 1000, waits, boosted,
+             __atomic_load_n( &lock_boost_enabled, __ATOMIC_RELAXED ) ? "on" : "off", cpu );
+    wine_nx_runtime_trace( line );
+}
+
 void wine_nx_thread_report( void )
 {
     static u64 last;
@@ -1484,7 +1655,11 @@ void wine_nx_thread_report( void )
         total += row.permille;
     }
     pthread_mutex_unlock( &registry_mutex );
-    if (!interval) return;
+    if (!interval)
+    {
+        sync_report( 0 );  /* the first call starts the counts */
+        return;
+    }
 
     /* tid, w (Wine) or s (server connection), @core, share of that core. */
     len = appendf( line, 0, "[THREADS] %u threads use %u.%02u cores:", count, total / 1000, total % 1000 / 10 );
@@ -1493,6 +1668,7 @@ void wine_nx_thread_report( void )
                        rows[i].name[0] ? ":" : "", rows[i].name, (int)rows[i].core,
                        rows[i].permille / 10, rows[i].permille % 10 );
     wine_nx_runtime_trace( line );
+    sync_report( interval );
     if (profiling) server_report();
     if (profiling) profile_report( rows, count );
 }
