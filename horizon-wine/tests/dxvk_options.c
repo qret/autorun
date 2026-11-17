@@ -38,6 +38,9 @@ static void versions(void)
     assert( !find( "dxvk.enableGraphicsPipelineLibrary", DXVK_SOURCE_SAREK, "1.13.0" ) );
     assert( !find( "dxvk.maxMemoryBudget", DXVK_SOURCE_SAREK, "1.12.0" ) );
     assert( find( "dxvk.maxMemoryBudget", DXVK_SOURCE_SAREK, "1.13.0" ) );
+    /* Sarek 1.13's allocator refuses past the budget (No I'm Not A Human
+     * crashed at 1024 MB with 381 MB free); the help says so. */
+    assert( strstr( find( "dxvk.maxMemoryBudget", DXVK_SOURCE_SAREK, "1.13.0" )->help, "Sarek 1.13 stops at it" ) );
     assert( find( "dxvk.enableDyasync", DXVK_SOURCE_SAREK, "1.12.0" ) );
     assert( !find( "dxvk.enableDyasync", DXVK_SOURCE_SAREK, "1.13.0" ) );
     assert( !find( "dxvk.shaderCompilationMethod", DXVK_SOURCE_SAREK, "1.12.0" ) );
