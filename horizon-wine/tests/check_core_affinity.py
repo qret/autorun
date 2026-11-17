@@ -89,6 +89,7 @@ int wine_nx_balance_enabled = 1;
 static __thread int affinity_fixed;
 /* Thread spreading runs in tests/check_core_spread.py. */
 static int spread_enabled = 1;
+static int main_registered;
 static void spread_measure(void) {}
 static void spread_round_locked(const unsigned int *loads, char *line, size_t size) {
     (void)loads; (void)size; line[0] = 0;

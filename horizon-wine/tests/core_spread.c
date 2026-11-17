@@ -4,12 +4,19 @@
  * Early builds did not read the cores' idle time, so each core's busy share here is the
  * sum of the loads listed on it plus 1% for what the list does not show, and
  * core 3 carries 40% of the system's own work beside the graphics worker
- * (Carafe measured up to 60-65% of core 3 taken by the system). */
+ * (Carafe measured up to 60-65% of core 3 taken by the system). Thread 4 is
+ * the first Wine thread, the game's main thread.
+ *
+ * Then the early logs, from their own [THREADS] and [CORES] lines (replay):
+ * DmC's and the moves an earlier build made in Fears to Fathom and
+ * Gloomwood (207). */
 #include <assert.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 
 #include "core_spread.h"
+#include "thread_profile.h"
 
 #define SYSTEM_APP   10   /* on each of cores 0-2: what [THREADS] leaves out */
 #define SYSTEM_CORE3 400  /* on core 3 */
@@ -34,6 +41,7 @@ static unsigned int add( struct world *w, unsigned int id, const char *name, int
     t->core = core;
     t->graphics = graphics;
     t->helper = graphics && core == NX_SPREAD_CORE3;
+    t->main = id == 4;
     w->names[w->count] = name;
     return w->count++;
 }
@@ -45,6 +53,7 @@ static void cores_of( const struct world *w, struct nx_spread_core *cores )
     for (c = 0; c < NX_SPREAD_CORES; c++)
     {
         cores[c].busy = w->extra[c];
+        cores[c].peak = 0;
         cores[c].known = 1;
     }
     for (i = 0; i < w->count; i++)
@@ -71,18 +80,27 @@ static void apply( struct world *w, const struct nx_spread_move *move )
     t->hold = NX_SPREAD_HOLD;
 }
 
-/* One round as wine_nx_thread_balance has it: holds run down, then a step. */
-static enum nx_spread_kind round_of( struct world *w, struct nx_spread_state *state, struct nx_spread_move *move )
+/* One round as wine_nx_thread_balance has it: the cores' peaks (spread_measure),
+ * holds run down, then a step. */
+static enum nx_spread_kind round_with( struct world *w, struct nx_spread_state *state, struct nx_spread_move *move,
+                                       struct nx_spread_core *cores )
 {
-    struct nx_spread_core cores[NX_SPREAD_CORES];
     enum nx_spread_kind kind;
     unsigned int i;
 
+    nx_spread_remember( state, cores );
     for (i = 0; i < w->count; i++) if (w->threads[i].hold) w->threads[i].hold--;
-    cores_of( w, cores );
     kind = nx_spread_step( state, cores, w->four, w->threads, w->count, move );
     if (kind != NX_SPREAD_NONE) apply( w, move );
     return kind;
+}
+
+static enum nx_spread_kind round_of( struct world *w, struct nx_spread_state *state, struct nx_spread_move *move )
+{
+    struct nx_spread_core cores[NX_SPREAD_CORES];
+
+    cores_of( w, cores );
+    return round_with( w, state, move, cores );
 }
 
 /* TDU: [THREADS] 16 threads use 1.47 cores: 4w@0 95.9% 20w:wined3d_cs@3 43.7% 40w@2 4.4%
@@ -138,6 +156,208 @@ static void no_moves_for( struct world *w, struct nx_spread_state *state, unsign
     for (r = 0; r < rounds; r++) assert( round_of( w, state, &move ) == NX_SPREAD_NONE );
 }
 
+/* A log's [THREADS] line as the runtime lists its threads: tid, w or s,
+ * ":name", "@core", share of a core. A server thread's share joins its
+ * client's (spread_round_locked); a pool worker's (0s) has none. */
+static void from_threads_line( struct world *w, int four, const char *line )
+{
+    static char names[16][32];
+    const char *p = strstr( line, "cores:" );
+
+    world_init( w, four );
+    assert( p );
+    for (p += 6; *p == ' '; p++) {}
+    while (*p)
+    {
+        const char *pct = strchr( p, '%' ), *at = pct, *name = "";
+        unsigned int tid, load, i;
+        char kind, *end;
+        long core;
+
+        assert( pct && w->count < 16 );
+        tid = (unsigned int)strtoul( p, &end, 10 );
+        kind = *end++;
+        assert( kind == 'w' || kind == 's' );
+        while (at > end && *at != '@') at--;
+        assert( *at == '@' );
+        if (*end == ':')
+        {
+            char *copy = names[w->count];
+
+            assert( (size_t)(at - end - 1) < sizeof(names[0]) );
+            memcpy( copy, end + 1, (size_t)(at - end - 1) );
+            copy[at - end - 1] = 0;
+            name = copy;
+        }
+        core = strtol( at + 1, &end, 10 );
+        load = (unsigned int)strtoul( end, &end, 10 ) * 10;
+        assert( *end == '.' );
+        load += (unsigned int)(end[1] - '0');
+        if (kind == 'w') add( w, tid, name, (int)core, load, nx_thread_graphics_worker( name ) );
+        else for (i = 0; i < w->count; i++) if (w->threads[i].id == tid) w->threads[i].load += load;
+        for (p = pct + 1; *p == ' '; p++) {}
+    }
+}
+
+/* A log's [CORES] busy line: each core's busy share. */
+static void from_cores_line( struct nx_spread_core *cores, const char *line )
+{
+    const char *p = strstr( line, "s:" );
+    unsigned int c;
+
+    assert( p );
+    p += 2;
+    for (c = 0; c < NX_SPREAD_CORES; c++)
+    {
+        char *end;
+
+        assert( strtoul( p, &end, 10 ) == c );
+        cores[c].busy = (unsigned int)strtoul( end, &end, 10 ) * 10;
+        assert( *end == '.' );
+        cores[c].busy += (unsigned int)(end[1] - '0');
+        cores[c].peak = 0;
+        cores[c].known = 1;
+        p = end + 3;
+    }
+}
+
+static unsigned int find( const struct world *w, unsigned int id )
+{
+    unsigned int i;
+
+    for (i = 0; i < w->count; i++) if (w->threads[i].id == id) return i;
+    assert( 0 );
+    return 0;
+}
+
+/* Rounds of these busy shares on cores 0-3, two threads' loads set first (by
+ * id; 0: none), until a move is made. */
+static enum nx_spread_kind replay( struct world *w, struct nx_spread_state *state, struct nx_spread_move *move,
+                                   const unsigned int busy[NX_SPREAD_CORES], unsigned int rounds,
+                                   unsigned int id, unsigned int load, unsigned int id2, unsigned int load2 )
+{
+    struct nx_spread_core cores[NX_SPREAD_CORES];
+    enum nx_spread_kind kind = NX_SPREAD_NONE;
+    unsigned int r, c;
+
+    if (id) w->threads[find( w, id )].load = load;
+    if (id2) w->threads[find( w, id2 )].load = load2;
+    for (r = 0; r < rounds && kind == NX_SPREAD_NONE; r++)
+    {
+        for (c = 0; c < NX_SPREAD_CORES; c++)
+        {
+            cores[c].busy = busy[c];
+            cores[c].known = 1;
+        }
+        kind = round_with( w, state, move, cores );
+    }
+    return kind;
+}
+
+/* Replay logs of an earlier build by their lines. A [CORES]
+ * line gives 10 s, five rounds; a round's own shares are in the [BALANCE] line
+ * of a move made, and the rounds before it are made up to agree with the 10 s
+ * shares around them (said where). */
+static void old_logs( void )
+{
+    static const unsigned int dmc_busy[] = { 117, 880, 919, 480 }, dmc_wait[] = { 125, 100, 919, 607 },
+                              dmc_move[] = { 125, 119, 919, 607 }, fears_busy[] = { 1000, 148, 53, 546 },
+                              fears_wait[] = { 7, 148, 53, 630 }, gloom[] = { 5, 52, 721, 965 };
+    struct world w;
+    struct nx_spread_state state;
+    struct nx_spread_move move;
+    struct nx_spread_core cores[NX_SPREAD_CORES];
+    char line[300];
+    unsigned int r;
+
+    /* 197 (TSO on, Spread threads on), the black screen: the main thread asks
+     * the server for messages 180 thousand times a second, a pool worker (0s)
+     * answering each request on its core at priority 57 while the main thread
+     * waits for it. Core 0 is full, 1 and 2 idle -- and there is nothing to
+     * move: one busy thread of the game on core 0, which is the main thread,
+     * and the graphics workers on core 3 idle. An earlier build made no move either. */
+    from_threads_line( &w, 1, "[THREADS] 28 threads use 1.00 cores: 4w@0 66.7% 0s@0 32.9% "
+                              "88w:wine_dsound_mixer@1 0.7%" );
+    add( &w, 52, "wined3d_cs", 3, 0, 1 );   /* [CORES] 52 wined3d_cs: core 3, priority 63 */
+    add( &w, 112, "dxvk-cs", 3, 0, 1 );     /* [CORES] 112 dxvk-cs: core 3, priority 63 */
+    assert( w.count == 4 && w.threads[0].load == 667 && w.threads[0].main && w.threads[1].core == 1 );
+    from_cores_line( cores, "[CORES] busy over 10 s: 0 99.9% 1 1.0% 2 0.9% 3 8.6%; moves: 0 off core 3, 0 back, "
+                            "0 over, 0 apart" );
+    assert( cores[0].busy == 999 && cores[3].busy == 86 );
+    memset( &state, 0, sizeof(state) );
+    for (r = 0; r < 30; r++) assert( round_with( &w, &state, &move, cores ) == NX_SPREAD_NONE );
+    /* Nor with the pool worker's share given to the main thread, as a
+     * connection thread's would be: still the main thread alone. */
+    w.threads[0].load += 329;
+    memset( &state, 0, sizeof(state) );
+    for (r = 0; r < 30; r++) assert( round_with( &w, &state, &move, cores ) == NX_SPREAD_NONE );
+    /* Before, while it loaded (86.5% on core 0): one busy thread on each core. */
+    from_threads_line( &w, 1, "[THREADS] 19 threads use 1.15 cores: 4w@0 79.7% 68w:RenderingThread@2 21.1% "
+                              "28w:PoolThread@1 13.1% 56w:AsyncIOSystem@1 1.4%" );
+    add( &w, 52, "wined3d_cs", 3, 0, 1 );
+    from_cores_line( cores, "[CORES] busy over 10 s: 0 86.5% 1 29.8% 2 0.6% 3 20.6%; moves: 0 off core 3" );
+    memset( &state, 0, sizeof(state) );
+    for (r = 0; r < 30; r++) assert( round_with( &w, &state, &move, cores ) == NX_SPREAD_NONE );
+
+    /* 196 (Spread threads off), in the game: UE3's RenderingThread alone on
+     * core 2 at 88%, dxvk-cs at 6% on core 3 -- it would not move anything. */
+    from_threads_line( &w, 1, "[THREADS] 44 threads use 1.23 cores: 116w:RenderingThread@2 85.7% "
+                              "92w:AK::EventManager@0 13.8% 4w@1 11.8% 112w:dxvk-cs@3 5.6% 104w:dxvk-submit@1 1.1% "
+                              "88w:wine_dsound_mixer@1 1.0% 176w@2 0.7% 108w:dxvk-queue@0 0.6% "
+                              "172w:PxWorker00@1 0.6% 184w:PxWorker03@1 0.6% 180w:PxWorker02@0 0.5%" );
+    assert( w.count == 11 && w.threads[3].graphics && w.threads[3].helper && !strcmp( w.names[1], "AK::EventManager" ) );
+    from_cores_line( cores, "[CORES] busy over 10 s: 0 14.2% 1 16.4% 2 88.7% 3 28.8%; thread spread off" );
+    memset( &state, 0, sizeof(state) );
+    for (r = 0; r < 30; r++) assert( round_with( &w, &state, &move, cores ) == NX_SPREAD_NONE );
+
+    /* 199 (WineD3D): an earlier build sent wined3d_cs to core 1, the main thread's --
+     * "[BALANCE] spread 100w:wined3d_cs 3->1 37.9%: waited on at priority 63,
+     * core 3 60.7% busy, core 1 88.1% idle" -- after 10 s of core 1 at 55.8%
+     * ("0 11.7% 1 55.8% 2 91.9% 3 48.0%"), and the game fell from 16 frames a
+     * second to 4 until the balancer took it away. Made up: core 1 at 88%
+     * while the main thread ran (52.1% and its server's), then two rounds idle
+     * while it waited; wined3d_cs under 30% until then. It goes to core 0. */
+    from_threads_line( &w, 1, "[THREADS] 40 threads use 1.82 cores: 104w:RenderingThread@2 86.8% 4w@1 52.1% "
+                              "100w:wined3d_cs@3 26.5% 28w:PoolThread@0 6.4% 56w:AsyncIOSystem@0 4.4% "
+                              "208w:wine_dsound_mixer@0 3.1% 88w:wine_dsound_mixer@1 0.9% 224w@2 0.7%" );
+    memset( &state, 0, sizeof(state) );
+    assert( replay( &w, &state, &move, dmc_busy, 3, 100, 200, 0, 0 ) == NX_SPREAD_NONE );
+    assert( replay( &w, &state, &move, dmc_wait, 1, 100, 379, 4, 60 ) == NX_SPREAD_NONE );
+    assert( replay( &w, &state, &move, dmc_move, 1, 0, 0, 0, 0 ) == NX_SPREAD_OFF_CORE3 );
+    assert( move.to == 0 && w.threads[move.thread].id == 100 );
+    cores[0].busy = 125; cores[0].peak = 125; cores[0].known = 1;
+    cores[3].busy = 607; cores[3].known = 1;
+    nx_spread_describe( line, sizeof(line), &move, &w.threads[move.thread], w.names[move.thread], cores, 1 );
+    assert( !strcmp( line, "[BALANCE] spread 100w:wined3d_cs 3->0 37.9%: waited on at priority 63, core 3 60.7% "
+                           "busy, core 0 87.5% free (#1)" ) );
+
+    /* 202, Fears to Fathom: "[BALANCE] spread 112w:dxvk-cs 3->0 42.5%: waited
+     * on at priority 63, core 3 63.0% busy, core 0 99.3% idle", core 0 at
+     * 63.1% over the 10 s before -- the main thread's, 60.6%. Made up: three
+     * rounds of the main thread busy, then it waits. dxvk-cs goes to core 2
+     * (5.3%) instead. */
+    from_threads_line( &w, 1, "[THREADS] 44 threads use 1.12 cores: 4w@0 60.6% 112w:dxvk-cs@3 32.2% "
+                              "116w:UnityGfxDeviceWorker@1 5.6% 20w:Job.Worker 0@1 3.9% 128w@1 3.6% "
+                              "24w:Job.Worker 1@2 2.9% 100w:dxvk-dyasync@0 1.0% 16w:Finalizer@0 0.9%" );
+    assert( !strcmp( w.names[3], "Job.Worker 0" ) && w.threads[3].core == 1 );
+    memset( &state, 0, sizeof(state) );
+    assert( replay( &w, &state, &move, fears_busy, 3, 112, 200, 4, 950 ) == NX_SPREAD_NONE );
+    assert( replay( &w, &state, &move, fears_wait, 2, 112, 425, 4, 0 ) == NX_SPREAD_OFF_CORE3 );
+    assert( move.to == 2 );
+
+    /* 207, Gloomwood, loading: "[BALANCE] spread 112w:dxvk-cs 3->0 78.5%:
+     * waited on at priority 63, core 3 96.5% busy, core 0 99.5% idle". Core 0
+     * was the main thread's (4w@0 68.9% ten seconds before), idle while the
+     * PreloadManager loaded: dxvk-cs now stays on core 3, as no other core
+     * has room for it. */
+    from_threads_line( &w, 1, "[THREADS] 41 threads use 1.50 cores: 112w:dxvk-cs@3 72.1% "
+                              "172w:Loading.PreloadManager@2 69.2% 96w:Loading.AsyncRead@0 3.2% "
+                              "116w:UnityGfxDeviceWorker@1 2.0% 20w:Job.Worker 0@1 1.7% 24w:Job.Worker 1@0 0.9%" );
+    add( &w, 4, "", 0, 0, 0 );
+    memset( &state, 0, sizeof(state) );
+    assert( replay( &w, &state, &move, gloom, 30, 112, 785, 0, 0 ) == NX_SPREAD_NONE );
+}
+
 int main(void)
 {
     struct world w;
@@ -160,7 +380,7 @@ int main(void)
     cores[1].busy = 10;
     nx_spread_describe( line, sizeof(line), &move, &w.threads[1], w.names[1], cores, 1 );
     assert( !strcmp( line, "[BALANCE] spread 20w:wined3d_cs 3->1 43.7%: waited on at priority 63, core 3 83.7% "
-                           "busy, core 1 99.0% idle (#1)" ) );
+                           "busy, core 1 99.0% free (#1)" ) );
     /* Given a core of its own it runs more (60%); nothing moves after that,
      * the main thread least of all. */
     w.threads[1].load = 600;
@@ -295,7 +515,7 @@ int main(void)
     cores[3].known = 0;
     assert( nx_spread_want( cores, 1, w.threads, w.count, &move ) == NX_SPREAD_OFF_CORE3 );
     nx_spread_describe( line, sizeof(line), &move, &w.threads[1], w.names[1], cores, 1 );
-    assert( strstr( line, "waited on at priority 63, core 3 not read, core 1 99.0% idle (#1)" ) );
+    assert( strstr( line, "waited on at priority 63, core 3 not read, core 1 99.0% free (#1)" ) );
     /* A graphics worker taken off core 3 may lead the main thread's core: the
      * main thread still stays, and the other worker there moves. */
     world_init( &w, 1 );
@@ -322,8 +542,9 @@ int main(void)
         assert( round_of( &w, &state, &move ) == NX_SPREAD_NONE );
     }
 
-    /* A core that fills and empties every few rounds: the worker moves, but
-     * never twice within NX_SPREAD_HOLD + NX_SPREAD_CONFIRM - 1 rounds. */
+    /* A core that fills and empties every 12 s: the worker moves, but never
+     * twice within NX_SPREAD_HOLD + NX_SPREAD_CONFIRM - 1 rounds; it goes
+     * again each time the core's peak has faded, a few rounds into its quiet. */
     tdu( &w, 1 );
     memset( &state, 0, sizeof(state) );
     {
@@ -331,13 +552,13 @@ int main(void)
 
         for (r = 1; r <= 200; r++)
         {
-            w.extra[1] = w.extra[2] = (r / 3) % 2 ? 900 : 10;
+            w.extra[1] = w.extra[2] = (r / 6) % 2 ? 900 : 10;
             if (round_of( &w, &state, &move ) == NX_SPREAD_NONE) continue;
             assert( !made || r - last >= NX_SPREAD_HOLD + NX_SPREAD_CONFIRM - 1 );
             last = r;
             made++;
         }
-        assert( made >= 2 && made <= 200 / (NX_SPREAD_HOLD + NX_SPREAD_CONFIRM - 1) + 1 );
+        assert( made >= 20 && made <= 200 / (NX_SPREAD_HOLD + NX_SPREAD_CONFIRM - 1) + 1 );
     }
 
     /* Busy shares from idle ticks: 2 s at 19.2 MHz, half of it idle. */
@@ -358,7 +579,34 @@ int main(void)
     nx_spread_cores_line( line, sizeof(line), cores, 3, 10, 0, moves );
     assert( !strcmp( line, "[CORES] busy over 10 s: 0 96.4% 1 5.2% 2 6.1%; thread spread off" ) );
 
+    /* Room is what a core's busiest lately leaves. TDU's main thread on core
+     * 0, a worker of the game at 85% on core 1 that stops for a round, core 2
+     * 30% busy: wined3d_cs goes to core 2, not to the core idle a moment. */
+    tdu( &w, 1 );
+    add( &w, 44, "Job.Worker 0", 1, 850, 0 );
+    w.extra[2] = 300 - 44 - 7;
+    w.threads[1].load = 200;  /* not waited on yet */
+    memset( &state, 0, sizeof(state) );
+    no_moves_for( &w, &state, 3 );
+    w.threads[1].load = 437;
+    w.threads[5].load = 0;
+    assert( round_of( &w, &state, &move ) == NX_SPREAD_NONE );
+    assert( round_of( &w, &state, &move ) == NX_SPREAD_OFF_CORE3 && move.to == 2 );
+
+    /* A worker apart: not to the main thread's core, roomy as it may be.
+     * CloverPit with its main thread at 30% on core 2: the Unity worker goes
+     * to core 1 (50% busy). */
+    cloverpit( &w, 1 );
+    w.threads[0].load = 300;
+    w.extra[1] = 500 - 35 - 17;
+    memset( &state, 0, sizeof(state) );
+    assert( round_of( &w, &state, &move ) == NX_SPREAD_NONE );
+    assert( round_of( &w, &state, &move ) == NX_SPREAD_APART && move.to == 1 );
+
+    old_logs();
+
     puts( "thread spread: TDU's and The Forest's graphics workers off core 3, back when cores 0-2 fill, "
-          "CloverPit's workers apart, the main thread never moved, no move before it is confirmed or while held" );
+          "CloverPit's workers apart, the main thread never moved, no move before it is confirmed or while held; "
+          "nothing to move in DmC's black screen, no worker sent to the main thread's core" );
     return 0;
 }

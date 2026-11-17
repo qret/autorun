@@ -71,6 +71,7 @@ struct nx_prof_thread
     int helper;
     int migratable;
     int spread;                 /* a graphics worker taken off core 3 (core_spread.h) */
+    int main;                   /* the game's main thread: the first Wine thread registered */
     unsigned int spread_hold;   /* balancer rounds before it moves again */
     char name[32];
     s32 app_core, app_priority;
@@ -91,6 +92,9 @@ static __thread int affinity_fixed;
 int wine_nx_balance_enabled = 1;
 static int four_cores_enabled;
 static int spread_enabled = 1;
+/* runtime.c registers the main thread before it enters Wine's loader, so
+ * before the program can start any other thread. */
+static int main_registered;
 
 struct nx_prof_row
 {
@@ -380,6 +384,7 @@ void wine_nx_thread_register( char kind, unsigned int tid, void *teb )
         registry[slot].fixed = affinity_fixed;
         registry[slot].last_ticks = registry[slot].balance_ticks = thread_ticks( handle );
         registry[slot].stack = nx_thread_own_stack();
+        if (kind == 'w' && !main_registered) registry[slot].main = main_registered = 1;
         wine_nx_stop_word = registry[slot].stop;
         self_thread = &registry[slot];
         if (kind == 'c')
@@ -1598,6 +1603,9 @@ static void spread_measure( void )
         last_when[c] = when;
     }
     __real_svcSetThreadCoreMask( CUR_THREAD_HANDLE, core, (u32)mask );
+    /* Every round, so that a core's peak fades at the same pace whether or not
+     * the rules run. */
+    nx_spread_remember( &spread_state, spread_cores );
     if (!read && !unread++)
         wine_nx_runtime_trace( "[CORES] idle ticks could not be read; thread spread has nothing to go by" );
     if (++rounds % NX_SPREAD_LOG_ROUNDS) return;
@@ -1642,6 +1650,7 @@ static void spread_round_locked( const unsigned int *loads, char *line, size_t s
         t->helper = thread->helper;
         t->spread = thread->spread;
         t->fixed = thread->fixed || thread->migratable;
+        t->main = thread->main;
         t->hold = thread->spread_hold;
         if (R_SUCCEEDED( svcGetThreadCoreMask( &core, &mask, thread->handle ) ) && mask && !(mask & (mask - 1)))
             t->core = __builtin_ctzll( mask );
