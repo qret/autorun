@@ -439,9 +439,18 @@ unsigned int dxvk_options_version( enum dxvk_source source, const char *text )
     unsigned long part[3] = {0};
     unsigned int version;
     const char *p = text;
-    char *end;
+    char *end, release[32];
 
     if (source < 0 || source >= DXVK_SOURCE_COUNT || !p || !*p) return 0;
+    if (launcher_dxvk_own_build( text ))
+    {
+        /* Our build of a release takes the release's options. */
+        size_t length = strlen( text ) - (sizeof(LAUNCHER_DXVK_OWN_SUFFIX) - 1);
+
+        memcpy( release, text, length );
+        release[length] = 0;
+        return dxvk_options_version( source, release );
+    }
     if (*p == 'v') p++;
     for (int i = 0; i < 3; i++)
     {

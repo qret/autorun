@@ -59,6 +59,11 @@ int dxvk_release_installed( enum dxvk_source source, const char *runtime_dir, un
 int dxvk_root_version( enum dxvk_source source, const char *runtime_dir, unsigned short machine, char *version, size_t size );
 void dxvk_resolve_version( enum dxvk_source source, const char *runtime_dir, unsigned short machine, const char *requested,
                            struct dxvk_version *selected );
+/* The versions installed under versions/ of the build, newest first: the
+ * downloaded releases and those copied to the card, Autorun's own builds of a
+ * release (LAUNCHER_DXVK_OWN_SUFFIX) among them. The count. */
+int dxvk_installed_versions( enum dxvk_source source, const char *runtime_dir, unsigned short machine,
+                             char (*versions)[32], int max_versions );
 /* A DXVK already on the card, for a console that cannot reach the release
  * servers: the newest of the preferred build, else of another; with
  * vkd3d_compatible, only one VKD3D-Proton can run beside. 1 when found. */

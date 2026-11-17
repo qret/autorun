@@ -335,6 +335,20 @@ static inline int launcher_dxvk_version_selectable( const char *version )
     return end != version && major >= 1;
 }
 
+/* Autorun's own builds of a release (tools/build-dxvk-sarek.sh) are versions of
+ * their own, the release's number and this suffix, in a folder of their own
+ * under versions/: the downloaded release beside them stays what it is, and
+ * the launcher never picks them by itself (stable_version, dxvk_releases.c). */
+#define LAUNCHER_DXVK_OWN_SUFFIX "-autorun"
+
+static inline int launcher_dxvk_own_build( const char *version )
+{
+    size_t length, suffix = sizeof(LAUNCHER_DXVK_OWN_SUFFIX) - 1;
+
+    if (!launcher_dxvk_version_valid( version ) || (length = strlen( version )) <= suffix) return 0;
+    return !strcmp( version + length - suffix, LAUNCHER_DXVK_OWN_SUFFIX );
+}
+
 static inline int launcher_dxvk_vkd3d_compatible( enum dxvk_source source, const char *version )
 {
     char *end, *minor_start;
