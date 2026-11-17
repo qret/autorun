@@ -446,6 +446,7 @@ static void load_program_settings( struct launcher *l, struct program *p )
     p->settings.thread_spread = 1;  /* threads spread over the cores unless thread-spread=0 */
     p->settings.lock_boost = 1;  /* lock waits at priority 58 unless lock-boost=0 */
     p->settings.fork_dlls = 1;  /* the fork's modules and FEX unless fork-dlls=0 */
+    p->settings.file_pages = 1;  /* file pages unless file-pages=0 */
     p->settings.registry_fill = 1;  /* a copied game's missing keys filled in unless registry-fill=0 */
     p->settings.dialog_ok = 1;  /* a hidden box with one button answered unless dialog-ok=0 */
     p->settings.nvk_cached_commands = 1;
@@ -1768,7 +1769,7 @@ enum program_row
     ROW_UPSCALING, ROW_UPSCALING_SHARPNESS,
     ROW_INPUT, ROW_INPUT_END = ROW_INPUT + INPUT_ROW_COUNT - 1, ROW_BOX64, ROW_FEX, ROW_SYNC, ROW_CPU, ROW_FOUR_CORES,
     ROW_THREAD_SPREAD, ROW_LOCK_BOOST,
-    ROW_LAZY_FILE_VIEWS, ROW_ADDRESS,
+    ROW_LAZY_FILE_VIEWS, ROW_FILE_PAGES, ROW_ADDRESS,
     ROW_HIDE, ROW_LIBRARY, PROGRAM_ROWS
 };
 
@@ -2578,6 +2579,14 @@ static int program_menu_run( struct launcher *l, struct program *p, char *target
         row->on = p->settings.lazy_file_views;
         snprintf( row->value, sizeof(row->value), "%s", p->settings.lazy_file_views ? "Enabled" : "Disabled" );
 
+        ADD_ROW( ROW_FILE_PAGES, SECTION_EMULATION, "Reread file data",
+                 "When memory runs short, gives up memory holding data the game read from its files and has "
+                 "not changed, and reads it again from the card when the game needs it. Nothing is written to "
+                 "the card. Turn it off if the game stutters or stops with a read error." );
+        row->kind = UI_ROW_SWITCH;
+        row->on = p->settings.file_pages;
+        snprintf( row->value, sizeof(row->value), "%s", p->settings.file_pages ? "Enabled" : "Disabled" );
+
         {
             struct launcher_program_header header;
             enum launcher_address_space needs = launcher_program_header_read( p->path, &header );
@@ -3031,6 +3040,11 @@ static int program_menu_run( struct launcher *l, struct program *p, char *target
 
         case ROW_LAZY_FILE_VIEWS:
             p->settings.lazy_file_views = action == UI_ACTION_RESET ? 0 : !p->settings.lazy_file_views;
+            save_program_settings( l, p );
+            break;
+
+        case ROW_FILE_PAGES:
+            p->settings.file_pages = action == UI_ACTION_RESET ? 1 : !p->settings.file_pages;
             save_program_settings( l, p );
             break;
 

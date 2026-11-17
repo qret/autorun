@@ -46,6 +46,7 @@ thread_c = (unix / 'thread.c').read_text()
 profile = (hw / 'source/thread_profile.c').read_text()
 profile_h = (hw / 'source/thread_profile.h').read_text()
 swap_native = (hw / 'source/swap_native.c').read_text()
+file_pages_native = (hw / 'source/file_pages_native.c').read_text()
 cmake = (hw / 'CMakeLists.txt').read_text()
 settings_h = (hw / 'source/launcher_settings.h').read_text()
 runtime = (hw / 'source/runtime.c').read_text(encoding='utf-8')
@@ -291,10 +292,11 @@ for name, (old, new) in {
 
 # 3. The lock boost on a mocked kernel.
 boost_names = ('wine_nx_lock_boost_configure', 'lock_boost_begin', 'lock_boost_end', 'lock_boost_arbitrate_lock',
-               'lock_boost_wait_key', '__wrap_svcArbitrateLock', '__wrap_svcWaitProcessWideKeyAtomic',
+               'lock_boost_wait_key', 'wine_nx_lock_boost_arbitrate_lock', 'wine_nx_lock_boost_wait_key',
                'offload_claimed_locked', 'offload_thread_locked', 'restore_claimed_locked', 'restore_thread_locked')
-assert '#ifdef WINE_NX_SWAP_POC' in between(profile, 'static inline __attribute__((always_inline)) Result lock_boost_wait_key',
-                                            'Result __wrap_svcArbitrateLock')
+# Wrapped where the memory is kept resident (file_pages_native.c, or
+# swap_native.c in the SD swap's build), which call these.
+assert '__wrap_svcArbitrateLock' not in profile and '__wrap_svcWaitProcessWideKeyAtomic' not in profile
 boost_fixture = r'''
 #include <assert.h>
 #include <pthread.h>
@@ -369,8 +371,8 @@ static pthread_mutex_t registry_mutex = PTHREAD_MUTEX_INITIALIZER;
 static u32 word;
 static unsigned long long waits(void) { return wine_nx_lock_boost_stats.waits; }
 static unsigned long long boosted(void) { return wine_nx_lock_boost_stats.boosted; }
-static void lock_wait(void) { assert(!__wrap_svcArbitrateLock(2, &word, 1)); }
-static void cond_wait(void) { assert(__wrap_svcWaitProcessWideKeyAtomic(&word, &word, 1, 100) == 0xea01); }
+static void lock_wait(void) { assert(!wine_nx_lock_boost_arbitrate_lock(2, &word, 1)); }
+static void cond_wait(void) { assert(wine_nx_lock_boost_wait_key(&word, &word, 1, 100) == 0xea01); }
 static void balancer_moves_it(void) { assert(offload_thread_locked(&registry[0]) == -1); }
 static void balancer_restores_it(void) { assert(!restore_thread_locked(&registry[1], 1, 2)); }
 static volatile int racing;
@@ -541,7 +543,7 @@ for name, (old, new) in {
     must_fail('lock boost, ' + name, lambda: boost_run(re.sub(r'\W+', '-', name), mutate(profile, name, old, new)))
 
 # 4. The wiring.
-def wiring(cmake, swap_native, profile, profile_h, runtime, launcher, horizon, thread_c):
+def wiring(cmake, swap_native, file_pages_native, profile, profile_h, runtime, launcher, horizon, thread_c):
     always = between(cmake, 'target_link_options(wine-nx-runtime PRIVATE -Wl,--gc-sections -Wl,--wrap=svcCreateThread',
                      ')\n')
     assert '-Wl,--wrap=svcArbitrateLock' in always and '-Wl,--wrap=svcWaitProcessWideKeyAtomic' in always
@@ -550,6 +552,10 @@ def wiring(cmake, swap_native, profile, profile_h, runtime, launcher, horizon, t
     assert 'rc = wine_nx_lock_boost_arbitrate_lock( owner, addr, self );' in swap_native
     assert 'rc = wine_nx_lock_boost_wait_key( key, tag, self, timeout );' in swap_native
     assert '__real_svcArbitrateLock' not in swap_native and '__real_svcWaitProcessWideKeyAtomic' not in swap_native
+    # Every other build wraps the two in file_pages_native.c, which calls the boost.
+    assert 'return wine_nx_lock_boost_arbitrate_lock( owner, addr, self );' in file_pages_native
+    assert 'return wine_nx_lock_boost_wait_key( key, tag, self, timeout );' in file_pages_native
+    assert '__real_svcArbitrateLock' not in file_pages_native and '__real_svcWaitProcessWideKeyAtomic' not in file_pages_native
     # The profiler keys a lock wait by the wrapper's caller, and goes on from there.
     assert ('if (nx_prof_svc_wrapped( svc ) && count > 1 && callers[0] == ctx->lr) wrapped = 1;' in profile and
             'key = nx_prof_svc_key( svc, (wrapped ? callers[1] : ctx->lr) - runtime_base );' in profile and
@@ -579,7 +585,7 @@ def wiring(cmake, swap_native, profile, profile_h, runtime, launcher, horizon, t
     assert 'static inline int nx_prof_svc_wrapped( int svc )' in profile_h
 
 
-sources = dict(cmake=cmake, swap_native=swap_native, profile=profile, profile_h=profile_h, runtime=runtime,
+sources = dict(cmake=cmake, swap_native=swap_native, file_pages_native=file_pages_native, profile=profile, profile_h=profile_h, runtime=runtime,
                launcher=launcher, horizon=horizon, thread_c=thread_c)
 wiring(**sources)
 wiring_mutants = {
@@ -587,6 +593,8 @@ wiring_mutants = {
     'condition variable not wrapped': ('cmake', ' -Wl,--wrap=svcWaitProcessWideKeyAtomic', ''),
     'swap build skips the boost': ('swap_native', 'rc = wine_nx_lock_boost_arbitrate_lock( owner, addr, self );',
                                    'rc = __real_svcArbitrateLock( owner, addr, self );'),
+    'file pages build skips the boost': ('file_pages_native', 'return wine_nx_lock_boost_arbitrate_lock( owner, addr, self );',
+                                         'return __real_svcArbitrateLock( owner, addr, self );'),
     'profile keyed by the wrapper': ('profile', 'key = nx_prof_svc_key( svc, (wrapped ? callers[1] : ctx->lr) - runtime_base );',
                                      'key = nx_prof_svc_key( svc, ctx->lr - runtime_base );'),
     'line only with the profiler': ('profile', '    sync_report( interval );\n    if (profiling) server_report();',

@@ -44,6 +44,15 @@ unsigned int wine_nx_sd_flush_jump, wine_nx_sd_flush_path, wine_nx_sd_flush_end,
              wine_nx_sd_flush_close, wine_nx_sd_flush_timer;
 
 extern void wine_nx_runtime_trace( const char *msg );
+/* File pages (dlls/ntdll/unix/horizon.c): a file about to change on the card
+ * gives back what was read from it first, while it still holds that. Called
+ * with none of the cache's locks held. */
+extern void wine_nx_file_pages_path_changing( const char *path ) __attribute__((weak));
+
+static void sd_cache_path_changing( const char *path )
+{
+    if (wine_nx_file_pages_path_changing && path) wine_nx_file_pages_path_changing( path );
+}
 
 static const devoptab_t *sd_cache_base;
 static devoptab_t sd_cache_device;
@@ -350,6 +359,7 @@ static int sd_cache_open( struct _reent *r, void *fd, const char *path, int flag
     int writable = (flags & O_ACCMODE) != O_RDONLY;
     struct sd_cache_file *file;
 
+    if (writable || (flags & O_TRUNC)) sd_cache_path_changing( path );
     /* The open may be of a file with bytes held, or may truncate one. */
     sd_cache_flush_path( r, path );
     if (sd_cache_base->open_r( r, fd, path, flags, mode ) == -1) return -1;
@@ -715,6 +725,8 @@ static int sd_cache_rename( struct _reent *r, const char *old_name, const char *
 {
     int ret;
 
+    sd_cache_path_changing( old_name );
+    sd_cache_path_changing( new_name );
     pthread_mutex_lock( &sd_cache_mutex );
     sd_cache_flush_path_locked( r, old_name );
     sd_cache_flush_path_locked( r, new_name );
@@ -733,6 +745,7 @@ static int sd_cache_unlink( struct _reent *r, const char *name )
 {
     int ret;
 
+    sd_cache_path_changing( name );
     pthread_mutex_lock( &sd_cache_mutex );
     sd_cache_flush_path_locked( r, name );
     sd_cache_forget_path( sd_cache_files, &sd_cache_pool, name );
@@ -758,6 +771,27 @@ static int sd_cache_ftruncate( struct _reent *r, void *fd, off_t len )
     sd_stat_changed( file ? file->path : NULL );
     pthread_mutex_unlock( &sd_cache_mutex );
     return sd_cache_base->ftruncate_r( r, fd, len );
+}
+
+/* The path a file on the card was opened by, and whether for writing, by
+ * libnx's per-open data: file pages (horizon.c) record what is read from it
+ * and read it back on a session of their own. -1 for a file the cache does
+ * not know (opened before it was installed, or not on the card). */
+int wine_nx_sd_cache_key_path( void *key, char *path, size_t size, int *writable )
+{
+    const struct sd_cache_file *file;
+    int ret = -1;
+
+    if (!sd_cache_base || !key || !size) return -1;
+    pthread_mutex_lock( &sd_cache_mutex );
+    if ((file = sd_cache_find( sd_cache_files, key )) && file->path && strlen( file->path ) < size)
+    {
+        strcpy( path, file->path );
+        *writable = file->writable;
+        ret = 0;
+    }
+    pthread_mutex_unlock( &sd_cache_mutex );
+    return ret;
 }
 
 /* Replace the sdmc device in place: its index is the default device, which

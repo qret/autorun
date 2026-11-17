@@ -82,6 +82,16 @@ static void write_fd_at(int fd, const void *ptr, size_t size, off_t off)
 static int unmap_code_memory_range(void *addr, void *source, size_t size)
 { (void)addr; (void)source; (void)size; return 0; }
 static int unmap_range_locked(void *addr, size_t size);
+/* File pages are check_file_pages.py's: off here, nothing ever given up. */
+#include "horizon_swap_index.h"
+static struct horizon_swap_index file_pages_index;
+static unsigned long long horizon_file_pages_freed_bytes;
+struct horizon_backing;
+static BOOL file_pages_active(void) { return FALSE; }
+static void file_pages_free_kept(struct horizon_backing *b) { (void)b; abort(); }
+static void file_pages_pressure_locked(size_t size) { (void)size; abort(); }
+static size_t file_pages_reclaim_locked(size_t size, BOOL try_store) { (void)size; (void)try_store; abort(); }
+extern void wine_nx_native_ballast_keep(int keep) __attribute__((weak));
 
 /* The kernel: pages lent to the GPU are not plain heap. */
 static uintptr_t device_lo, device_hi;

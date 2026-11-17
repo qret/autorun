@@ -363,6 +363,17 @@ static void test_settings( const char *dir )
     settings.fork_dlls = 1;
     assert( launcher_settings_write( &kv, &settings ) && !strstr( kv.text, "fork-dlls" ) );
 
+    /* File pages: on unless file-pages=0, which is kept when written back. */
+    load_text( &kv, "" );
+    launcher_settings_read( &kv, &settings );
+    assert( settings.file_pages == 1 );
+    load_text( &kv, "file-pages=0\n" );
+    launcher_settings_read( &kv, &settings );
+    assert( settings.file_pages == 0 );
+    assert( launcher_settings_write( &kv, &settings ) && strstr( kv.text, "file-pages=0" ) );
+    settings.file_pages = 1;
+    assert( launcher_settings_write( &kv, &settings ) && !strstr( kv.text, "file-pages" ) );
+
     /* The registry's filling-in: on unless registry-fill=0, which is kept. */
     load_text( &kv, "" );
     launcher_settings_read( &kv, &settings );
@@ -389,7 +400,7 @@ static void test_settings( const char *dir )
     load_text( &kv, "# written by hand\n" );
     memset( &settings, 0, sizeof(settings) );
     settings.fex = settings.four_cores = settings.fork_dlls = settings.registry_fill = settings.dialog_ok = 1;
-    settings.thread_spread = settings.lock_boost = 1;
+    settings.thread_spread = settings.lock_boost = settings.file_pages = 1;
     settings.address_space = -1;
     settings.vsync = settings.lsfg_performance = settings.lsfg_flow = 1;
     settings.nvk_cached_commands = 1;
@@ -410,7 +421,7 @@ static void test_settings( const char *dir )
     /* Back to the global settings: only the comment stays; without it the file goes. */
     memset( &settings, 0, sizeof(settings) );
     settings.fex = settings.four_cores = settings.fork_dlls = settings.registry_fill = settings.dialog_ok = 1;
-    settings.thread_spread = settings.lock_boost = 1;
+    settings.thread_spread = settings.lock_boost = settings.file_pages = 1;
     settings.address_space = -1;
     settings.d3d = LAUNCHER_D3D_DXVK;
     settings.verbose = settings.profile = settings.framebuffer = -1;

@@ -228,8 +228,9 @@ static inline __attribute__((always_inline)) Result lock_boost_wait_key( u32 *ke
     return rc;
 }
 
-#ifdef WINE_NX_SWAP_POC
-/* swap_native.c wraps the two for its own reason and calls these. */
+/* The two calls are wrapped where the program's memory is kept resident around
+ * them -- swap_native.c in the SD swap's build, file_pages_native.c in every
+ * other -- and those wrappers call these. */
 Result wine_nx_lock_boost_arbitrate_lock( u32 owner, u32 *addr, u32 self )
 {
     return lock_boost_arbitrate_lock( owner, addr, self );
@@ -239,17 +240,6 @@ Result wine_nx_lock_boost_wait_key( u32 *key, u32 *tag, u32 self, u64 timeout )
 {
     return lock_boost_wait_key( key, tag, self, timeout );
 }
-#else
-Result __wrap_svcArbitrateLock( u32 owner, u32 *addr, u32 self )
-{
-    return lock_boost_arbitrate_lock( owner, addr, self );
-}
-
-Result __wrap_svcWaitProcessWideKeyAtomic( u32 *key, u32 *tag, u32 self, u64 timeout )
-{
-    return lock_boost_wait_key( key, tag, self, timeout );
-}
-#endif
 
 int wine_nx_four_cores_available( void )
 {

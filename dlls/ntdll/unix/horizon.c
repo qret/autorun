@@ -3883,6 +3883,7 @@ struct horizon_backing
     int fd;
     off_t file_offset;
     BOOL write_back;
+    uint64_t *fp_holes;  /* file pages given up out of it (file_pages_release), one bit a page */
 #ifdef WINE_NX_SWAP_POC
     struct horizon_swap_entry swap;
     unsigned char swap_private, swap_managed, swap_excluded;
@@ -3912,6 +3913,9 @@ struct horizon_mapping
     void *anchor_source;              /* SECTION_ANCHOR: the pages it was mapped from */
     size_t section_offset;
     unsigned char section_state;
+    /* File pages given up (file_pages_release): not mapped, the backing's
+     * pages for it in the pool, read back from the file on a fault. */
+    unsigned char fp_freed;
 #ifdef WINE_NX_SWAP_POC
     unsigned char swap_unmapped, swap_managed, swap_excluded;
 #endif
@@ -20056,6 +20060,8 @@ extern int wine_nx_swap_fault( uint64_t address, uint32_t esr ) __attribute__((w
 static BOOL horizon_swap_fault( unsigned long long address, unsigned int esr );
 #endif
 
+/* A refault of file pages the file could not give back (file_pages_restore_locked). */
+static __thread int file_pages_fault_lost;
 extern __thread volatile int *wine_nx_stop_word;
 extern void wine_nx_stop_end( void );
 extern const void *wine_nx_kernel_enter( const void *frame );
@@ -20114,6 +20120,15 @@ void __libnx_exception_handler( ThreadExceptionDump *ctx )
         }
     }
     if (horizon_commit_lazy_fault( ctx->far.x, ctx->esr )) horizon_resume_exception( ctx );
+    /* File pages the file could not give back as they were: the program's
+     * memory is lost, which Windows reports as an in-page error. The run ends
+     * with a reason ([FILEPAGE] refault ...), never with other data. */
+    if (file_pages_fault_lost)
+    {
+        file_pages_fault_lost = 0;
+        status = STATUS_IN_PAGE_ERROR;
+        goto unhandled_exception;
+    }
     if (horizon_transient_page_fault( ctx ))
     {
         static unsigned int resumed;
@@ -20627,6 +20642,69 @@ static void write_fd_at( int fd, const void *buffer, size_t size, off_t offset )
     close( work_fd );
 }
 
+#include "horizon_file_pages.h"
+#include "horizon_swap_index.h"
+
+/*
+ * File pages (horizon_file_pages.h): memory a ReadFile filled and the program
+ * left as it was, given up when memory runs short and read back from the same
+ * file when touched. Nothing is written to the card.
+ *
+ * A range given up stays in the tree as its mapping, marked fp_freed: the
+ * kernel no longer maps it (svcUnmapProcessCodeMemory), its pages are back in
+ * the pool -- the backing's fp_holes say which, or a block given up whole has
+ * no heap left at all -- and a fault on it reads a 64 KB chunk into a backing
+ * of its own (file_pages_restore_locked). No libnx reservation is made on the
+ * way out: the backing's code_reservation still covers the range, and the
+ * reclaim runs from create_backing_locked inside virtmemLock, which does not
+ * nest.
+ *
+ * Locks: mapping_mutex, then file_pages_mutex (the store). A read records
+ * under the store's lock alone, fingerprinting first, outside it: the
+ * program's memory can fault, and a fault takes both. The reclaim holds the
+ * store's lock all through, so a read that forgot its buffer's records first
+ * (horizon_file_pages_prepare_read) can never have it given up under it.
+ * The card is read on a session of the FS service of the runtime's own
+ * (file_pages_io.c), never through newlib or the SD cache, whose locks the
+ * faulting thread may hold.
+ */
+#define FILE_PAGES_CHUNK       ((size_t)64 * 1024)  /* read back at a time: one exception at a time per process */
+#define FILE_PAGES_OPEN_MAX    32                   /* files held open to read pages back from */
+#define FILE_PAGES_BUDGET_NS   8000000ull           /* a reclaim stops after 8 ms, as the SD swap's did */
+#define FILE_PAGES_HEADROOM    ((size_t)128 * 1048576)
+#define FILE_PAGES_BATCH       ((size_t)16 * 1048576)
+
+int wine_nx_file_pages_verify;          /* debugging: compare with the file byte for byte as well */
+unsigned long long horizon_file_pages_freed_bytes;  /* given up now; read without a lock */
+static int file_pages_on;
+static pthread_mutex_t file_pages_mutex = PTHREAD_MUTEX_INITIALIZER;
+static struct fp_store file_pages;
+static struct horizon_swap_index file_pages_index;   /* the pages given up, for checks without a lock */
+static unsigned int file_pages_open_count;
+static struct
+{
+    unsigned long long note_bytes, note_ticks, reclaim_ticks, max_reclaim_ticks, refault_ticks, max_refault_ticks;
+    unsigned long long pressure, native_calls, native_busy, no_path, writable, stack, open_failed, remap_failed;
+    unsigned long long trimmed, last_empty_tick, last_exact_tick, restore_failed;
+} file_pages_profile;
+
+extern int wine_nx_sd_cache_key_path( void *key, char *path, size_t size, int *writable ) __attribute__((weak));
+extern int wine_nx_file_pages_open( const char *path, void **io ) __attribute__((weak));
+extern int wine_nx_file_pages_read( void *io, unsigned long long offset, void *dst, size_t size ) __attribute__((weak));
+extern void wine_nx_file_pages_close( void *io ) __attribute__((weak));
+extern void wine_nx_native_ballast_keep( int keep ) __attribute__((weak));
+extern void *wine_nx_window_address( const void *addr );  /* virtual.c */
+
+static BOOL file_pages_active(void);
+static void file_pages_free_kept( struct horizon_backing *backing );
+static void file_pages_pressure_locked( size_t size );
+static size_t file_pages_reclaim_locked( size_t size, BOOL try_store );
+static void file_pages_forget_locked( void *addr, size_t size );
+static int file_pages_resident_locked( const void *addr, size_t size );
+static BOOL file_pages_refault_locked( struct horizon_mapping *mapping, unsigned long long address );
+static struct horizon_mapping *split_backing_mapping_metadata( struct horizon_mapping *mapping,
+                                                               char *start, size_t size );
+
 static void remove_reservation( VirtmemReservation *reservation );
 
 static void free_backing( struct horizon_backing *backing, BOOL write_back )
@@ -20635,6 +20713,15 @@ static void free_backing( struct horizon_backing *backing, BOOL write_back )
 
     if (!backing) return;
 
+    if (backing->fp_holes)
+    {
+        /* Some of its pages went back to the pool already, given up as file
+         * pages; the rest go now, run by run (file_pages_free_kept). */
+        file_pages_free_kept( backing );
+        free( backing->fp_holes );
+        backing->fp_holes = NULL;
+        backing->heap_addr = NULL;
+    }
     /* Pages the kernel still holds as the source of an alias have no mapping
      * of their own: reading them back would fault, and handing them to another
      * allocation would leave that allocation faulting on a write until the
@@ -21546,6 +21633,20 @@ static struct horizon_backing *create_backing_locked( size_t size, int prot, int
     if (horizon_swap_enabled()) backing->heap_addr = swap_alloc_memory( backing, size );
     else
 #endif
+    if (file_pages_active())
+    {
+        /* File pages go before the heap's 192 MB reserve does: the first
+         * tries keep it, and only when nothing more can be given up is the
+         * allocation left to take it. */
+        file_pages_pressure_locked( size );
+        if (wine_nx_native_ballast_keep) wine_nx_native_ballast_keep( 1 );
+        backing->heap_addr = horizon_pages_alloc_any( &backing_pages, size );
+        while (!backing->heap_addr && file_pages_reclaim_locked( size, FALSE ))
+            backing->heap_addr = horizon_pages_alloc_any( &backing_pages, size );
+        if (wine_nx_native_ballast_keep) wine_nx_native_ballast_keep( 0 );
+        if (!backing->heap_addr) backing->heap_addr = horizon_pages_alloc_any( &backing_pages, size );
+    }
+    else
         backing->heap_addr = horizon_pages_alloc_any( &backing_pages, size );
 #ifdef WINE_NX_SWAP_POC
     backing->swap_private = fd == -1 && (flags & MAP_PRIVATE) && !(prot & PROT_EXEC);
@@ -21884,12 +21985,15 @@ static int split_backing_mapping( struct horizon_mapping *mapping, char *start, 
         return -1;
     }
 
+    if (left) left->fp_freed = mapping->fp_freed;
+    if (right) right->fp_freed = mapping->fp_freed;
 #ifdef WINE_NX_SWAP_POC
     if (left) left->swap_unmapped = mapping->swap_unmapped;
     if (right) right->swap_unmapped = mapping->swap_unmapped;
     if (mapping->swap_unmapped != 1 && unmap_code_memory_range( start, source, size ))
 #else
-    if (unmap_code_memory_range( start, source, size ))
+    /* File pages given up are not mapped: nothing for the kernel to undo. */
+    if (!mapping->fp_freed && unmap_code_memory_range( start, source, size ))
 #endif
     {
         if (left)
@@ -21909,6 +22013,11 @@ static int split_backing_mapping( struct horizon_mapping *mapping, char *start, 
 
     if (left) list_add_mapping( left );
     if (right) list_add_mapping( right );
+    if (mapping->fp_freed)
+    {
+        swap_index_update( &file_pages_index, (uintptr_t)start, size, 0 );
+        __atomic_sub_fetch( &horizon_file_pages_freed_bytes, size, __ATOMIC_RELEASE );
+    }
 
     release_backing( mapping->backing );
     free_mapping( mapping );
@@ -21943,6 +22052,9 @@ static struct horizon_mapping *split_backing_mapping_metadata( struct horizon_ma
                                  NULL, mapping->prot )))
         goto failed;
 
+    if (left) left->fp_freed = mapping->fp_freed;
+    if (right) right->fp_freed = mapping->fp_freed;
+    middle->fp_freed = mapping->fp_freed;
 #ifdef WINE_NX_SWAP_POC
     if (left) left->swap_unmapped = mapping->swap_unmapped;
     if (right) right->swap_unmapped = mapping->swap_unmapped;
@@ -21974,6 +22086,790 @@ failed:
     }
     errno = ENOMEM;
     return NULL;
+}
+
+static unsigned long long file_pages_now(void)
+{
+    return armTicksToNs( armGetSystemTick() );
+}
+
+static void file_pages_max( unsigned long long *target, unsigned long long value )
+{
+    unsigned long long previous = __atomic_load_n( target, __ATOMIC_RELAXED );
+    while (previous < value && !__atomic_compare_exchange_n( target, &previous, value, 0,
+                                                               __ATOMIC_RELAXED, __ATOMIC_RELAXED )) {}
+}
+
+/* The runtime's switch for the game (file-pages in its settings), before it
+ * starts. Off in a build with the SD swap: two pagers would share the fault
+ * handler and the IPC wrappers. */
+int horizon_file_pages_configure( int on )
+{
+#ifdef WINE_NX_SWAP_POC
+    on = 0;
+#endif
+    if (!wine_nx_file_pages_open || !wine_nx_file_pages_read || !wine_nx_sd_cache_key_path) on = 0;
+    pthread_mutex_lock( &file_pages_mutex );
+    if (!file_pages.extents.compare) fp_store_init( &file_pages );
+    pthread_mutex_unlock( &file_pages_mutex );
+    __atomic_store_n( &file_pages_on, on, __ATOMIC_RELEASE );
+    return on;
+}
+
+static BOOL file_pages_active(void)
+{
+    return __atomic_load_n( &file_pages_on, __ATOMIC_ACQUIRE );
+}
+
+int horizon_file_pages_enabled(void)
+{
+    return file_pages_active();
+}
+
+/* One spelling for a path on the card, as the SD cache compares them
+ * (sd_cache_same_path): no device name, no doubled or trailing slashes, any
+ * case. FAT and exFAT ignore case, so the result still opens. */
+static int file_pages_path( const char *path, char *out, size_t size )
+{
+    size_t n = 0;
+
+    if (!strncmp( path, "sdmc:", 5 )) path += 5;
+    for (; *path; path++)
+    {
+        char c = *path;
+
+        if (c == '/' && n && out[n - 1] == '/') continue;
+        if (c >= 'A' && c <= 'Z') c += 'a' - 'A';
+        if (n + 1 >= size) return -1;
+        out[n++] = c;
+    }
+    while (n > 1 && out[n - 1] == '/') n--;
+    out[n] = 0;
+    return n ? 0 : -1;
+}
+
+/* A thread's stack is never recorded: it changes all the time, and a fault on
+ * it would be taken on the stack the handler is called for. */
+static BOOL file_pages_on_stack( const void *buffer, size_t size )
+{
+    TEB *teb = NtCurrentTeb();
+    uintptr_t start = (uintptr_t)buffer, end = start + size;
+
+    if (!teb) return FALSE;
+    if (start < (uintptr_t)teb->Tib.StackBase && end > (uintptr_t)teb->DeallocationStack) return TRUE;
+    if (teb->WowTebOffset)
+    {
+        const TEB32 *teb32 = (const TEB32 *)((const char *)teb + teb->WowTebOffset);
+        uintptr_t base = (uintptr_t)wine_nx_window_address( ULongToPtr( teb32->Tib.StackBase ) );
+        uintptr_t low = (uintptr_t)wine_nx_window_address( ULongToPtr( teb32->DeallocationStack ) );
+
+        if (start < base && end > low) return TRUE;
+    }
+    return FALSE;
+}
+
+/* After a read of a file on the card into buffer: what it read is recorded
+ * (file.c, NtReadFile). Files open for writing are not. */
+void horizon_file_pages_note( const void *buffer, size_t size, int fd, long long offset )
+{
+    char raw[600], path[600];
+    struct fp_source *source;
+    struct fp_note note;
+    __handle *handle;
+    int writable = 0;
+    u64 tick;
+
+    if (!file_pages_active() || !size || offset < 0) return;
+    if (!(handle = __get_handle( fd )) ||
+        wine_nx_sd_cache_key_path( handle->fileStruct, raw, sizeof(raw), &writable ) ||
+        file_pages_path( raw, path, sizeof(path) ))
+    {
+        __atomic_add_fetch( &file_pages_profile.no_path, 1, __ATOMIC_RELAXED );
+        return;
+    }
+    if (writable)
+    {
+        __atomic_add_fetch( &file_pages_profile.writable, 1, __ATOMIC_RELAXED );
+        return;
+    }
+    if (file_pages_on_stack( buffer, size ))
+    {
+        __atomic_add_fetch( &file_pages_profile.stack, 1, __ATOMIC_RELAXED );
+        return;
+    }
+    tick = armGetSystemTick();
+    if (fp_note_prepare( &note, (uintptr_t)buffer, size, (uint64_t)offset ))
+    {
+        fp_note_release( &note );
+        return;
+    }
+    __atomic_add_fetch( &file_pages_profile.note_ticks, armGetSystemTick() - tick, __ATOMIC_RELAXED );
+    __atomic_add_fetch( &file_pages_profile.note_bytes, (unsigned long long)note.pages * FP_PAGE, __ATOMIC_RELAXED );
+    pthread_mutex_lock( &file_pages_mutex );
+    source = fp_source_get( &file_pages, path );
+    fp_note_commit( &file_pages, &note, source, file_pages_now() );
+    pthread_mutex_unlock( &file_pages_mutex );
+    fp_note_release( &note );
+}
+
+static BOOL file_pages_in_arena( const void *ptr )
+{
+    size_t i;
+
+    for (i = 0; i < backing_pages.capacity; i++)
+    {
+        const struct horizon_page_arena *arena = &backing_pages.arenas[i];
+        if (arena->memory && (uintptr_t)ptr - (uintptr_t)arena->memory < HORIZON_POOL_ARENA) return TRUE;
+    }
+    return FALSE;
+}
+
+static size_t file_pages_pool_free(void)
+{
+    size_t i, bytes = 0;
+
+    for (i = 0; i < backing_pages.capacity; i++)
+        if (backing_pages.arenas[i].memory) bytes += (size_t)backing_pages.arenas[i].free_pages * HORIZON_POOL_PAGE;
+    return bytes;
+}
+
+/* Closes the files nothing given up is read back from any more. Under both locks. */
+static void file_pages_close_idle_locked(void)
+{
+    struct fp_source *source;
+
+    if (!file_pages_open_count) return;
+    LIST_FOR_EACH_ENTRY( source, &file_pages.sources, struct fp_source, entry )
+    {
+        if (!source->io || source->freed_pages) continue;
+        wine_nx_file_pages_close( source->io );
+        source->io = NULL;
+        file_pages_open_count--;
+    }
+}
+
+/* fp_reclaim_ops, under mapping_mutex and the store's lock. */
+struct file_pages_budget { u64 start; };
+
+/* Private memory of the program, readable, not code, of plain pool pages or a
+ * block it owns whole; not a view of a file or a section, not given up. */
+static int file_pages_piece( void *ctx, uintptr_t addr, uintptr_t limit, uintptr_t *start, size_t *size,
+                             int *whole, uintptr_t *next )
+{
+    struct horizon_mapping *mapping = find_overlap_mapping( (void *)addr, limit - addr );
+    struct horizon_backing *backing;
+    uintptr_t map_start, map_end, end;
+
+    (void)ctx;
+    if (!mapping)
+    {
+        *next = limit;
+        return 0;
+    }
+    map_start = (uintptr_t)mapping->addr;
+    map_end = map_start + mapping->size;
+    *next = map_end;
+    backing = mapping->backing;
+    if (mapping->reservation || !backing || mapping->section || mapping->section_state != SECTION_NONE ||
+        mapping->fp_freed || !(mapping->prot & PROT_READ) || (mapping->prot & PROT_EXEC) ||
+        backing->fd != -1 || backing->write_back || !backing->heap_addr)
+        return 0;
+    if (file_pages_in_arena( backing->heap_addr ))
+    {
+        *start = max( addr, map_start );
+        end = min( limit, map_end );
+        *whole = mapping->size < FP_RUN_PAGES * FP_PAGE;
+        if (*whole && (*start != map_start || end != map_end)) return 0;
+        *size = end - *start;
+        return 1;
+    }
+    /* A block the pool cannot free in part goes whole, with its one mapping. */
+    if (mapping->addr != backing->code_addr || mapping->size != backing->size || backing->refs != 1 ||
+        map_start < addr || map_end > limit)
+        return 0;
+    *start = map_start;
+    *size = mapping->size;
+    *whole = 1;
+    return 1;
+}
+
+/* The kernel takes the range away: pages lent to IPC or a device are refused
+ * (UnmapCodeMemory wants no attribute on them), and stay. */
+static int file_pages_detach( void *ctx, uintptr_t addr, size_t size, const void **source )
+{
+    struct horizon_mapping *mapping = find_overlap_mapping( (void *)addr, size );
+    char *heap = (char *)mapping->backing->heap_addr + mapping->source_offset + (addr - (uintptr_t)mapping->addr);
+
+    (void)ctx;
+    if (R_FAILED( svcUnmapProcessCodeMemory( envGetOwnProcessHandle(), addr, (u64)(uintptr_t)heap, size ) ))
+        return -1;
+    note_alias_source( heap, (void *)addr, size, FALSE );
+    *source = heap;
+    return 0;
+}
+
+static void file_pages_attach( void *ctx, uintptr_t addr, size_t size, const void *source )
+{
+    struct horizon_mapping *mapping = find_overlap_mapping( (void *)addr, size );
+
+    (void)ctx;
+    if (!map_code_memory_range( (void *)addr, (void *)source, size, mapping->prot, ENOMEM )) return;
+    __atomic_add_fetch( &file_pages_profile.remap_failed, 1, __ATOMIC_RELAXED );
+    {
+        char message[160];
+        snprintf( message, sizeof(message), "[FILEPAGE] could not map %p+0x%lx back after a check; errno=%d",
+                  (void *)addr, (unsigned long)size, errno );
+        wine_nx_runtime_trace( message );
+    }
+}
+
+static int file_pages_release( void *ctx, uintptr_t addr, size_t size, const void *source )
+{
+    struct horizon_mapping *mapping = find_overlap_mapping( (void *)addr, size ), *piece;
+    struct horizon_backing *backing = mapping->backing;
+    BOOL arena = file_pages_in_arena( source );
+
+    (void)ctx;
+    if (arena && !backing->fp_holes &&
+        !(backing->fp_holes = calloc( (backing->size / FP_PAGE + 63) / 64, sizeof(*backing->fp_holes) )))
+        return -1;
+    if (!(piece = split_backing_mapping_metadata( mapping, (char *)addr, size ))) return -1;
+    piece->fp_freed = 1;
+    if (arena)
+    {
+        size_t first = ((const char *)source - (char *)backing->heap_addr) / FP_PAGE, i;
+
+        for (i = 0; i < size / FP_PAGE; i++) fp_set_bit( backing->fp_holes, (unsigned int)(first + i), 1 );
+        horizon_pages_free( &backing_pages, (void *)source, size );
+    }
+    else
+    {
+        if (!horizon_pages_free( &backing_pages, backing->heap_addr, backing->size )) free( backing->heap_addr );
+        backing->heap_addr = NULL;
+    }
+    swap_index_update( &file_pages_index, addr, size, 1 );
+    __atomic_add_fetch( &horizon_file_pages_freed_bytes, size, __ATOMIC_RELEASE );
+    return 0;
+}
+
+/* Pages of a file go only while it can be read back: open on the runtime's
+ * own FS session, a few dozen at most. One that will not open is left alone. */
+static int file_pages_usable( void *ctx, struct fp_source *source )
+{
+    (void)ctx;
+    if (source->io) return 1;
+    if (file_pages_open_count >= FILE_PAGES_OPEN_MAX) return 0;
+    if (wine_nx_file_pages_open( source->path, &source->io ))
+    {
+        __atomic_add_fetch( &file_pages_profile.open_failed, 1, __ATOMIC_RELAXED );
+        source->io = NULL;
+        source->written = 1;  /* not recorded, nor tried, again */
+        return 0;
+    }
+    file_pages_open_count++;
+    return 1;
+}
+
+static int file_pages_verify( void *ctx, struct fp_source *source, uint64_t offset, const void *data, size_t size )
+{
+    void *copy;
+    int ret;
+
+    (void)ctx;
+    if (!source->io || !(copy = malloc( size ))) return -1;
+    ret = wine_nx_file_pages_read( source->io, offset, copy, size ) || memcmp( copy, data, size ) ? -1 : 0;
+    free( copy );
+    return ret;
+}
+
+static int file_pages_expired( void *ctx )
+{
+    const struct file_pages_budget *budget = ctx;
+    return armTicksToNs( armGetSystemTick() - budget->start ) >= FILE_PAGES_BUDGET_NS;
+}
+
+static const struct fp_reclaim_ops file_pages_ops =
+{
+    file_pages_piece, file_pages_detach, file_pages_attach, file_pages_release, file_pages_usable,
+    NULL, file_pages_expired
+};
+static const struct fp_reclaim_ops file_pages_verify_ops =
+{
+    file_pages_piece, file_pages_detach, file_pages_attach, file_pages_release, file_pages_usable,
+    file_pages_verify, file_pages_expired
+};
+
+/* Gives up to size bytes, oldest reads first, then hands empty arenas back to
+ * the heap. Under mapping_mutex; try_store for a caller that may already hold
+ * the store's lock (an allocation failing inside it). */
+static size_t file_pages_reclaim_locked( size_t size, BOOL try_store )
+{
+    struct file_pages_budget budget;
+    size_t freed;
+    u64 elapsed;
+
+    if (!file_pages_active() || !file_pages.pages) return 0;
+    budget.start = armGetSystemTick();
+    if (try_store)
+    {
+        if (pthread_mutex_trylock( &file_pages_mutex )) return 0;
+    }
+    else pthread_mutex_lock( &file_pages_mutex );
+    freed = fp_reclaim( &file_pages, size, file_pages_now(),
+                        wine_nx_file_pages_verify ? &file_pages_verify_ops : &file_pages_ops, &budget );
+    pthread_mutex_unlock( &file_pages_mutex );
+    if (freed)
+        __atomic_add_fetch( &file_pages_profile.trimmed, horizon_pages_trim( &backing_pages ), __ATOMIC_RELAXED );
+    else file_pages_profile.last_empty_tick = armGetSystemTick();
+    elapsed = armGetSystemTick() - budget.start;
+    __atomic_add_fetch( &file_pages_profile.reclaim_ticks, elapsed, __ATOMIC_RELAXED );
+    file_pages_max( &file_pages_profile.max_reclaim_ticks, elapsed );
+    return freed;
+}
+
+/* Before a backing is made (create_backing_locked): when the heap and the
+ * pool hold less than the request and 128 MB, give pages up, up to 16 MB. A
+ * reclaim that found nothing is not tried again for 100 ms, nor the heap
+ * walked more than every 50 ms. Only under pressure: until then a game runs
+ * exactly as without file pages. */
+static void file_pages_pressure_locked( size_t size )
+{
+    extern size_t wine_nx_native_heap_free_estimate( size_t * );
+    extern size_t wine_nx_native_heap_free_exact(void);
+    size_t target = size + FILE_PAGES_HEADROOM, lower_bound, available;
+    u64 now;
+
+    if (!file_pages_active() || !file_pages.pages) return;
+    available = wine_nx_native_heap_free_estimate( &lower_bound ) + file_pages_pool_free();
+    if (available >= target) return;
+    now = armGetSystemTick();
+    if (file_pages_profile.last_empty_tick && armTicksToNs( now - file_pages_profile.last_empty_tick ) < 100000000)
+        return;
+    if (armTicksToNs( now - file_pages_profile.last_exact_tick ) >= 50000000)
+    {
+        file_pages_profile.last_exact_tick = now;
+        available = wine_nx_native_heap_free_exact() + file_pages_pool_free();
+        if (available >= target) return;
+    }
+    __atomic_add_fetch( &file_pages_profile.pressure, 1, __ATOMIC_RELAXED );
+    file_pages_reclaim_locked( min( target - available, FILE_PAGES_BATCH ), FALSE );
+}
+
+/* The heap of the runtime itself refused an allocation (native_heap.c), before
+ * the 192 MB reserve goes: give pages up and hand the arenas they empty back.
+ * Only if mapping_mutex is free -- the thread may hold the heap's lock, which
+ * the holder of mapping_mutex may be waiting for. Returns what the heap got. */
+size_t horizon_file_pages_native_reclaim( size_t size )
+{
+    size_t trimmed;
+
+    if (!file_pages_active() || !file_pages.pages) return 0;
+    __atomic_add_fetch( &file_pages_profile.native_calls, 1, __ATOMIC_RELAXED );
+    if (pthread_mutex_trylock( &mapping_mutex ))
+    {
+        __atomic_add_fetch( &file_pages_profile.native_busy, 1, __ATOMIC_RELAXED );
+        return 0;
+    }
+    trimmed = horizon_pages_trim( &backing_pages );
+    if (trimmed < size)
+    {
+        size_t before = __atomic_load_n( &file_pages_profile.trimmed, __ATOMIC_RELAXED );
+        file_pages_reclaim_locked( min( size - trimmed + FILE_PAGES_CHUNK, FILE_PAGES_BATCH ), TRUE );
+        trimmed += __atomic_load_n( &file_pages_profile.trimmed, __ATOMIC_RELAXED ) - before;
+    }
+    pthread_mutex_unlock( &mapping_mutex );
+    return trimmed;
+}
+
+static int file_pages_read_source( void *ctx, struct fp_source *source, uint64_t offset, void *dst, size_t size )
+{
+    (void)ctx;
+    return source->io ? wine_nx_file_pages_read( source->io, offset, dst, size ) : -1;
+}
+
+/* Reads [start, start + size) of a range given up back into a backing of its
+ * own, checks it against the fingerprints, and maps it. Under mapping_mutex. */
+static int file_pages_restore_locked( struct horizon_mapping *mapping, char *start, size_t size )
+{
+    struct horizon_mapping *piece;
+    struct horizon_backing *backing, *old;
+    VirtmemReservation *reservation;
+    enum fp_fill_result result;
+    struct fp_source *source = NULL;
+    u64 tick = armGetSystemTick(), elapsed;
+
+    if (!(piece = split_backing_mapping_metadata( mapping, start, size ))) return -1;
+    /* This may give other pages up first; never this range, which is given up. */
+    if (!(backing = create_backing_locked( size, piece->prot, -1, 0, MAP_PRIVATE )))
+    {
+        __atomic_add_fetch( &file_pages_profile.restore_failed, 1, __ATOMIC_RELAXED );
+        return -1;
+    }
+    pthread_mutex_lock( &file_pages_mutex );
+    result = fp_fill( &file_pages, (uintptr_t)start, size, backing->heap_addr, file_pages_read_source, NULL );
+    if (result != FP_FILL_OK)
+    {
+        struct fp_extent *ext = fp_find( &file_pages, (uintptr_t)start );
+        char message[700];
+
+        snprintf( message, sizeof(message), "[FILEPAGE] refault %s at %p+0x%lx: %s, offset %#llx; "
+                  "the program's memory cannot be given back as it was",
+                  result == FP_FILL_MISMATCH ? "mismatch" : result == FP_FILL_IO ? "read failed" : "without a record",
+                  start, (unsigned long)size, ext ? ext->source->path : "no file",
+                  ext ? (unsigned long long)(ext->offset + ((uintptr_t)start - ext->addr)) : 0ull );
+        pthread_mutex_unlock( &file_pages_mutex );
+        wine_nx_runtime_trace( message );
+        destroy_backing( backing );
+        file_pages_fault_lost = 1;
+        errno = EIO;
+        return -1;
+    }
+    pthread_mutex_unlock( &file_pages_mutex );
+
+    virtmemLock();
+    reservation = reserve_fixed_range_locked( start, size );
+    virtmemUnlock();
+    if (!reservation)
+    {
+        destroy_backing( backing );
+        return -1;
+    }
+    backing->code_addr = start;
+    backing->code_reservation = reservation;
+    if (map_code_memory_range( start, backing->heap_addr, size, piece->prot, ENOMEM ))
+    {
+        backing->code_reservation = NULL;
+        remove_reservation( reservation );
+        destroy_backing( backing );
+        return -1;
+    }
+    old = piece->backing;
+    piece->backing = backing;
+    piece->source_offset = 0;
+    piece->fp_freed = 0;
+    backing->refs = 1;
+    release_backing( old );
+    swap_index_update( &file_pages_index, (uintptr_t)start, size, 0 );
+    __atomic_sub_fetch( &horizon_file_pages_freed_bytes, size, __ATOMIC_RELEASE );
+
+    pthread_mutex_lock( &file_pages_mutex );
+    {
+        struct fp_extent *ext = fp_find( &file_pages, (uintptr_t)start );
+        if (ext) source = ext->source;
+    }
+    fp_set_freed( &file_pages, (uintptr_t)start, size, 0 );
+    fp_refaulted( &file_pages, (uintptr_t)start, size, file_pages_now() );
+    if (source && !source->freed_pages) file_pages_close_idle_locked();
+    pthread_mutex_unlock( &file_pages_mutex );
+
+    elapsed = armGetSystemTick() - tick;
+    __atomic_add_fetch( &file_pages_profile.refault_ticks, elapsed, __ATOMIC_RELAXED );
+    file_pages_max( &file_pages_profile.max_refault_ticks, elapsed );
+    return 0;
+}
+
+/* Brings back every range given up in [addr, addr + size), a chunk at a time.
+ * Under mapping_mutex. */
+static int file_pages_resident_locked( const void *addr, size_t size )
+{
+    char *cursor = (char *)addr, *end = cursor + size;
+    struct horizon_mapping *mapping;
+
+    while (cursor < end && (mapping = find_overlap_mapping( cursor, end - cursor )))
+    {
+        char *map_end = (char *)mapping->addr + mapping->size;
+
+        if (mapping->fp_freed)
+        {
+            char *from = max( cursor, (char *)mapping->addr );
+            char *chunk = (char *)((uintptr_t)from & ~(uintptr_t)(FILE_PAGES_CHUNK - 1));
+            char *stop = min( map_end, chunk + FILE_PAGES_CHUNK );
+
+            chunk = max( chunk, (char *)mapping->addr );
+            if (file_pages_restore_locked( mapping, chunk, stop - chunk )) return -1;
+            cursor = stop;
+            continue;
+        }
+        cursor = map_end;
+    }
+    return 0;
+}
+
+/* Makes [addr, addr + size) resident before something that does not fault on
+ * it uses it: a system call or IPC (file_pages_native.c), a write's buffer
+ * (horizon_touch_buffer). Cheap when nothing there is given up. */
+int horizon_file_pages_resident( const void *addr, size_t size )
+{
+    int ret;
+
+    if (!size || !__atomic_load_n( &horizon_file_pages_freed_bytes, __ATOMIC_ACQUIRE )) return 0;
+    addr = wine_nx_window_address( addr );
+    if (!swap_index_contains( &file_pages_index, (uintptr_t)addr, size )) return 0;
+    pthread_mutex_lock( &mapping_mutex );
+    ret = file_pages_resident_locked( addr, size );
+    pthread_mutex_unlock( &mapping_mutex );
+    return ret;
+}
+
+/* Before a read of a file into buffer (file.c, NtReadFile): what was given up
+ * there comes back -- the read may stop short, and the service writes into
+ * the buffer without faulting -- and what was recorded there is forgotten, so
+ * nothing in it can be given up while the read runs. */
+void horizon_file_pages_prepare_read( void *buffer, size_t size )
+{
+    unsigned int tries;
+
+    if (!file_pages_active() || !size) return;
+    for (tries = 0; tries < 4; tries++)
+    {
+        pthread_mutex_lock( &file_pages_mutex );
+        if (!fp_freed_in( &file_pages, (uintptr_t)buffer, size ))
+        {
+            fp_forget( &file_pages, (uintptr_t)buffer, size );
+            pthread_mutex_unlock( &file_pages_mutex );
+            return;
+        }
+        pthread_mutex_unlock( &file_pages_mutex );
+        if (horizon_file_pages_resident( buffer, size )) return;
+    }
+}
+
+/* Memory a device or another service will use without faulting (transfer
+ * memory, nvmap, device mappings; file_pages_native.c): made resident, and
+ * never recorded again until it is unmapped. */
+int horizon_file_pages_exclude( const void *addr, size_t size )
+{
+    if (!file_pages_active() || !size) return 0;
+    addr = wine_nx_window_address( addr );
+    if (horizon_file_pages_resident( addr, size )) return -1;
+    pthread_mutex_lock( &file_pages_mutex );
+    /* Only memory something was read into: GPU buffers of the driver's own,
+     * which are most of these, would fill the table for nothing. */
+    if (fp_find_overlap( &file_pages, (uintptr_t)addr, (uintptr_t)addr + size ) &&
+        !fp_freed_in( &file_pages, (uintptr_t)addr, size ))
+        fp_exclude( &file_pages, (uintptr_t)addr, size );
+    pthread_mutex_unlock( &file_pages_mutex );
+    return 0;
+}
+
+/* A range unmapped or decommitted (unmap_range_locked): its records go, so
+ * memory committed there again is zeros, not the file. Under mapping_mutex. */
+static void file_pages_forget_locked( void *addr, size_t size )
+{
+    if (!file_pages.extents.compare) return;
+    pthread_mutex_lock( &file_pages_mutex );
+    fp_forget( &file_pages, (uintptr_t)addr, size );
+    fp_unexclude( &file_pages, (uintptr_t)addr, size );
+    file_pages_close_idle_locked();
+    pthread_mutex_unlock( &file_pages_mutex );
+}
+
+/* A file on the card is about to be opened for writing, truncated, renamed or
+ * deleted (sd_cache.c), with no lock of the cache's held: what was given up
+ * from it -- or from anything under it, for a directory -- comes back first,
+ * while it still holds what was read, its records go, and it is not recorded
+ * again. Its handle is closed, so the change is not refused for it. */
+void wine_nx_file_pages_path_changing( const char *raw )
+{
+    char path[600];
+    size_t length;
+    struct fp_source *source, *changed[16];
+    unsigned int count, i, rounds = 0;
+    BOOL locked = FALSE;
+
+    if (!file_pages.extents.compare || file_pages_path( raw, path, sizeof(path) )) return;
+    length = strlen( path );
+    do
+    {
+        count = 0;
+        pthread_mutex_lock( &file_pages_mutex );
+        LIST_FOR_EACH_ENTRY( source, &file_pages.sources, struct fp_source, entry )
+        {
+            if (strncmp( source->path, path, length ) || (source->path[length] && source->path[length] != '/'))
+                continue;
+            source->written = 1;
+            if ((source->extents || source->freed_pages || source->io) && count < ARRAY_SIZE(changed))
+                changed[count++] = source;
+        }
+        if (!rounds && !count && !fp_source_find( &file_pages, path ))
+        {
+            /* Written before it was ever read: not to be recorded either. */
+            if ((source = fp_source_get( &file_pages, path ))) source->written = 1;
+        }
+        pthread_mutex_unlock( &file_pages_mutex );
+        if (!count) break;
+        if (!locked)
+        {
+            pthread_mutex_lock( &mapping_mutex );
+            locked = TRUE;
+        }
+        for (i = 0; i < count; i++)
+        {
+            for (;;)
+            {
+                uintptr_t addr;
+                size_t size;
+                int found;
+
+                pthread_mutex_lock( &file_pages_mutex );
+                found = fp_freed_run( &file_pages, changed[i], &addr, &size );
+                pthread_mutex_unlock( &file_pages_mutex );
+                /* One that cannot come back stays given up, and its record
+                 * with it: a fault on it then ends the run with a reason. */
+                if (!found || file_pages_resident_locked( (void *)addr, size )) break;
+            }
+            pthread_mutex_lock( &file_pages_mutex );
+            fp_forget_source( &file_pages, changed[i] );
+            if (changed[i]->io && !changed[i]->freed_pages)
+            {
+                wine_nx_file_pages_close( changed[i]->io );
+                changed[i]->io = NULL;
+                file_pages_open_count--;
+            }
+            pthread_mutex_unlock( &file_pages_mutex );
+        }
+    } while (count == ARRAY_SIZE(changed) && ++rounds < 64);
+    if (locked) pthread_mutex_unlock( &mapping_mutex );
+}
+
+/* A fault on a range given up (horizon_commit_lazy_fault): its 64 KB chunk. */
+static BOOL file_pages_refault_locked( struct horizon_mapping *mapping, unsigned long long address )
+{
+    char *chunk = (char *)((uintptr_t)address & ~(uintptr_t)(FILE_PAGES_CHUNK - 1));
+    char *stop = chunk + FILE_PAGES_CHUNK;
+    char *map_end = (char *)mapping->addr + mapping->size;
+    /* The fault may come in the middle of an IPC request being built in TLS;
+     * the read back is one of its own. */
+    unsigned char ipc[0x100];
+    BOOL ok;
+
+    chunk = max( chunk, (char *)mapping->addr );
+    stop = min( stop, map_end );
+    memcpy( ipc, armGetTls(), sizeof(ipc) );
+    ok = !file_pages_restore_locked( mapping, chunk, stop - chunk );
+    memcpy( armGetTls(), ipc, sizeof(ipc) );
+    return ok;
+}
+
+/* The pages of a backing not given up go back to the pool run by run; pages
+ * the kernel still holds as an alias source stay out (free_backing). */
+static void file_pages_free_kept( struct horizon_backing *backing )
+{
+    size_t pages = backing->size / FP_PAGE, i = 0;
+
+    while (i < pages)
+    {
+        size_t run = 0;
+        char *start;
+
+        if (fp_bit( backing->fp_holes, (unsigned int)i ))
+        {
+            i++;
+            continue;
+        }
+        while (i + run < pages && !fp_bit( backing->fp_holes, (unsigned int)(i + run) )) run++;
+        start = (char *)backing->heap_addr + i * FP_PAGE;
+        if (alias_source_range_live( start, run * FP_PAGE ))
+            horizon_trace( "[HMAP] backing pages %p size=0x%lx freed while still an alias source",
+                           start, (unsigned long)(run * FP_PAGE) );
+        else horizon_pages_free( &backing_pages, start, run * FP_PAGE );
+        i += run;
+    }
+}
+
+/* For [FILEPAGE]: how much of the memory at addr can be read now. */
+static size_t file_pages_readable( void *ctx, uintptr_t addr, size_t size )
+{
+    struct horizon_mapping *mapping = find_overlap_mapping( (void *)addr, size );
+
+    (void)ctx;
+    if (!mapping || (uintptr_t)mapping->addr > addr || mapping->reservation || !mapping->backing ||
+        mapping->fp_freed || mapping->section || !(mapping->prot & PROT_READ))
+        return 0;
+    return min( size, (size_t)((uintptr_t)mapping->addr + mapping->size - addr) );
+}
+
+static unsigned long long file_pages_ms( unsigned long long ticks )
+{
+    return armTicksToNs( ticks ) / 1000000;
+}
+
+/* The [FILEPAGE] line, every 10 s beside [MEMUSE] (runtime.c). clean_mb is
+ * what of the memory recorded and not given up still matches its file, from
+ * a sample of up to 32 MB a time: the number that says whether a game keeps
+ * what it reads as it was read. With the switch off it says only on=0. */
+int horizon_file_pages_report( char *line, size_t size )
+{
+    unsigned long long recorded, freed, sampled, clean, dirty, zero, live, hash_ticks, hash_bytes;
+    unsigned int sources, extents, open;
+    struct fp_stats st;
+
+    if (!file_pages_active())
+    {
+        snprintf( line, size, "[FILEPAGE] on=0" );
+        return 1;
+    }
+    if (!pthread_mutex_trylock( &mapping_mutex ))
+    {
+        pthread_mutex_lock( &file_pages_mutex );
+        fp_survey( &file_pages, 8192, file_pages_readable, NULL );
+        pthread_mutex_unlock( &file_pages_mutex );
+        pthread_mutex_unlock( &mapping_mutex );
+    }
+    pthread_mutex_lock( &file_pages_mutex );
+    st = file_pages.st;
+    recorded = (unsigned long long)file_pages.pages * FP_PAGE;
+    freed = (unsigned long long)file_pages.freed_pages * FP_PAGE;
+    sources = file_pages.source_count;
+    extents = file_pages.extent_count;
+    open = file_pages_open_count;
+    pthread_mutex_unlock( &file_pages_mutex );
+    sampled = st.survey_pages;
+    live = recorded > freed ? recorded - freed : 0;
+    /* The sample stands for every page recorded and not given up. */
+    clean = sampled ? live / FP_PAGE * st.survey_clean / sampled * FP_PAGE : 0;
+    dirty = sampled ? live / FP_PAGE * st.survey_dirty / sampled * FP_PAGE : 0;
+    zero = sampled ? live / FP_PAGE * st.survey_zero / sampled * FP_PAGE : 0;
+    hash_ticks = __atomic_load_n( &file_pages_profile.note_ticks, __ATOMIC_RELAXED );
+    hash_bytes = __atomic_load_n( &file_pages_profile.note_bytes, __ATOMIC_RELAXED );
+    snprintf( line, size, "[FILEPAGE] on=1 sources=%u open=%u recorded_mb=%llu extents=%u clean_mb=%llu "
+              "dirty_mb=%llu zero_mb=%llu sampled_mb=%llu dropped_mb=%llu freed_mb=%llu refaults=%llu "
+              "refault_mb=%llu refault_ms=%llu max_refault_ms=%llu hash_mb=%llu hash_ms=%llu hash_all_mb=%llu "
+              "reclaim_calls=%llu reclaim_ms=%llu max_reclaim_ms=%llu pressure=%llu native=%llu native_busy=%llu "
+              "trim_mb=%llu busy=%llu raced=%llu mismatch=%llu thrash=%llu refused=%llu evicted=%llu "
+              "no_path=%llu writable=%llu stack=%llu open_failed=%llu restore_failed=%llu verify_failed=%llu",
+              sources, open, recorded >> 20, extents, clean >> 20, dirty >> 20, zero >> 20,
+              (sampled * FP_PAGE) >> 20, (st.freed_pages_total * FP_PAGE) >> 20, freed >> 20, st.refaults,
+              st.refault_bytes >> 20,
+              file_pages_ms( __atomic_load_n( &file_pages_profile.refault_ticks, __ATOMIC_RELAXED ) ),
+              file_pages_ms( __atomic_load_n( &file_pages_profile.max_refault_ticks, __ATOMIC_RELAXED ) ),
+              hash_bytes >> 20, file_pages_ms( hash_ticks ), st.hash_bytes >> 20, st.reclaim_calls,
+              file_pages_ms( __atomic_load_n( &file_pages_profile.reclaim_ticks, __ATOMIC_RELAXED ) ),
+              file_pages_ms( __atomic_load_n( &file_pages_profile.max_reclaim_ticks, __ATOMIC_RELAXED ) ),
+              __atomic_load_n( &file_pages_profile.pressure, __ATOMIC_RELAXED ),
+              __atomic_load_n( &file_pages_profile.native_calls, __ATOMIC_RELAXED ),
+              __atomic_load_n( &file_pages_profile.native_busy, __ATOMIC_RELAXED ),
+              __atomic_load_n( &file_pages_profile.trimmed, __ATOMIC_RELAXED ) >> 20,
+              st.busy, st.raced, st.mismatch, st.thrash, st.refused, st.evicted,
+              __atomic_load_n( &file_pages_profile.no_path, __ATOMIC_RELAXED ),
+              __atomic_load_n( &file_pages_profile.writable, __ATOMIC_RELAXED ),
+              __atomic_load_n( &file_pages_profile.stack, __ATOMIC_RELAXED ),
+              __atomic_load_n( &file_pages_profile.open_failed, __ATOMIC_RELAXED ),
+              __atomic_load_n( &file_pages_profile.restore_failed, __ATOMIC_RELAXED ), st.verify_failed );
+    return 1;
+}
+
+/* For a crash report, which takes no lock: whether pages were given up and
+ * read back, and whether a file failed to give them back. */
+int horizon_file_pages_crash_line( char *line, size_t size )
+{
+    if (!file_pages_active()) return 0;
+    snprintf( line, size, "[FILEPAGE] at the crash: given up now %llu MB, %llu MB in all, read back %llu times "
+              "(%llu MB), mismatches %llu",
+              __atomic_load_n( &horizon_file_pages_freed_bytes, __ATOMIC_RELAXED ) >> 20,
+              (file_pages.st.freed_pages_total * FP_PAGE) >> 20, file_pages.st.refaults,
+              file_pages.st.refault_bytes >> 20, file_pages.st.mismatch );
+    return 1;
 }
 
 /* Gives back the stacks of the threads that ended last, for the same reason and
@@ -22019,6 +22915,7 @@ void horizon_release_code_mappings( unsigned int *released, unsigned int *failed
 #ifdef WINE_NX_SWAP_POC
         if (mapping->swap_unmapped == 1) continue;
 #endif
+        if (mapping->fp_freed) continue;  /* given up as file pages: not mapped */
         if (mapping->backing && mapping->backing->heap_addr)
             source = (char *)mapping->backing->heap_addr + mapping->source_offset;
         else if (mapping->anchor_source) source = mapping->anchor_source;  /* a section's anchor */
@@ -22037,8 +22934,9 @@ int horizon_protect_fex_page( void *base, BOOL enable )
     int prot = enable ? PROT_READ : PROT_READ | PROT_WRITE;
 
     pthread_mutex_lock( &mapping_mutex );
+    file_pages_resident_locked( base, 0x1000 );
     mapping = find_overlap_mapping( base, 0x1000 );
-    if (!mapping || mapping->addr > base ||
+    if (!mapping || mapping->addr > base || mapping->fp_freed ||
         (char *)base + 0x1000 > (char *)mapping->addr + mapping->size ||
         !mapping->backing || mapping->reservation || mapping->section_state != SECTION_NONE ||
         mapping->backing->write_back || !(mapping->prot & PROT_READ)) goto done;
@@ -22811,6 +23709,8 @@ static int unmap_range_locked( void *addr, size_t size )
         swap_index_update( &swap_fault_index, (uintptr_t)unmap_start, unmap_size, 0 );
 #endif
     }
+    /* Nothing read there is the file's any more: committed again it is zeros. */
+    file_pages_forget_locked( addr, size );
 
     return 0;
 }
@@ -22949,6 +23849,19 @@ static int protect_range_locked( void *addr, size_t size, int prot )
                 /* The chunk is mapped now, so this takes the branch below. */
                 if (protect_range_locked( start, protect_size, prot )) return -1;
             }
+        }
+        else if (mapping->fp_freed)
+        {
+            /* File pages given up keep their file through a protection
+             * change: the pages come back with the new one. Code is never
+             * given up, so a range made executable comes back first. */
+            if (prot & PROT_EXEC)
+            {
+                if (file_pages_resident_locked( start, protect_size )) return -1;
+                continue;
+            }
+            if (!(mapping = split_backing_mapping_metadata( mapping, start, protect_size ))) return -1;
+            mapping->prot = get_effective_horizon_prot( prot );
         }
         else
         {
@@ -23132,6 +24045,8 @@ void horizon_touch_buffer( const void *buffer, size_t size )
     struct horizon_mapping *mapping;
     unsigned int count = 0, i;
 
+    /* File pages given up there come back first, under mapping_mutex. */
+    if (buffer && size && end > cursor) horizon_file_pages_resident( buffer, size );
     if (!wine_nx_lazy_file_views || !buffer || !size || end < cursor) return;
     pthread_mutex_lock( &mapping_mutex );
     while (cursor < end && count < ARRAY_SIZE(ranges) && (mapping = find_overlap_mapping( cursor, end - cursor )))
@@ -23228,10 +24143,23 @@ static BOOL horizon_commit_lazy_fault( unsigned long long address, unsigned int 
 
     pthread_mutex_lock( &mapping_mutex );
     mapping = find_overlap_mapping( (void *)(uintptr_t)address, 1 );
+    /* Native code handed a pointer into the alias window faults at the low
+     * address; a page given up behind it comes back at its base, and the
+     * access is served from there when it is taken again. */
+    if (!mapping && __atomic_load_n( &horizon_file_pages_freed_bytes, __ATOMIC_ACQUIRE ))
+    {
+        void *base = wine_nx_window_address( (void *)(uintptr_t)address );
+
+        if (base != (void *)(uintptr_t)address && (mapping = find_overlap_mapping( base, 1 )) &&
+            mapping->fp_freed)
+            address = (uintptr_t)base;
+        else mapping = NULL;
+    }
     if (!mapping || !(mapping->prot & needed)) goto done;
     if (!mapping->reservation)
     {
         handled = mapping->backing != NULL;
+        if (handled && mapping->fp_freed) handled = file_pages_refault_locked( mapping, address );
 #ifdef WINE_NX_SWAP_POC
         if (handled && mapping->backing->swap.detached)
             handled = !swap_restore_locked( mapping->backing );

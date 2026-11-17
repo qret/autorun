@@ -48,6 +48,16 @@ static void write_fd_at(int fd, const void *ptr, size_t size, off_t off)
 { writebacks++; assert(pwrite(fd, ptr, size, off) == (ssize_t)size); }
 static int unmap_code_memory_range(void *addr, void *source, size_t size)
 { (void)addr; (void)size; unmapped_source = source; return fail_unmap ? -1 : 0; }
+/* File pages are check_file_pages.py's: off here, nothing ever given up. */
+#include "horizon_swap_index.h"
+static struct horizon_swap_index file_pages_index;
+static unsigned long long horizon_file_pages_freed_bytes;
+struct horizon_backing;
+static BOOL file_pages_active(void) { return FALSE; }
+static void file_pages_free_kept(struct horizon_backing *b) { (void)b; abort(); }
+static void file_pages_pressure_locked(size_t size) { (void)size; abort(); }
+static size_t file_pages_reclaim_locked(size_t size, BOOL try_store) { (void)size; (void)try_store; abort(); }
+extern void wine_nx_native_ballast_keep(int keep) __attribute__((weak));
 '''
 for name in ['horizon_backing', 'horizon_mapping']:
     fixture += re.search(r'^struct ' + name + r'\n\{.*?^\};', s, re.M | re.S).group(0) + '\n'
