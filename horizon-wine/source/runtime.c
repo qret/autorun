@@ -46,7 +46,6 @@ void wine_nx_runtime_trace( const char *msg );
 #include "gtaiv_startup.h"
 #include "games/kingdom_hearts.h"
 #include "games/tomb_raider.h"
-#include "games/unity_memory.h"
 #include "games/left4dead.h"
 #include "games/generals.h"
 #include "games/deus_ex_hr.h"
@@ -2416,23 +2415,7 @@ static RTL_USER_PROCESS_PARAMETERS *runtime_create_process_params( const char *t
     if (!kingdom_hearts_append_arguments( target, main_image_info.Machine, cmdline, sizeof(cmdline) )) return NULL;
     if (!tomb_raider_append_arguments( target, main_image_info.Machine, cmdline, sizeof(cmdline) )) return NULL;
     if (left4dead && !left4dead_append_arguments( cmdline, sizeof(cmdline) )) return NULL;
-    /* A Unity player: smaller allocator blocks, whose unused rest Horizon
-     * pays for (games/unity_memory.h). Without room it starts as it was. */
-    {
-        char unity_data[1024];
-        int unity = target[1] != ':' && game_profile_unity_player( target, unity_data, sizeof(unity_data) );
-        int added;
-
-        if (!unity_memory_append_arguments( unity, runtime_registry_fill_game, cmdline, sizeof(cmdline), &added ))
-            log_line( "[UNITY] no room on the command line for smaller allocator blocks" );
-        else if (added)
-            log_line( "[UNITY] smaller blocks for its memory allocators:%s ([UnityMemory] lines show what it took; "
-                      "a -memorysetup- argument of its own or registry-fill=0 leaves them out)",
-                      unity_memory_arguments );
-        else if (unity && runtime_registry_fill_game)
-            log_line( "[UNITY] its command line sets -memorysetup- itself: allocator blocks left to it" );
-        if (api || added) log_line( "[ARGS] final CommandLine='%s'", cmdline );
-    }
+    if (api) log_line( "[ARGS] final CommandLine='%s'", cmdline );
 
     chars = strlen( current_dir ) + 1;
     chars += strlen( dll_path ) + 1;
