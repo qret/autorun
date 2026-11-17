@@ -2095,7 +2095,7 @@ static size_t runtime_fex_environment( const char *target, char *buffer, size_t 
     struct launcher_kv kv = {{0}, 0};
     char path[768], configured[64];
     size_t used = 0;
-    const char *tso = "0", *multiblock = "1", *maxinst = "1000";
+    const char *tso = "0", *multiblock = "1", *maxinst = "1000", *smc = "?";
     int i;
 
     if (!runtime_fex) return 0;
@@ -2148,8 +2148,10 @@ static size_t runtime_fex_environment( const char *target, char *buffer, size_t 
         if (option->id == NX_FEX_TSO) tso = option->values[nx_fex_option_choice( option, value )];
         else if (option->id == NX_FEX_MULTIBLOCK) multiblock = option->values[nx_fex_option_choice( option, value )];
         else if (option->id == NX_FEX_MAXINST) maxinst = option->values[nx_fex_option_choice( option, value )];
+        /* Split Second's run left unsaid whether its SMC checks setting took. */
+        else if (option->id == NX_FEX_SMC) smc = option->values[nx_fex_option_choice( option, value )];
     }
-    log_line( "[FEX] TSO=%s multiblock=%s maxinst=%s", tso, multiblock, maxinst );
+    log_line( "[FEX] TSO=%s multiblock=%s maxinst=%s smc=%s", tso, multiblock, maxinst, smc );
     return used;
 }
 

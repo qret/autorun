@@ -68,7 +68,7 @@ def runtime_checks(runtime, launcher, settings):
     # FEX's environment, made with the process parameters: the profile's
     # value where the settings have none, with its [PROFILE] line.
     env = runtime.index('static size_t runtime_fex_environment(')
-    env_end = runtime.index('    log_line( "[FEX] TSO=%s multiblock=%s maxinst=%s"', env)
+    env_end = runtime.index('    log_line( "[FEX] TSO=%s multiblock=%s maxinst=%s smc=%s"', env)
     body = runtime[env:env_end]
     standard = body.index('        int standard = game_profile_fex_choice( runtime_game_profile, option );\n'
                           '        const char *value = option->values[standard];\n')

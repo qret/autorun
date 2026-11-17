@@ -79,7 +79,10 @@ int main(void)
     /* Neither: the MTA could not be made, the caller is refused, and asked again later. */
     refuse = 1;
     assert( !apartment_get_current_or_implicit_mta() );
-    assert( !increments && !errors && !lock_depth );
+    /* ...and says so, with what it found (Helldivers met the refusal
+     * with no line at all). */
+    assert( !increments && errors == 1 && !lock_depth );
+    errors = 0;
     refuse = 0;
 
     /* Neither: one MTA made for the process, kept by its use count, said once. */
@@ -91,7 +94,7 @@ int main(void)
     /* Once for the process: were the MTA gone, none is made again. */
     mta = NULL;
     assert( !apartment_get_current_or_implicit_mta() );
-    assert( increments == 1 && errors == 1 && !lock_depth );
+    assert( increments == 1 && errors == 2 && !lock_depth );
 
     puts( "combase implicit MTA: an apartment, another MTA, a refusal, one MTA made once passed" );
     return 0;

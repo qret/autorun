@@ -652,7 +652,16 @@ struct apartment * apartment_get_current_or_implicit_mta(void)
                 GetCurrentThreadId());
     LeaveCriticalSection(&apt_cs);
 
-    return apartment_get_current_or_mta();
+    if (!(apt = apartment_get_current_or_mta()))
+    {
+        /* Helldivers still met "apartment not initialised" with this
+         * module loaded and no line above: say what was found. */
+        EnterCriticalSection(&apt_cs);
+        ERR("thread %04lx: no apartment even so (implicit MTA cookie %p, MTA %p)\n",
+                GetCurrentThreadId(), implicit_mta_cookie, mta);
+        LeaveCriticalSection(&apt_cs);
+    }
+    return apt;
 }
 
 /* The given OXID must be local to this process */
