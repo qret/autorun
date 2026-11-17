@@ -68,6 +68,33 @@ if own_fex.exists():
     assert not missing, f"{fex_arm64ec} lacks {sorted(missing)[:8]}"
     assert b"WINE_NX_FEX_WINDOW_SHIFT" not in own_fex.read_bytes(), f"{fex_arm64ec} is the alias window build"
     assert (stage / "licenses/FEX-MIT.txt").is_file(), "FEX's license is not beside its module"
+# Our builds of DXVK Sarek (tools/build-dxvk-sarek.sh): only under versions of
+# their own, <release>-autorun, never as a release the launcher downloads or
+# in the folder's root; the same DLLs for both architectures, each of its own.
+def check_own_dxvk(stage, dlls):
+    for folder, machine in (("drive_c/dxvk-sarek", 0x14c), ("drive_c/dxvk-sarek64", 0x8664)):
+        if not (stage / folder).is_dir():
+            continue
+        assert not (dlls / folder).exists(), f"the DLL repository has {folder} too"
+        assert not [p for p in (stage / folder).iterdir() if p.name != "versions"], f"{folder} holds more than versions/"
+        for version in (stage / folder / "versions").iterdir():
+            assert re.fullmatch(r"\d+\.\d+(\.\d+)?-autorun", version.name), \
+                f"{folder}/versions/{version.name} is not one of our builds (<release>-autorun)"
+            modules = sorted(p.name for p in version.glob("*.dll"))
+            assert "d3d9.dll" in modules and "dxgi.dll" in modules, f"{version} lacks d3d9.dll or dxgi.dll"
+            for name in modules:
+                data = (version / name).read_bytes()
+                header = int.from_bytes(data[0x3c:0x40], "little")
+                assert data[:2] == b"MZ" and data[header:header + 4] == b"PE\0\0" and \
+                    int.from_bytes(data[header + 4:header + 6], "little") == machine, \
+                    f"{version / name} is not for machine {machine:#x}"
+                # The version string is in the DLLs that log it (d3d9, d3d11, dxgi).
+                assert name not in ("d3d9.dll", "dxgi.dll") or \
+                    f"v{version.name.removesuffix('-autorun')}".encode() in data, \
+                    f"{version / name} is not of release {version.name}"
+            assert (version / "release.ini").is_file(), f"{version} has no release.ini"
+        assert (stage / "licenses/DXVK-Sarek-zlib.txt").is_file(), "DXVK Sarek's license is not in licenses/"
+check_own_dxvk(stage, dlls)
 # The fork's own modules (dlls/ntdll/unix/horizon_fork_dlls.h): in fork-dlls/,
 # each listed with its size in fork-dlls.txt, and nothing there unlisted.
 fork_dlls = stage / "fork-dlls"

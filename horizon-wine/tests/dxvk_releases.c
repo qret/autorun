@@ -91,6 +91,30 @@ int main(void)
     check_source( root, 0, DXVK_SOURCE_GPLASYNC, 0x8664, "", "3.1.1-1", 1, 0 );
     check_source( root, 0, DXVK_SOURCE_GPLASYNC, 0x014c, "", "", 0, 0 );
     {
+        /* Our builds of a release, as the package brings them: chosen by
+         * name, listed with the installed versions, never picked in place
+         * of a release, and the release beside them stays itself. */
+        char versions[4][32];
+
+        assert( launcher_dxvk_own_build( "1.14.1-autorun" ) && !launcher_dxvk_own_build( "1.14.1" ) );
+        assert( !launcher_dxvk_own_build( "-autorun" ) && !launcher_dxvk_own_build( "1.14.1-autorun/.." ) );
+        assert( !stable_version( "1.14.1-autorun" ) );
+        dll( root, "dxvk-sarek64/versions/1.14.1-autorun", "d3d9.dll", 0x8664 );
+        dll( root, "dxvk-sarek64/versions/1.13.0-autorun", "d3d9.dll", 0x8664 );
+        dll( root, "dxvk-sarek64/versions/1.12.0-autorun", "d3d9.dll", 0x014c );
+        check_source( root, 0, DXVK_SOURCE_SAREK, 0x8664, "", "1.13.0", 1, 0 );
+        check_source( root, 0, DXVK_SOURCE_SAREK, 0x8664, "1.14.1-autorun", "1.14.1-autorun", 1, 0 );
+        check_source( root, 0, DXVK_SOURCE_SAREK, 0x8664, "1.13.0", "1.13.0", 1, 0 );
+        check_source( root, 0, DXVK_SOURCE_SAREK, 0x8664, "1.12.0-autorun", "1.12.0-autorun", 0, 0 );
+        check_source( root, 0, DXVK_SOURCE_SAREK, 0x014c, "1.14.1-autorun", "1.14.1-autorun", 0, 0 );
+        assert( dxvk_installed_versions( DXVK_SOURCE_SAREK, root, 0x8664, versions, 4 ) == 3 );
+        assert( !strcmp( versions[0], "1.14.1-autorun" ) && !strcmp( versions[1], "1.13.0-autorun" ) &&
+                !strcmp( versions[2], "1.13.0" ) );
+        assert( dxvk_installed_versions( DXVK_SOURCE_SAREK, root, 0x8664, versions, 1 ) == 1 );
+        assert( !dxvk_installed_versions( DXVK_SOURCE_SAREK, root, 0x014c, versions, 4 ) );
+        assert( !dxvk_installed_versions( DXVK_SOURCE_COUNT, root, 0x8664, versions, 4 ) );
+    }
+    {
         /* What is on the card, when the build asked for is not: another build,
          * and for DXVK + VKD3D only one VKD3D runs beside (not Sarek). */
         enum dxvk_source found;

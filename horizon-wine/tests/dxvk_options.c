@@ -28,6 +28,15 @@ static void versions(void)
     static const char *const invalid[] = { "", "Bundled", "../3.1", "3.", "3.1.", "3.1.1.1", "3.0-rc1", "999999999999999999999.0" };
     for (unsigned int i = 0; i < sizeof(invalid) / sizeof(invalid[0]); i++)
         assert( !dxvk_options_version( DXVK_SOURCE_OFFICIAL, invalid[i] ) );
+    /* Our build of a release (LAUNCHER_DXVK_OWN_SUFFIX) has the release's options. */
+    assert( dxvk_options_version( DXVK_SOURCE_SAREK, "1.13.0-autorun" ) == 11300 );
+    assert( dxvk_options_version( DXVK_SOURCE_SAREK, "1.14.1-autorun" ) ==
+            dxvk_options_version( DXVK_SOURCE_SAREK, "1.14.1" ) );
+    assert( dxvk_options_version( DXVK_SOURCE_OFFICIAL, "3.1.1-autorun" ) == 30101 );
+    assert( find( "dxvk.maxMemoryBudget", DXVK_SOURCE_SAREK, "1.13.0-autorun" ) );
+    assert( !dxvk_options_version( DXVK_SOURCE_SAREK, "1.13.0-other" ) );
+    assert( !dxvk_options_version( DXVK_SOURCE_SAREK, "-autorun" ) );
+    assert( !dxvk_options_version( DXVK_SOURCE_SAREK, "autorun" ) );
     assert( !dxvk_options_version( DXVK_SOURCE_COUNT, "3.1.1" ) );
     assert( !dxvk_options_version( DXVK_SOURCE_OFFICIAL, NULL ) );
 

@@ -1009,6 +1009,39 @@ static void backend_resolve_version( const struct release_backend *backend, cons
     closedir( directory );
 }
 
+static int backend_installed_versions( const struct release_backend *backend, const char *runtime_dir, unsigned short machine,
+                                       char (*versions)[32], int max_versions )
+{
+    char root[896], path[920];
+    struct dirent *entry;
+    DIR *directory;
+    int count = 0;
+
+    if (!versions || max_versions <= 0 || !payload_path( backend, runtime_dir, machine, "", root, sizeof(root) ) ||
+        (size_t)snprintf( path, sizeof(path), "%s/versions", root ) >= sizeof(path) ||
+        !(directory = opendir( path ))) return 0;
+    while ((entry = readdir( directory )) && count < max_versions)
+    {
+        int i;
+
+        if (!launcher_dxvk_version_selectable( entry->d_name ) ||
+            !backend_release_installed( backend, runtime_dir, machine, entry->d_name )) continue;
+        /* Newest first, as the release list is. */
+        for (i = count++; i > 0 && compare_versions( versions[i - 1], entry->d_name ) < 0; i--)
+            strcpy( versions[i], versions[i - 1] );
+        strcpy( versions[i], entry->d_name );
+    }
+    closedir( directory );
+    return count;
+}
+
+int dxvk_installed_versions( enum dxvk_source source, const char *runtime_dir, unsigned short machine,
+                             char (*versions)[32], int max_versions )
+{
+    if (source < 0 || source >= DXVK_SOURCE_COUNT) return 0;
+    return backend_installed_versions( dxvk_backends[source], runtime_dir, machine, versions, max_versions );
+}
+
 const char *dxvk_result_message( enum dxvk_result result )
 {
     switch (result)

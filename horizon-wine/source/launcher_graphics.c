@@ -195,8 +195,11 @@ struct release_menu
     unsigned short machine;
     int combined;
     struct dxvk_version selected;
-    struct ui_row rows[DXVK_MAX_RELEASES + 1];
-    int ids[DXVK_MAX_RELEASES + 1], count, revision;
+    /* Rows: the releases, the selected version when they lack it, then
+     * Autorun's own builds on the card (ids -2 - index into own). */
+    struct ui_row rows[2 * DXVK_MAX_RELEASES + 1];
+    int ids[2 * DXVK_MAX_RELEASES + 1], count, revision;
+    char own[DXVK_MAX_RELEASES][32];
 };
 
 static int update_menu( void *opaque, int *selection )
@@ -250,7 +253,8 @@ static int update_menu( void *opaque, int *selection )
         m->ids[index] = -1;
         snprintf( m->rows[index].label, sizeof(m->rows[index].label), "%s",
                   m->selected.version[0] ? m->selected.version : "Bundled" );
-        snprintf( m->rows[index].value, sizeof(m->rows[index].value), "Installed" );
+        snprintf( m->rows[index].value, sizeof(m->rows[index].value), "%s",
+                  !c->vkd3d && launcher_dxvk_own_build( m->selected.version ) ? "Autorun build" : "Installed" );
         if (!strcmp( focused, m->selected.version ) || !strcmp( focused, m->rows[index].label )) current = index;
     }
     if (!m->count)
@@ -259,6 +263,30 @@ static int update_menu( void *opaque, int *selection )
         m->rows[0].disabled = 1;
         snprintf( m->rows[0].label, sizeof(m->rows[0].label), "%s",
                   c->thread ? "Loading releases..." : dxvk_result_message( c->result ) );
+    }
+    /* Autorun's own builds of a release, which the package brings: no server
+     * lists them, they are on the card, under a version of their own beside
+     * the release (LAUNCHER_DXVK_OWN_SUFFIX). */
+    if (!c->vkd3d)
+    {
+        int own = dxvk_installed_versions( m->source, c->root, m->machine, m->own, DXVK_MAX_RELEASES );
+
+        for (i = 0; i < own; i++)
+        {
+            int index, listed = 0;
+
+            for (index = 0; index < m->count; index++)
+                if (!m->rows[index].disabled && !strcmp( m->rows[index].label, m->own[i] )) listed = 1;
+            if (listed || !launcher_dxvk_own_build( m->own[i] ) ||
+                (m->combined && !launcher_dxvk_vkd3d_compatible( m->source, m->own[i] ))) continue;
+            index = m->count++;
+            m->ids[index] = -2 - i;
+            snprintf( m->rows[index].label, sizeof(m->rows[index].label), "%s", m->own[i] );
+            snprintf( m->rows[index].value, sizeof(m->rows[index].value), "Autorun build" );
+            if (!strcmp( focused, m->own[i] )) current = index;
+            /* While the release list loads, the first row says so. */
+            if (current < 0 && m->rows[latest_row].disabled) current = index;
+        }
     }
     *selection = current >= 0 ? current : latest_row;
     return m->count;
@@ -303,7 +331,7 @@ int launcher_graphics_select( struct launcher_graphics *g, const struct ui_list 
         const struct dxvk_release *release = id >= 0 ? m->catalog->releases + id : NULL;
         if (!m->rows[chosen].download || (release && install_release( g, vkd3d, m->source, release )))
         {
-            strcpy( version, release ? release->version : m->selected.version );
+            strcpy( version, release ? release->version : id <= -2 ? m->own[-2 - id] : m->selected.version );
             if (!vkd3d) *source = m->source;
             ok = 1;
         }

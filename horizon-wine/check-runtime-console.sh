@@ -137,6 +137,7 @@ python3 "$root/horizon-wine/tests/check_vulkan_srgb.py"
 python3 "$root/horizon-wine/tests/check_frame_metrics.py"
 python3 "$root/horizon-wine/tests/check_d3dkmt_resources.py"
 python3 "$root/horizon-wine/tests/check_package_amd64.py"
+python3 "$root/horizon-wine/tests/check_dxvk_sarek_package.py"
 if [ -f "$root/horizon-wine/vendor/dxvk/src/dxvk/dxvk_device_info.cpp" ]; then
     python3 "$root/horizon-wine/tests/check_dxvk_requirements.py"
 fi
