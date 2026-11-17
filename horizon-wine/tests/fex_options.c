@@ -21,7 +21,7 @@ int main(void)
         if (option->advanced) advanced_count++;
         else main_count++;
     }
-    assert( main_count == 7 && advanced_count == 12 );
+    assert( main_count == 7 && advanced_count == 13 );
     option = nx_fex_options + NX_FEX_TSO;
     assert( !strcmp( option->name, "FEX_TSOENABLED" ) );
     assert( !strcmp( nx_fex_option_default( option ), "0" ) );
@@ -35,6 +35,12 @@ int main(void)
     assert( !strcmp( nx_fex_option_default( option ), "1" ) );
     option = nx_fex_options + NX_FEX_MAXINST;
     assert( !strcmp( nx_fex_option_default( option ), "1000" ) );
+    /* The fork's FEX spreads aligned targets over L1 unless told not to
+     * (fex/l1-lookup-spreads-aligned-targets.patch). */
+    option = nx_fex_options + NX_FEX_L1_SPREAD;
+    assert( !strcmp( option->name, "FEX_L1SPREADALIGNED" ) && option->advanced );
+    assert( !strcmp( nx_fex_option_default( option ), "1" ) );
+    assert( nx_fex_option_choice( option, "0" ) == 0 );
 
     assert( launcher_kv_set( &kv, "cpu", "fex" ) );
     assert( launcher_kv_set( &kv, "FEX_TSOENABLED", "1" ) );

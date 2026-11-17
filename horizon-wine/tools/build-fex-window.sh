@@ -20,7 +20,10 @@
 # threads (fex/restarted-compile-drops-stale-rip-entries.patch,
 # smaller-call-return-stack.patch, compile-buffers-sized-by-block-limit.patch)
 # and BridgeReturn (fex/bridge-leaves-as-a-return.patch: returns stop missing
-# after each system and unix call); the window build takes only the three above.
+# after each system and unix call) and L1SpreadAligned
+# (fex/l1-lookup-spreads-aligned-targets.patch: 16-byte aligned call targets
+# no longer share one L1 slot in 16, FEX_L1SPREADALIGNED=0 turns it off); the
+# window build takes only the three above.
 # --arm64ec builds the ARM64EC FEX for 64-bit games, libarm64ecfex-fork.dll
 # (runtime.c, runtime_fex_arm64ec_fork), from the fork's checkout and patches
 # (Carafe builds only the WoW64 one; this is ours). The DLL
@@ -48,7 +51,8 @@ if [ "$fork" = 1 ]; then
     build="${WINE_NX_FEX_FORK_BUILD_DIR:-$horizon_wine/toolchains/build-fex-2609-fork}"
     patches="$horizon_wine/fex/horizon.patch $fixes"
     for patch in restarted-compile-drops-stale-rip-entries \
-        smaller-call-return-stack compile-buffers-sized-by-block-limit bridge-leaves-as-a-return; do
+        smaller-call-return-stack compile-buffers-sized-by-block-limit bridge-leaves-as-a-return \
+        l1-lookup-spreads-aligned-targets; do
         patches="$patches $horizon_wine/fex/$patch.patch"
     done
     name=libwow64fex-fork.dll
