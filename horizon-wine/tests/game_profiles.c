@@ -53,7 +53,8 @@ static const struct game_profile *named( const char *name )
 
 int main(void)
 {
-    const struct game_profile *witcher = named( "The Witcher" ), *styx = named( "Styx: Master of Shadows" ), *unity = named( "Unity on Mono" );
+    const struct game_profile *witcher = named( "The Witcher" ), *dmc = named( "DmC: Devil May Cry" ),
+                              *styx = named( "Styx: Master of Shadows" ), *unity = named( "Unity on Mono" );
     char path[1024], *p;
     const char *tmp = getenv( "TMPDIR" );
 
@@ -89,13 +90,23 @@ int main(void)
     assert( !find( "Witcher/System/witcher.exe.bak" ) );
     assert( !game_profile_find( "System/witcher.exe" ) );
 
-    /* DmC has no profile: TSO, which Styx needs, made it fall earlier. */
+    /* DmC: Binaries\Win32\DMC-DevilMayCry.exe beside DevilGame, as on the
+     * a user's card; Engine alone, which Styx asks for, is not enough. */
     folder( "DmC" );
     folder( "DmC/Binaries" );
     folder( "DmC/Binaries/Win32" );
-    folder( "DmC/DevilGame" );
     folder( "DmC/Engine" );
     assert( !find( "DmC/Binaries/Win32/DMC-DevilMayCry.exe" ) );
+    folder( "DmC/DevilGame" );
+    assert( find( "DmC/Binaries/Win32/DMC-DevilMayCry.exe" ) == dmc );
+    assert( find( "DmC/binaries/win32/dmc-devilmaycry.exe" ) == dmc );
+    snprintf( path, sizeof(path), "%s/DmC\\Binaries\\Win32\\DMC-DevilMayCry.exe", root );
+    assert( game_profile_find( path ) == dmc );
+    assert( !find( "DmC/Binaries/Win64/DMC-DevilMayCry.exe" ) );
+    assert( !find( "DmC/Win32/DMC-DevilMayCry.exe" ) );
+    assert( !find( "DmC/Binaries/Win32/witcher.exe" ) );
+    assert( !find( "DmC/Binaries/Win32/StyxGame.exe" ) );
+    assert( game_profile_fex_choice( dmc, nx_fex_options + NX_FEX_TSO ) == 1 );
 
     /* Styx: Binaries\Win64\StyxGame.exe, its config read from ..\..\Engine. */
     folder( "Styx" );
@@ -196,13 +207,15 @@ int main(void)
     assert( !game_profile_fex( witcher, 0, 0 ) );
     assert( game_profile_fex( witcher, 1, 1 ) );
     assert( !game_profile_fex( witcher, 1, 0 ) );
+    assert( game_profile_fex( dmc, 0, 1 ) );
     assert( game_profile_fex( styx, 0, 1 ) );
     assert( game_profile_fex( unity, 0, 1 ) );
     assert( game_profile_fex( NULL, 0, 0 ) );
     assert( !game_profile_fex( NULL, 1, 0 ) );
 
-    /* FEX options: Styx's TSO on, Unity's SMC checks tracking pages,
+    /* FEX options: DmC's and Styx's TSO on, Unity's SMC checks tracking pages,
      * everything else as Autorun has it. */
+    assert( !strcmp( nx_fex_options[NX_FEX_TSO].values[game_profile_fex_choice( dmc, nx_fex_options + NX_FEX_TSO )], "1" ) );
     assert( !strcmp( nx_fex_options[NX_FEX_TSO].values[game_profile_fex_choice( styx, nx_fex_options + NX_FEX_TSO )], "1" ) );
     assert( !strcmp( nx_fex_options[NX_FEX_SMC].values[game_profile_fex_choice( unity, nx_fex_options + NX_FEX_SMC )], "mtrack" ) );
     assert( strcmp( nx_fex_option_default( nx_fex_options + NX_FEX_SMC ), "mtrack" ) );
@@ -213,6 +226,7 @@ int main(void)
 
         assert( game_profile_fex_choice( NULL, option ) == option->default_choice );
         assert( game_profile_fex_choice( witcher, option ) == option->default_choice );
+        if (option->id != NX_FEX_TSO) assert( game_profile_fex_choice( dmc, option ) == option->default_choice );
         if (option->id != NX_FEX_TSO) assert( game_profile_fex_choice( styx, option ) == option->default_choice );
     }
     /* Every profile names its game and its reason, and a FEX option that exists. */
@@ -229,7 +243,7 @@ int main(void)
                     nx_fex_option_choice( nx_fex_options + k, profile->fex_value ) >= 0;
         assert( found );
     }
-    puts( "game profiles: The Witcher and Styx told by their folders, DmC left alone, Unity on Mono by its runtime, "
+    puts( "game profiles: The Witcher, DmC and Styx told by their folders, Unity on Mono by its runtime, "
           "translator and FEX defaults passed" );
     return 0;
 }

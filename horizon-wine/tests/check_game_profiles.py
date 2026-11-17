@@ -2,8 +2,8 @@
 """Run tests/game_profiles.c on the host against source/games/profiles.h,
 the defaults of games that stop on Autorun's own: Box64 for The Witcher,
 whose stack overflows on FEX, and FEX_TSOENABLED=1 for DmC: Devil May Cry,
-whose rendering thread needs x86 store order, FEX_SMCCHECKS=mtrack for a
-Unity game on Mono, which runs several times faster with it. Then each of a few mutants of
+whose rendering thread needs x86 store order, and for Styx: Master of
+Shadows on the same engine, FEX_SMCCHECKS=mtrack for a Unity game on Mono, which runs several times faster with it. Then each of a few mutants of
 the header must fail the same test, and runtime.c and launcher.c must take
 the defaults where their settings choose nothing: the runtime before the
 window's choice of translator and before FEX's environment, with a [PROFILE]
@@ -111,7 +111,9 @@ runtime_checks(runtime, launcher, settings)
 
 mutants = {
     'Witcher on FEX': ('"Data", 1, NULL, NULL,', '"Data", 0, NULL, NULL,'),
-    'DmC without TSO': ('"FEX_TSOENABLED", "1", "Unreal', '"FEX_TSOENABLED", "0", "Unreal'),
+    'DmC without TSO': ('"DevilGame", 0,\n      "FEX_TSOENABLED", "1",', '"DevilGame", 0,\n      "FEX_TSOENABLED", "0",'),
+    'DmC told by Engine': ('"Binaries/Win32", "DevilGame", 0,', '"Binaries/Win32", "Engine", 0,'),
+    'Styx without TSO': ('"Engine", 0,\n      "FEX_TSOENABLED", "1",', '"Engine", 0,\n      "FEX_TSOENABLED", "0",'),
     'any folder taken': ('        if (strcasecmp( path + root, suffix )) continue;\n',
                          '        if (strcasecmp( path + root + 1 + strlen( profile->folders ), suffix + 1 + strlen( profile->folders ) )) continue;\n'),
     'names in one case only': ('if (strcasecmp( path + root, suffix ))', 'if (strcmp( path + root, suffix ))'),
