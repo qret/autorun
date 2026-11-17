@@ -372,6 +372,20 @@ static void test_fill(void)
     assert(horizon_fill_unity_hash("DeckBase") == 3232628825u);
     assert(horizon_fill_unity_hash("Screenmanager Resolution Width") == 182942802u);
     assert(horizon_fill_unity_hash("NotifChecked") == 2720808280u);
+    {
+        /* A level saved before, as a [UNITY] line says it. */
+        static const unsigned char zero[4], two[4] = { 2 }, big[4] = { 0, 0, 0, 0x80 };
+        char what[160];
+
+        horizon_fill_unity_saved(4, zero, 4, what, sizeof(what));
+        assert(!strcmp(what, "0 (REG_DWORD), saved before: kept; the first level, as a rule the lowest"));
+        horizon_fill_unity_saved(4, big, 4, what, sizeof(what));
+        assert(strstr(what, "2147483648 (REG_DWORD), saved before: kept; not the first") == what);
+        horizon_fill_unity_saved(1, two, 4, what, sizeof(what));
+        assert(!strcmp(what, "type 1, 4 bytes, saved before: kept as it is"));
+        horizon_fill_unity_saved(4, two, 2, what, sizeof(what));
+        assert(!strcmp(what, "type 4, 2 bytes, saved before: kept as it is"));
+    }
     /* app.info: the company's line, then the product's. */
     memset(fill, 0, sizeof(*fill));
     assert(!horizon_fill_unity(fill, "Panik Arcade", 12) && !fill->unity[0]);
@@ -422,8 +436,30 @@ static void test_fill(void)
     assert(horizon_fill_unity(fill, "Panik Arcade\nCloverPit\n", 23));
     snprintf(path, sizeof(path), "%sPanik Arcade\\CloverPit", hkcu);
     other = open_path(0, path);
+    /* Kept, and said once a run with the level it is (Fears to Fathom's and
+     * Gloomwood's second runs said nothing). Baldi's run above said its
+     * filled level; this is another run. */
+    assert(horizon_registry_unity_said);
+    horizon_registry_unity_said = 0;
     assert(query_reply(other, "UnityGraphicsQuality_h1669003810") == HORIZON_REG_SUCCESS &&
-           payload_size == 4 && payload[0] == 3 && no_fill_since(before));
+           payload_size == 4 && payload[0] == 3);
+    assert(traced_count == before + 1 &&
+           !strcmp(traced[before], "[UNITY] HKCU\\Software\\Panik Arcade\\CloverPit\\UnityGraphicsQuality_h1669003810 = "
+                                   "3 (REG_DWORD), saved before: kept; not the first level, which may take more "
+                                   "memory; the game's menu can lower it"));
+    before = traced_count;
+    assert(query_reply(other, "UnityGraphicsQuality_h1669003810") == HORIZON_REG_SUCCESS && no_fill_since(before));
+    /* Its other values and a name one digit off say nothing. */
+    horizon_registry_unity_said = 0;
+    assert(query_reply(other, "UnityGraphicsQuality_h1669003811") == HORIZON_REG_NAME_NOT_FOUND);
+    {
+        static const unsigned short width[] = u"Screenmanager Resolution Width_h182942802";
+        static const unsigned int zero = 0;
+        assert(!horizon_reg_set_value(&horizon_registry, made, width, sizeof(width) - 2, 4, &zero, 4));
+    }
+    assert(query_reply(other, "Screenmanager Resolution Width_h182942802") == HORIZON_REG_SUCCESS &&
+           no_fill_since(before) && !horizon_registry_unity_said);
+    horizon_registry_unity_said = 1;
     /* Not the machine's key of that name, a key below it nor the company's. */
     assert(open_status(0, "\\Registry\\Machine\\Software\\Panik Arcade\\CloverPit") == HORIZON_REG_NAME_NOT_FOUND);
     snprintf(path, sizeof(path), "%sPanik Arcade\\CloverPit\\Saves", hkcu);
@@ -435,6 +471,13 @@ static void test_fill(void)
     assert(horizon_fill_unity(fill, "Ved\nMegabonk", 12));
     snprintf(path, sizeof(path), "%sVed\\Megabonk", hkcu);
     assert(open_status(0, path) == HORIZON_REG_NAME_NOT_FOUND && no_fill_since(before));
+    /* Nor a level saved before. */
+    assert(horizon_fill_unity(fill, "Panik Arcade\nCloverPit\n", 23));
+    horizon_registry_unity_said = 0;
+    snprintf(path, sizeof(path), "%sPanik Arcade\\CloverPit", hkcu);
+    other = open_path(0, path);
+    assert(query_reply(other, "UnityGraphicsQuality_h1669003810") == HORIZON_REG_SUCCESS && payload[0] == 3 &&
+           no_fill_since(before) && !horizon_registry_unity_said);
     memset(fill, 0, sizeof(*fill));
     puts("Registry fill: a copied game's own keys and values made as it asks, persistent; others', values there "
          "and serials left alone; a Unity player's missing quality level the first passed");

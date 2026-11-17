@@ -694,6 +694,8 @@ struct horizon_registry_fill horizon_registry_fill;
 #define HORIZON_REGISTRY_FILL_LIMIT 40
 static unsigned int horizon_registry_fill_lines;
 static unsigned int horizon_registry_fill_refused[16], horizon_registry_fill_refusals;
+/* Whether this run's [UNITY] line of the quality level was said. */
+static int horizon_registry_unity_said;
 
 /* A [REGFILL] line, or [UNITY] for a Unity player's quality level, at most
  * HORIZON_REGISTRY_FILL_LIMIT a run. */
@@ -801,9 +803,36 @@ static int horizon_registry_fill_value( struct horizon_reg_key *key, const unsig
         horizon_registry_fill_line( line, size, "%s\\%s not written: status %08x", shown, name, status );
         return 0;
     }
+    if (fill > 1) horizon_registry_unity_said = 1;
     horizon_registry_fill_line_tagged( line, size, fill > 1 ? "[UNITY]" : "[REGFILL]",
                                        "%s\\%s = %s (the game's key: %s)", shown, name, what, why );
     return 1;
+}
+
+/* A Unity player's quality level found where the game saved it: said once a
+ * run, as the level filled in is (horizon_fill_unity_saved). Only a value of
+ * the quality level's length is looked at further. */
+static void horizon_registry_unity_saved( struct horizon_reg_key *key, const unsigned short *value,
+                                          unsigned int value_size, unsigned int type, const unsigned char *data,
+                                          unsigned int data_size, char *line, unsigned int size )
+{
+    char path[480], shown[480], normal[480], why[128], name[96], what[160], quality[48];
+    unsigned int at;
+
+    if (horizon_registry_unity_said || !horizon_registry_fill.enabled || !horizon_registry_fill.unity[0]) return;
+    at = snprintf( quality, sizeof(quality), "%s_h%u", HORIZON_FILL_UNITY_QUALITY,
+                   horizon_fill_unity_hash( HORIZON_FILL_UNITY_QUALITY ) );
+    if ((value_size & ~1u) != 2 * at) return;
+    horizon_registry_trace_name( name, 0, sizeof(name), value, value_size & ~1u );
+    if (strcasecmp( name, quality )) return;
+    at = horizon_registry_trace_path( path, 0, sizeof(path), key );
+    path[at < sizeof(path) ? at : sizeof(path) - 1] = 0;
+    if (!horizon_fill_owner( &horizon_registry_fill, path, shown, sizeof(shown), normal, sizeof(normal),
+                             why, sizeof(why) ) ||
+        !horizon_fill_unity_quality( &horizon_registry_fill, normal, name )) return;
+    horizon_registry_unity_said = 1;
+    horizon_fill_unity_saved( type, data, data_size, what, sizeof(what) );
+    horizon_registry_fill_line_tagged( line, size, "[UNITY]", "%s\\%s = %s", shown, name, what );
 }
 
 static int horizon_server_handle_registry( struct horizon_server_connection *connection,
@@ -957,8 +986,11 @@ static int horizon_server_handle_registry( struct horizon_server_connection *con
             if (trace_at + 3 < sizeof(trace)) { trace[trace_at++] = ' '; trace[trace_at++] = ':'; trace[trace_at++] = ' '; }
             trace_at = horizon_registry_trace_name( trace, trace_at, sizeof(trace), (const void *)data, data_size );
         }
-        if (status == HORIZON_REG_NAME_NOT_FOUND && horizon_registry_fill.enabled &&
-            horizon_registry_fill_value( key, (const void *)data, data_size, fill, sizeof(fill) ))
+        if (status == HORIZON_REG_SUCCESS)
+            horizon_registry_unity_saved( key, (const void *)data, data_size, reply.value.type, out, size,
+                                          fill, sizeof(fill) );
+        else if (status == HORIZON_REG_NAME_NOT_FOUND && horizon_registry_fill.enabled &&
+                 horizon_registry_fill_value( key, (const void *)data, data_size, fill, sizeof(fill) ))
             status = horizon_reg_get_value( key, (const void *)data, data_size, &reply.value.type,
                                             &reply.value.total, out, max, &size );
         if (status == HORIZON_REG_NAME_NOT_FOUND && horizon_registry_misses < HORIZON_REGISTRY_MISS_LIMIT)

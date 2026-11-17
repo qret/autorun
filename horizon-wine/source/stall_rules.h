@@ -109,28 +109,47 @@ static inline enum stall_crash_action stall_crash_step( struct stall_crash *s, u
     return STALL_CRASH_WAIT;
 }
 
-/* Whether the heap looked spent: an allocation refused, the 192 MB reserve
- * given back, or less than this free at the last [MEMUSE]. */
+/* What the heap says of a crash: it ran out -- an allocation was refused or
+ * the 192 MB reserve given back, both counted as they happen -- or it was
+ * only low, less than this free at the last [MEMUSE] with nothing refused,
+ * which does not show that memory was the cause, or neither. No I'm Not A
+ * Human's run ended with 381 MB free and nothing refused, DXVK having kept
+ * itself to the 1024 MB a setting allowed it, and was said to have run out
+ * of memory. */
 #define STALL_CRASH_LOW_FREE_MB    384u
 #define STALL_CRASH_LOW_LARGEST_MB 64u
 
-static inline int stall_crash_memory_low( unsigned int refused, unsigned int reserve_given, unsigned int free_mb,
-                                          unsigned int largest_mb, int measured )
+enum stall_crash_memory
 {
-    if (refused || reserve_given) return 1;
-    return measured && (free_mb < STALL_CRASH_LOW_FREE_MB || largest_mb < STALL_CRASH_LOW_LARGEST_MB);
+    STALL_CRASH_MEMORY_SUFFICIENT,
+    STALL_CRASH_MEMORY_LOW,
+    STALL_CRASH_MEMORY_OUT,
+};
+
+static inline enum stall_crash_memory stall_crash_memory_low( unsigned int refused, unsigned int reserve_given,
+                                                              unsigned int free_mb, unsigned int largest_mb,
+                                                              int measured )
+{
+    if (refused || reserve_given) return STALL_CRASH_MEMORY_OUT;
+    if (measured && (free_mb < STALL_CRASH_LOW_FREE_MB || largest_mb < STALL_CRASH_LOW_LARGEST_MB))
+        return STALL_CRASH_MEMORY_LOW;
+    return STALL_CRASH_MEMORY_SUFFICIENT;
 }
 
 /* What the launcher says when it opens: plain words, the memory if it ran
- * out, and the log to send. */
+ * out or was low, and the log to send. */
 static inline int stall_crash_note( char *note, size_t size, const char *program, unsigned int status,
-                                    int memory_low, unsigned int free_mb, unsigned int largest_mb )
+                                    enum stall_crash_memory memory, unsigned int free_mb, unsigned int largest_mb )
 {
-    if (memory_low)
+    if (memory == STALL_CRASH_MEMORY_OUT)
         return snprintf( note, size, "%.120s stopped: the graphics driver or Autorun itself crashed (status %08x), "
                          "probably because memory ran out (%u MB free, largest piece %u MB). Lower the game's "
                          "settings or resolution. The log in switch/wine/logs says more.",
                          program, status, free_mb, largest_mb );
+    if (memory == STALL_CRASH_MEMORY_LOW)
+        return snprintf( note, size, "%.120s stopped: the graphics driver or Autorun itself crashed (status %08x). "
+                         "Memory was low (%u MB free, largest piece %u MB), but none was refused. "
+                         "The log in switch/wine/logs says where.", program, status, free_mb, largest_mb );
     return snprintf( note, size, "%.120s stopped: the graphics driver or Autorun itself crashed (status %08x). "
                      "The log in switch/wine/logs says where.", program, status );
 }

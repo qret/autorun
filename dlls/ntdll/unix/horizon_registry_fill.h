@@ -402,6 +402,39 @@ static inline unsigned int horizon_fill_wide( const char *text, unsigned short *
     return n * 2;
 }
 
+/* Whether a value is the Unity player's quality level, in its own key
+ * (normal as horizon_fill_owner gives it). */
+static inline int horizon_fill_unity_quality( const struct horizon_registry_fill *fill, const char *normal,
+                                              const char *value )
+{
+    char quality[48];
+
+    snprintf( quality, sizeof(quality), "%s_h%u", HORIZON_FILL_UNITY_QUALITY,
+              horizon_fill_unity_hash( HORIZON_FILL_UNITY_QUALITY ) );
+    return fill->unity[0] && !strcmp( normal, fill->unity ) && !strcasecmp( value, quality );
+}
+
+/* What a [UNITY] line says of a quality level the game had saved before and
+ * keeps: which, since only the first is filled in. Fears to Fathom and
+ * Gloomwood had one saved on their second run and their logs said nothing
+ * of it; a level above the first may cost the memory they
+ * ran out of. */
+static inline void horizon_fill_unity_saved( unsigned int type, const unsigned char *data, unsigned int size,
+                                             char *what, size_t what_size )
+{
+    unsigned int level;
+
+    if (type != 4 || size < 4)  /* PlayerPrefs keeps an int as a REG_DWORD */
+    {
+        snprintf( what, what_size, "type %u, %u bytes, saved before: kept as it is", type, size );
+        return;
+    }
+    level = data[0] | data[1] << 8 | data[2] << 16 | (unsigned int)data[3] << 24;
+    snprintf( what, what_size, "%u (REG_DWORD), saved before: kept; %s", level,
+              level ? "not the first level, which may take more memory; the game's menu can lower it"
+                    : "the first level, as a rule the lowest" );
+}
+
 /* What to write for a value the game's key lacks: 1 with its type, data and
  * size and what it is (2 for a Unity player's quality level), -1 for a serial
  * or key, which is not guessed, 0 for a value nothing is known of. */
@@ -411,7 +444,6 @@ static inline int horizon_fill_value( const struct horizon_registry_fill *fill, 
 {
     const struct horizon_fill_known *known = horizon_fill_find_known( normal, value );
     const char *text = NULL, *kind_name = NULL;
-    char quality[48];
 
     *size = 0;
     /* A Unity player with no quality level saved starts at the one its build
@@ -419,9 +451,7 @@ static inline int horizon_fill_value( const struct horizon_registry_fill *fill, 
      * the heap's 3 GB with their textures. The first
      * level, which every player has, takes the least. A level the player
      * chose is there and is not asked for. */
-    snprintf( quality, sizeof(quality), "%s_h%u", HORIZON_FILL_UNITY_QUALITY,
-              horizon_fill_unity_hash( HORIZON_FILL_UNITY_QUALITY ) );
-    if (fill->unity[0] && !strcmp( normal, fill->unity ) && !strcasecmp( value, quality ) && max >= 4)
+    if (horizon_fill_unity_quality( fill, normal, value ) && max >= 4)
     {
         memset( data, 0, 4 );
         *type = 4;  /* REG_DWORD */

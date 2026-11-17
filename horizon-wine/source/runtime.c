@@ -46,6 +46,7 @@ void wine_nx_runtime_trace( const char *msg );
 #include "gtaiv_startup.h"
 #include "games/kingdom_hearts.h"
 #include "games/tomb_raider.h"
+#include "games/unity_memory.h"
 #include "games/left4dead.h"
 #include "games/generals.h"
 #include "games/deus_ex_hr.h"
@@ -2415,7 +2416,23 @@ static RTL_USER_PROCESS_PARAMETERS *runtime_create_process_params( const char *t
     if (!kingdom_hearts_append_arguments( target, main_image_info.Machine, cmdline, sizeof(cmdline) )) return NULL;
     if (!tomb_raider_append_arguments( target, main_image_info.Machine, cmdline, sizeof(cmdline) )) return NULL;
     if (left4dead && !left4dead_append_arguments( cmdline, sizeof(cmdline) )) return NULL;
-    if (api) log_line( "[ARGS] final CommandLine='%s'", cmdline );
+    /* A Unity player: smaller allocator blocks, whose unused rest Horizon
+     * pays for (games/unity_memory.h). Without room it starts as it was. */
+    {
+        char unity_data[1024];
+        int unity = target[1] != ':' && game_profile_unity_player( target, unity_data, sizeof(unity_data) );
+        int added;
+
+        if (!unity_memory_append_arguments( unity, runtime_registry_fill_game, cmdline, sizeof(cmdline), &added ))
+            log_line( "[UNITY] no room on the command line for smaller allocator blocks" );
+        else if (added)
+            log_line( "[UNITY] smaller blocks for its memory allocators:%s ([UnityMemory] lines show what it took; "
+                      "a -memorysetup- argument of its own or registry-fill=0 leaves them out)",
+                      unity_memory_arguments );
+        else if (unity && runtime_registry_fill_game)
+            log_line( "[UNITY] its command line sets -memorysetup- itself: allocator blocks left to it" );
+        if (api || added) log_line( "[ARGS] final CommandLine='%s'", cmdline );
+    }
 
     chars = strlen( current_dir ) + 1;
     chars += strlen( dll_path ) + 1;
@@ -4633,12 +4650,14 @@ void wine_nx_native_crash( unsigned int status, unsigned long long pc, unsigned 
     unsigned int refused, given, free_mb, largest_mb, tid = 0;
     size_t refused_size = 0;
     char where[64], thread[64], x86[1000];
-    int measured, low;
+    int measured;
+    enum stall_crash_memory low;
     MemoryInfo info;
     u32 page;
 
+    /* Both counted as they happen; free and largest are the last [MEMUSE]'s. */
     refused = wine_nx_native_heap_refusals( &refused_size );
-    given = __atomic_load_n( &runtime_reserve.given, __ATOMIC_RELAXED );
+    given = wine_nx_native_ballast_given();
     measured = __atomic_load_n( &runtime_memuse_seen, __ATOMIC_ACQUIRE );
     free_mb = __atomic_load_n( &runtime_memuse_free_mb, __ATOMIC_RELAXED );
     largest_mb = __atomic_load_n( &runtime_memuse_largest_mb, __ATOMIC_RELAXED );
@@ -4656,10 +4675,14 @@ void wine_nx_native_crash( unsigned int status, unsigned long long pc, unsigned 
     else snprintf( thread, sizeof(thread), "a thread of the runtime or the graphics driver" );
     log_line( "[CRASH] native code failed at %s (status %08x, address %#llx) on %s; that thread is stopped",
               where, status, address, thread );
-    if (low)
+    if (low == STALL_CRASH_MEMORY_OUT)
         log_line( "[CRASH] memory had probably run out: %u allocations refused (the last of %zu KB), the 192 MB "
                   "reserve given back %u times; at the last [MEMUSE] %u MB free, %u MB of it in one piece",
                   refused, refused_size >> 10, given, free_mb, largest_mb );
+    else if (low == STALL_CRASH_MEMORY_LOW)
+        log_line( "[CRASH] memory was low but not out: no allocation refused, the reserve not given back; at the "
+                  "last [MEMUSE] %u MB free, %u MB of it in one piece (a library's own limit, as DXVK's "
+                  "dxvk.maxMemoryBudget, is not counted here)", free_mb, largest_mb );
     else if (measured)
         log_line( "[CRASH] memory looked sufficient: no allocation refused; at the last [MEMUSE] %u MB free, %u MB "
                   "of it in one piece", free_mb, largest_mb );

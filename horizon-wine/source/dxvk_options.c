@@ -228,7 +228,8 @@ const struct dxvk_option dxvk_options[] =
             "Reclaims pipeline libraries more aggressively to save memory. Auto follows DXVK's architecture-dependent policy.",
             tristate, 20000, 0, 0, 0, 0, 0, "Auto" ),
     OPTION( "dxvk.maxMemoryBudget",
-            "DXVK allocation budget in MiB. Does not add RAM or cover native Wine/translator allocations. 0 uses the driver budget.",
+            "DXVK memory budget in MiB. Sarek 1.13 stops at it: textures past it fail and the game can crash. "
+            "Later versions only free unused memory sooner. 0 leaves it to the driver.",
             memory, 20700, 0, 11300, 0, 0, 0, "0 / Auto" ),
     OPTION( "dxvk.enableStateCache",
             "Keep DXVK's legacy pipeline state cache. Disabling it can increase compilation stalls on later runs.",

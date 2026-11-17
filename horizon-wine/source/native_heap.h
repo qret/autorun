@@ -25,6 +25,8 @@ size_t wine_nx_native_ballast_tick( unsigned int *given, unsigned int *taken, si
 /* Allocations refused for good (NULL to the caller, reserve and all), and the
  * size of the last; no lock, so a crash report can ask. */
 unsigned int wine_nx_native_heap_refusals( size_t *last );
+/* How often the reserve was given back, as it is now; no lock either. */
+unsigned int wine_nx_native_ballast_given( void );
 void wine_nx_native_ballast_keep( int keep );
 void wine_nx_native_ballast_info( size_t *last_request, unsigned int *kept );
 

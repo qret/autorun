@@ -155,7 +155,7 @@ static int ballast_give_locked( size_t size )
     backing_free( &heap, ballast );
     __atomic_store_n( &backing_start, heap.base + (size_t)heap.bottom * BACKING_UNIT, __ATOMIC_RELEASE );
     ballast = NULL;
-    ballast_given++;
+    __atomic_add_fetch( &ballast_given, 1, __ATOMIC_RELAXED );
     ballast_last_request = size;
     return 1;
 }
@@ -166,6 +166,15 @@ void wine_nx_native_ballast_keep( int keep )
 {
     if (keep) ballast_keep_depth++;
     else if (ballast_keep_depth) ballast_keep_depth--;
+}
+
+/* For a crash report, which cannot take the heap's lock: how often the
+ * reserve was given back, now. The log flusher's copy is from the last
+ * [MEMUSE], up to ten seconds old: Fears to Fathom's crash came after it and
+ * was said to have had the reserve "given back 0 times". */
+unsigned int wine_nx_native_ballast_given( void )
+{
+    return __atomic_load_n( &ballast_given, __ATOMIC_RELAXED );
 }
 
 /* For [MEMUSE]: the size of the request the reserve last went to, and how
