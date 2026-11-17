@@ -447,6 +447,36 @@ else:
         shutil.copy2(fork_dlls / 'fork-dlls.txt', stage / 'fork-dlls/fork-dlls.txt')
     else:
         print('fork-dlls not built; games use the DLL repository\'s modules only')
+# Our builds of DXVK Sarek releases (tools/build-dxvk-sarek.sh), each a version
+# of its own, <release>-autorun, where the launcher installs a downloaded
+# release: it lists them beside the releases and never picks them by itself
+# (LAUNCHER_DXVK_OWN_SUFFIX, source/launcher_settings.h). The releases are not
+# in the package; the launcher downloads them as before.
+def stage_own_dxvk(builds, stage, licenses):
+    staged = []
+    for own in sorted(p for p in builds.glob('*-autorun') if (p / 'build-info.txt').is_file()):
+        info = (own / 'build-info.txt').read_text()
+        for arch, folder in (('x32', 'dxvk-sarek'), ('x64', 'dxvk-sarek64')):
+            destination = stage / 'drive_c' / folder / 'versions' / own.name
+            destination.mkdir(parents=True, exist_ok=True)
+            modules = sorted((own / arch).glob('*.dll'))
+            assert modules, f'{own / arch} has no DLLs'
+            for module in modules:
+                shutil.copy2(module, destination / module.name)
+            # What the launcher writes beside a downloaded release, for the log pack.
+            (destination / 'release.ini').write_text(
+                f'version={own.name}\n' + ''.join(f'{key}={value}\n' for key, value in
+                                                 (line.split(' ', 1) for line in info.splitlines()[1:4])))
+        shutil.copy2(own / 'DXVK-Sarek-zlib.txt', licenses / 'DXVK-Sarek-zlib.txt')
+        staged.append(own.name)
+    return staged
+
+
+own_dxvk = stage_own_dxvk(horizon_wine / 'toolchains/build-dxvk-sarek', stage, licenses)
+for name in own_dxvk:
+    print(f'DXVK Sarek {name} staged')
+if not own_dxvk:
+    print('DXVK Sarek not built; games use the releases the launcher downloads')
 # The in-app updater installs only an archive with this file in it
 # (FORK_MARKER, source/autorun_install.c): the authors' runtime has no alias
 # window and would undo this fork's.

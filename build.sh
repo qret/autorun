@@ -94,6 +94,11 @@ if [ "$x86" = 1 ]; then
     sh "$hw/build-x86.sh"
 fi
 
+# Our builds of the DXVK Sarek releases, versions of their own beside the ones
+# the launcher downloads (tools/build-dxvk-sarek.sh); a built one is kept.
+step "Building DXVK Sarek"
+sh "$hw/tools/build-dxvk-sarek.sh"
+
 if [ "$dlls" = 1 ]; then
     step "Building the DLL repository's changed DLLs"
     python3 "$root/horizon-dlls/tools/build-dlls.py" --jobs "$jobs"
