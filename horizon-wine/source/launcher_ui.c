@@ -1711,12 +1711,18 @@ enum ui_action ui_list_run( struct ui *ui, struct ui_list *list, const char *tit
             case UI_TOUCH_TAP:
             {
                 int index = (input.y - LIST_TOP + (int)lroundf( list->scroll )) / ROW_HEIGHT;
+                int was_selected = index == list->selection;
 
                 if (input.y < UI_HEADER_HEIGHT) return action_result( ui, UI_ACTION_BACK );
                 if (input.x < column_x || input.x >= column_x + column_w || input.y < LIST_TOP ||
                     input.y >= LIST_TOP + visible * ROW_HEIGHT || index < 0 || index >= count) continue;
                 list->selection = index;
                 if (rows[index].disabled) continue;
+                /* A tap on another row only picks it; the value changes on a tap of
+                 * the row already picked. One touch used to change and save a value
+                 * at once: DmC's FEX block size went from 1000 to 2500 that way, the
+                 * a user never meaning to touch it. */
+                if (rows[index].adjustable && !was_selected) continue;
                 if (rows[index].adjustable) return action_result( ui, input.x >= column_x + column_w / 2 ? UI_ACTION_RIGHT : UI_ACTION_LEFT );
                 return action_result( ui, UI_ACTION_CHOOSE );
             }
@@ -2165,6 +2171,7 @@ enum ui_action ui_settings_run( struct ui *ui, struct ui_list *list, const char 
             case UI_TOUCH_TAP:
             {
                 int in_list = (input.y - LIST_TOP + (int)lroundf( list->scroll )) / SET_ROW_H;
+                int was_selected;
 
                 if (input.y < UI_HEADER_HEIGHT) return action_result( ui, UI_ACTION_BACK );
                 /* A section under the finger, or a row of the one in focus. */
@@ -2181,9 +2188,12 @@ enum ui_action ui_settings_run( struct ui *ui, struct ui_list *list, const char 
                 }
                 if (input.x < SET_ROW_X || input.x >= SET_ROW_X + row_w || input.y < LIST_TOP ||
                     input.y >= LIST_TOP + visible * SET_ROW_H || in_list < 0 || in_list >= shown) continue;
+                was_selected = in_list == list->selection;
                 list->selection = in_list;
                 row = rows + index[in_list];
                 if (row->disabled) continue;
+                /* As in ui_list_run: a tap picks a row, a second tap changes it. */
+                if (row->adjustable && !was_selected) continue;
                 if (row->adjustable) return action_result( ui, input.x >= SET_ROW_X + row_w / 2 ? UI_ACTION_RIGHT : UI_ACTION_LEFT );
                 if (row->kind == UI_ROW_DROPDOWN)
                 {
