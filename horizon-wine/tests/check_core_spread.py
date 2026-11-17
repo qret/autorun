@@ -4,8 +4,11 @@ core_idle_read, spread_measure, spread_round_locked, wine_nx_thread_balance;
 the game setting thread-spread in launcher_settings.h, launcher.c, runtime.c).
 
 1. tests/core_spread.c runs the rules on loads from an earlier build's logs
-   (CloverPit, Test Drive Unlimited, The Forest); each of the header's mutants
-   must fail it.
+   (CloverPit, Test Drive Unlimited, The Forest) and on an earlier build's own
+   [THREADS] and [CORES] lines (DmC 196, 197, 199; Fears to Fathom 202;
+   Gloomwood); each of the header's mutants must fail it, an earlier build's two
+   mistakes among them (room by the last round only, the main thread's core
+   taken).
 2. The setting: on by default, thread-spread=0 read, written and read back
    (tests/launcher_settings.c on the tree and on mutants of the header); the
    runtime takes it from the game's settings and hands it over after the
@@ -16,7 +19,9 @@ the game setting thread-spread in launcher_settings.h, launcher.c, runtime.c).
    its priority from before, comes back only once its hold is over, is not
    sent back by its own name; the measuring thread gets its cores back; core 3
    is not visited with four-cores off; nothing moves with thread-spread=0 or
-   with the balancer off. Each of a few mutants of the source must fail it.
+   with the balancer off; a core busy until a round ago does not take the
+   worker; the main thread's idle core does not either. Each of a few mutants
+   of the source must fail it.
 
 The scratch folders are left in a new temporary directory, named at the end."""
 from pathlib import Path
@@ -65,8 +70,9 @@ header_mutants = {
     'moves made unconfirmed': ('    if (state->confirm < NX_SPREAD_CONFIRM) return NX_SPREAD_NONE;\n', ''),
     'held threads moved': ('return !thread->fixed && !thread->hold;', 'return !thread->fixed;'),
     'pinned threads moved': ('return !thread->fixed && !thread->hold;', 'return !thread->hold;'),
-    'no room kept': ('nx_spread_idle( &cores[c] ) < load + NX_SPREAD_ROOM', 'nx_spread_idle( &cores[c] ) < load'),
-    'a core not read takes threads': ('if (c == except || !cores[c].known ||', 'if (c == except ||'),
+    'no room kept': ('nx_spread_room( &cores[c] ) < load + NX_SPREAD_ROOM', 'nx_spread_room( &cores[c] ) < load'),
+    'a core not read takes threads': ('if (c == except || (led & (1u << c)) || !cores[c].known ||',
+                                      'if (c == except || (led & (1u << c)) ||'),
     'alone on a full core sent back': (' || others < NX_SPREAD_ROOM) continue;',
                                        ' || others + 1000 < NX_SPREAD_ROOM) continue;'),
     'a light worker leaves core 3': ('waited = t->load >= NX_SPREAD_WAITED ||', 'waited = t->load >= NX_SPREAD_LIGHT ||'),
@@ -77,6 +83,15 @@ header_mutants = {
     'the core\'s leader moved apart': ('(int)i == top[from] || ', ''),
     'apart without two threads fewer': ('crowd[c] + 2 > crowd[from]', 'crowd[c] + 1 > crowd[from]'),
     'busy read as idle': ('(unsigned int)(1000 - spent)', '(unsigned int)spent'),
+    'room by the last round only': ('unsigned int busy = core->peak > core->busy ? core->peak : core->busy;',
+                                    'unsigned int busy = core->busy;'),
+    'a peak never fades': ('kept = state->peak[c] - state->peak[c] / NX_SPREAD_PEAK_KEEP;',
+                           'kept = state->peak[c];'),
+    'peaks not handed to the rules': ('        cores[c].peak = state->peak[c];\n', '        cores[c].peak = 0;\n'),
+    'the main thread\'s core taken': ('if (threads[i].main && threads[i].core >= 0',
+                                      'if (0 && threads[i].main && threads[i].core >= 0'),
+    'apart to the main thread\'s core': ('if (c == from || (led & (1u << c)) || !cores[c].known ||',
+                                         'if (c == from || !cores[c].known ||'),
 }
 for name, (old, new) in header_mutants.items():
     assert header.count(old) == 1, name
@@ -230,6 +245,7 @@ static void thread_at(int i, unsigned int tid, const char *name, s32 core, unsig
     registry[i] = (struct nx_prof_thread){ .handle = 100 + i, .tid = tid, .kind = 'w' };
     snprintf(registry[i].name, sizeof(registry[i].name), "%s", name);
     h_core[i] = core; h_mask[i] = 1u << core; h_prio[i] = 59;
+    registry[i].main = tid == 4;  /* wine_nx_thread_register: the first Wine thread */
     load[i] = permille;
 }
 
@@ -291,7 +307,7 @@ int main(int argc, char **argv)
         assert(!moves() && h_mask[1] == 8);
         round_of(978, 10, 61, 837);
         assert(logged("[BALANCE] spread 20w:wined3d_cs 3->1 43.7%: waited on at priority 63, core 3 83.7% busy, "
-                      "core 1 99.0% idle (#1)"));
+                      "core 1 99.0% free (#1)"));
         assert(h_mask[1] == 2 && h_core[1] == 1 && h_prio[1] == 59);
         assert(!registry[1].helper && registry[1].spread && registry[1].spread_hold == NX_SPREAD_HOLD);
         /* Its own name again does not send it back to core 3. */
@@ -346,6 +362,33 @@ int main(int argc, char **argv)
         assert(!moves() && h_mask[1] == 2 && !visits[3] && visits[0] && visits[2]);
         assert(logged("[CORES] busy over 10 s: 0 97.8% 1 44.7% 2 6.1%; moves: 0 off core 3"));
     }
+    else if (!strcmp(scenario, "peak"))
+    {
+        /* A worker of the game at 85% on core 1 for three rounds, then still:
+         * wined3d_cs, waited on from then, goes to core 2 (30%), not core 1. */
+        tdu();
+        thread_at(3, 44, "", 1, 850);
+        load[1] = 200;
+        wine_nx_thread_balance();
+        for (r = 0; r < 3; r++) round_of(978, 860, 300, 600);
+        load[1] = 437;
+        load[3] = 0;
+        round_of(978, 10, 300, 837);
+        round_of(978, 10, 300, 837);
+        assert(logged("[BALANCE] spread 20w:wined3d_cs 3->2 43.7%: waited on at priority 63, core 3 83.7% busy, "
+                      "core 2 70.0% free (#1)"));
+        assert(h_mask[1] == 4 && h_prio[1] == 59);
+    }
+    else if (!strcmp(scenario, "main-core"))
+    {
+        /* The main thread waits on core 0, cores 1 and 2 are full: wined3d_cs
+         * stays on core 3 rather than share the main thread's core. */
+        tdu();
+        load[0] = 0;
+        wine_nx_thread_balance();
+        for (r = 0; r < 20; r++) round_of(5, 900, 900, 837);
+        assert(!moves() && h_mask[1] == 8 && h_prio[1] == 63);
+    }
     else if (!strcmp(scenario, "balancer-off"))
     {
         wine_nx_balance_enabled = 0;
@@ -386,7 +429,8 @@ def runtime_part(name, source):
     text += definition(source, 'wine_nx_thread_balance') + scenarios
     exe = build('runtime-' + name, {'test.c': text}, ['-pthread'])
     failed = []
-    for scenario in ('off-core-3', 'back-to-core-3', 'spread-off', 'four-cores-off', 'balancer-off'):
+    for scenario in ('off-core-3', 'back-to-core-3', 'spread-off', 'four-cores-off', 'balancer-off', 'peak',
+                     'main-core'):
         result = subprocess.run([str(exe), scenario], capture_output=True, text=True, timeout=60)
         if result.returncode:
             failed.append((scenario, result.stderr.strip().splitlines()[-1:] if result.stderr else ''))
@@ -396,7 +440,8 @@ def runtime_part(name, source):
 failed = runtime_part('original', profile)
 assert not failed, f'the runtime part fails: {failed}'
 print('runtime: wined3d_cs off core 3 and back after its hold, idle read on each core, '
-      'the measuring thread back on its cores, nothing moved with spread or balancer off')
+      'the measuring thread back on its cores, nothing moved with spread or balancer off, '
+      'a core busy a round ago and the main thread\'s core passed over')
 profile_mutants = {
     'idle read wherever it runs': (
         '    if (R_FAILED( __real_svcSetThreadCoreMask( CUR_THREAD_HANDLE, (s32)core, 1u << core ) )) return 0;\n', ''),
@@ -412,9 +457,19 @@ profile_mutants = {
         'if ((done = restore_thread_locked( thread, move.to, 1u << move.to ))) thread->spread = 1;',
         'if ((done = !svcSetThreadCoreMask( thread->handle, move.to, 1u << move.to ))) thread->spread = 1;'),
     'holds never run down': ('        if (registry[i].spread_hold) registry[i].spread_hold--;\n', ''),
+    'peaks not kept': ('    nx_spread_remember( &spread_state, spread_cores );\n', ''),
+    'the main thread not told': ('        t->main = thread->main;\n', ''),
 }
 for name, (old, new) in profile_mutants.items():
     assert profile.count(old) == 1, name
     assert runtime_part(re.sub(r'\W+', '-', name), profile.replace(old, new)), f'mutant survived: runtime, {name}'
     print(f'mutant fails as it should: runtime, {name}')
+# The first Wine thread to register is the main thread: runtime.c registers it
+# before Wine's loader runs (runtime_start_wow64, and the AMD64 path), so
+# before the program can start another.
+register = definition(profile, 'wine_nx_thread_register')
+assert "if (kind == 'w' && !main_registered) registry[slot].main = main_registered = 1;" in register
+runtime_main = runtime.index("        wine_nx_thread_register( 'w', HandleToULong( teb->ClientId.UniqueThread ), teb );\n"
+                             "        call_pe_entry_point( initialize );")
+print('runtime: the first Wine thread registered, before the loader runs, is the main thread')
 print(f'Thread spread check passed; scratch in {work}')

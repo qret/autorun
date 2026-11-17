@@ -23,6 +23,19 @@
  * graphics worker leave core 3 while there is room on cores 0-2 and send it
  * back when that room runs out -- follows Carafe's decision 0042; the rules and
  * their numbers are our own.
+ *
+ * In earlier logs every
+ * graphics worker taken off core 3 went to the game's main thread's core
+ * (DmC's wined3d_cs, Fears to Fathom's and Gloomwood's dxvk-cs): the main
+ * thread was waiting for that very worker, or for a load, so its core looked
+ * the idlest for a round or two -- core 1 88% idle in DmC against 56% busy over
+ * the 10 s before. On cores 0-2 Horizon shares a core between threads at
+ * priority 59 only by turns of 10 ms (kern_k_dpc_manager.cpp), and a worker
+ * there at 59 beside the thread that feeds it cost DmC 16 frames a second down
+ * to 4 until the balancer took it away. So a core's room is what is left by
+ * the busiest it has been lately (NX_SPREAD_PEAK_KEEP), and no thread is
+ * moved onto the game's main thread's core, however idle: the main thread
+ * stays without neighbours at its priority, as in Carafe's decision 0036.
  */
 #ifndef WINE_NX_CORE_SPREAD_H
 #define WINE_NX_CORE_SPREAD_H
@@ -41,10 +54,12 @@
 #define NX_SPREAD_CROWD      250  /* busy neighbours together this much before one is moved apart */
 #define NX_SPREAD_CONFIRM    2    /* rounds the same move is wanted before it is made */
 #define NX_SPREAD_HOLD       5    /* rounds a moved thread then stays where it is */
+#define NX_SPREAD_PEAK_KEEP  4    /* a core's peak keeps 3/4 of itself a round: half of it is left after ~5 s */
 
 struct nx_spread_core
 {
     unsigned int busy;  /* thousandths of the round the core was not idle */
+    unsigned int peak;  /* the busiest it has been lately (nx_spread_remember) */
     int known;          /* read from the kernel; a core not read takes no thread */
 };
 
@@ -57,6 +72,7 @@ struct nx_spread_thread
     int helper;         /* on core 3 at priority 63 */
     int spread;         /* taken off core 3 by these rules */
     int fixed;          /* its cores chosen by the program, or a shader worker's */
+    int main;           /* the game's main thread, the first Wine thread */
     unsigned int hold;  /* rounds before it may move again */
 };
 
@@ -77,29 +93,64 @@ struct nx_spread_move
     unsigned int crowd;   /* NX_SPREAD_APART: busy threads on the core it leaves */
 };
 
-/* What was wanted in the rounds before: the same move counts towards making it. */
+/* What was wanted in the rounds before: the same move counts towards making
+ * it. And each core's peak busy share, kept from round to round. */
 struct nx_spread_state
 {
     enum nx_spread_kind kind;
     unsigned int id, confirm;
     int to;
+    unsigned int peak[NX_SPREAD_CORES];
 };
 
-static inline unsigned int nx_spread_idle( const struct nx_spread_core *core )
+/* Every round, whether or not a move is looked for: each core's peak is this
+ * round's busy share, or what is left of the last peak, whichever is more; a
+ * core not read keeps losing its peak. Into the cores' `peak`. */
+static inline void nx_spread_remember( struct nx_spread_state *state, struct nx_spread_core *cores )
 {
-    return core->busy < 1000 ? 1000 - core->busy : 0;
+    unsigned int c, kept;
+
+    for (c = 0; c < NX_SPREAD_CORES; c++)
+    {
+        kept = state->peak[c] - state->peak[c] / NX_SPREAD_PEAK_KEEP;
+        state->peak[c] = cores[c].known && cores[c].busy > kept ? cores[c].busy : kept;
+        cores[c].peak = state->peak[c];
+    }
 }
 
-/* The idlest of cores 0-2 read from the kernel, but `except`, that stays at
- * least NX_SPREAD_ROOM idle after taking `load`; -1 if none does. */
-static inline int nx_spread_roomiest( const struct nx_spread_core *cores, int except, unsigned int load )
+/* What a core has to give: what its busiest lately leaves. */
+static inline unsigned int nx_spread_room( const struct nx_spread_core *core )
+{
+    unsigned int busy = core->peak > core->busy ? core->peak : core->busy;
+
+    return busy < 1000 ? 1000 - busy : 0;
+}
+
+/* The cores of cores 0-2 that no thread is moved to: the game's main
+ * thread's. */
+static inline unsigned int nx_spread_led( const struct nx_spread_thread *threads, unsigned int count )
+{
+    unsigned int i, led = 0;
+
+    for (i = 0; i < count; i++)
+        if (threads[i].main && threads[i].core >= 0 && threads[i].core < NX_SPREAD_CORE3)
+            led |= 1u << threads[i].core;
+    return led;
+}
+
+/* The roomiest of cores 0-2 read from the kernel, but `except` and the cores
+ * in `led`, that keeps at least NX_SPREAD_ROOM after taking `load`; -1 if
+ * none does. */
+static inline int nx_spread_roomiest( const struct nx_spread_core *cores, int except, unsigned int led,
+                                      unsigned int load )
 {
     int c, best = -1;
 
     for (c = 0; c < NX_SPREAD_CORE3; c++)
     {
-        if (c == except || !cores[c].known || nx_spread_idle( &cores[c] ) < load + NX_SPREAD_ROOM) continue;
-        if (best < 0 || nx_spread_idle( &cores[c] ) > nx_spread_idle( &cores[best] )) best = c;
+        if (c == except || (led & (1u << c)) || !cores[c].known ||
+            nx_spread_room( &cores[c] ) < load + NX_SPREAD_ROOM) continue;
+        if (best < 0 || nx_spread_room( &cores[c] ) > nx_spread_room( &cores[best] )) best = c;
     }
     return best;
 }
@@ -116,6 +167,7 @@ static inline enum nx_spread_kind nx_spread_want( const struct nx_spread_core *c
                                                   struct nx_spread_move *move )
 {
     unsigned int crowd[NX_SPREAD_CORE3] = {0}, sum[NX_SPREAD_CORE3] = {0}, i, best_crowd = 0;
+    unsigned int led = nx_spread_led( threads, count );
     int top[NX_SPREAD_CORE3] = { -1, -1, -1 }, main = -1, c, from = -1, pick = -1, to;
 
     move->kind = NX_SPREAD_NONE;
@@ -136,7 +188,7 @@ static inline enum nx_spread_kind nx_spread_want( const struct nx_spread_core *c
         if (!core->known || core->busy < NX_SPREAD_FULL || others < NX_SPREAD_ROOM) continue;
         move->thread = i;
         move->from = t->core;
-        if ((to = nx_spread_roomiest( cores, t->core, t->load )) >= 0)
+        if ((to = nx_spread_roomiest( cores, t->core, led, t->load )) >= 0)
         {
             move->kind = NX_SPREAD_OVER;
             move->to = to;
@@ -151,8 +203,8 @@ static inline enum nx_spread_kind nx_spread_want( const struct nx_spread_core *c
     }
 
     /* 2. A graphics worker on core 3 that the game waits on, or one the system
-     * leaves too little of core 3, to the idlest of cores 0-2 with room: the
-     * heaviest such worker first. */
+     * leaves too little of core 3, to the roomiest of cores 0-2 but the main
+     * thread's: the heaviest such worker first. */
     for (i = 0; four && i < count; i++)
     {
         const struct nx_spread_thread *t = &threads[i];
@@ -161,7 +213,7 @@ static inline enum nx_spread_kind nx_spread_want( const struct nx_spread_core *c
         if (!t->graphics || !t->helper || t->core != NX_SPREAD_CORE3 || !nx_spread_movable( t )) continue;
         waited = t->load >= NX_SPREAD_WAITED || (cores[NX_SPREAD_CORE3].known &&
                  cores[NX_SPREAD_CORE3].busy >= NX_SPREAD_CORE3_FULL && t->load >= NX_SPREAD_LIGHT);
-        if (!waited || (to = nx_spread_roomiest( cores, -1, t->load )) < 0) continue;
+        if (!waited || (to = nx_spread_roomiest( cores, -1, led, t->load )) < 0) continue;
         if (move->kind != NX_SPREAD_NONE && threads[move->thread].load >= t->load) continue;
         move->kind = NX_SPREAD_OFF_CORE3;
         move->thread = i;
@@ -174,7 +226,7 @@ static inline enum nx_spread_kind nx_spread_want( const struct nx_spread_core *c
      * heaviest of them but the one that leads its core moves, never the
      * busiest thread but the graphics workers (the game's main thread, or
      * whichever thread draws). Only to a core with at least two busy threads fewer, so that
-     * the move cannot simply be made back. */
+     * the move cannot simply be made back, and not to the main thread's core. */
     for (i = 0; i < count; i++)
     {
         const struct nx_spread_thread *t = &threads[i];
@@ -205,9 +257,9 @@ static inline enum nx_spread_kind nx_spread_want( const struct nx_spread_core *c
     to = -1;
     for (c = 0; c < NX_SPREAD_CORE3; c++)
     {
-        if (c == from || !cores[c].known || crowd[c] + 2 > crowd[from] ||
-            nx_spread_idle( &cores[c] ) < threads[pick].load + NX_SPREAD_ROOM) continue;
-        if (to < 0 || nx_spread_idle( &cores[c] ) > nx_spread_idle( &cores[to] )) to = c;
+        if (c == from || (led & (1u << c)) || !cores[c].known || crowd[c] + 2 > crowd[from] ||
+            nx_spread_room( &cores[c] ) < threads[pick].load + NX_SPREAD_ROOM) continue;
+        if (to < 0 || nx_spread_room( &cores[c] ) > nx_spread_room( &cores[to] )) to = c;
     }
     if (to < 0) return NX_SPREAD_NONE;
     move->kind = NX_SPREAD_APART;
@@ -259,7 +311,8 @@ static inline unsigned int nx_spread_busy( unsigned long long idle, unsigned lon
     return spent >= 1000 ? 0 : (unsigned int)(1000 - spent);
 }
 
-/* The [BALANCE] line for a move made: the thread, its cores, its load and why. */
+/* The [BALANCE] line for a move made: the thread, its cores, its load and why;
+ * "free" is the room the move went by (nx_spread_room). */
 static inline int nx_spread_describe( char *line, size_t size, const struct nx_spread_move *move,
                                       const struct nx_spread_thread *thread, const char *name,
                                       const struct nx_spread_core *cores, unsigned int number )
@@ -275,8 +328,8 @@ static inline int nx_spread_describe( char *line, size_t size, const struct nx_s
         if (from->known) snprintf( core3, sizeof(core3), "%u.%u%% busy", from->busy / 10, from->busy % 10 );
         else snprintf( core3, sizeof(core3), "not read" );
         return snprintf( line, size, "[BALANCE] spread %uw%s%s 3->%d %u.%u%%: waited on at priority 63, core 3 "
-                         "%s, core %d %u.%u%% idle (#%u)", thread->id, sep, name, move->to, thread->load / 10,
-                         thread->load % 10, core3, move->to, nx_spread_idle( to ) / 10, nx_spread_idle( to ) % 10,
+                         "%s, core %d %u.%u%% free (#%u)", thread->id, sep, name, move->to, thread->load / 10,
+                         thread->load % 10, core3, move->to, nx_spread_room( to ) / 10, nx_spread_room( to ) % 10,
                          number );
     case NX_SPREAD_BACK_CORE3:
         return snprintf( line, size, "[BALANCE] spread %uw%s%s %d->3 %u.%u%%: core %d %u.%u%% busy, no room on "
@@ -284,14 +337,14 @@ static inline int nx_spread_describe( char *line, size_t size, const struct nx_s
                          move->from, from->busy / 10, from->busy % 10, number );
     case NX_SPREAD_OVER:
         return snprintf( line, size, "[BALANCE] spread %uw%s%s %d->%d %u.%u%%: core %d %u.%u%% busy, core %d "
-                         "%u.%u%% idle (#%u)", thread->id, sep, name, move->from, move->to, thread->load / 10,
+                         "%u.%u%% free (#%u)", thread->id, sep, name, move->from, move->to, thread->load / 10,
                          thread->load % 10, move->from, from->busy / 10, from->busy % 10, move->to,
-                         nx_spread_idle( to ) / 10, nx_spread_idle( to ) % 10, number );
+                         nx_spread_room( to ) / 10, nx_spread_room( to ) % 10, number );
     case NX_SPREAD_APART:
         return snprintf( line, size, "[BALANCE] apart %uw%s%s %d->%d %u.%u%%: %u busy threads on core %d, core %d "
-                         "%u.%u%% idle (#%u)", thread->id, sep, name, move->from, move->to, thread->load / 10,
-                         thread->load % 10, move->crowd, move->from, move->to, nx_spread_idle( to ) / 10,
-                         nx_spread_idle( to ) % 10, number );
+                         "%u.%u%% free (#%u)", thread->id, sep, name, move->from, move->to, thread->load / 10,
+                         thread->load % 10, move->crowd, move->from, move->to, nx_spread_room( to ) / 10,
+                         nx_spread_room( to ) % 10, number );
     default:
         if (size) line[0] = 0;
         return 0;

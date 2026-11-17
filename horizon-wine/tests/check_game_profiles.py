@@ -76,6 +76,12 @@ def runtime_checks(runtime, launcher, settings):
     profiled = body.index('        else if (standard != option->default_choice)\n'
                           '            log_line( "[PROFILE] %s: %s=%s by default (%s)"', configured)
     assert standard < configured < profiled
+    # The options the game's settings set are named after the [FEX] line.
+    noted = body.index('        if (value == configured)\n', profiled)
+    assert noted < body.index('        length = snprintf( buffer + used, size - used, "%s=%s", option->name, value );\n',
+                              profiled)
+    assert runtime.index('    if (set_used) log_line( "[FEX] set in the game\'s settings (FEX options):%s", set );\n',
+                         env_end) < runtime.index('    return used;\n', env_end)
     assert runtime.index('fex_environment_size = runtime_fex_environment( target, fex_environment') < params
     # The launcher: the profile's translator shown where none is chosen, reset
     # to it, and a choice kept as one; FEX options shown, reset and left out

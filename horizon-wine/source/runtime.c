@@ -2098,6 +2098,11 @@ static size_t runtime_fex_environment( const char *target, char *buffer, size_t 
     char path[768], configured[64];
     size_t used = 0;
     const char *tso = "0", *multiblock = "1", *maxinst = "1000", *smc = "?";
+    /* The options the game's settings set, apart from the defaults and the
+     * profile's: DmC's user did not know of the FEX_MAXINST=2500 his run
+     * had. */
+    char set[512] = "";
+    size_t set_used = 0;
     int i;
 
     if (!runtime_fex) return 0;
@@ -2144,6 +2149,11 @@ static size_t runtime_fex_environment( const char *target, char *buffer, size_t 
         else if (standard != option->default_choice)
             log_line( "[PROFILE] %s: %s=%s by default (%s)", runtime_game_profile->name, option->name, value,
                       runtime_game_profile->why );
+        if (value == configured)
+        {
+            length = snprintf( set + set_used, sizeof(set) - set_used, " %s=%s", option->name, value );
+            if (length > 0 && (size_t)length < sizeof(set) - set_used) set_used += length;
+        }
         length = snprintf( buffer + used, size - used, "%s=%s", option->name, value );
         if (length < 0 || (size_t)length + 1 > size - used) return 0;
         used += length + 1;
@@ -2154,6 +2164,7 @@ static size_t runtime_fex_environment( const char *target, char *buffer, size_t 
         else if (option->id == NX_FEX_SMC) smc = option->values[nx_fex_option_choice( option, value )];
     }
     log_line( "[FEX] TSO=%s multiblock=%s maxinst=%s smc=%s", tso, multiblock, maxinst, smc );
+    if (set_used) log_line( "[FEX] set in the game's settings (FEX options):%s", set );
     return used;
 }
 
