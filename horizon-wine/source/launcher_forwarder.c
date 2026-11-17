@@ -283,7 +283,14 @@ void launcher_forwarder_update_all( struct ui *ui, const struct wine_nx_launcher
     if (!options->forwarders_outdated || !options->update_forwarders) return;
     snprintf( status, sizeof(status), "Updating %d forwarder%s for more game memory...", options->forwarders_outdated,
               options->forwarders_outdated == 1 ? "" : "s" );
-    if (run_job( ui, &job, status ))
+    if (run_job( ui, &job, status ) && options->restart_program)
+    {
+        ui_message( ui, "Forwarders updated",
+                    "Autorun's HOME Menu entries no longer record gameplay video, which gives games 96 MB more "
+                    "memory. Screenshots still work.\n\nAutorun now starts again to use it." );
+        options->restart_program();  /* returns only when it could not */
+    }
+    if (job.ok)
         ui_message( ui, "Forwarders updated",
                     "Autorun's HOME Menu entries no longer record gameplay video, which gives games 96 MB more "
                     "memory. Screenshots still work.\n\nStart Autorun again from the HOME Menu to use it." );

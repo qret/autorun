@@ -5461,6 +5461,8 @@ static int runtime_forwarder_stale( unsigned long long id, NacpStruct *nacp )
     return !wine_nx_forwarder_nacp_state( nacp, sizeof(*nacp), id );
 }
 
+#define RUNTIME_FORWARDER_RESTART_FILE WINE_NX_RUNTIME_ROOT "/forwarders-restarted.txt"
+
 static int runtime_find_stale_forwarders( void )
 {
     struct launcher_catalog *catalog = NULL;
@@ -5501,7 +5503,33 @@ static int runtime_find_stale_forwarders( void )
         log_line( "[FORWARDER] %016llx (%s) was built before this release (video capture on); the launcher updates it",
                   runtime_stale_forwarders[i].id, runtime_stale_forwarders[i].game_id ? "game shortcut" :
                   runtime_stale_forwarders[i].address_space_32bit ? "Autorun 32-bit" : "Autorun" );
+    /* All up to date: the next rebuild may start Autorun again once more. */
+    if (!count) remove( RUNTIME_FORWARDER_RESTART_FILE );
     return runtime_stale_forwarder_count = count;
+}
+
+/* After the forwarders are rebuilt, a new process of Autorun, which the console
+ * gives the memory of the new NACP (the same appletRestartProgram the layout
+ * retries use). A note on the card makes it once: should the forwarders still
+ * look outdated after it, Autorun says so instead of starting over and over. */
+static int launcher_restart_program( void )
+{
+    Result rc;
+
+    if (!access( RUNTIME_FORWARDER_RESTART_FILE, F_OK ))
+    {
+        log_line( "[FORWARDER] already started again once for the rebuilt forwarders; not again" );
+        return -1;
+    }
+    if (!write_line( RUNTIME_FORWARDER_RESTART_FILE, "1" )) return -1;
+    log_line( "[FORWARDER] starting Autorun again in a new process for the rebuilt forwarders" );
+    pthread_mutex_lock( &log_mutex );
+    if (log_file) fflush( log_file );
+    pthread_mutex_unlock( &log_mutex );
+    rc = appletRestartProgram( NULL, 0 );
+    /* On success the process ends in there. */
+    log_line( "[FORWARDER] the console refused a new process: rc=0x%x", (unsigned)rc );
+    return -1;
 }
 
 /* Rebuild each of them in place (forwarder.c, wine_nx_forwarder_update): one
@@ -5927,6 +5955,7 @@ int main( int argc, char **argv )
             .install_game_forwarder = launcher_install_game_forwarder,
             .forwarders_outdated = runtime_find_stale_forwarders(),
             .update_forwarders = launcher_update_forwarders,
+            .restart_program = appletGetAppletType() == AppletType_Application ? launcher_restart_program : NULL,
             .launch_error = launch_error,
             .schedule_restart = envHasNextLoad() ? launcher_schedule_restart : NULL,
 #ifdef WINE_NX_MESA_SWITCH

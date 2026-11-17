@@ -53,6 +53,7 @@ flags="-std=gnu11 -Wall -Wextra -Werror -fsanitize=address,undefined -fno-omit-f
 python3 "$root/horizon-wine/tests/check_cdrom.py"
 python3 "$root/horizon-wine/tests/check_list_touch.py"
 python3 "$root/horizon-wine/tests/check_gpu_cache.py"
+python3 "$root/horizon-wine/tests/check_forwarder_restart.py"
 TMPDIR="$build" python3 "$root/horizon-wine/tests/check_generals.py"
 TMPDIR="$build" python3 "$root/horizon-wine/tests/check_dxhr.py"
 TMPDIR="$build" python3 "$root/horizon-wine/tests/check_prince_resolution.py"

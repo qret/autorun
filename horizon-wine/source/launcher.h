@@ -54,6 +54,10 @@ struct wine_nx_launcher_options
      * how many could not be, with what to say in report. */
     int forwarders_outdated;
     int (*update_forwarders)( char *report, size_t size );
+    /* Start Autorun again in a new process, so the console sets the game's
+     * memory by the rebuilt NACP; returns only when it could not. NULL when
+     * not started as an application. */
+    int (*restart_program)( void );
     const char *launch_error;
     /* The global settings on entry, as the user left them on return. The
      * runtime keeps them; the launcher only says what they became. */
