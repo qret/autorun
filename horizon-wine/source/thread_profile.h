@@ -13,6 +13,8 @@ int wine_nx_four_cores_available( void );
 void wine_nx_thread_configure_cores( int enabled );
 /* After wine_nx_thread_configure_cores: thread spreading on or off (core_spread.h). */
 void wine_nx_thread_configure_spread( int enabled );
+/* The lock boost on or off (horizon_sync_lock.h), from lock-boost in the game's settings. */
+void wine_nx_lock_boost_configure( int enabled );
 void wine_nx_thread_set_name( unsigned int tid, const char *name );
 void wine_nx_thread_set_affinity( unsigned int tid, unsigned int mask );
 unsigned int wine_nx_thread_pipeline_begin( void );
@@ -415,6 +417,13 @@ static inline enum nx_prof_kind nx_prof_classify( int translated, int in_runtime
 static inline uint64_t nx_prof_svc_key( int svc, uint64_t caller )
 {
     return ((uint64_t)svc << 40) | (caller & 0xffffffffffull);
+}
+
+/* svcArbitrateLock and svcWaitProcessWideKeyAtomic: every call goes through
+ * the lock boost's wrapper (thread_profile.c), one frame above the stub. */
+static inline int nx_prof_svc_wrapped( int svc )
+{
+    return svc == 0x1a || svc == 0x1c;
 }
 
 #define NX_PROF_BUCKETS 512  /* a power of two */

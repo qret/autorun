@@ -219,12 +219,33 @@ static void test_reaper(void)
     assert( joined <= 200 );
 }
 
+/* GetCurrentProcessorNumber (horizon_thread_processor_index). */
+static void test_processor_index(void)
+{
+    /* The processor number: cores 0-2 are processors 0-2, core 3 one of them. */
+    assert( horizon_thread_processor_index( 7, 0, 3 ) == 0 );
+    assert( horizon_thread_processor_index( 7, 1, 3 ) == 1 );
+    assert( horizon_thread_processor_index( 7, 2, 3 ) == 2 );
+    assert( horizon_thread_processor_index( 7, 3, 3 ) < 3 );
+    /* A mask with a hole: processors are numbered by the set bits. */
+    assert( horizon_thread_processor_index( 6, 1, 2 ) == 0 );
+    assert( horizon_thread_processor_index( 6, 2, 2 ) == 1 );
+    assert( horizon_thread_processor_index( 6, 0, 2 ) < 2 );
+    assert( horizon_thread_processor_index( 6, 3, 2 ) < 2 );
+    /* Four cores in the mask, and nonsense, stay in range. */
+    assert( horizon_thread_processor_index( 15, 3, 4 ) == 3 );
+    assert( horizon_thread_processor_index( 7, 200, 3 ) < 3 );
+    assert( horizon_thread_processor_index( 7, 1, 0 ) == 0 );
+}
+
 int main(void)
 {
     test_thread_state();
     test_mutex();
     test_keyed_events();
     test_reaper();
-    puts( "Horizon threads: exit codes, start gate, mutex ownership/abandonment, keyed rendezvous, reaper passed" );
+    test_processor_index();
+    puts( "Horizon threads: exit codes, start gate, mutex ownership/abandonment, keyed rendezvous, reaper, "
+          "processor numbers passed" );
     return 0;
 }

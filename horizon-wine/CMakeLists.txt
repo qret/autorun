@@ -923,13 +923,13 @@ if(WINE_NX_SWAP_POC)
             svcReplyAndReceive svcReplyAndReceiveWithUserBuffer svcSendAsyncRequestWithUserBuffer
             svcCreateTransferMemory nvioctlNvmap_Alloc nvMapCreate svcSetMemoryAttribute svcMapMemory
             svcMapDeviceAddressSpace svcMapDeviceAddressSpaceByForce svcMapDeviceAddressSpaceAligned
-            svcWaitForAddress svcSignalToAddress svcArbitrateLock svcArbitrateUnlock
-            svcWaitProcessWideKeyAtomic svcSignalProcessWideKey)
+            svcWaitForAddress svcSignalToAddress svcArbitrateUnlock svcSignalProcessWideKey)
         target_link_options(wine-nx-runtime PRIVATE "-Wl,--wrap=${symbol}")
     endforeach()
 endif()
+# svcArbitrateLock and svcWaitProcessWideKeyAtomic: the lock boost (thread_profile.c).
 target_link_options(wine-nx-runtime PRIVATE -Wl,--gc-sections -Wl,--wrap=svcCreateThread
-    -Wl,--wrap=svcSetThreadCoreMask
+    -Wl,--wrap=svcSetThreadCoreMask -Wl,--wrap=svcArbitrateLock -Wl,--wrap=svcWaitProcessWideKeyAtomic
     -Wl,--wrap=svcInvalidateProcessDataCache
     -Wl,--wrap=virtmemFindAslr -Wl,--wrap=virtmemFindCodeMemory
     -Wl,--wrap=virtmemFindStack -Wl,--wrap=virtmemAddReservation -Wl,--wrap=virtmemRemoveReservation)

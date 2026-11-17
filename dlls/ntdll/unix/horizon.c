@@ -62,6 +62,7 @@
 #include "horizon_msg_queue.h"
 #include "horizon_win_timers.h"
 #include "horizon_threads.h"
+#include "horizon_sync_lock.h"
 #include "horizon_registry.h"
 #include "horizon_read_redirect.h"
 #include "horizon_window_redirect.h"
@@ -3615,6 +3616,63 @@ static pthread_mutex_t horizon_server_objects_mutex = PTHREAD_MUTEX_INITIALIZER;
  * each change that can signal an object wakes them. */
 static pthread_cond_t horizon_server_objects_cond = PTHREAD_COND_INITIALIZER;
 static unsigned int horizon_server_sleepers;  /* guarded by horizon_server_objects_mutex */
+
+/* [SYNC] lock (thread_profile.c, horizon_sync_lock.h): what the object lock
+ * costs, profiler or not. Every request on a server object takes it, and a
+ * holder the kernel does not run holds up all of them. From here on in this
+ * file pthread_mutex_lock, pthread_mutex_unlock and condvarWaitTimeout count
+ * this lock and pass any other straight on: changing its two hundred callers
+ * would leave every merge from upstream to redo. A wait for the lock inside a
+ * condition variable, after the wake-up, is not seen here; the profiler shows
+ * it as svc 0x1c. */
+struct nx_sync_lock_stats wine_nx_sync_lock_stats;
+/* When the holder took it, or 0 when it was not counted; under the lock. */
+static unsigned long long horizon_server_lock_since;
+
+static inline int horizon_server_lock_counted( pthread_mutex_t *mutex )
+{
+    unsigned long long start = 0;
+    int waited = 0, ret;
+
+    if (mutex != &horizon_server_objects_mutex) return (pthread_mutex_lock)( mutex );
+    if ((pthread_mutex_trylock)( mutex ))
+    {
+        start = armGetSystemTick();
+        if ((ret = (pthread_mutex_lock)( mutex ))) return ret;
+        waited = 1;
+    }
+    horizon_server_lock_since = armGetSystemTick();
+    nx_sync_lock_taken( &wine_nx_sync_lock_stats, waited, waited ? horizon_server_lock_since - start : 0 );
+    return 0;
+}
+
+static inline int horizon_server_unlock_counted( pthread_mutex_t *mutex )
+{
+    if (mutex == &horizon_server_objects_mutex && horizon_server_lock_since)
+    {
+        nx_sync_lock_held( &wine_nx_sync_lock_stats, armGetSystemTick() - horizon_server_lock_since );
+        horizon_server_lock_since = 0;
+    }
+    return (pthread_mutex_unlock)( mutex );
+}
+
+/* A sleep lets the lock go: the hold ends there, and starts again on waking. */
+static inline Result horizon_server_cond_wait_counted( CondVar *cond, Mutex *mutex, u64 timeout )
+{
+    Result rc;
+
+    if (mutex != &horizon_server_objects_mutex.normal) return (condvarWaitTimeout)( cond, mutex, timeout );
+    if (horizon_server_lock_since)
+        nx_sync_lock_held( &wine_nx_sync_lock_stats, armGetSystemTick() - horizon_server_lock_since );
+    rc = (condvarWaitTimeout)( cond, mutex, timeout );
+    horizon_server_lock_since = armGetSystemTick();
+    return rc;
+}
+
+#define pthread_mutex_lock( mutex ) horizon_server_lock_counted( mutex )
+#define pthread_mutex_unlock( mutex ) horizon_server_unlock_counted( mutex )
+#define condvarWaitTimeout( cond, mutex, timeout ) horizon_server_cond_wait_counted( cond, mutex, timeout )
+
 static struct horizon_sync_waiter *horizon_sync_waiters;
 static void horizon_sync_notify_object_locked( struct horizon_server_object *object, int satisfy );
 static void horizon_sync_notify_async_locked(void);
@@ -4188,6 +4246,20 @@ unsigned int horizon_get_processor_count(void)
     unsigned int count = count_mask_bits( horizon_get_system_affinity_mask() );
 
     return count ? count : 1;
+}
+
+/* NtGetCurrentProcessorNumber: the kernel's answer, one system call. Without
+ * sched_getcpu Wine asked the server for the thread's Windows affinity, 0x7
+ * unless the program set one, and gave its lowest bit, so always processor 0,
+ * at 16-35 us a call: Mafia II asks up to 10,000 times a second. Counted for
+ * [SYNC] lock's cpu_number. */
+unsigned long long wine_nx_processor_number_calls;
+
+unsigned int horizon_get_current_processor_number(void)
+{
+    __atomic_add_fetch( &wine_nx_processor_number_calls, 1, __ATOMIC_RELAXED );
+    return horizon_thread_processor_index( horizon_get_system_affinity_mask(), svcGetCurrentProcessorNumber(),
+                                           horizon_get_processor_count() );
 }
 
 /* There is no sysinfo or /proc/meminfo on Horizon. The memory this process may
