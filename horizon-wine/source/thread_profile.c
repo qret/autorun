@@ -27,6 +27,7 @@
 #include <switch.h>
 
 #include "thread_profile.h"
+#include "core_spread.h"
 
 #define NX_PROF_MAX_THREADS  128
 #define WINE_NX_STOP_SUSPEND 1
@@ -69,6 +70,8 @@ struct nx_prof_thread
     int fixed;      /* the program chose its cores */
     int helper;
     int migratable;
+    int spread;                 /* a graphics worker taken off core 3 (core_spread.h) */
+    unsigned int spread_hold;   /* balancer rounds before it moves again */
     char name[32];
     s32 app_core, app_priority;
     u64 app_mask;
@@ -87,6 +90,7 @@ extern void horizon_follow_thread_cores( void *teb, unsigned int mask ) __attrib
 static __thread int affinity_fixed;
 int wine_nx_balance_enabled = 1;
 static int four_cores_enabled;
+static int spread_enabled = 1;
 
 struct nx_prof_row
 {
@@ -150,6 +154,15 @@ void wine_nx_thread_configure_cores( int enabled )
     wine_nx_runtime_trace( four_cores_enabled ? "[CORES] graphics workers may use core 3 at priority 63" :
                            enabled ? "[CORES] core 3 unavailable; reinstall the Autorun forwarder and restart" :
                                      "[CORES] application cores 0-2" );
+}
+
+/* thread-spread=0 in a game's settings: the balancer alone, as before. */
+void wine_nx_thread_configure_spread( int enabled )
+{
+    spread_enabled = enabled;
+    wine_nx_runtime_trace( enabled ? "[CORES] thread spread on: graphics workers leave core 3 while cores 0-2 have "
+                                     "room, busy neighbours are moved apart"
+                                   : "[CORES] thread spread off (thread-spread=0)" );
 }
 
 static int offload_thread_locked( struct nx_prof_thread *thread )
@@ -264,7 +277,8 @@ void wine_nx_thread_set_name( unsigned int tid, const char *name )
         }
         else if (nx_thread_graphics_worker( name ))
         {
-            if ((moved = offload_thread_locked( thread )))
+            /* One the spread took off core 3 stays where it was put. */
+            if (!thread->spread && (moved = offload_thread_locked( thread )))
                 snprintf( line, sizeof(line), "[CORES] %u %s: %s", tid, name,
                           moved > 0 ? "core 3, priority 63" : "could not offload graphics worker" );
         }
@@ -1515,23 +1529,177 @@ void wine_nx_thread_affinity_fixed( void )
     pthread_mutex_unlock( &registry_mutex );
 }
 
+/* Thread spreading (core_spread.h): how idle each core was, and one move a
+ * round at most beside the balancer's. */
+#define NX_SPREAD_LOG_ROUNDS 5  /* a [CORES] line every 10 s */
+
+static struct nx_spread_core spread_cores[NX_SPREAD_CORES];
+static struct nx_spread_state spread_state;
+static unsigned int spread_moves[NX_SPREAD_APART + 1];
+
+/* The kernel gives a core's idle tick count only to a thread running on that
+ * core (svcGetInfo InfoType_IdleTickCount; libnx: "only usable with current
+ * thread's core"). The calling thread goes there on a one-core mask, reads it
+ * and says when; a core it does not reach in a few tries is not read. */
+static int core_idle_read( unsigned int core, u64 *idle, u64 *when )
+{
+    unsigned int tries;
+
+    if (R_FAILED( __real_svcSetThreadCoreMask( CUR_THREAD_HANDLE, (s32)core, 1u << core ) )) return 0;
+    for (tries = 0; tries < 4; tries++)
+    {
+        if (R_SUCCEEDED( svcGetInfo( idle, InfoType_IdleTickCount, INVALID_HANDLE, core ) ))
+        {
+            *when = armGetSystemTick();
+            return 1;
+        }
+        svcSleepThread( 0 );
+    }
+    return 0;
+}
+
+/* Each core's busy share since the last call, into spread_cores, by the
+ * balancer's thread (the log flusher, every two seconds), which visits cores
+ * 0-2, and 3 where graphics workers may use it, for a few microseconds each
+ * and then goes back to its own cores. The idle count sees what the thread
+ * list cannot: the system's threads, the GPU driver's, the audio's. Every
+ * NX_SPREAD_LOG_ROUNDS calls a [CORES] line gives the shares over that time
+ * and the moves made so far. */
+static void spread_measure( void )
+{
+    static u64 last_idle[NX_SPREAD_CORES], last_when[NX_SPREAD_CORES];
+    static u64 sum_idle[NX_SPREAD_CORES], sum_span[NX_SPREAD_CORES];
+    static unsigned int rounds, unread;
+    struct nx_spread_core shown[NX_SPREAD_CORES];
+    unsigned int c, count = four_cores_enabled ? NX_SPREAD_CORES : NX_SPREAD_CORE3, read = 0;
+    u64 process_mask, mask, idle, when;
+    char line[NX_PROF_LINE];
+    s32 core;
+
+    for (c = 0; c < NX_SPREAD_CORES; c++) spread_cores[c].known = 0;
+    if (R_FAILED( svcGetInfo( &process_mask, InfoType_CoreMask, CUR_PROCESS_HANDLE, 0 ) ) ||
+        R_FAILED( svcGetThreadCoreMask( &core, &mask, CUR_THREAD_HANDLE ) )) return;
+    for (c = 0; c < count; c++)
+    {
+        if (!(process_mask & (1ull << c)) || !core_idle_read( c, &idle, &when ))
+        {
+            last_when[c] = 0;
+            continue;
+        }
+        read++;
+        if (last_when[c] && when > last_when[c] && idle >= last_idle[c])
+        {
+            spread_cores[c].busy = nx_spread_busy( idle, last_idle[c], when - last_when[c] );
+            spread_cores[c].known = 1;
+            sum_idle[c] += idle - last_idle[c];
+            sum_span[c] += when - last_when[c];
+        }
+        last_idle[c] = idle;
+        last_when[c] = when;
+    }
+    __real_svcSetThreadCoreMask( CUR_THREAD_HANDLE, core, (u32)mask );
+    if (!read && !unread++)
+        wine_nx_runtime_trace( "[CORES] idle ticks could not be read; thread spread has nothing to go by" );
+    if (++rounds % NX_SPREAD_LOG_ROUNDS) return;
+    for (c = 0; c < NX_SPREAD_CORES; c++)
+    {
+        shown[c].known = sum_span[c] != 0;
+        shown[c].busy = nx_spread_busy( sum_idle[c], 0, sum_span[c] );
+        sum_idle[c] = sum_span[c] = 0;
+    }
+    nx_spread_cores_line( line, sizeof(line), shown, count, NX_SPREAD_LOG_ROUNDS * 2,
+                          spread_enabled && wine_nx_balance_enabled, spread_moves );
+    wine_nx_runtime_trace( line );
+}
+
+/* One round of the rules, with the loads the balancer has just measured, by
+ * registry slot. Writes the [BALANCE] line of a move made, or nothing. */
+static void spread_round_locked( const unsigned int *loads, char *line, size_t size )
+{
+    /* Off the flusher's stack, which the balancer already fills: the
+     * registry's lock guards them. */
+    static struct nx_spread_thread threads[NX_PROF_MAX_THREADS];
+    static unsigned int owner[NX_PROF_MAX_THREADS];
+    unsigned int count = 0, i, j;
+    struct nx_prof_thread *thread;
+    struct nx_spread_move move;
+    int done = 0;
+    u64 mask;
+    s32 core;
+
+    line[0] = 0;
+    for (i = 0; i < NX_PROF_MAX_THREADS; i++)
+    {
+        struct nx_spread_thread *t = &threads[count];
+
+        thread = &registry[i];
+        if (!thread->handle || thread->kind != 'w') continue;
+        memset( t, 0, sizeof(*t) );
+        t->id = thread->tid;
+        t->load = loads[i];
+        t->core = -1;
+        t->graphics = nx_thread_graphics_worker( thread->name );
+        t->helper = thread->helper;
+        t->spread = thread->spread;
+        t->fixed = thread->fixed || thread->migratable;
+        t->hold = thread->spread_hold;
+        if (R_SUCCEEDED( svcGetThreadCoreMask( &core, &mask, thread->handle ) ) && mask && !(mask & (mask - 1)))
+            t->core = __builtin_ctzll( mask );
+        for (j = 0; j < NX_PROF_MAX_THREADS; j++)
+            if (registry[j].handle && registry[j].kind == 's' && registry[j].tid == thread->tid) t->load += loads[j];
+        owner[count++] = i;
+    }
+    if (nx_spread_step( &spread_state, spread_cores, four_cores_enabled, threads, count, &move ) == NX_SPREAD_NONE)
+        return;
+    thread = &registry[owner[move.thread]];
+    switch (move.kind)
+    {
+    case NX_SPREAD_OFF_CORE3:
+        /* Its priority from before core 3, on the one core. */
+        if ((done = restore_thread_locked( thread, move.to, 1u << move.to ))) thread->spread = 1;
+        break;
+    case NX_SPREAD_BACK_CORE3:
+        if ((done = offload_thread_locked( thread ) > 0)) thread->spread = 0;
+        break;
+    default:
+        done = R_SUCCEEDED( svcSetThreadCoreMask( thread->handle, move.to, 1u << move.to ) );
+        if (done && thread->teb && &horizon_follow_thread_cores)
+            horizon_follow_thread_cores( (void *)(uintptr_t)thread->teb, 1u << move.to );
+        break;
+    }
+    if (!done)
+    {
+        snprintf( line, size, "[BALANCE] spread %uw: could not move it %d->%d", thread->tid, move.from, move.to );
+        return;
+    }
+    thread->spread_hold = NX_SPREAD_HOLD;
+    spread_moves[move.kind]++;
+    nx_spread_describe( line, size, &move, &threads[move.thread], thread->name, spread_cores,
+                        spread_moves[move.kind] );
+}
+
 /* Threads start pinned round-robin (horizon_pin_current_thread), before anyone
  * knows which will be busy: in NFSU2 the Direct3D drawing thread shared its
  * core with a worker and server threads while another core idled, and the main
  * thread ran on any core. This measures the last two seconds and moves threads
  * when that clearly lowers the busiest core's load, or when a busy thread is on
- * no single core. A server connection thread's load counts for its client. */
+ * no single core. A server connection thread's load counts for its client.
+ * In a round where it moves nothing, thread spreading may make one move of its
+ * own (core_spread.h); a thread the spread moved is left alone for a while. */
 void wine_nx_thread_balance( void )
 {
     static u64 last;
     struct nx_balance_thread balance[NX_PROF_MAX_THREADS];
     unsigned int loads[NX_PROF_MAX_THREADS], owner[NX_PROF_MAX_THREADS], core_ids[NX_BALANCE_MAX_CORES];
-    unsigned int cores = 0, count = 0, before, after, i, j;
+    unsigned int cores = 0, count = 0, before = 0, after = 0, i, j;
     u64 now = armGetSystemTick(), interval = last ? now - last : 0, process_mask, mask;
-    char line[NX_PROF_LINE + 24];
-    int len, urgent = 0;
+    char line[NX_PROF_LINE + 24], spread_line[NX_PROF_LINE];
+    int len, urgent = 0, moved = 0;
 
     last = now;
+    spread_line[0] = 0;
+    /* Outside the registry's lock: the thread visits every core. */
+    spread_measure();
     if (!wine_nx_balance_enabled || R_FAILED( svcGetInfo( &process_mask, InfoType_CoreMask, CUR_PROCESS_HANDLE, 0 ) ))
         return;
     process_mask &= 7;
@@ -1547,6 +1715,7 @@ void wine_nx_thread_balance( void )
         ticks = thread_ticks( registry[i].handle );
         loads[i] = nx_prof_permille( ticks, registry[i].balance_ticks, interval );
         registry[i].balance_ticks = ticks;
+        if (registry[i].spread_hold) registry[i].spread_hold--;
     }
     for (i = 0; interval && cores > 1 && i < NX_PROF_MAX_THREADS; i++)
     {
@@ -1555,7 +1724,7 @@ void wine_nx_thread_balance( void )
 
         if (!thread->handle || thread->kind != 'w' || thread->helper) continue;
         balance[count].load = loads[i];
-        balance[count].fixed = thread->fixed || thread->migratable;
+        balance[count].fixed = thread->fixed || thread->migratable || thread->spread_hold;
         balance[count].core = -1;
         if (R_SUCCEEDED( svcGetThreadCoreMask( &core, &mask, thread->handle ) ) && mask && !(mask & (mask - 1)))
             for (j = 0; j < cores; j++) if (mask == 1ull << core_ids[j]) balance[count].core = (int)j;
@@ -1565,15 +1734,16 @@ void wine_nx_thread_balance( void )
         if (balance[count].core < 0 && !balance[count].fixed && balance[count].load >= 2 * NX_BALANCE_LIGHT) urgent = 1;
         owner[count++] = i;
     }
-    if (!count)
+    if (count)
     {
-        pthread_mutex_unlock( &registry_mutex );
-        return;
+        after = nx_balance_assign( balance, count, cores, &before );
+        moved = urgent || after + 5 * NX_BALANCE_SLACK / 3 < before;
     }
-    after = nx_balance_assign( balance, count, cores, &before );
-    if (!urgent && after + 5 * NX_BALANCE_SLACK / 3 >= before)
+    if (!moved)
     {
+        if (spread_enabled && interval) spread_round_locked( loads, spread_line, sizeof(spread_line) );
         pthread_mutex_unlock( &registry_mutex );
+        if (spread_line[0]) wine_nx_runtime_trace( spread_line );
         return;
     }
     len = appendf( line, 0, "[BALANCE] busiest core %u.%u%% -> %u.%u%%:", before / 10, before % 10, after / 10, after % 10 );
