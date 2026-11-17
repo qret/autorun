@@ -5227,8 +5227,8 @@ static void log_line_plain( const char *line )
     log_line( "%s", line );
 }
 
-/* Build the forwarder that starts this NRO with 39 or 32 bits, and install it. */
-static unsigned int launcher_install_forwarder_space( int address_space_32bit, const char **step )
+/* What the forwarder that starts this NRO with 39 or 32 bits is built from. */
+static struct wine_nx_forwarder runtime_forwarder_request( int address_space_32bit )
 {
     struct wine_nx_forwarder request =
     {
@@ -5240,6 +5240,14 @@ static unsigned int launcher_install_forwarder_space( int address_space_32bit, c
         .icon_size = address_space_32bit ? wine_nx_icon_32bit_size : wine_nx_icon_any_size,
         .address_space_32bit = address_space_32bit,
     };
+
+    return request;
+}
+
+/* Build the forwarder that starts this NRO with 39 or 32 bits, and install it. */
+static unsigned int launcher_install_forwarder_space( int address_space_32bit, const char **step )
+{
+    struct wine_nx_forwarder request = runtime_forwarder_request( address_space_32bit );
     unsigned int rc;
 
     wine_nx_forwarder_report = log_line_plain;
@@ -5406,6 +5414,135 @@ static unsigned int launcher_install_game_forwarder( const struct wine_nx_forwar
     return wine_nx_forwarder_install( request, step );
 }
 
+/* The forwarders on the HOME menu built before this release (forwarder.h):
+ * every one once said video capture was automatic, and am took 96 MB of
+ * the application pool for its recording buffer before Autorun started. The
+ * launcher rebuilds them in place when it comes up (launcher_forwarder.c,
+ * launcher_forwarder_update_all) -- the same request the buttons that made
+ * them send, with a game shortcut's own name, author and icon read back from
+ * the console. Game shortcuts first, Autorun 32-bit next, and the forwarder
+ * this process may well be running from last. */
+struct runtime_stale_forwarder
+{
+    unsigned long long id;
+    unsigned int game_id;   /* 0 for Autorun and Autorun 32-bit */
+    int address_space_32bit;
+};
+static struct runtime_stale_forwarder *runtime_stale_forwarders;
+static int runtime_stale_forwarder_count;
+
+/* 1 when the console has this forwarder and it is ours, built before. */
+static int runtime_forwarder_stale( unsigned long long id, NacpStruct *nacp )
+{
+    if (wine_nx_forwarder_read_control( id, nacp, sizeof(*nacp), NULL, NULL )) return 0;
+    return !wine_nx_forwarder_nacp_state( nacp, sizeof(*nacp), id );
+}
+
+static int runtime_find_stale_forwarders( void )
+{
+    struct launcher_catalog *catalog = NULL;
+    NacpStruct *nacp;
+    int i, bits, count = 0;
+
+    /* ns and ncm are an application's to use; the album the homebrew menu
+     * runs in is left alone. */
+    if (appletGetAppletType() != AppletType_Application) return 0;
+    if (!(nacp = malloc( sizeof(*nacp) ))) return 0;
+    if (!(runtime_stale_forwarders = calloc( LAUNCHER_MAX_ENTRIES + 2, sizeof(*runtime_stale_forwarders) )))
+    {
+        free( nacp );
+        return 0;
+    }
+    /* Held open across the questions, rather than opened for each. */
+    if (R_FAILED( nsInitialize() )) { free( nacp ); return 0; }
+    if ((catalog = malloc( sizeof(*catalog) )) &&
+        launcher_catalog_load( catalog, RUNTIME_DIR "/" LAUNCHER_CATALOG_FILE ) == LAUNCHER_CATALOG_OK)
+        for (i = 0; i < catalog->count && count < LAUNCHER_MAX_ENTRIES; i++)
+        {
+            unsigned long long id = wine_nx_forwarder_game_title_id( catalog->entries[i].id );
+
+            if (catalog->entries[i].id && runtime_forwarder_stale( id, nacp ))
+                runtime_stale_forwarders[count++] = (struct runtime_stale_forwarder){ id, catalog->entries[i].id, 0 };
+        }
+    free( catalog );
+    for (bits = 32; bits <= 39; bits += 7)
+    {
+        unsigned long long id = wine_nx_forwarder_title_id_space( RUNTIME_DIR "/wine-nx-runtime.nro", NULL, bits == 32 );
+
+        if (runtime_forwarder_stale( id, nacp ))
+            runtime_stale_forwarders[count++] = (struct runtime_stale_forwarder){ id, 0, bits == 32 };
+    }
+    nsExit();
+    free( nacp );
+    for (i = 0; i < count; i++)
+        log_line( "[FORWARDER] %016llx (%s) was built before this release (video capture on); the launcher updates it",
+                  runtime_stale_forwarders[i].id, runtime_stale_forwarders[i].game_id ? "game shortcut" :
+                  runtime_stale_forwarders[i].address_space_32bit ? "Autorun 32-bit" : "Autorun" );
+    return runtime_stale_forwarder_count = count;
+}
+
+/* Rebuild each of them in place (forwarder.c, wine_nx_forwarder_update): one
+ * that cannot be is left as it was and still starts. Returns how many could
+ * not be, with the first of them in report. */
+static int launcher_update_forwarders( char *report, size_t size )
+{
+    int i, failed = 0;
+
+    report[0] = 0;
+    wine_nx_forwarder_report = log_line_plain;
+    for (i = 0; i < runtime_stale_forwarder_count; i++)
+    {
+        const struct runtime_stale_forwarder *stale = &runtime_stale_forwarders[i];
+        struct wine_nx_forwarder request = runtime_forwarder_request( stale->address_space_32bit );
+        NacpStruct *nacp = NULL;
+        unsigned char *icon = NULL;
+        size_t icon_size = 0;
+        char name[0x200] = "", author[0x100] = "";
+        const char *label = stale->game_id ? "a game shortcut" : request.name;
+        const char *step = NULL;
+        unsigned int rc = 0;
+
+        if (stale->game_id)
+        {
+            /* The shortcut's own name, author and icon, as the user made it. */
+            step = "reading the installed shortcut";
+            if (!(nacp = malloc( sizeof(*nacp) ))) rc = MAKERESULT( Module_Libnx, LibnxError_OutOfMemory );
+            else if (!(rc = wine_nx_forwarder_read_control( stale->id, nacp, sizeof(*nacp), &icon, &icon_size )))
+            {
+                const NacpLanguageEntry *titles = (const NacpLanguageEntry *)nacp;
+
+                snprintf( name, sizeof(name), "%.*s", (int)sizeof(titles[0].name), titles[0].name );
+                snprintf( author, sizeof(author), "%.*s", (int)sizeof(titles[0].author), titles[0].author );
+                if (name[0]) label = name;
+                request = (struct wine_nx_forwarder){ .nro_path = AUTORUN_NRO, .name = name, .author = author,
+                    .icon = icon, .icon_size = icon_size, .game_id = stale->game_id };
+                if (!icon || !icon_size)
+                {
+                    request.icon = wine_nx_icon_any;
+                    request.icon_size = wine_nx_icon_any_size;
+                }
+            }
+        }
+        if (!rc) rc = wine_nx_forwarder_update( &request, &step );
+        log_line( "[FORWARDER] update %016llx (%s): rc=0x%x%s%s", stale->id, label, rc,
+                  rc && step ? " while " : "", rc && step ? step : "" );
+        if (rc && !failed++)
+            snprintf( report, size, "%s: the console refused while %s (0x%X).", label,
+                      step ? step : "updating it", rc );
+        free( icon );
+        free( nacp );
+    }
+    if (failed)
+    {
+        size_t used = strlen( report );
+
+        snprintf( report + used, size - used, "\n\n%d of %d HOME Menu entries could not be updated. They start "
+                  "as before, with 96 MB less memory for games; Autorun tries again when it next starts.",
+                  failed, runtime_stale_forwarder_count );
+    }
+    return failed;
+}
+
 static int runtime_forwarded_game( char *target, size_t size )
 {
     struct autorun_game_launch launch = {0};
@@ -5442,6 +5579,33 @@ static unsigned long long runtime_title_id( void )
 
     if (R_FAILED( svcGetInfo( &id, InfoType_ProgramId, CUR_PROCESS_HANDLE, 0 ) )) return 0;
     return id;
+}
+
+/* What the NACP of the title this process started as says about recording:
+ * with 2, am gave 96 MB of the application pool to the recording buffer
+ * before this process started, and [INIT] memory= is that much lower. A
+ * forwarder from an early build, or a game taken over from the homebrew menu. */
+static void runtime_log_video_capture( void )
+{
+    unsigned long long id = runtime_title_id();
+    NacpStruct *nacp;
+    unsigned int rc;
+    int state;
+
+    if (appletGetAppletType() != AppletType_Application || !id || !(nacp = malloc( sizeof(*nacp) ))) return;
+    rc = wine_nx_forwarder_read_control( id, nacp, sizeof(*nacp), NULL, NULL );
+    if (rc) log_line( "[FORWARDER] this title's NACP could not be read: rc=0x%x", rc );
+    else
+    {
+        state = wine_nx_forwarder_nacp_state( nacp, sizeof(*nacp), id );
+        log_line( "[FORWARDER] this title's video capture: %u (%s); %s", nacp->video_capture,
+                  nacp->video_capture == 2 ? "automatic: 96 MB of the application pool went to the recording buffer" :
+                  nacp->video_capture == 1 ? "manual: nothing is set aside unless the program asks" :
+                  nacp->video_capture == 0 ? "off: the application pool keeps the 96 MB" : "unknown",
+                  state > 0 ? "an Autorun forwarder as built now" :
+                  !state ? "an Autorun forwarder built before this release" : "not an Autorun forwarder" );
+    }
+    free( nacp );
 }
 
 static void runtime_boost_thread_limit(void)
@@ -5543,6 +5707,7 @@ int main( int argc, char **argv )
     log_line( "[BUILD] %s from %s (address space %d bits)", WINE_NX_RUNTIME_BUILD, own_nro,
               runtime_address_space_bits() );
     log_line( "[LOWVA] forwarder title %016llx", runtime_title_id() );
+    runtime_log_video_capture();
     low_window_available = wine_nx_low_window_probe( log_line_plain );
     /* Without the low window, whether this console has room for the alias
      * window: a game set to Window then runs here (launcher.c). */
@@ -5737,6 +5902,8 @@ int main( int argc, char **argv )
             .title_installed = launcher_title_installed,
             .launch_title = launcher_launch_title,
             .install_game_forwarder = launcher_install_game_forwarder,
+            .forwarders_outdated = runtime_find_stale_forwarders(),
+            .update_forwarders = launcher_update_forwarders,
             .launch_error = launch_error,
             .schedule_restart = envHasNextLoad() ? launcher_schedule_restart : NULL,
 #ifdef WINE_NX_MESA_SWITCH

@@ -796,7 +796,12 @@ static void nacp_build( NacpStruct *nacp, const char *name, const char *author, 
     nacp->user_account_switch_lock = 0;
     nacp->add_on_content_registration_type = 1; /* on demand */
     nacp->screenshot = 0;                       /* allowed */
-    nacp->video_capture = 2;                    /* automatic */
+    /* Not recorded: with 2 (automatic) am takes the 96 MB recording buffer out
+     * of the application pool before the game starts (forwarder.h). Holding
+     * the capture button for the last 30 seconds is what goes; screenshots
+     * stay. sphaira writes 0 here too when its forwarder's video capture is
+     * turned off. */
+    nacp->video_capture = WINE_NX_FORWARDER_VIDEO_CAPTURE;
     nacp->logo_type = 2;
     nacp->logo_handling = 0;
     nacp->data_loss_confirmation = 0;
@@ -820,6 +825,49 @@ static void nacp_build( NacpStruct *nacp, const char *name, const char *author, 
     nacp->user_account_save_data_journal_size_max = 0;
     nacp->device_save_data_size_max = 0;
     nacp->device_save_data_journal_size_max = 0;
+}
+
+int wine_nx_forwarder_nacp_state( const void *data, size_t size, unsigned long long tid )
+{
+    const NacpStruct *nacp = data;
+
+    if (!nacp || size < sizeof(*nacp) || !tid) return -1;
+    if (nacp->presence_group_id != tid || nacp->save_data_owner_id != tid ||
+        memcmp( &nacp->application_error_code_category, "autorun", 7 ))
+        return -1;
+    return nacp->video_capture == WINE_NX_FORWARDER_VIDEO_CAPTURE;
+}
+
+unsigned int wine_nx_forwarder_read_control( unsigned long long tid, void *nacp, size_t nacp_size,
+                                             unsigned char **icon, size_t *icon_size )
+{
+    NsApplicationControlData *data;
+    u64 actual = 0;
+    Result rc;
+
+    if (icon) *icon = NULL;
+    if (icon_size) *icon_size = 0;
+    if (!nacp || nacp_size < sizeof(data->nacp)) return MAKERESULT( Module_Libnx, LibnxError_BadInput );
+    if (!(data = malloc( sizeof(*data) ))) return MAKERESULT( Module_Libnx, LibnxError_OutOfMemory );
+    if (R_FAILED( rc = nsInitialize() )) { free( data ); return rc; }
+    /* From the cache when ns has it there, as the home menu reads it: one
+     * that is out of date is only rebuilt once more for nothing. */
+    rc = nsGetApplicationControlData( NsApplicationControlSource_Storage, tid, data, sizeof(*data), &actual );
+    nsExit();
+    if (R_SUCCEEDED( rc ) && actual < sizeof(data->nacp)) rc = MAKERESULT( Module_Libnx, LibnxError_BadInput );
+    if (R_SUCCEEDED( rc ))
+    {
+        size_t bytes = actual - sizeof(data->nacp);
+
+        memcpy( nacp, &data->nacp, sizeof(data->nacp) );
+        if (icon && bytes && bytes <= sizeof(data->icon) && (*icon = malloc( bytes )))
+        {
+            memcpy( *icon, data->icon, bytes );
+            if (icon_size) *icon_size = bytes;
+        }
+    }
+    free( data );
+    return rc;
 }
 
 /***********************************************************************
@@ -959,8 +1007,27 @@ unsigned long long wine_nx_forwarder_game_title_id( unsigned int game_id )
     return wine_nx_forwarder_title_id( AUTORUN_NRO, args );
 }
 
+/* Takes away what an update registered when it cannot finish: nothing the
+ * entry uses, since it was not switched over to them. */
+static void forget_written( NcmStorageId storage_id, u8 hashes[3][SHA256_HASH_SIZE], const int *written )
+{
+    NcmContentStorage storage;
+    int i;
+
+    if (R_FAILED( ncmOpenContentStorage( &storage, storage_id ) )) return;
+    for (i = 0; i < 3; i++)
+    {
+        NcmContentId content_id;
+
+        if (!written[i]) continue;
+        memcpy( &content_id, hashes[i], sizeof(content_id) );
+        ncmContentStorageDelete( &storage, &content_id );
+    }
+    ncmContentStorageClose( &storage );
+}
+
 static Result forwarder_build_and_install( const struct wine_nx_forwarder *request, u64 tid, u64 old_tid,
-                                           u64 plain_tid, const u8 *header_key,
+                                           u64 plain_tid, const u8 *header_key, int in_place,
                                            const char **step )
 {
     struct buf program = {0}, control = {0}, meta = {0}, cnmt = {0};
@@ -982,6 +1049,9 @@ static Result forwarder_build_and_install( const struct wine_nx_forwarder *reque
     const NcmContentType types[3] = { NcmContentType_Program, NcmContentType_Control, NcmContentType_Meta };
     NcmContentStorage storage;
     NcmContentMetaDatabase database;
+    NcmContentInfo old_infos[8];
+    s32 old_count = 0;
+    int written[3] = { 0, 0, 0 };
     Service manager;
     /* Where sphaira puts a forwarder, which is where the ones that work on a
      * console are: the card, not the console's own memory. The three places
@@ -1100,7 +1170,7 @@ static Result forwarder_build_and_install( const struct wine_nx_forwarder *reque
     ncas[0] = &program;
     ncas[1] = &control;
     ncas[2] = &meta;
-    if (plain_tid != tid) compare_with_installed( plain_tid, storage_id, ncas );
+    if (!in_place && plain_tid != tid) compare_with_installed( plain_tid, storage_id, ncas );
 
     /* Everything that has to go, before anything is written. What this NRO's
      * forwarder was called before the address space was part of the name, and
@@ -1115,10 +1185,25 @@ static Result forwarder_build_and_install( const struct wine_nx_forwarder *reque
      * Record and contents both, so an entry left half there by a write that
      * went wrong is mended by being replaced -- a forwarder keeps no saves,
      * so there is nothing of the user's in one to lose. */
-    *step = "taking away what was there";
-    if (old_tid != tid && old_tid != plain_tid) nsDeleteApplicationCompletely( old_tid );
-    nsDeleteApplicationCompletely( tid );
-    nsDeleteApplicationEntity( tid );
+    if (!in_place)
+    {
+        *step = "taking away what was there";
+        if (old_tid != tid && old_tid != plain_tid) nsDeleteApplicationCompletely( old_tid );
+        nsDeleteApplicationCompletely( tid );
+        nsDeleteApplicationEntity( tid );
+    }
+    else
+    {
+        /* An update takes nothing away first. What the entry is made of now is
+         * read instead: what it stops using goes once it uses the new, and an
+         * entry that is not there is refused rather than made. */
+        *step = "reading the installed forwarder";
+        if (R_FAILED( rc = ncmOpenContentMetaDatabase( &database, storage_id ) )) goto done;
+        rc = ncmContentMetaDatabaseListContentInfo( &database, &old_count, old_infos, 8, &meta_key, 0 );
+        ncmContentMetaDatabaseClose( &database );
+        if (R_SUCCEEDED( rc ) && old_count <= 0) rc = MAKERESULT( Module_Libnx, LibnxError_NotFound );
+        if (R_FAILED( rc )) goto done;
+    }
 
     /* Written where the console keeps installed applications. */
     *step = "writing the contents";
@@ -1129,46 +1214,127 @@ static Result forwarder_build_and_install( const struct wine_nx_forwarder *reque
         NcmPlaceHolderId placeholder;
 
         memcpy( &content_id, hashes[i], sizeof(content_id) );
+        if (in_place)
+        {
+            bool has = false;
+
+            /* Already there -- the program, mostly, which is the same bytes
+             * from one release to the next: the entry goes on using it, so it
+             * is neither written over nor taken away. */
+            if (R_FAILED( rc = ncmContentStorageHas( &storage, &has, &content_id ) )) break;
+            if (has) continue;
+        }
         if (R_FAILED( rc = ncmContentStorageGeneratePlaceHolderId( &storage, &placeholder ) )) break;
         ncmContentStorageDeletePlaceHolder( &storage, &placeholder );
         if (R_FAILED( rc = ncmContentStorageCreatePlaceHolder( &storage, &content_id, &placeholder,
                                                                ncas[i]->size ) )) break;
-        if (R_FAILED( rc = ncmContentStorageWritePlaceHolder( &storage, &placeholder, 0, ncas[i]->data,
-                                                              ncas[i]->size ) )) break;
-        ncmContentStorageDelete( &storage, &content_id );
-        if (R_FAILED( rc = ncmContentStorageRegister( &storage, &content_id, &placeholder ) )) break;
+        if (R_SUCCEEDED( rc = ncmContentStorageWritePlaceHolder( &storage, &placeholder, 0, ncas[i]->data,
+                                                                 ncas[i]->size ) ))
+        {
+            if (!in_place) ncmContentStorageDelete( &storage, &content_id );
+            rc = ncmContentStorageRegister( &storage, &content_id, &placeholder );
+        }
+        if (R_FAILED( rc ))
+        {
+            if (in_place) ncmContentStorageDeletePlaceHolder( &storage, &placeholder );
+            break;
+        }
+        written[i] = 1;
     }
     ncmContentStorageClose( &storage );
-    if (R_FAILED( rc )) goto done;
+    if (R_FAILED( rc ))
+    {
+        if (in_place) forget_written( storage_id, hashes, written );
+        goto done;
+    }
 
     *step = "updating the database";
-    if (R_FAILED( rc = ncmOpenContentMetaDatabase( &database, storage_id ) )) goto done;
+    if (R_FAILED( rc = ncmOpenContentMetaDatabase( &database, storage_id ) ))
+    {
+        if (in_place) forget_written( storage_id, hashes, written );
+        goto done;
+    }
     rc = ncmContentMetaDatabaseSet( &database, &meta_key, &meta_data, sizeof(meta_data) );
     if (R_SUCCEEDED( rc )) rc = ncmContentMetaDatabaseCommit( &database );
     ncmContentMetaDatabaseClose( &database );
-    if (R_FAILED( rc )) goto done;
-
-    *step = "listing it on the home menu";
-    if (hosversionAtLeast( 3, 0, 0 ))
+    if (R_FAILED( rc ))
     {
-        if (R_FAILED( rc = nsGetApplicationManagerInterface( &manager ) )) goto done;
+        if (in_place) forget_written( storage_id, hashes, written );
+        goto done;
     }
+
+    /* Updated, the entry already has its record: the same key, now naming the
+     * new contents. ns only has to read the control again -- the NACP am
+     * reads when the application starts is ns's cached copy. */
+    *step = in_place ? "refreshing the home menu's copy" : "listing it on the home menu";
+    if (hosversionAtLeast( 3, 0, 0 )) rc = nsGetApplicationManagerInterface( &manager );
     else manager = *nsGetServiceSession_ApplicationManagerInterface();
-    rc = ns_push_application_record( &manager, tid, &record, 1 );
     if (R_SUCCEEDED( rc ))
     {
-        Result invalidated = ns_invalidate_control_cache( &manager, tid );
+        if (!in_place) rc = ns_push_application_record( &manager, tid, &record, 1 );
+        if (R_SUCCEEDED( rc ))
+        {
+            Result invalidated = ns_invalidate_control_cache( &manager, tid );
 
+            if (wine_nx_forwarder_report)
+            {
+                char message[128];
+
+                snprintf( message, sizeof(message), "[FORWARDER] %016llx %s; control cache invalidated rc=0x%x",
+                          (unsigned long long)tid, in_place ? "updated in place" : "pushed", (unsigned)invalidated );
+                wine_nx_forwarder_report( message );
+            }
+        }
+        if (hosversionAtLeast( 3, 0, 0 )) serviceClose( &manager );
+    }
+    if (R_FAILED( rc ) && in_place)
+    {
+        /* The entry is the new one already; a stale cached copy is read again
+         * the next time, and the next check finds it and refreshes it. */
         if (wine_nx_forwarder_report)
         {
             char message[128];
 
-            snprintf( message, sizeof(message), "[FORWARDER] %016llx pushed; control cache invalidated rc=0x%x",
-                      (unsigned long long)tid, (unsigned)invalidated );
+            snprintf( message, sizeof(message), "[FORWARDER] %016llx updated; ns not reached rc=0x%x",
+                      (unsigned long long)tid, (unsigned)rc );
+            wine_nx_forwarder_report( message );
+        }
+        rc = 0;
+    }
+    if (R_FAILED( rc )) goto done;
+
+    /* Only now that the entry uses the new contents: what it used and does
+     * not any more. The program of the application that is running is left
+     * where it is -- it was started from it -- at the cost of a few hundred
+     * KB on the card, and only when the loader itself changed. */
+    if (in_place)
+    {
+        u64 running = 0;
+        int removed = 0, kept = 0, j;
+
+        if (R_FAILED( svcGetInfo( &running, InfoType_ProgramId, CUR_PROCESS_HANDLE, 0 ) )) running = tid;
+        *step = "taking away what it no longer uses";
+        if (R_SUCCEEDED( ncmOpenContentStorage( &storage, storage_id ) ))
+        {
+            for (j = 0; j < old_count && j < 8; j++)
+            {
+                for (i = 0; i < 3 && memcmp( &old_infos[j].content_id, hashes[i], sizeof(NcmContentId) ); i++) ;
+                if (i < 3) continue;
+                if (old_infos[j].content_type == NcmContentType_Program && running == tid) { kept++; continue; }
+                if (R_SUCCEEDED( ncmContentStorageDelete( &storage, &old_infos[j].content_id ) )) removed++;
+            }
+            ncmContentStorageClose( &storage );
+        }
+        if (wine_nx_forwarder_report)
+        {
+            char message[160];
+
+            snprintf( message, sizeof(message),
+                      "[FORWARDER] %016llx: wrote %d of 3 contents, took away %d it no longer uses, kept %d in use",
+                      (unsigned long long)tid, written[0] + written[1] + written[2], removed, kept );
             wine_nx_forwarder_report( message );
         }
     }
-    if (hosversionAtLeast( 3, 0, 0 )) serviceClose( &manager );
 
     /* Read back what was written, so a forwarder that the console will not
      * show says which part of it the console cannot find. */
@@ -1208,7 +1374,7 @@ done:
     return rc;
 }
 
-unsigned int wine_nx_forwarder_install( const struct wine_nx_forwarder *request, const char **step )
+static unsigned int forwarder_install( const struct wine_nx_forwarder *request, int in_place, const char **step )
 {
     const char *ignored = NULL;
     u8 header_kek[0x20], header_key[0x20];
@@ -1254,10 +1420,20 @@ unsigned int wine_nx_forwarder_install( const struct wine_nx_forwarder *request,
     if (R_FAILED( rc = ncmInitialize() )) return rc;
     if (R_SUCCEEDED( rc = nsInitialize() ))
     {
-        rc = forwarder_build_and_install( request, tid, old_tid, plain_tid, header_key, step );
+        rc = forwarder_build_and_install( request, tid, old_tid, plain_tid, header_key, in_place, step );
         nsExit();
     }
     ncmExit();
     if (R_SUCCEEDED( rc )) *step = NULL;
     return rc;
+}
+
+unsigned int wine_nx_forwarder_install( const struct wine_nx_forwarder *request, const char **step )
+{
+    return forwarder_install( request, 0, step );
+}
+
+unsigned int wine_nx_forwarder_update( const struct wine_nx_forwarder *request, const char **step )
+{
+    return forwarder_install( request, 1, step );
 }

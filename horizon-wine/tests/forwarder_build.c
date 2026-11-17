@@ -74,6 +74,33 @@ Result splCryptoGenerateAesKey( const void *kek, const void *src, void *out )
 static int placeholders;
 static int registered;
 static char placeholder_path[512];
+/* The card's contents by id: what an update finds there, keeps, adds and
+ * takes away. Every taking-away is noted with whether the database had been
+ * committed to the new contents by then. */
+static NcmContentId card[64];
+static int card_count;
+static NcmContentId removed[16];
+static int removed_after_commit[16];
+static int removed_count;
+static int committed;
+static int set_calls;
+static int fail_write_at;   /* the placeholder number whose write fails, or 0 */
+static int fail_set;
+static NcmContentInfo installed[8];
+static int installed_count;
+static NcmContentInfo last_set[3];
+
+static int card_has( const NcmContentId *id )
+{
+    int i;
+    for (i = 0; i < card_count; i++) if (!memcmp( &card[i], id, sizeof(*id) )) return 1;
+    return 0;
+}
+
+static void card_add( const NcmContentId *id )
+{
+    if (!card_has( id ) && card_count < 64) card[card_count++] = *id;
+}
 
 Result ncmOpenContentStorage( NcmContentStorage *out, NcmStorageId id ) { (void)id; out->handle = 1; return 0; }
 void ncmContentStorageClose( NcmContentStorage *cs ) { (void)cs; }
@@ -93,16 +120,40 @@ Result ncmContentStorageWritePlaceHolder( NcmContentStorage *cs, const NcmPlaceH
     FILE *file;
 
     (void)cs; (void)id; (void)offset;
+    if (fail_write_at && placeholders == fail_write_at) return 0xdead;
     if (!(file = fopen( placeholder_path, "wb" ))) return 1;
     fwrite( data, 1, size, file );
     fclose( file );
     return 0;
 }
-Result ncmContentStorageDelete( NcmContentStorage *cs, const NcmContentId *id ) { (void)cs; (void)id; return 0; }
+Result ncmContentStorageDelete( NcmContentStorage *cs, const NcmContentId *id )
+{
+    int i;
+
+    (void)cs;
+    for (i = 0; i < card_count; i++)
+        if (!memcmp( &card[i], id, sizeof(*id) ))
+        {
+            card[i] = card[--card_count];
+            if (removed_count < 16)
+            {
+                removed_after_commit[removed_count] = committed;
+                removed[removed_count++] = *id;
+            }
+            return 0;
+        }
+    return 0x605;   /* not there */
+}
 Result ncmContentStorageRegister( NcmContentStorage *cs, const NcmContentId *content, const NcmPlaceHolderId *id )
-{ (void)cs; (void)content; (void)id; registered++; return 0; }
+{
+    (void)cs; (void)id;
+    if (card_has( content )) return 0x805;   /* already there, as ncm says */
+    card_add( content );
+    registered++;
+    return 0;
+}
 Result ncmContentStorageHas( NcmContentStorage *cs, bool *out, const NcmContentId *id )
-{ (void)cs; (void)id; *out = true; return 0; }
+{ (void)cs; *out = card_has( id ); return 0; }
 /* Nothing else is installed here, so there is nothing to hold ours against. */
 Result ncmContentStorageGetSizeFromContentId( NcmContentStorage *cs, s64 *out, const NcmContentId *id )
 { (void)cs; (void)id; *out = 0; return 1; }
@@ -119,13 +170,17 @@ Result ncmContentMetaDatabaseList( NcmContentMetaDatabase *db, s32 *total, s32 *
 }
 Result ncmContentMetaDatabaseListContentInfo( NcmContentMetaDatabase *db, s32 *written, NcmContentInfo *infos,
                                               s32 count, const NcmContentMetaKey *key, s32 start )
-{ (void)db; (void)infos; (void)count; (void)key; (void)start; *written = 0; return 0; }
+{
+    (void)db; (void)key; (void)start;
+    *written = installed_count < count ? installed_count : count;
+    memcpy( infos, installed, sizeof(*infos) * *written );
+    return 0;
+}
 Result ncmOpenContentMetaDatabase( NcmContentMetaDatabase *out, NcmStorageId id ) { (void)id; out->handle = 1; return 0; }
 void ncmContentMetaDatabaseClose( NcmContentMetaDatabase *db ) { (void)db; }
 Result ncmContentMetaDatabaseSet( NcmContentMetaDatabase *db, const NcmContentMetaKey *key,
-                                  const void *data, size_t size )
-{ (void)db; (void)key; (void)data; (void)size; return 0; }
-Result ncmContentMetaDatabaseCommit( NcmContentMetaDatabase *db ) { (void)db; return 0; }
+                                  const void *data, size_t size );
+Result ncmContentMetaDatabaseCommit( NcmContentMetaDatabase *db ) { (void)db; committed = 1; return 0; }
 static Service manager_service;
 Result nsGetApplicationManagerInterface( Service *out ) { *out = manager_service; return 0; }
 Service *nsGetServiceSession_ApplicationManagerInterface( void ) { return &manager_service; }
@@ -152,6 +207,25 @@ Result nsDeleteApplicationEntity( u64 id )
 void serviceClose( Service *s ) { (void)s; }
 int hosversionAtLeast( int major, int minor, int micro ) { (void)major; (void)minor; (void)micro; return 1; }
 
+/* The application this process is, and what ns answers for one installed. */
+static u64 running_program_id;
+Result svcGetInfo( u64 *out, u32 id0, u32 handle, u64 id1 )
+{ (void)id0; (void)handle; (void)id1; *out = running_program_id; return 0; }
+static u64 control_tid;
+static NacpStruct control_nacp;
+static size_t control_icon_size;
+static NsApplicationControlSource control_source = (NsApplicationControlSource)-1;
+Result nsGetApplicationControlData( NsApplicationControlSource source, u64 application_id,
+                                    NsApplicationControlData *buffer, size_t size, u64 *actual_size )
+{
+    control_source = source;
+    if (application_id != control_tid || size < sizeof(*buffer)) return 0x410;
+    buffer->nacp = control_nacp;
+    memset( buffer->icon, 0xd8, control_icon_size );
+    *actual_size = sizeof(buffer->nacp) + control_icon_size;
+    return 0;
+}
+
 /* The loader and the icons the real build embeds; here, something the right
  * shape, with an NPDM taken from the one devkitPro's npdmtool wrote. */
 const unsigned char *wine_nx_hbl_main;
@@ -165,6 +239,19 @@ size_t wine_nx_icon_any_size;
 
 #define WINE_NX_FORWARDER_EMBED_EXTERN
 #include "../source/forwarder.c"
+
+Result ncmContentMetaDatabaseSet( NcmContentMetaDatabase *db, const NcmContentMetaKey *key,
+                                  const void *data, size_t size )
+{
+    const struct content_meta_data *meta_data = data;
+
+    (void)db; (void)key;
+    set_calls++;
+    if (fail_set) return 0xbad;
+    assert( size == sizeof(*meta_data) );
+    memcpy( last_set, meta_data->infos, sizeof(last_set) );
+    return 0;
+}
 
 static void *load_file( const char *path, size_t *size )
 {
@@ -360,6 +447,9 @@ static void check_exefs_npdm( const u8 *data, u64 tid, int relay )
     free( npdm );
 }
 
+/* The NACP of the control checked last, as the console would read it. */
+static NacpStruct built_nacp;
+
 static void check_control( const u8 *data, size_t size, const char *name, const char *author,
                            const char *isbn, u64 tid )
 {
@@ -413,7 +503,15 @@ static void check_control( const u8 *data, size_t size, const char *name, const 
     /* The rest is the NRO's, as nacptool wrote it: the ratings are kept, not
      * flattened -- only what sphaira patches, and the language, are changed. */
     assert( !memcmp( nacp + 0x3040, nacptool_ratings, sizeof(nacptool_ratings) ) );
-    (void)tid;
+    memcpy( &built_nacp, nacp, sizeof(built_nacp) );
+    /* VideoCapture, at 0x3035 where switchbrew has it: 1, manual, so am
+     * leaves the application pool its 96 MB; screenshots, at 0x3034, allowed. */
+    assert( offsetof( NacpStruct, video_capture ) == 0x3035 && offsetof( NacpStruct, screenshot ) == 0x3034 );
+    assert( nacp[0x3035] == 1 && built_nacp.video_capture == WINE_NX_FORWARDER_VIDEO_CAPTURE );
+    assert( nacp[0x3034] == 0 );
+    /* What makes it ours, which is what an update looks for. */
+    assert( built_nacp.presence_group_id == tid && built_nacp.save_data_owner_id == tid );
+    assert( wine_nx_forwarder_nacp_state( &built_nacp, sizeof(built_nacp), tid ) == 1 );
 }
 
 int main( int argc, char **argv )
@@ -556,7 +654,162 @@ int main( int argc, char **argv )
     check_control( control, control_size, "Autorun", "ticoverse.com", "autorun-nro-nacp", tid );
     free( control );
 
+    /* Which NACPs are ours to rebuild: built as now, built before (with
+     * video capture on, as before), and someone else's. */
+    {
+        NacpStruct other = built_nacp;
+
+        assert( wine_nx_forwarder_nacp_state( &other, sizeof(other), tid ) == 1 );
+        other.video_capture = 2;
+        assert( wine_nx_forwarder_nacp_state( &other, sizeof(other), tid ) == 0 );
+        other.video_capture = 0;
+        assert( wine_nx_forwarder_nacp_state( &other, sizeof(other), tid ) == 0 );
+        other.video_capture = 1;
+        assert( wine_nx_forwarder_nacp_state( &other, sizeof(other), tid ^ 0x1000 ) == -1 );
+        assert( wine_nx_forwarder_nacp_state( &other, sizeof(other) - 1, tid ) == -1 );
+        assert( wine_nx_forwarder_nacp_state( NULL, sizeof(other), tid ) == -1 );
+        other.save_data_owner_id ^= 1;
+        assert( wine_nx_forwarder_nacp_state( &other, sizeof(other), tid ) == -1 );
+        other = built_nacp;
+        other.video_capture = 2;
+        memcpy( &other.application_error_code_category, "sphaira", 7 );
+        assert( wine_nx_forwarder_nacp_state( &other, sizeof(other), tid ) == -1 );
+    }
+
+    /* What ns has of one installed: the NACP and the icon, copied out; and
+     * nothing for an application it does not have. */
+    {
+        NacpStruct read_back;
+        unsigned char *icon = NULL;
+        size_t icon_size = 0;
+
+        control_tid = tid;
+        control_nacp = built_nacp;
+        control_nacp.video_capture = 2;
+        control_icon_size = 1234;
+        assert( !wine_nx_forwarder_read_control( tid, &read_back, sizeof(read_back), &icon, &icon_size ) );
+        assert( control_source == NsApplicationControlSource_Storage );
+        assert( icon && icon_size == 1234 && icon[0] == 0xd8 && icon[1233] == 0xd8 );
+        assert( read_back.video_capture == 2 && read_back.presence_group_id == tid );
+        free( icon );
+        assert( wine_nx_forwarder_read_control( tid ^ 0x1000, &read_back, sizeof(read_back), &icon, &icon_size ) );
+        assert( !icon && !icon_size );
+        assert( wine_nx_forwarder_read_control( tid, &read_back, sizeof(read_back) - 1, NULL, NULL ) );
+    }
+
+    /* Updating in place. The entry is installed with contents that are not
+     * what is built now (an earlier release's), and it is the application
+     * that is running: Autorun updating its own forwarder from its launcher. */
+    {
+        static const u8 old_types[3] = { NcmContentType_Meta, NcmContentType_Program, NcmContentType_Control };
+        NcmContentInfo before[3];
+        int i;
+
+        request.game_id = 0;
+        tid = wine_nx_forwarder_title_id( nro_file, NULL );
+        memset( installed, 0, sizeof(installed) );
+        card_count = 0;
+        for (i = 0; i < 3; i++)
+        {
+            memset( &installed[i].content_id, 0xa0 + i, sizeof(installed[i].content_id) );
+            installed[i].content_type = old_types[i];
+            card_add( &installed[i].content_id );
+        }
+        installed_count = 3;
+        memcpy( before, installed, sizeof(before) );
+        running_program_id = tid;
+        placeholders = registered = deleted_completely_count = deleted_after_write = 0;
+        removed_count = committed = set_calls = 0;
+        deleted_entity = 0;
+        assert( !wine_nx_forwarder_update( &request, &step ) && !step );
+        /* Nothing of the entry was taken away through ns, before or after. */
+        assert( !deleted_completely_count && !deleted_entity );
+        assert( registered == 3 && set_calls == 1 && committed );
+        /* The control is the new one, built with video capture off. */
+        control = read_nca( 2, &control_size );
+        check_control( control, control_size, "Autorun", "ticoverse.com", "autorun-nro-nacp", tid );
+        free( control );
+        /* The new contents are on the card, and the database names them. */
+        for (i = 0; i < 3; i++) assert( card_has( &last_set[i].content_id ) );
+        /* The control and meta it stopped using went, and only once the
+         * database named the new ones; the running program stayed. */
+        assert( removed_count == 2 );
+        for (i = 0; i < removed_count; i++)
+        {
+            assert( removed_after_commit[i] );
+            assert( !memcmp( &removed[i], &before[0].content_id, sizeof(removed[i]) ) ||
+                    !memcmp( &removed[i], &before[2].content_id, sizeof(removed[i]) ) );
+        }
+        assert( card_has( &before[1].content_id ) );
+
+        /* Again, now that it is current: the same bytes, so nothing is written
+         * and nothing is taken away -- the database is set to what it was. */
+        memcpy( installed, last_set, sizeof(last_set) );
+        installed_count = 3;
+        placeholders = registered = removed_count = committed = set_calls = 0;
+        assert( !wine_nx_forwarder_update( &request, &step ) );
+        assert( !placeholders && !registered && set_calls == 1 && !removed_count );
+        for (i = 0; i < 3; i++) assert( card_has( &installed[i].content_id ) );
+
+        /* Not the running application: its old program goes as well. */
+        card_count = 0;
+        memcpy( installed, before, sizeof(before) );
+        for (i = 0; i < 3; i++) card_add( &before[i].content_id );
+        running_program_id = 0x0100000000001000ull;
+        placeholders = registered = removed_count = committed = set_calls = 0;
+        assert( !wine_nx_forwarder_update( &request, &step ) );
+        assert( registered == 3 && removed_count == 3 );
+        for (i = 0; i < 3; i++) assert( removed_after_commit[i] && !card_has( &before[i].content_id ) );
+        running_program_id = tid;
+
+        /* A forwarder that is not installed is not made by an update. */
+        card_count = installed_count = 0;
+        placeholders = registered = removed_count = committed = set_calls = 0;
+        assert( wine_nx_forwarder_update( &request, &step ) );
+        assert( step && !strcmp( step, "reading the installed forwarder" ) );
+        assert( !placeholders && !registered && !set_calls && !removed_count && !deleted_completely_count );
+
+        /* The database refuses: the old entry is left as it was, every one of
+         * its contents still there, and what was written for nothing goes. */
+        memcpy( installed, before, sizeof(before) );
+        installed_count = 3;
+        for (i = 0; i < 3; i++) card_add( &before[i].content_id );
+        placeholders = registered = removed_count = committed = set_calls = 0;
+        fail_set = 1;
+        assert( wine_nx_forwarder_update( &request, &step ) );
+        fail_set = 0;
+        assert( step && !strcmp( step, "updating the database" ) );
+        assert( registered == 3 && !committed && removed_count == 3 );
+        for (i = 0; i < 3; i++) assert( card_has( &before[i].content_id ) );
+        assert( card_count == 3 && !deleted_completely_count && !deleted_entity );
+
+        /* A write fails half way: the same, and the database is not touched. */
+        placeholders = registered = removed_count = committed = set_calls = 0;
+        fail_write_at = 2;
+        assert( wine_nx_forwarder_update( &request, &step ) );
+        fail_write_at = 0;
+        assert( step && !strcmp( step, "writing the contents" ) );
+        assert( registered == 1 && !set_calls && removed_count == 1 && card_count == 3 );
+        for (i = 0; i < 3; i++) assert( card_has( &before[i].content_id ) );
+
+        /* A game shortcut is updated under its own id, as a relay still. */
+        request.game_id = 42;
+        tid = wine_nx_forwarder_game_title_id( 42 );
+        placeholders = registered = removed_count = committed = set_calls = 0;
+        running_program_id = wine_nx_forwarder_title_id( nro_file, NULL );
+        assert( !wine_nx_forwarder_update( &request, &step ) );
+        assert( registered == 3 && removed_count == 3 && !deleted_completely_count && !deleted_entity );
+        program = read_nca( 1, &program_size );
+        check_exefs_npdm( program, tid, 1 );
+        free( program );
+        control = read_nca( 2, &control_size );
+        check_control( control, control_size, "Autorun", "ticoverse.com", "autorun-nro-nacp", tid );
+        free( control );
+    }
+
     puts( "forwarder: title ids, program exefs and romfs, the address space and ForceDebug in the NPDM, the "
-          "four-core permissions, control romfs and the NACP it inherits, and taking the old entry away before writing passed" );
+          "four-core permissions, control romfs and the NACP it inherits, video capture off, and taking the old entry "
+          "away before writing passed; updating in place: nothing taken away before the commit, the running program "
+          "kept, a missing entry not made, a refused database or write leaving the old entry whole" );
     return 0;
 }

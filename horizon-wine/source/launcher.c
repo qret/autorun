@@ -4582,6 +4582,7 @@ int wine_nx_launcher_run( struct wine_nx_launcher_options *options, char *target
     l->ui.background_tick = background_tick;
     l->ui.background_data = l;
     offer_quick_setup( l );
+    if (l->ui.running) launcher_forwarder_update_all( &l->ui, options );
     if (options->launch_error) ui_message( &l->ui, "Game unavailable", options->launch_error );
     ret = l->ui.running ? run_library( l, target, target_size ) : 0;
     l->ui.background_tick = NULL;
