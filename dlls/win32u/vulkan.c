@@ -518,26 +518,52 @@ static VkResult import_external_host_memory( struct vulkan_device *device, VkMem
         alloc_info->pNext = import_info;
         alloc_info->allocationSize = (alloc_info->allocationSize + align) & ~align;
 #ifdef __SWITCH__
-        if (__atomic_add_fetch( &nx_host_import_logs, 1, __ATOMIC_RELAXED ) <= 8)
-            nx_vk_trace( "[NXVK] %llu bytes of memory type %u imported from host mapping %p",
-                         (unsigned long long)alloc_info->allocationSize, alloc_info->memoryTypeIndex, mapping );
+        /* 32 of them: a fault just past one is told by its address. */
+        if (__atomic_add_fetch( &nx_host_import_logs, 1, __ATOMIC_RELAXED ) <= 32)
+            nx_vk_trace( "[NXVK] %llu bytes of memory type %u imported from host mapping %p%s",
+                         (unsigned long long)alloc_info->allocationSize, alloc_info->memoryTypeIndex, mapping,
+                         zero_bits ? " (top-down, 64 KB past its end)" : "" );
 #endif
     }
 
     return VK_SUCCESS;
 }
 
+#ifdef __SWITCH__
+/* Host-visible memory of a 32-bit guest is pages Wine allocates and the driver
+ * imports, so it lies where Wine puts it: bottom-up, each new chunk at the top
+ * of the run made before it, with nothing mapped past its end. A program that
+ * writes past what it locked faults there -- Cryostasis, loading a level,
+ * writes the first byte after a 16 MB DXVK chunk, in both runs at the same
+ * address. Under Linux the driver maps such memory itself, top-down, so the end
+ * of a new chunk meets the chunk made before it and the same write lands in
+ * memory. Placed top-down here too, with a margin past the end the driver
+ * never sees. */
+#define NX_HOST_IMPORT_MARGIN 0x10000
+
+static ULONG nx_host_import_placement( SIZE_T *size )
+{
+    if (!zero_bits) return 0;  /* a 64-bit program's retry: anywhere will do */
+    *size += NX_HOST_IMPORT_MARGIN;
+    return MEM_TOP_DOWN;
+}
+#endif
+
 static VkResult allocate_external_host_memory( struct vulkan_device *device, VkMemoryAllocateInfo *alloc_info, uint32_t mem_flags,
                                                VkImportMemoryHostPointerInfoEXT *import_info )
 {
     SIZE_T alloc_size = alloc_info->allocationSize;
+    ULONG type = MEM_COMMIT;
     static int once;
     void *mapping = NULL;
     NTSTATUS status;
     VkResult res;
 
     if (!once++) FIXME( "Using VK_EXT_external_memory_host\n" );
-    if ((status = NtAllocateVirtualMemory( GetCurrentProcess(), &mapping, zero_bits, &alloc_size, MEM_COMMIT, PAGE_READWRITE )))
+#ifdef __SWITCH__
+    type |= nx_host_import_placement( &alloc_size );
+#endif
+    if ((status = NtAllocateVirtualMemory( GetCurrentProcess(), &mapping, zero_bits, &alloc_size, type, PAGE_READWRITE )))
     {
 #ifdef __SWITCH__
         if (nx_memory_log_failure())
