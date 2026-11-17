@@ -153,6 +153,15 @@ extern NTSTATUS wine_nx_loader_last_open_status(void);
 extern const char *wine_nx_loader_last_export_diag(void);
 extern int wine_nx_sd_cache_install(void);
 extern int wine_nx_lazy_file_views;  /* dlls/ntdll/unix/horizon.c */
+/* File pages (dlls/ntdll/unix/horizon.c, horizon_file_pages.h): memory a game
+ * read from its files and left unchanged, given up under memory pressure and
+ * read again from the card when touched. On for every game unless file-pages=0
+ * in its settings or no-file-pages.txt in its folder. */
+extern int wine_nx_file_pages_verify;
+extern int horizon_file_pages_configure( int on );
+extern int horizon_file_pages_report( char *line, size_t size );
+extern int horizon_file_pages_crash_line( char *line, size_t size );
+static int runtime_file_pages = 1;
 extern void wine_nx_sd_cache_flush(void);
 #ifdef WINE_NX_USB_STORAGE
 extern int wine_nx_usb_list( struct wine_nx_launcher_usb_volume *volumes, int max );
@@ -1790,6 +1799,12 @@ static void runtime_report_interpreter(void)
                       runtime_reserve.taken, fex_code >> 20, (unsigned long long)fex_mapped >> 20, fex_arenas,
                       box64_code >> 20, stacks >> 20, stack_threads, rest > counted ? (rest - counted) >> 20 : 0,
                       (unsigned long long)reserve_request >> 10, reserve_kept );
+            /* Beside it, what file pages hold and have given up. */
+            {
+                char pages[1000];
+
+                if (horizon_file_pages_report( pages, sizeof(pages) )) log_line( "%s", pages );
+            }
         }
 
         /* read_mb is what the program asked for and sd_mb what the card gave:
@@ -4669,6 +4684,11 @@ void wine_nx_native_crash( unsigned int status, unsigned long long pc, unsigned 
     else if (measured)
         log_line( "[CRASH] memory looked sufficient: no allocation refused; at the last [MEMUSE] %u MB free, %u MB "
                   "of it in one piece", free_mb, largest_mb );
+    {
+        char pages[256];
+
+        if (horizon_file_pages_crash_line( pages, sizeof(pages) )) log_line( "%s", pages );
+    }
     if (teb && wine_nx_guest_x86_here( teb, x86, sizeof(x86) ))
         log_line( "[CRASH] thread %04x's %s", tid, x86 );
     if (!main_module || wine_nx_quit_requested)
@@ -5826,6 +5846,7 @@ int main( int argc, char **argv )
         runtime_dxvk_source = DXVK_SOURCE_OFFICIAL;
         runtime_dxvk_hud = 0;
         runtime_fork_game = 1;
+        runtime_file_pages = 1;
         runtime_registry_fill_game = 1;
         wine_nx_dialog_answer = 1;
 #ifdef WINE_NX_FEX
@@ -5862,6 +5883,7 @@ int main( int argc, char **argv )
             runtime_sync_auto_mark = settings.sync_auto_horizon;
             memcpy( runtime_settings_path, settings_path, sizeof(runtime_settings_path) );
             wine_nx_lazy_file_views = settings.lazy_file_views;
+            runtime_file_pages = settings.file_pages;
             runtime_fork_game = settings.fork_dlls;
             runtime_registry_fill_game = settings.registry_fill;
             wine_nx_dialog_answer = settings.dialog_ok;
@@ -5970,6 +5992,20 @@ int main( int argc, char **argv )
 
         if (length > 0 && (size_t)length < sizeof(marker) && !access( marker, F_OK )) runtime_fork_game = 0;
     }
+    /* File pages left off for one game: no-file-pages.txt in its folder. With
+     * file-pages-verify.txt there, a page is also compared with the file byte
+     * for byte before it is given up: slower, for checking only. */
+    {
+        char marker[520];
+        const char *slash = strrchr( target, '/' );
+        int length = slash ? snprintf( marker, sizeof(marker), "%.*sno-file-pages.txt",
+                                       (int)(slash + 1 - target), target ) : -1;
+
+        if (length > 0 && (size_t)length < sizeof(marker) && !access( marker, F_OK )) runtime_file_pages = 0;
+        length = slash ? snprintf( marker, sizeof(marker), "%.*sfile-pages-verify.txt",
+                                   (int)(slash + 1 - target), target ) : -1;
+        wine_nx_file_pages_verify = length > 0 && (size_t)length < sizeof(marker) && !access( marker, F_OK );
+    }
 
     /* Before the game makes its Vulkan device; the launcher's, made before
      * this, kept the driver's own choice. */
@@ -6035,6 +6071,13 @@ int main( int argc, char **argv )
                                       : "no sdmc device; reads are not cached" );
     if (wine_nx_lazy_file_views)
         log_line( "[INIT] views of files read on demand (lazy-file-views): only the parts a program touches come from the card" );
+    runtime_file_pages = horizon_file_pages_configure( runtime_file_pages );
+    log_line( "[INIT] file pages (file-pages): %s", runtime_file_pages ?
+              "on: when memory runs short, memory the game read from its files and left unchanged is given up "
+              "and read again from the card when touched; nothing is written to the card" : "off" );
+    if (runtime_file_pages && wine_nx_file_pages_verify)
+        log_line( "[INIT] file pages are also compared with their file byte for byte (file-pages-verify.txt): "
+                  "slower, for checking only" );
     if (windows_locale_name_valid( runtime_locale_setting ))
         log_line( "[NLS] system locale %s for programs without Unicode, from locale= in the game's settings",
                   runtime_locale );

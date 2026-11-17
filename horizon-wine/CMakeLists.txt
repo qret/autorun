@@ -926,7 +926,22 @@ if(WINE_NX_SWAP_POC)
             svcWaitProcessWideKeyAtomic svcSignalProcessWideKey)
         target_link_options(wine-nx-runtime PRIVATE "-Wl,--wrap=${symbol}")
     endforeach()
+else()
+    # File pages (dlls/ntdll/unix/horizon_file_pages.h): the calls that use the
+    # program's memory without faulting bring given-up pages back first. The
+    # SD swap wraps the same symbols, and file pages stay off in its build.
+    target_sources(wine-nx-runtime PRIVATE source/file_pages_native.c)
+    foreach(symbol svcSendSyncRequest svcSendSyncRequestWithUserBuffer
+            svcReplyAndReceive svcReplyAndReceiveWithUserBuffer svcSendAsyncRequestWithUserBuffer
+            svcCreateTransferMemory nvioctlNvmap_Alloc nvMapCreate svcSetMemoryAttribute svcMapMemory
+            svcMapDeviceAddressSpace svcMapDeviceAddressSpaceByForce svcMapDeviceAddressSpaceAligned
+            svcWaitForAddress svcSignalToAddress svcArbitrateLock svcArbitrateUnlock
+            svcWaitProcessWideKeyAtomic svcSignalProcessWideKey)
+        target_link_options(wine-nx-runtime PRIVATE "-Wl,--wrap=${symbol}")
+    endforeach()
 endif()
+# File pages read back on an FS session of their own, in every build.
+target_sources(wine-nx-runtime PRIVATE source/file_pages_io.c)
 target_link_options(wine-nx-runtime PRIVATE -Wl,--gc-sections -Wl,--wrap=svcCreateThread
     -Wl,--wrap=svcSetThreadCoreMask
     -Wl,--wrap=virtmemFindAslr -Wl,--wrap=virtmemFindCodeMemory

@@ -104,6 +104,8 @@ size_t wine_nx_fex_code_bytes( size_t *mapped, unsigned int *arenas_held )
 size_t wine_nx_thread_stack_bytes( unsigned int *threads ) { *threads = 50; return stack_total; }
 void wine_nx_native_ballast_info( size_t *last_request, unsigned int *kept ) { *last_request = 4608ull << 10; *kept = 2; }
 uint64_t wine_nx_box64_arena_bytes = 16ull << 20;
+/* [FILEPAGE], written after [MEMUSE], is check_file_pages.py's. */
+static int horizon_file_pages_report( char *text, size_t size ) { (void)text; (void)size; return 0; }
 static char line[1024];
 #define log_line(...) snprintf( line, sizeof(line), __VA_ARGS__ )
 ''' + reserve + r'''

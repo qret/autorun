@@ -56,6 +56,7 @@ static struct horizon_mapping {
     struct backing *backing;
     void *reservation;
     int section_state;
+    unsigned char fp_freed;  /* file pages are check_file_pages.py's: never set here */
 } mapping;
 static struct file_view { unsigned int protect; } view;
 static BYTE page_prot;
@@ -63,6 +64,9 @@ static int arm64ec, native, pinned, failure, splits, sets, process_sets, physica
 static struct horizon_mapping *find_overlap_mapping(void *base, size_t size)
 { assert(base == (void *)0x400000 && size == 4096); return &mapping; }
 static int swap_pinned_locked(void *base, size_t size) { (void)base; (void)size; return pinned; }
+static int file_pages_resident_locked(const void *base, size_t size) { (void)base; (void)size; return 0; }
+/* The alias window is check_low_window_routing.py's: no window here. */
+static void *window_address(const void *addr) { return (void *)addr; }
 static struct horizon_mapping *split_backing_mapping_metadata(struct horizon_mapping *m, void *b, size_t s)
 { (void)b; (void)s; splits++; return m; }
 static int get_horizon_perm(int prot) { return prot; }

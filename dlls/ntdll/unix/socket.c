@@ -835,6 +835,12 @@ static NTSTATUS try_recv( int fd, struct async_recv_ioctl *async, ULONG_PTR *siz
     hdr.msg_iovlen = async->count;
     hdr.msg_control = control_buffer;
     hdr.msg_controllen = sizeof(control_buffer);
+#ifdef __SWITCH__
+    /* The socket service writes the buffers without faulting: file pages
+     * given up there come back first (horizon.c). */
+    for (unsigned int i = 0; i < async->count; i++)
+        horizon_touch_buffer( async->iov[i].iov_base, async->iov[i].iov_len );
+#endif
 
     while ((ret = virtual_locked_recvmsg( fd, &hdr, async->unix_flags )) < 0 && errno == EINTR);
 

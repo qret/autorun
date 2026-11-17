@@ -104,7 +104,7 @@ static int release( void *ctx, uintptr_t addr, size_t size, const void *source )
 static int expired( void *ctx ) { (void)ctx; return 0; }
 
 static int verify_calls, verify_differs;
-static int verify( void *ctx, const struct fp_source *source, uint64_t offset, const void *data, size_t size )
+static int verify( void *ctx, struct fp_source *source, uint64_t offset, const void *data, size_t size )
 {
     const unsigned char *file = source == src_a ? file_a : file_b;
     (void)ctx;
@@ -113,8 +113,10 @@ static int verify( void *ctx, const struct fp_source *source, uint64_t offset, c
     return 0;
 }
 
-static const struct fp_reclaim_ops ops = { piece, detach, attach, release, NULL, expired };
-static const struct fp_reclaim_ops verify_ops = { piece, detach, attach, release, verify, expired };
+static int unusable_b;
+static int usable( void *ctx, struct fp_source *source ) { (void)ctx; return !(unusable_b && source == src_b); }
+static const struct fp_reclaim_ops ops = { piece, detach, attach, release, usable, NULL, expired };
+static const struct fp_reclaim_ops verify_ops = { piece, detach, attach, release, NULL, verify, expired };
 
 static int read_file( void *ctx, struct fp_source *source, uint64_t offset, void *dst, size_t size )
 {
@@ -354,6 +356,8 @@ static void test_forget_and_written(void)
     assert( fp_reclaim( &store, 0x10000, now, &ops, NULL ) == 0x10000 );
     /* Decommitted and committed again: nothing recorded, so nothing comes
      * back from the file; the new memory is the caller's zeros. */
+    assert( fp_freed_in( &store, gaddr( 0x14f000 ), 0x2000 ) && !fp_freed_in( &store, gaddr( 0x150000 ), 0x1000 ) );
+    assert( fp_freed_in( &store, gaddr( 0x13f800 ), 0x900 ) && !fp_freed_in( &store, gaddr( 0x13f000 ), 0x1000 ) );
     assert( fp_forget( &store, gaddr( 0x140000 ), 0x10000 ) == 16 );
     assert( fp_fill( &store, gaddr( 0x140000 ), 0x10000, guest + 0x1f0000, read_file, NULL ) == FP_FILL_NORECORD );
     assert( store.freed_pages == 0 );
@@ -367,6 +371,15 @@ static void test_forget_and_written(void)
     assert( fp_find( &store, gaddr( 0x159800 ) )->offset == 0x19800 );
     page_freed[0x140] = 0;  /* the model's mapping went with the decommit */
     memset( page_freed, 0, sizeof(page_freed) );
+
+    /* A file that cannot be read back (no handle to spare) keeps its pages. */
+    reset();
+    assert( !game_read( src_b, 0x180000, 0, 0x10000 ) );
+    now += FP_MIN_AGE_NS;
+    unusable_b = 1;
+    assert( fp_reclaim( &store, SIZE_MAX, now, &ops, NULL ) == 0 && !detaches );
+    unusable_b = 0;
+    assert( fp_reclaim( &store, SIZE_MAX, now, &ops, NULL ) == 0x10000 );
 
     /* The file is opened for writing: what was given up comes back first,
      * then everything of it is forgotten, and nothing more is recorded. */

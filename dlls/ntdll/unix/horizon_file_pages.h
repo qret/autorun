@@ -700,6 +700,29 @@ static inline int fp_note_commit( struct fp_store *store, struct fp_note *note, 
     return 0;
 }
 
+/* Whether any page touching [addr, addr + size) is given up. */
+static inline int fp_freed_in( const struct fp_store *store, uintptr_t addr, size_t size )
+{
+    uintptr_t at = fp_page_down( addr ), stop = fp_page_up( addr + size );
+    struct fp_extent *ext;
+
+    if (!store->freed_pages || !size) return 0;
+    for (ext = fp_find_overlap( store, at, stop ); ext && ext->addr < stop; )
+    {
+        struct rb_entry *next = rb_next( &ext->entry );
+        uintptr_t first = fp_extent_page_addr( ext );
+        unsigned int i;
+
+        for (i = 0; ext->freed && i < ext->pages; i++)
+        {
+            uintptr_t page = first + (uintptr_t)i * FP_PAGE;
+            if (page + FP_PAGE > at && page < stop && fp_bit( ext->freed_map, i )) return 1;
+        }
+        ext = next ? RB_ENTRY_VALUE( next, struct fp_extent, entry ) : NULL;
+    }
+    return 0;
+}
+
 /* Marks [addr, addr + size) given up (on) or resident again (off); every page
  * must be a whole recorded page. Returns how many changed. */
 static inline size_t fp_set_freed( struct fp_store *store, uintptr_t addr, size_t size, int on )
@@ -790,6 +813,8 @@ static inline void fp_refaulted( struct fp_store *store, uintptr_t addr, size_t 
  *           refuses: pages lent to IPC or a device stay.
  *  attach:  puts it back as it was.
  *  release: gives the pages up for good; the range now refaults from the file.
+ *  usable:  optional: whether pages of this source can go now -- the caller
+ *           must be able to read it back (an open file, within its limit).
  *  verify:  optional, for the debugging mode: compares with the file itself.
  *  expired: the time budget is spent.
  */
@@ -800,7 +825,8 @@ struct fp_reclaim_ops
     int (*detach)( void *ctx, uintptr_t addr, size_t size, const void **source );
     void (*attach)( void *ctx, uintptr_t addr, size_t size, const void *source );
     int (*release)( void *ctx, uintptr_t addr, size_t size, const void *source );
-    int (*verify)( void *ctx, const struct fp_source *source, uint64_t offset, const void *data, size_t size );
+    int (*usable)( void *ctx, struct fp_source *source );
+    int (*verify)( void *ctx, struct fp_source *source, uint64_t offset, const void *data, size_t size );
     int (*expired)( void *ctx );
 };
 
@@ -862,7 +888,8 @@ static inline size_t fp_reclaim( struct fp_store *store, size_t target, uint64_t
 
         if (freed >= target || ops->expired( ctx )) break;
         if (now - ext->read_ns < FP_MIN_AGE_NS) break;  /* the rest are younger */
-        if (ext->hot_until_ns > now || ext->pages < FP_SMALL_RUN_PAGES) continue;
+        if (ext->hot_until_ns > now || ext->pages < FP_SMALL_RUN_PAGES || ext->source->written) continue;
+        if (ops->usable && !ops->usable( ctx, ext->source )) continue;
         while (cursor < end && freed < target && !ops->expired( ctx ))
         {
             uintptr_t start, after;

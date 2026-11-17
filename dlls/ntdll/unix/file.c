@@ -6769,6 +6769,12 @@ static unsigned int set_pending_write( HANDLE device )
 extern unsigned long long horizon_interrupt_time(void);
 /* Pages of a view read on demand, brought in before a write passes them on (horizon.c). */
 extern void horizon_touch_buffer( const void *buffer, size_t size );
+/* File pages (horizon.c, horizon_file_pages.h): what a read of a file put in
+ * the program's memory is recorded, to be given up under memory pressure
+ * while it still matches the file and read back from it when touched. */
+extern int horizon_file_pages_enabled(void);
+extern void horizon_file_pages_prepare_read( void *buffer, size_t size );
+extern void horizon_file_pages_note( const void *buffer, size_t size, int fd, long long offset );
 unsigned int wine_nx_file_reads;
 unsigned long long wine_nx_file_read_100ns;
 unsigned long long wine_nx_file_read_bytes;
@@ -6792,6 +6798,7 @@ NTSTATUS WINAPI NtReadFile( HANDLE handle, HANDLE event, PIO_APC_ROUTINE apc, vo
     BOOL send_completion = FALSE, async_read, timeout_init_done = FALSE;
 #ifdef __SWITCH__
     unsigned long long wine_nx_read_start = horizon_interrupt_time();
+    long long file_pages_offset = -1;  /* where in the file the read starts, for file pages */
 #endif
 
 #ifdef __SWITCH__
@@ -6829,6 +6836,17 @@ NTSTATUS WINAPI NtReadFile( HANDLE handle, HANDLE event, PIO_APC_ROUTINE apc, vo
                 status = STATUS_INVALID_PARAMETER;
             goto done;
         }
+
+#ifdef __SWITCH__
+        /* Pages of the buffer given up come back before the card writes into
+         * it (it does not fault), and what was recorded there goes. */
+        if (horizon_file_pages_enabled())
+        {
+            horizon_file_pages_prepare_read( buffer, length );
+            file_pages_offset = offset && offset->QuadPart != FILE_USE_FILE_POINTER_POSITION ?
+                                offset->QuadPart : lseek( unix_handle, 0, SEEK_CUR );
+        }
+#endif
 
         if (offset && offset->QuadPart != FILE_USE_FILE_POINTER_POSITION)
         {
@@ -6983,6 +7001,11 @@ NTSTATUS WINAPI NtReadFile( HANDLE handle, HANDLE event, PIO_APC_ROUTINE apc, vo
     }
 
 done:
+#ifdef __SWITCH__
+    /* Recorded while the descriptor still says which file it read. */
+    if (type == FD_TYPE_FILE && total && file_pages_offset >= 0 && status == STATUS_SUCCESS)
+        horizon_file_pages_note( buffer, total, unix_handle, file_pages_offset );
+#endif
     send_completion = cvalue != 0;
 
 err:

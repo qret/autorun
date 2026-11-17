@@ -32,6 +32,16 @@ static size_t small_used;
 static __thread unsigned int allocation_depth;
 static int ballast_give( struct _reent *reent, size_t size );
 
+/* File pages (dlls/ntdll/unix/horizon.c): memory a game read from its files
+ * and left as it was, given up -- the arenas that empties handed back to this
+ * heap -- before the reserve goes. Only when mapping_mutex is free: the
+ * caller may hold this heap's lock, which its holder may be waiting for. */
+extern size_t horizon_file_pages_native_reclaim( size_t size ) __attribute__((weak));
+static int file_pages_give( size_t size )
+{
+    return horizon_file_pages_native_reclaim && horizon_file_pages_native_reclaim( size ) > 0;
+}
+
 /* What a crash report says of the heap: Styx's shader compiler wrote
  * through the NULL it was given, and only the count tells that apart from a
  * fault of its own. */
@@ -72,6 +82,7 @@ retry:
 #ifdef WINE_NX_SHADER_ALLOC_CACHE
     if (!result && !allocation_depth && wine_nx_shader_alloc_trim()) goto retry;
 #endif
+    if (!result && !allocation_depth && file_pages_give( size )) return wine_nx_native_malloc( reent, size );
     if (!result && !allocation_depth && ballast_give( reent, size )) return wine_nx_native_malloc( reent, size );
     if (!allocation_depth && result)
         __atomic_fetch_add( &small_used, small_allocation_size( reent, result ), __ATOMIC_RELAXED );
@@ -97,6 +108,8 @@ retry:
 #ifdef WINE_NX_SHADER_ALLOC_CACHE
     if (!result && size && count <= SIZE_MAX / size && !allocation_depth && wine_nx_shader_alloc_trim()) goto retry;
 #endif
+    if (!result && !allocation_depth && size && count <= SIZE_MAX / size && file_pages_give( count * size ))
+        return wine_nx_native_calloc( reent, count, size );
     if (!result && !allocation_depth &&
         ballast_give( reent, size && count > SIZE_MAX / size ? SIZE_MAX : count * size ))
         return wine_nx_native_calloc( reent, count, size );
@@ -255,6 +268,8 @@ retry:
 #ifdef WINE_NX_SHADER_ALLOC_CACHE
         if (!result && !allocation_depth && wine_nx_shader_alloc_trim()) goto retry;
 #endif
+        if (!result && !allocation_depth && file_pages_give( size ))
+            return wine_nx_native_memalign( reent, alignment, size );
         if (!result && !allocation_depth && ballast_give( reent, size ))
             return wine_nx_native_memalign( reent, alignment, size );
         if (!allocation_depth && result)
@@ -266,6 +281,7 @@ retry:
     init_heap();
     floor = (uintptr_t)__real__sbrk_r( reent, 0 );
     result = heap.blocks ? backing_alloc( &heap, floor, alignment, size ) : NULL;
+    if (!result && heap.blocks && file_pages_give( size )) result = backing_alloc( &heap, floor, alignment, size );
     if (!result && heap.blocks && ballast_give_locked( size )) result = backing_alloc( &heap, floor, alignment, size );
     if (result)
         __atomic_store_n( &backing_start, heap.base + (size_t)heap.bottom * BACKING_UNIT, __ATOMIC_RELEASE );
@@ -349,6 +365,8 @@ retry:
 #endif
         /* A failed realloc keeps the old block, so it can be asked again; the
          * malloc newlib makes inside it is too deep to give the reserve. */
+        if (!result && size && !allocation_depth && file_pages_give( size ))
+            return wine_nx_native_realloc( reent, pointer, size );
         if (!result && size && !allocation_depth && ballast_give( reent, size ))
             return wine_nx_native_realloc( reent, pointer, size );
         if (!allocation_depth && (result || !size))

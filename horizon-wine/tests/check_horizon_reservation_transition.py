@@ -49,7 +49,7 @@ typedef struct { u64 addr, size; u32 type, perm, attr; } MemoryInfo;
 typedef struct { uintptr_t start, end; int used; } VirtmemReservation;
 struct horizon_file_source { int fd; unsigned int refs; };
 struct horizon_mapping { void *addr; size_t size; int prot; void *backing; VirtmemReservation *reservation;
-                         struct horizon_file_source *file; off_t file_offset; };
+                         struct horizon_file_source *file; off_t file_offset; unsigned char fp_freed; };
 static VirtmemReservation reservations[32];
 static struct horizon_mapping *maps[8];
 static int map_count, mapping_pool, allocations, fail_allocation, fail_reservation;
@@ -99,7 +99,7 @@ static struct horizon_mapping *alloc_mapping(void *p, size_t size, void *backing
     if (fail_allocation && !--fail_allocation) return NULL;
     struct horizon_mapping *m = malloc(sizeof(*m));
     assert(m); allocations++;
-    *m = (struct horizon_mapping){p,size,prot,backing,r,NULL,0};
+    *m = (struct horizon_mapping){p,size,prot,backing,r,NULL,0,0};
     return m;
 }
 static void horizon_object_free(void *pool, struct horizon_mapping *m)
@@ -158,6 +158,11 @@ static void wine_nx_runtime_trace(const char *msg) { puts(msg); }
 /* Views of files read on demand are check_lazy_file_views.py's. */
 #define HORIZON_LAZY_FILE_VIEW_CHUNK ((size_t)512 * 1024)
 static unsigned int horizon_lazy_file_chunks;
+/* File pages are check_file_pages.py's: none is ever given up here. */
+static unsigned long long horizon_file_pages_freed_bytes;
+static void *wine_nx_window_address(const void *p) { return (void *)p; }
+static BOOL file_pages_refault_locked(struct horizon_mapping *m, unsigned long long address)
+{ (void)m; (void)address; abort(); }
 static BOOL horizon_lazy_file_view_wanted(int fd, size_t size, int prot)
 { (void)fd; (void)size; (void)prot; return FALSE; }
 static int add_lazy_file_mapping(void *p, size_t size, int prot, int fd, off_t offset)

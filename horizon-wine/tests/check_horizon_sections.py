@@ -208,6 +208,9 @@ fixture += function('static int compare_mapping(')
 fixture += block(r'^static struct rb_tree mappings = .*?;')
 fixture += r'''
 /* Backed memory and its protection are other tests' business. */
+/* So are file pages (check_file_pages.py): nothing is ever given up here. */
+static void file_pages_forget_locked( void *addr, size_t size ) { (void)addr; (void)size; }
+static int file_pages_resident_locked( const void *addr, size_t size ) { (void)addr; (void)size; abort(); }
 static int split_backing_mapping( struct horizon_mapping *m, char *start, size_t size )
 { (void)m; (void)start; (void)size; abort(); }
 static struct horizon_mapping *split_backing_mapping_metadata( struct horizon_mapping *m, char *start, size_t size )

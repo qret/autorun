@@ -55,6 +55,7 @@ struct horizon_mapping
     unsigned char section_state;
     void *reservation;    /* set while the range is only reserved */
     int swap_managed, swap_excluded;
+    unsigned char fp_freed;  /* file pages are check_file_pages.py's: never set here */
 };
 
 #define MAPS 64
@@ -135,6 +136,8 @@ static int protect_code_mapping( struct horizon_mapping *m, int prot )
 
 static int protect_section_range( struct horizon_mapping *m, char *start, size_t size, int prot )
 { (void)m; (void)start; (void)size; (void)prot; abort(); }
+static int file_pages_resident_locked( const void *addr, size_t size ) { (void)addr; (void)size; abort(); }
+static int get_effective_horizon_prot( int prot ) { return prot; }
 static int protect_reservation_mapping( struct horizon_mapping *m, char *start, size_t size, int prot )
 {
     assert( start == m->addr && size == m->size );
