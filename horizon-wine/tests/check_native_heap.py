@@ -236,8 +236,12 @@ int main(void)
         void *held[32];
 
         assert(wine_nx_native_ballast_tick(&given, &taken, &largest) && taken == 1 && !given);
+        assert(!wine_nx_native_ballast_given());
         while (n < 32 && (held[n] = __wrap__memalign_r(_REENT, 2097152, 8 * 1048576))) n++;
         assert(ballast_given == 1 && !ballast && n * 8 > 128 - 32);
+        /* A crash report sees it given back before the next tick, which the
+         * [MEMUSE] copy (given) does not, and without the heap's lock. */
+        assert(!given && !locks && wine_nx_native_ballast_given() == 1);
         assert(!wine_nx_native_ballast_tick(&given, &taken, &largest) && given == 1 && taken == 1);
         while (n) __wrap__free_r(_REENT, held[--n]);
         assert(wine_nx_native_ballast_tick(&given, &taken, &largest) && taken == 2 && largest);

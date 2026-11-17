@@ -61,6 +61,13 @@ crash = function(runtime, 'void wine_nx_native_crash(', runtime.index('static st
 for banned in ('mallinfo', 'ballast_tick', 'malloc(', 'fopen', 'write_line', 'wine_nx_request_quit'):
     assert banned not in crash, banned
 assert 'stall_crash_memory_low( refused, given, free_mb, largest_mb, measured )' in crash
+# The reserve as it is at the crash, not the last [MEMUSE]'s copy; "run out"
+# only for a refusal or the reserve given back, low memory said apart.
+assert 'given = wine_nx_native_ballast_given();' in crash and 'runtime_reserve.given' not in crash
+out = crash[crash.index('if (low == STALL_CRASH_MEMORY_OUT)'):crash.index('else if (low == STALL_CRASH_MEMORY_LOW)')]
+assert 'memory had probably run out' in out
+low = crash[crash.index('else if (low == STALL_CRASH_MEMORY_LOW)'):crash.index('else if (measured)')]
+assert 'memory was low but not out: no allocation refused' in low and 'run out' not in low
 assert crash.index('__atomic_exchange_n( &crashed, 1') < crash.index('__atomic_store_n( &runtime_crash_pending, 1')
 assert crash.index('if (!main_module || wine_nx_quit_requested)') < crash.index('__atomic_exchange_n( &crashed, 1')
 step = function(runtime, 'static void runtime_crash_watch( unsigned int step )', runtime.index('static struct stall_crash runtime_crash;'))
@@ -119,8 +126,11 @@ mutants = {
     'a refused quit left standing': ('(!quit_requested && !quit_go) || ', '(!quit_requested && !quit_go && 0) || '),
     'the way back never cut short': (' || s->since >= STALL_CRASH_GONE', ''),
     'the quit asked again and again': ('        s->asked = 1;\n', ''),
-    'the reserve given back ignored': ('if (refused || reserve_given) return 1;', 'if (refused || (reserve_given && 0)) return 1;'),
+    'the reserve given back ignored': ('if (refused || reserve_given) return STALL_CRASH_MEMORY_OUT;',
+                                       'if (refused || (reserve_given && 0)) return STALL_CRASH_MEMORY_OUT;'),
     'no word of memory in the note': ('probably because memory ran out', 'perhaps'),
+    'low memory said to have run out': ('        return STALL_CRASH_MEMORY_LOW;', '        return STALL_CRASH_MEMORY_OUT;'),
+    'low memory not said': ('"Memory was low (%u MB free', '"Memory was (%u MB free'),
 }
 for name, (old, new) in mutants.items():
     assert header.count(old) == 1, name

@@ -4622,12 +4622,14 @@ void wine_nx_native_crash( unsigned int status, unsigned long long pc, unsigned 
     unsigned int refused, given, free_mb, largest_mb, tid = 0;
     size_t refused_size = 0;
     char where[64], thread[64], x86[1000];
-    int measured, low;
+    int measured;
+    enum stall_crash_memory low;
     MemoryInfo info;
     u32 page;
 
+    /* Both counted as they happen; free and largest are the last [MEMUSE]'s. */
     refused = wine_nx_native_heap_refusals( &refused_size );
-    given = __atomic_load_n( &runtime_reserve.given, __ATOMIC_RELAXED );
+    given = wine_nx_native_ballast_given();
     measured = __atomic_load_n( &runtime_memuse_seen, __ATOMIC_ACQUIRE );
     free_mb = __atomic_load_n( &runtime_memuse_free_mb, __ATOMIC_RELAXED );
     largest_mb = __atomic_load_n( &runtime_memuse_largest_mb, __ATOMIC_RELAXED );
@@ -4645,10 +4647,14 @@ void wine_nx_native_crash( unsigned int status, unsigned long long pc, unsigned 
     else snprintf( thread, sizeof(thread), "a thread of the runtime or the graphics driver" );
     log_line( "[CRASH] native code failed at %s (status %08x, address %#llx) on %s; that thread is stopped",
               where, status, address, thread );
-    if (low)
+    if (low == STALL_CRASH_MEMORY_OUT)
         log_line( "[CRASH] memory had probably run out: %u allocations refused (the last of %zu KB), the 192 MB "
                   "reserve given back %u times; at the last [MEMUSE] %u MB free, %u MB of it in one piece",
                   refused, refused_size >> 10, given, free_mb, largest_mb );
+    else if (low == STALL_CRASH_MEMORY_LOW)
+        log_line( "[CRASH] memory was low but not out: no allocation refused, the reserve not given back; at the "
+                  "last [MEMUSE] %u MB free, %u MB of it in one piece (a library's own limit, as DXVK's "
+                  "dxvk.maxMemoryBudget, is not counted here)", free_mb, largest_mb );
     else if (measured)
         log_line( "[CRASH] memory looked sufficient: no allocation refused; at the last [MEMUSE] %u MB free, %u MB "
                   "of it in one piece", free_mb, largest_mb );

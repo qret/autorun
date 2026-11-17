@@ -134,19 +134,31 @@ int main(void)
     /* Styx's [MEMUSE] before its shader compiler crashed: the reserve had been
      * given back, 317 MB free in pieces. Mafia II's 493 MB with nothing
      * refused is not "out of memory". */
-    assert( stall_crash_memory_low( 0, 1, 317, 160, 1 ) );
-    assert( stall_crash_memory_low( 3, 0, 900, 500, 1 ) );
-    assert( stall_crash_memory_low( 0, 1, 900, 500, 1 ) );
-    assert( stall_crash_memory_low( 0, 0, 317, 160, 1 ) );
-    assert( stall_crash_memory_low( 0, 0, 900, 40, 1 ) );
-    assert( !stall_crash_memory_low( 0, 0, 493, 454, 1 ) );
-    assert( !stall_crash_memory_low( 0, 0, 0, 0, 0 ) );
+    assert( stall_crash_memory_low( 0, 1, 317, 160, 1 ) == STALL_CRASH_MEMORY_OUT );
+    assert( stall_crash_memory_low( 3, 0, 900, 500, 1 ) == STALL_CRASH_MEMORY_OUT );
+    assert( stall_crash_memory_low( 0, 1, 900, 500, 1 ) == STALL_CRASH_MEMORY_OUT );
+    assert( stall_crash_memory_low( 15631, 0, 135, 67, 1 ) == STALL_CRASH_MEMORY_OUT );
+    assert( stall_crash_memory_low( 0, 0, 900, 500, 0 ) == STALL_CRASH_MEMORY_SUFFICIENT );
+    assert( stall_crash_memory_low( 2, 0, 0, 0, 0 ) == STALL_CRASH_MEMORY_OUT );
+    /* Little free with nothing refused is low, not out: No I'm Not A Human's
+     * 381 MB, 136 in one piece, when DXVK had kept to its own 1024 MB limit
+     * and a piece under 64 MB. */
+    assert( stall_crash_memory_low( 0, 0, 381, 136, 1 ) == STALL_CRASH_MEMORY_LOW );
+    assert( stall_crash_memory_low( 0, 0, 317, 160, 1 ) == STALL_CRASH_MEMORY_LOW );
+    assert( stall_crash_memory_low( 0, 0, 900, 40, 1 ) == STALL_CRASH_MEMORY_LOW );
+    assert( stall_crash_memory_low( 0, 0, 384, 64, 1 ) == STALL_CRASH_MEMORY_SUFFICIENT );
+    assert( stall_crash_memory_low( 0, 0, 493, 454, 1 ) == STALL_CRASH_MEMORY_SUFFICIENT );
+    assert( stall_crash_memory_low( 0, 0, 0, 0, 0 ) == STALL_CRASH_MEMORY_SUFFICIENT );
 
-    stall_crash_note( note, sizeof(note), "StyxGame.exe", 0xc0000005, 1, 317, 160 );
+    stall_crash_note( note, sizeof(note), "StyxGame.exe", 0xc0000005, STALL_CRASH_MEMORY_OUT, 317, 160 );
     assert( strstr( note, "StyxGame.exe stopped" ) && strstr( note, "c0000005" ) &&
             strstr( note, "memory ran out (317 MB free, largest piece 160 MB)" ) );
-    stall_crash_note( note, sizeof(note), "Mafia2.exe", 0xc0000005, 0, 493, 454 );
-    assert( strstr( note, "Mafia2.exe stopped" ) && !strstr( note, "memory" ) );
+    stall_crash_note( note, sizeof(note), "NoImNotAHuman.exe", 0xc00000e8, STALL_CRASH_MEMORY_LOW, 381, 136 );
+    assert( strstr( note, "NoImNotAHuman.exe stopped" ) && strstr( note, "c00000e8" ) &&
+            strstr( note, "Memory was low (381 MB free, largest piece 136 MB), but none was refused" ) &&
+            !strstr( note, "ran out" ) && !strstr( note, "Lower the game's" ) );
+    stall_crash_note( note, sizeof(note), "Mafia2.exe", 0xc0000005, STALL_CRASH_MEMORY_SUFFICIENT, 493, 454 );
+    assert( strstr( note, "Mafia2.exe stopped" ) && !strstr( note, "emory" ) );
     puts( "Stall watch: frames without reads said 3 times with growing gaps, not in a menu for ever; "
           "a crash ends the run or closes it; memory verdicts passed" );
     return 0;
