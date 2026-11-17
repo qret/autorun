@@ -116,6 +116,17 @@ static void test_settings( const char *dir )
     load_text( &kv, "thread-spread=maybe\n" );
     launcher_settings_read( &kv, &settings );
     assert( settings.thread_spread );
+    /* Turning it over saves the game's settings, and leaves FEX's options,
+     * which only the FEX options menu writes, as they were: set or not. DmC's
+     * a log had FEX_MAXINST=2500 its user says he never chose. */
+    load_text( &kv, "FEX_TSOENABLED=0\nfour-cores=0\n" );
+    launcher_settings_read( &kv, &settings );
+    settings.thread_spread = 0;
+    assert( launcher_settings_write( &kv, &settings ) );
+    settings.thread_spread = 1;
+    assert( launcher_settings_write( &kv, &settings ) );
+    assert( strstr( kv.text, "FEX_TSOENABLED=0" ) && !strstr( kv.text, "FEX_MAXINST" ) &&
+            strstr( kv.text, "four-cores=0" ) && !strstr( kv.text, "thread-spread" ) );
     /* Address space: Auto by default and left out of the file; 32-bit and any
      * are written as upstream wrote them, and read back. */
     assert( settings.address_space == -1 );
