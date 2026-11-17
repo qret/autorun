@@ -32,11 +32,17 @@ static const struct game_profile game_profiles[] =
      * ends. */
     { "The Witcher", "witcher.exe", "System", "Data", 1, NULL, NULL,
       "the game's stack overflows on FEX after the opening video" },
-    /* Its Unreal Engine 3 rendering thread reads through a null pointer, at
+    /* Its Unreal Engine 3 rendering thread reads through a null pointer
+     * (exe+0x274b26) or calls a pure virtual function on the way to a level
+     * with FEX_TSOENABLED=0, on our runtime and on Carafe's alike: every such
+     * run fell, Carafe's three at 85-106 s. With 1 Carafe ran it nine times
+     * for 3 to 25 minutes and another build once for 9. One earlier build
+     * run with 1 fell before the logo; the game's settings can still say 0. */
+    { "DmC: Devil May Cry", "DMC-DevilMayCry.exe", "Binaries/Win32", "DevilGame", 0,
+      "FEX_TSOENABLED", "1", "Unreal Engine 3's rendering thread needs x86 store order" },
+    /* The same engine's rendering thread reads through a null pointer, at
      * exe+0x402a9b, as the splash screen ends with FEX_TSOENABLED=0, and
-     * loads its menu with 1. DmC: Devil May Cry, on the
-     * same engine, fell earlier with 1 than with 0, so this is the game's,
-     * not the engine's. */
+     * loads its menu with 1. */
     { "Styx: Master of Shadows", "StyxGame.exe", "Binaries/Win64", "Engine", 0,
       "FEX_TSOENABLED", "1", "Unreal Engine 3's rendering thread needs x86 store order" },
     /* Any Unity game whose scripts Mono compiles as it runs: with page
