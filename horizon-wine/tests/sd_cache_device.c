@@ -19,7 +19,21 @@ static char *test_strdup( const char *str )
 
 #define calloc test_calloc
 #define strdup test_strdup
+#include "../source/sd_read_cache.h"
+#include "../source/sd_stat_cache.h"
+
+/* The path comparisons sd_cache.c makes itself, to see a read not make any. */
+static unsigned int path_compares;
+
+static int test_same_path( const char *a, const char *b )
+{
+    path_compares++;
+    return sd_cache_same_path( a, b );
+}
+
+#define sd_cache_same_path test_same_path
 #include "../source/sd_cache.c"
+#undef sd_cache_same_path
 #undef calloc
 #undef strdup
 
@@ -33,8 +47,9 @@ static size_t data_size;
 static unsigned int card_reads;
 static int fail_open;
 static void (*during_write)(void);
+static void (*during_open)(void);
 struct test_file { off_t pos; int flags; };
-static struct test_file reader, writer;
+static struct test_file reader, writer, other;
 
 int FindDevice( const char *name ) { return strcmp( name, "sdmc:" ) ? -1 : 0; }
 void wine_nx_runtime_trace( const char *msg ) { (void)msg; }
@@ -46,6 +61,7 @@ static int card_open( struct _reent *r, void *fd, const char *path, int flags, i
     (void)path;
     (void)mode;
     if (fail_open) { r->_errno = EACCES; return -1; }
+    if (during_open) during_open();
     file->pos = 0;
     file->flags = flags;
     if (flags & O_TRUNC) data_size = 0;
@@ -116,12 +132,13 @@ static void reset(void)
 
     while (sd_cache_files) sd_cache_close( &test_reent, sd_cache_files->key );
     sd_stat_forget_all( &sd_stat_cache );
-    assert( !sd_cache_pool.used && !sd_cache_pool.held && !sd_write_buffers );
+    assert( !sd_cache_pool.used && !sd_cache_pool.held && !sd_write_buffers && !sd_cache_shared_files );
     sd_cache_pool.max = SD_CACHE_POOL_MIN;
     sd_cache_off = fail_open = 0;
     card_reads = wine_nx_sd_reads = wine_nx_sd_hits = 0;
     sd_cache_settled_at = 0;
     during_write = NULL;
+    during_open = NULL;
     data_size = sizeof(data);
     for (i = 0; i < data_size; i++) data[i] = (unsigned char)(i * 37 + (i >> 9));
 }
@@ -218,6 +235,43 @@ static void test_shared_write(void)
     during_write = NULL;
     assert( data[0] == 'X' );
     assert( read_byte( &reader ) == 'X' );
+    assert( sd_cache_shared_files == 2 );
+}
+
+/* A log written a few bytes at a time while another file is read a few bytes
+ * at a time (Cryostasis loading): the reads leave the log's bytes held and do
+ * not compare its path, and the log still reads back what was written. */
+static void test_read_other_file(void)
+{
+    unsigned int i;
+
+    assert( !sd_cache_open( &test_reent, &writer, "sdmc:/render.log", O_RDWR | O_CREAT, 0 ) );
+    assert( !sd_cache_open( &test_reent, &other, "sdmc:/data.bin", O_RDONLY, 0 ) );
+    assert( !sd_cache_seek( &test_reent, &writer, 0, SEEK_SET ) );
+    assert( sd_cache_write_file( &test_reent, &writer, "X", 1 ) == 1 );
+    path_compares = 0;
+    for (i = 0; i < 1000; i++) assert( read_byte( &other ) == data[0] );
+    assert( !path_compares && data[0] != 'X' && sd_write_find( sd_write_buffers, &writer )->len == 1 );
+    assert( read_byte( &writer ) == 'X' && data[0] == 'X' );
+}
+
+/* A held byte written while a second open of its path is being made: that open
+ * found nothing held when it sent the path's bytes out, yet must read it. */
+static void write_held(void)
+{
+    during_open = NULL;
+    assert( sd_cache_write_file( &test_reent, &writer, "X", 1 ) == 1 );
+    assert( data[0] != 'X' );
+}
+
+static void test_held_during_open(void)
+{
+    assert( !sd_cache_open( &test_reent, &writer, "sdmc:/save.bin", O_RDWR | O_CREAT, 0 ) );
+    assert( !sd_cache_seek( &test_reent, &writer, 0, SEEK_SET ) );
+    during_open = write_held;
+    assert( !sd_cache_open( &test_reent, &reader, "sdmc:/SAVE.BIN", O_RDONLY, 0 ) );
+    assert( !during_open && sd_cache_shared_files == 2 );
+    assert( read_byte( &reader ) == 'X' && data[0] == 'X' );
 }
 
 static void test_append(void)
@@ -268,6 +322,7 @@ int main( int argc, char **argv )
         { "tracking-failure", test_tracking_failure }, { "truncate", test_truncate },
         { "held-write", test_held_write }, { "shared-write", test_shared_write },
         { "append", test_append }, { "tiny-reads", test_tiny_reads },
+        { "read-other-file", test_read_other_file }, { "held-during-open", test_held_during_open },
     };
     unsigned int i;
 
