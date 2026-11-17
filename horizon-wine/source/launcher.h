@@ -58,6 +58,8 @@ struct wine_nx_launcher_options
      * memory by the rebuilt NACP; returns only when it could not. NULL when
      * not started as an application. */
     int (*restart_program)( void );
+    /* How many forwarders the last update rebuilt. */
+    int (*forwarders_rebuilt)( void );
     const char *launch_error;
     /* The global settings on entry, as the user left them on return. The
      * runtime keeps them; the launcher only says what they became. */

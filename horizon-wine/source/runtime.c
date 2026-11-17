@@ -5472,11 +5472,39 @@ static int runtime_stale_forwarder_count;
 /* 1 when the console has this forwarder and it is ours, built before. */
 static int runtime_forwarder_stale( unsigned long long id, NacpStruct *nacp )
 {
+    if (runtime_forwarder_skipped( id )) return 0;
     if (wine_nx_forwarder_read_control( id, nacp, sizeof(*nacp), NULL, NULL )) return 0;
     return !wine_nx_forwarder_nacp_state( nacp, sizeof(*nacp), id );
 }
 
 #define RUNTIME_FORWARDER_RESTART_FILE WINE_NX_RUNTIME_ROOT "/forwarders-restarted.txt"
+/* Forwarders the console would not let us rebuild, one title id per line: left
+ * alone after that, so the launcher does not try and warn at every start. One
+ * the user installs again is current and needs no rebuild anyway. */
+#define RUNTIME_FORWARDER_SKIP_FILE WINE_NX_RUNTIME_ROOT "/forwarders-skip.txt"
+static int runtime_forwarders_updated;
+
+static int runtime_forwarder_skipped( unsigned long long id )
+{
+    char line[64], want[24];
+    FILE *file = fopen( RUNTIME_FORWARDER_SKIP_FILE, "r" );
+    int found = 0;
+
+    if (!file) return 0;
+    snprintf( want, sizeof(want), "%016llx", id );
+    while (!found && fgets( line, sizeof(line), file )) found = !strncmp( line, want, 16 );
+    fclose( file );
+    return found;
+}
+
+static void runtime_forwarder_skip( unsigned long long id )
+{
+    FILE *file = fopen( RUNTIME_FORWARDER_SKIP_FILE, "a" );
+
+    if (!file) return;
+    fprintf( file, "%016llx\n", id );
+    fclose( file );
+}
 
 static int runtime_find_stale_forwarders( void )
 {
@@ -5527,10 +5555,16 @@ static int runtime_find_stale_forwarders( void )
  * gives the memory of the new NACP (the same appletRestartProgram the layout
  * retries use). A note on the card makes it once: should the forwarders still
  * look outdated after it, Autorun says so instead of starting over and over. */
+static int launcher_forwarders_rebuilt( void )
+{
+    return runtime_forwarders_updated;
+}
+
 static int launcher_restart_program( void )
 {
     Result rc;
 
+    if (!runtime_forwarders_updated) return -1;  /* nothing rebuilt: the memory is as it was */
     if (!access( RUNTIME_FORWARDER_RESTART_FILE, F_OK ))
     {
         log_line( "[FORWARDER] already started again once for the rebuilt forwarders; not again" );
@@ -5592,6 +5626,8 @@ static int launcher_update_forwarders( char *report, size_t size )
         if (!rc) rc = wine_nx_forwarder_update( &request, &step );
         log_line( "[FORWARDER] update %016llx (%s): rc=0x%x%s%s", stale->id, label, rc,
                   rc && step ? " while " : "", rc && step ? step : "" );
+        if (rc) runtime_forwarder_skip( stale->id );
+        else runtime_forwarders_updated++;
         if (rc && !failed++)
             snprintf( report, size, "%s: the console refused while %s (0x%X).", label,
                       step ? step : "updating it", rc );
@@ -5603,7 +5639,8 @@ static int launcher_update_forwarders( char *report, size_t size )
         size_t used = strlen( report );
 
         snprintf( report + used, size - used, "\n\n%d of %d HOME Menu entries could not be updated. They start "
-                  "as before, with 96 MB less memory for games; Autorun tries again when it next starts.",
+                  "as before, with 96 MB less memory for games, and are left alone from now on; installing one "
+                  "again from Quick setup brings it up to date.",
                   failed, runtime_stale_forwarder_count );
     }
     return failed;
@@ -5971,6 +6008,7 @@ int main( int argc, char **argv )
             .forwarders_outdated = runtime_find_stale_forwarders(),
             .update_forwarders = launcher_update_forwarders,
             .restart_program = appletGetAppletType() == AppletType_Application ? launcher_restart_program : NULL,
+            .forwarders_rebuilt = launcher_forwarders_rebuilt,
             .launch_error = launch_error,
             .schedule_restart = envHasNextLoad() ? launcher_schedule_restart : NULL,
 #ifdef WINE_NX_MESA_SWITCH
