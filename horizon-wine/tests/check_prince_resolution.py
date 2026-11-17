@@ -69,6 +69,10 @@ NTSTATUS WINAPI NtSetValueKey(HANDLE key, const UNICODE_STRING *name, ULONG titl
 }
 '''
 fixture += extract('static const char *path_basename(')
+# The registry path is UTF-8 since the GOG fix; the converter is in games/generals.h.
+generals = (root / 'horizon-wine/source/games/generals.h').read_text(encoding='utf-8')
+start = generals.index('static inline int generals_utf8_to_utf16(')
+fixture += generals[start:generals.index('\n}\n', start) + 3]
 fixture += extract('static NTSTATUS runtime_create_registry_path(')
 fixture += extract('static NTSTATUS runtime_prepare_prince_of_persia(')
 fixture += r'''
