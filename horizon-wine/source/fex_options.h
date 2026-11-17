@@ -27,6 +27,7 @@ enum nx_fex_option_id
     NX_FEX_HIDE_HYBRID,
     NX_FEX_L1_INCREASE,
     NX_FEX_L1_DECREASE,
+    NX_FEX_L1_SPREAD,
     NX_FEX_OPTION_COUNT
 };
 
@@ -102,6 +103,9 @@ static const struct nx_fex_option nx_fex_options[NX_FEX_OPTION_COUNT] =
     { NX_FEX_L1_DECREASE, "FEX_DYNAMICL1CACHEDECREASECOUNTHEURISTIC",
       "Lookup-rate threshold for shrinking the dynamic L1 cache. Higher values reclaim memory more aggressively.",
       1, 2, 5, { "10", "25", "50", "100", "200" }, { "10", "25", "50", "100", "200" } },
+    { NX_FEX_L1_SPREAD, "FEX_L1SPREADALIGNED",
+      "Spreads 16-byte aligned jump targets over the JIT L1 cache instead of one slot in 16. Fork FEX only.",
+      1, 1, 2, { "0", "1" }, { "0 - Off", "1 - On" } },
 };
 
 static inline int nx_fex_option_choice( const struct nx_fex_option *option, const char *value )
