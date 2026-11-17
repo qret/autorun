@@ -628,6 +628,7 @@ add_executable(wine-nx-runtime
     source/xinput_unix.c
     source/hid_gamepad.c
     source/thread_profile.c
+    source/gpu_cache.c
     source/compositor.c
     source/osk.c
     source/compositor_gl.c
@@ -929,6 +930,7 @@ if(WINE_NX_SWAP_POC)
 endif()
 target_link_options(wine-nx-runtime PRIVATE -Wl,--gc-sections -Wl,--wrap=svcCreateThread
     -Wl,--wrap=svcSetThreadCoreMask
+    -Wl,--wrap=svcInvalidateProcessDataCache
     -Wl,--wrap=virtmemFindAslr -Wl,--wrap=virtmemFindCodeMemory
     -Wl,--wrap=virtmemFindStack -Wl,--wrap=virtmemAddReservation -Wl,--wrap=virtmemRemoveReservation)
 
