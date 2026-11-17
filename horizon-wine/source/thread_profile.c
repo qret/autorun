@@ -89,6 +89,11 @@ struct nx_prof_thread
     uint64_t end_since;         /* system tick when it was asked to end */
     unsigned int end_reports;   /* [TERMINATE] still running lines given for it */
     size_t stack;               /* the native stack libnx took from the heap for it ([MEMUSE]) */
+    uint64_t core_looked;       /* system tick of its last look at its core (core_note) */
+    unsigned int core_seen[NX_PROF_CORES];      /* its looks by core: written by the thread alone */
+    unsigned int core_reported[NX_PROF_CORES];  /* core_seen at the last [THREADS] line */
+    unsigned int core_measured[NX_PROF_CORES];  /* ... and at the last round of spread_measure */
+    uint64_t cores_ticks;       /* its tick count at the last round of spread_measure */
 };
 
 /* horizon.c: a moved Wine thread's server connection thread follows it. */
@@ -107,6 +112,8 @@ struct nx_prof_row
     unsigned int tid, permille;
     char kind;
     s32 core;
+    u64 mask;
+    unsigned int seen[NX_PROF_CORES];  /* looks by core over the interval (core_note) */
     char name[32];
     uint64_t teb;
 };
@@ -504,7 +511,7 @@ void wine_nx_thread_register( char kind, unsigned int tid, void *teb )
         registry[slot].core = core;
         registry[slot].teb = (uintptr_t)teb;
         registry[slot].fixed = affinity_fixed;
-        registry[slot].last_ticks = registry[slot].balance_ticks = thread_ticks( handle );
+        registry[slot].last_ticks = registry[slot].balance_ticks = registry[slot].cores_ticks = thread_ticks( handle );
         registry[slot].stack = nx_thread_own_stack();
         if (kind == 'w' && !main_registered) registry[slot].main = main_registered = 1;
         wine_nx_stop_word = registry[slot].stop;
@@ -686,6 +693,23 @@ static const void *take_changed( struct nx_prof_thread *thread )
     return __atomic_exchange_n( &thread->changed_contexts, NULL, __ATOMIC_SEQ_CST );
 }
 
+/* Where the calling thread runs, at a system call and once a millisecond at
+ * most (thread_profile.h, NX_PROF_CORES): a clock read otherwise, and no lock
+ * ever. Only the thread itself writes its counts. */
+#define NX_CORE_LOOK_TICKS 19200  /* 1 ms of the 19.2 MHz system clock */
+
+static inline __attribute__((always_inline)) void core_note( struct nx_prof_thread *thread )
+{
+    uint64_t now = armGetSystemTick();
+    u32 core;
+
+    if (now - thread->core_looked < NX_CORE_LOOK_TICKS) return;
+    thread->core_looked = now;
+    core = svcGetCurrentProcessorNumber();
+    if (core < NX_PROF_CORES)
+        __atomic_store_n( &thread->core_seen[core], thread->core_seen[core] + 1, __ATOMIC_RELAXED );
+}
+
 const void *wine_nx_kernel_enter( const void *frame )
 {
     struct nx_prof_thread *thread = self_thread;
@@ -697,6 +721,7 @@ const void *wine_nx_kernel_enter( const void *frame )
         __atomic_fetch_and( &thread->stop[0], ~WINE_NX_STOP_LEAVING, __ATOMIC_SEQ_CST );
         return NULL;
     }
+    core_note( thread );
     __atomic_store_n( &thread->frame, frame, __ATOMIC_SEQ_CST );
     state = stop_state( thread );
     do
@@ -1614,13 +1639,34 @@ static void sync_report( u64 interval )
     wine_nx_runtime_trace( line );
 }
 
+/* Once, for a busy thread of the program: whether this kernel keeps a thread's
+ * ticks by core after all (a debug kernel, or a changed one), in the log. */
+static void core_ticks_told( Handle handle )
+{
+    u64 ticks, sum = 0, total = thread_ticks( handle );
+    unsigned int c, read = 0;
+    char line[200];
+
+    for (c = 0; c < NX_PROF_CORES; c++)
+        if (R_SUCCEEDED( svcGetInfo( &ticks, InfoType_ThreadTickCount, handle, c ) ))
+        {
+            sum += ticks;
+            read++;
+        }
+    snprintf( line, sizeof(line), "[CORES] thread ticks by core: %llu of %llu on %u cores read%s",
+              (unsigned long long)sum, (unsigned long long)total, read,
+              sum ? "" : " (not kept by this kernel); [THREADS] [n] is where a thread was seen at its system calls" );
+    wine_nx_runtime_trace( line );
+}
+
 void wine_nx_thread_report( void )
 {
     static u64 last;
+    static int core_ticks_said;
     struct nx_prof_row rows[NX_PROF_MAX_THREADS], row;
-    u64 now = armGetSystemTick(), interval = last ? now - last : 0, mask;
-    unsigned int count = 0, total = 0, i, j;
-    char line[NX_PROF_LINE + 24];
+    u64 now = armGetSystemTick(), interval = last ? now - last : 0;
+    unsigned int count = 0, total = 0, i, j, c;
+    char line[NX_PROF_LINE + 24], seen[2 * NX_PROF_CORES];
     int len;
 
     last = now;
@@ -1638,7 +1684,18 @@ void wine_nx_thread_report( void )
         memcpy( row.name, thread->name, sizeof(row.name) );
         row.teb = thread->teb;
         row.permille = nx_prof_permille( ticks, thread->last_ticks, interval );
-        if (R_FAILED( svcGetThreadCoreMask( &row.core, &mask, thread->handle ) )) row.core = thread->core;
+        if (R_FAILED( svcGetThreadCoreMask( &row.core, &row.mask, thread->handle ) ))
+        {
+            row.core = thread->core;
+            row.mask = 0;
+        }
+        for (c = 0; c < NX_PROF_CORES; c++)
+        {
+            unsigned int looks = __atomic_load_n( &thread->core_seen[c], __ATOMIC_RELAXED );
+
+            row.seen[c] = looks - thread->core_reported[c];
+            thread->core_reported[c] = looks;
+        }
         thread->last_ticks = ticks;
         for (j = count++; j > 0 && rows[j - 1].permille < row.permille; j--) rows[j] = rows[j - 1];
         rows[j] = row;
@@ -1651,13 +1708,25 @@ void wine_nx_thread_report( void )
         return;
     }
 
-    /* tid, w (Wine) or s (server connection), @core, share of that core. */
+    /* tid, w (Wine) or s (server connection), @core, share of that core. The
+     * core is the ideal one the kernel keeps; a Wine thread that may run on
+     * more than one, or was seen off its one, has the cores it was seen on
+     * after it: @-1[0+2] (thread_profile.h, nx_prof_seen_cores). */
     len = appendf( line, 0, "[THREADS] %u threads use %u.%02u cores:", count, total / 1000, total % 1000 / 10 );
     for (i = 0; i < count && i < 12 && rows[i].permille >= 5; i++)
-        len = appendf( line, len, " %u%c%s%s@%d %u.%u%%", rows[i].tid, rows[i].kind,
-                       rows[i].name[0] ? ":" : "", rows[i].name, (int)rows[i].core,
-                       rows[i].permille / 10, rows[i].permille % 10 );
+    {
+        int shown = rows[i].kind == 'w' && nx_prof_seen_cores( seen, sizeof(seen), rows[i].seen, rows[i].mask );
+
+        len = appendf( line, len, " %u%c%s%s@%d%s%s%s %u.%u%%", rows[i].tid, rows[i].kind,
+                       rows[i].name[0] ? ":" : "", rows[i].name, (int)rows[i].core, shown ? "[" : "",
+                       shown ? seen : "", shown ? "]" : "", rows[i].permille / 10, rows[i].permille % 10 );
+    }
     wine_nx_runtime_trace( line );
+    if (!core_ticks_said && count && rows[0].kind == 'w' && rows[0].permille >= 100)
+    {
+        core_ticks_said = 1;
+        core_ticks_told( rows[0].handle );
+    }
     sync_report( interval );
     if (profiling) server_report();
     if (profiling) profile_report( rows, count );
@@ -1729,22 +1798,58 @@ static int core_idle_read( unsigned int core, u64 *idle, u64 *when )
     return 0;
 }
 
+/* runtime.c: every frame drawn so far, whichever way it reached the screen. */
+extern unsigned int wine_nx_frames_now( void ) __attribute__((weak));
+
+/* The listed threads' ticks since the last round, put on the cores they ran
+ * on (core_spread.h, nx_spread_place), into ours. */
+static void spread_ours( struct nx_spread_ours *ours )
+{
+    unsigned int seen[NX_SPREAD_CORES], i, c;
+    uint64_t ticks;
+    u64 mask;
+    s32 core;
+
+    pthread_mutex_lock( &registry_mutex );
+    for (i = 0; i < NX_PROF_MAX_THREADS; i++)
+    {
+        struct nx_prof_thread *thread = &registry[i];
+
+        if (!thread->handle || !(ticks = thread_ticks( thread->handle ))) continue;
+        if (R_FAILED( svcGetThreadCoreMask( &core, &mask, thread->handle ) )) mask = 0;
+        for (c = 0; c < NX_SPREAD_CORES; c++)
+        {
+            unsigned int looks = __atomic_load_n( &thread->core_seen[c], __ATOMIC_RELAXED );
+
+            seen[c] = looks - thread->core_measured[c];
+            thread->core_measured[c] = looks;
+        }
+        nx_spread_place( ours, ticks > thread->cores_ticks ? ticks - thread->cores_ticks : 0, mask, seen );
+        thread->cores_ticks = ticks;
+    }
+    pthread_mutex_unlock( &registry_mutex );
+}
+
 /* Each core's busy share since the last call, into spread_cores, by the
  * balancer's thread (the log flusher, every two seconds), which visits cores
  * 0-2, and 3 where graphics workers may use it, for a few microseconds each
  * and then goes back to its own cores. The idle count sees what the thread
  * list cannot: the system's threads, the GPU driver's, the audio's. Every
  * NX_SPREAD_LOG_ROUNDS calls a [CORES] line gives the shares over that time
- * and the moves made so far. */
+ * and the moves made so far, then what of each core the listed threads did
+ * not use, and the frames a second, balancer or not, profiler or not. */
 static void spread_measure( void )
 {
-    static u64 last_idle[NX_SPREAD_CORES], last_when[NX_SPREAD_CORES];
-    static u64 sum_idle[NX_SPREAD_CORES], sum_span[NX_SPREAD_CORES];
-    static unsigned int rounds, unread;
+    static u64 last_idle[NX_SPREAD_CORES], last_when[NX_SPREAD_CORES], sum_idle[NX_SPREAD_CORES];
+    static unsigned long long sum_span[NX_SPREAD_CORES];
+    static struct nx_spread_ours ours;
+    static u64 frames_when;
+    static unsigned int rounds, unread, frames_last;
     struct nx_spread_core shown[NX_SPREAD_CORES];
-    unsigned int c, count = four_cores_enabled ? NX_SPREAD_CORES : NX_SPREAD_CORE3, read = 0;
-    u64 process_mask, mask, idle, when;
+    unsigned int c, count = four_cores_enabled ? NX_SPREAD_CORES : NX_SPREAD_CORE3, read = 0, frames = 0;
+    u64 process_mask, mask, idle, when, window = 0, now;
     char line[NX_PROF_LINE];
+    long fps = -1;
     s32 core;
 
     for (c = 0; c < NX_SPREAD_CORES; c++) spread_cores[c].known = 0;
@@ -1769,21 +1874,40 @@ static void spread_measure( void )
         last_when[c] = when;
     }
     __real_svcSetThreadCoreMask( CUR_THREAD_HANDLE, core, (u32)mask );
+    spread_ours( &ours );
+    /* The first round has no busy shares: what the threads did since they
+     * started is not on the cores' account. */
+    if (!rounds) memset( &ours, 0, sizeof(ours) );
+    now = armGetSystemTick();
+    if (&wine_nx_frames_now) frames = wine_nx_frames_now();
+    if (!frames_when)
+    {
+        frames_when = now;
+        frames_last = frames;
+    }
     /* Every round, so that a core's peak fades at the same pace whether or not
      * the rules run. */
     nx_spread_remember( &spread_state, spread_cores );
     if (!read && !unread++)
         wine_nx_runtime_trace( "[CORES] idle ticks could not be read; thread spread has nothing to go by" );
     if (++rounds % NX_SPREAD_LOG_ROUNDS) return;
+    if (&wine_nx_frames_now && now > frames_when)
+        fps = (long)nx_spread_fps_tenths( frames - frames_last, now - frames_when );
+    frames_when = now;
+    frames_last = frames;
     for (c = 0; c < NX_SPREAD_CORES; c++)
     {
         shown[c].known = sum_span[c] != 0;
         shown[c].busy = nx_spread_busy( sum_idle[c], 0, sum_span[c] );
-        sum_idle[c] = sum_span[c] = 0;
+        if (sum_span[c] > window) window = sum_span[c];
     }
-    nx_spread_cores_line( line, sizeof(line), shown, count, NX_SPREAD_LOG_ROUNDS * 2,
-                          spread_enabled && wine_nx_balance_enabled, spread_moves );
+    nx_spread_other_line( line, sizeof(line),
+                          nx_spread_cores_line( line, sizeof(line), shown, count, NX_SPREAD_LOG_ROUNDS * 2,
+                                                spread_enabled && wine_nx_balance_enabled, spread_moves ),
+                          shown, sum_span, &ours, count, window, fps );
     wine_nx_runtime_trace( line );
+    memset( &ours, 0, sizeof(ours) );
+    for (c = 0; c < NX_SPREAD_CORES; c++) sum_idle[c] = sum_span[c] = 0;
 }
 
 /* One round of the rules, with the loads the balancer has just measured, by

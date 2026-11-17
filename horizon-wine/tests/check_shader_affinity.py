@@ -21,6 +21,7 @@ fixture = r'''
 #include <stdio.h>
 #include <string.h>
 #include "thread_profile.h"
+#include "horizon_sync_lock.h"
 typedef uint32_t Handle, Result, u32;
 typedef uint64_t u64;
 typedef int32_t s32;
@@ -89,7 +90,9 @@ static void wine_nx_runtime_trace(const char *line)
     logs++;
 }
 '''
-fixture += section('static int offload_thread_locked', 'static uint64_t thread_ticks')
+# offload_claimed_locked and restore_claimed_locked, which the lock boost's
+# word (horizon_sync_lock.h) guards, come before the two that claim it.
+fixture += section('static int offload_claimed_locked', 'static uint64_t thread_ticks')
 fixture += r'''
 static void reset(void)
 {
@@ -216,7 +219,8 @@ with tempfile.TemporaryDirectory(prefix='autorun-shader-affinity-') as tmp:
     test.write_text(fixture)
     for profile in (False, True):
         command = [os.environ.get('CC', 'cc'), '-O2', '-Wall', '-Wextra', '-Werror', '-Wno-address', '-pthread',
-                   '-I', str(root / 'horizon-wine/source'), str(test), '-o', str(path / 'affinity')]
+                   '-I', str(root / 'horizon-wine/source'), '-I', str(root / 'dlls/ntdll/unix'), str(test),
+                   '-o', str(path / 'affinity')]
         command += shlex.split(os.environ.get('CFLAGS', ''))
         if profile:
             command += ['-DWINE_NX_SHADER_PROFILE']

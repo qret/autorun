@@ -8,7 +8,8 @@ the game setting thread-spread in launcher_settings.h, launcher.c, runtime.c).
    [THREADS] and [CORES] lines (DmC 196, 197, 199; Fears to Fathom 202;
    Gloomwood); each of the header's mutants must fail it, an earlier build's two
    mistakes among them (room by the last round only, the main thread's core
-   taken).
+   taken). With it the [CORES] line's diagnostics: what else
+   ran on each core (other), our time on no known core (unplaced), fps.
 2. The setting: on by default, thread-spread=0 read, written and read back
    (tests/launcher_settings.c on the tree and on mutants of the header); the
    runtime takes it from the game's settings and hands it over after the
@@ -20,8 +21,10 @@ the game setting thread-spread in launcher_settings.h, launcher.c, runtime.c).
    sent back by its own name; the measuring thread gets its cores back; core 3
    is not visited with four-cores off; nothing moves with thread-spread=0 or
    with the balancer off; a core busy until a round ago does not take the
-   worker; the main thread's idle core does not either. Each of a few mutants
-   of the source must fail it.
+   worker; the main thread's idle core does not either; [CORES] other puts
+   each thread's ticks on its core or, free on several, where it was seen, and
+   fps counts the frames of each 10 s. Each of a few mutants of the source must
+   fail it.
 
 The scratch folders are left in a new temporary directory, named at the end."""
 from pathlib import Path
@@ -92,6 +95,18 @@ header_mutants = {
                                       'if (0 && threads[i].main && threads[i].core >= 0'),
     'apart to the main thread\'s core': ('if (c == from || (led & (1u << c)) || !cores[c].known ||',
                                          'if (c == from || !cores[c].known ||'),
+    # [CORES] other, unplaced and fps: diagnostics only.
+    'other not less ours': ('other = mine >= shown[c].busy ? 0 : shown[c].busy - (unsigned int)mine;',
+                            'other = shown[c].busy;'),
+    'other below zero wraps': ('other = mine >= shown[c].busy ? 0 : shown[c].busy - (unsigned int)mine;',
+                               'other = shown[c].busy - (unsigned int)mine;'),
+    'split remainder lost': ('    ours->ticks[last] += ticks - given;\n', '    ours->ticks[last] += 0 * (ticks - given);\n'),
+    'unplaced put on core 0': ('        ours->unplaced += ticks;\n', '        ours->ticks[0] += ticks;\n'),
+    'one core taken from the looks': ('if (mask && !(mask & (mask - 1)) && mask < (1ull << NX_SPREAD_CORES))',
+                                      'if (0)'),
+    'fps in whole frames': ('(unsigned long long)frames * 10 * NX_SPREAD_TICK_HZ / ticks',
+                            '(unsigned long long)frames * NX_SPREAD_TICK_HZ / ticks * 10'),
+    'unplaced not said': ('if (ours->unplaced && window && (size_t)len < size)', 'if (0)'),
 }
 for name, (old, new) in header_mutants.items():
     assert header.count(old) == 1, name
@@ -241,6 +256,10 @@ static int spread_enabled = 1;
 int wine_nx_balance_enabled = 1;
 '''
 scenarios = r'''
+/* runtime.c's count of frames drawn. */
+static unsigned int frames;
+unsigned int wine_nx_frames_now(void) { return frames; }
+
 static void thread_at(int i, unsigned int tid, const char *name, s32 core, unsigned int permille)
 {
     registry[i] = (struct nx_prof_thread){ .handle = 100 + i, .tid = tid, .kind = 'w' };
@@ -399,6 +418,36 @@ int main(int argc, char **argv)
         assert(!moves() && h_mask[1] == 8 && visits[3]);
         assert(logged("; thread spread off"));
     }
+    else if (!strcmp(scenario, "other-fps"))
+    {
+        /* [CORES] other and fps, balancer off so nothing moves:
+         * TDU's threads on their one core each, and 60w free on cores 0-2 at
+         * 10%, seen on core 2 at its system calls in the first 10 s and not
+         * at all in the next. 30 frames a second, then 45. The threads ran
+         * before the first round, which counts on no core's account. */
+        wine_nx_balance_enabled = 0;
+        tdu();
+        thread_at(3, 60, "", 2, 100);
+        h_mask[3] = 7;
+        for (r = 0; r < 4; r++) h_ticks[r] = 5000000;
+        wine_nx_thread_balance();
+        for (r = 0; r < 4; r++)
+        {
+            registry[3].core_seen[2] += 2;
+            frames += 60;
+            round_of(978, 10, 161, 837);
+        }
+        assert(nlines == 1);
+        assert(logged("[CORES] busy over 10 s: 0 97.8% 1 1.0% 2 16.1% 3 83.7%; thread spread off; "
+                      "other 0 1.4% 1 1.0% 2 1.7% 3 40.0%; fps=30.0"));
+        for (r = 0; r < 5; r++)
+        {
+            frames += 90;
+            round_of(978, 10, 161, 837);
+        }
+        assert(nlines == 2 && strstr(lines[1], "; other 0 1.4% 1 1.0% 2 11.7% 3 40.0%; ours unplaced 10.0%; fps=45.0"));
+        assert(!moves());
+    }
     else return 2;
     puts(scenario);
     return 0;
@@ -432,7 +481,7 @@ def runtime_part(name, source):
     exe = build('runtime-' + name, {'test.c': text}, ['-pthread', f'-I{root / "dlls/ntdll/unix"}'])
     failed = []
     for scenario in ('off-core-3', 'back-to-core-3', 'spread-off', 'four-cores-off', 'balancer-off', 'peak',
-                     'main-core'):
+                     'main-core', 'other-fps'):
         result = subprocess.run([str(exe), scenario], capture_output=True, text=True, timeout=60)
         if result.returncode:
             failed.append((scenario, result.stderr.strip().splitlines()[-1:] if result.stderr else ''))
@@ -443,7 +492,7 @@ failed = runtime_part('original', profile)
 assert not failed, f'the runtime part fails: {failed}'
 print('runtime: wined3d_cs off core 3 and back after its hold, idle read on each core, '
       'the measuring thread back on its cores, nothing moved with spread or balancer off, '
-      'a core busy a round ago and the main thread\'s core passed over')
+      'a core busy a round ago and the main thread\'s core passed over, [CORES] other and fps')
 profile_mutants = {
     'idle read wherever it runs': (
         '    if (R_FAILED( __real_svcSetThreadCoreMask( CUR_THREAD_HANDLE, (s32)core, 1u << core ) )) return 0;\n', ''),
@@ -461,6 +510,13 @@ profile_mutants = {
     'holds never run down': ('        if (registry[i].spread_hold) registry[i].spread_hold--;\n', ''),
     'peaks not kept': ('    nx_spread_remember( &spread_state, spread_cores );\n', ''),
     'the main thread not told': ('        t->main = thread->main;\n', ''),
+    # [CORES] other and fps.
+    'our threads not counted': ('    spread_ours( &ours );\n', '    if (0) spread_ours( &ours );\n'),
+    'the first round counted': ('    if (!rounds) memset( &ours, 0, sizeof(ours) );\n', ''),
+    'ours kept from line to line': ('    memset( &ours, 0, sizeof(ours) );\n    for (c = 0;', '    for (c = 0;'),
+    'looks of a round counted again': ('            thread->core_measured[c] = looks;\n', ''),
+    'a thread\'s ticks counted again': ('        thread->cores_ticks = ticks;\n', ''),
+    'fps over the whole run': ('    frames_when = now;\n    frames_last = frames;\n    for (c = 0;', '    for (c = 0;'),
 }
 for name, (old, new) in profile_mutants.items():
     assert profile.count(old) == 1, name

@@ -482,4 +482,44 @@ static inline unsigned int nx_prof_permille( uint64_t ticks, uint64_t last, uint
     return (unsigned int)((ticks - last) * 1000 / interval);
 }
 
+/* The core a thread runs on. Mesosphere keeps a thread's ticks for all cores
+ * together: its count by core (svcGetInfo InfoType_ThreadTickCount with a core
+ * number) is 0 outside debug kernels (KThread::GetCpuTime(core_id), 1.11.1).
+ * So a Wine thread looks where it is at its system calls, once a millisecond
+ * at most (thread_profile.c, core_note), and counts the looks by core. */
+#define NX_PROF_CORES 4
+
+/* For [THREADS]: the cores it was seen on, the most first -- "1", "0+2" --
+ * those with at least a fifth of the looks and any its mask does not have, or
+ * "?" without any look. Returns whether that says more than the ideal core
+ * beside it: the thread may run on more than one core, or it was seen on one
+ * its mask does not have. */
+static inline int nx_prof_seen_cores( char *buf, size_t size, const unsigned int seen[NX_PROF_CORES],
+                                      uint64_t mask )
+{
+    unsigned int c, best, total = 0, done = 0, n = 0;
+    int outside = 0;
+
+    for (c = 0; c < NX_PROF_CORES; c++)
+    {
+        total += seen[c];
+        if (seen[c] && !(mask & (UINT64_C(1) << c))) outside = 1;
+    }
+    if (size < 2 * NX_PROF_CORES) return 0;
+    if (!total) buf[n++] = '?';
+    while (total)
+    {
+        best = NX_PROF_CORES;
+        for (c = 0; c < NX_PROF_CORES; c++)
+            if (!(done & (1u << c)) && (best == NX_PROF_CORES || seen[c] > seen[best])) best = c;
+        if (best == NX_PROF_CORES || !seen[best]) break;
+        done |= 1u << best;
+        if ((uint64_t)seen[best] * 5 < total && (mask & (UINT64_C(1) << best))) continue;
+        if (n) buf[n++] = '+';
+        buf[n++] = (char)('0' + best);
+    }
+    buf[n] = 0;
+    return (mask & (mask - 1)) != 0 || outside;
+}
+
 #endif

@@ -306,6 +306,7 @@ boost_fixture = r'''
 #include <string.h>
 #include <unistd.h>
 #include "horizon_sync_lock.h"
+#define NX_PROF_CORES 4  /* thread_profile.h: a thread's looks at its core, by core */
 typedef uint64_t u64;
 typedef uint32_t u32, Handle, Result;
 typedef int32_t s32;

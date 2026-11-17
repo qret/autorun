@@ -371,4 +371,89 @@ static inline int nx_spread_cores_line( char *line, size_t size, const struct nx
                            moves[NX_SPREAD_APART] );
 }
 
+/* What else ran on each core: its busy share less the time of the threads the
+ * runtime lists (thread_profile.c). The rest is the system's threads, the GPU
+ * driver's, the audio's and the runtime's own helpers. A thread's time goes to
+ * the one core its mask allows; one free to run on several is split by where
+ * it was seen at its system calls (nx_prof_seen_cores), and without a look its
+ * time is on no known core: "unplaced". Only diagnostics: no rule reads it. */
+#define NX_SPREAD_TICK_HZ 19200000ull  /* armGetSystemTick */
+
+struct nx_spread_ours
+{
+    unsigned long long ticks[NX_SPREAD_CORES];  /* our threads' ticks on each core */
+    unsigned long long unplaced;                /* ... on no known core */
+};
+
+/* One thread's ticks over a round: mask, the cores it may run on; seen, its
+ * looks by core in the round. */
+static inline void nx_spread_place( struct nx_spread_ours *ours, unsigned long long ticks, unsigned long long mask,
+                                    const unsigned int seen[NX_SPREAD_CORES] )
+{
+    unsigned long long total = 0, given = 0, part;
+    unsigned int c, last = 0;
+
+    if (!ticks) return;
+    if (mask && !(mask & (mask - 1)) && mask < (1ull << NX_SPREAD_CORES))
+    {
+        ours->ticks[__builtin_ctzll( mask )] += ticks;
+        return;
+    }
+    for (c = 0; c < NX_SPREAD_CORES; c++) total += seen[c];
+    if (!total)
+    {
+        ours->unplaced += ticks;
+        return;
+    }
+    for (c = 0; c < NX_SPREAD_CORES; c++)
+    {
+        if (!seen[c]) continue;
+        part = ticks * seen[c] / total;
+        ours->ticks[c] += part;
+        given += part;
+        last = c;
+    }
+    ours->ticks[last] += ticks - given;
+}
+
+/* Frames a second, in tenths, from frames drawn over ticks of the system clock. */
+static inline unsigned int nx_spread_fps_tenths( unsigned int frames, unsigned long long ticks )
+{
+    return ticks ? (unsigned int)((unsigned long long)frames * 10 * NX_SPREAD_TICK_HZ / ticks) : 0;
+}
+
+/* Appended to the [CORES] busy line: "; other 0 1.2% 1 3.0% 2 0.5% 3 25.0%",
+ * "?" for a core not read; "; ours unplaced 8.3%" of a core when some was;
+ * "; fps=29.8" unless fps_tenths is negative (no frame count). span: ticks
+ * each core was measured over; window: ticks the line covers. */
+static inline int nx_spread_other_line( char *line, size_t size, int len, const struct nx_spread_core *shown,
+                                        const unsigned long long *span, const struct nx_spread_ours *ours,
+                                        unsigned int count, unsigned long long window, long fps_tenths )
+{
+    unsigned long long mine;
+    unsigned int c, other;
+
+    if (len < 0 || (size_t)len >= size) return len;
+    len += snprintf( line + len, size - len, "; other" );
+    for (c = 0; c < count && (size_t)len < size; c++)
+    {
+        if (!shown[c].known || !span[c])
+        {
+            len += snprintf( line + len, size - len, " %u ?", c );
+            continue;
+        }
+        mine = ours->ticks[c] * 1000 / span[c];
+        other = mine >= shown[c].busy ? 0 : shown[c].busy - (unsigned int)mine;
+        len += snprintf( line + len, size - len, " %u %u.%u%%", c, other / 10, other % 10 );
+    }
+    if (ours->unplaced && window && (size_t)len < size)
+    {
+        mine = ours->unplaced * 1000 / window;
+        len += snprintf( line + len, size - len, "; ours unplaced %llu.%llu%%", mine / 10, mine % 10 );
+    }
+    if (fps_tenths >= 0 && (size_t)len < size)
+        len += snprintf( line + len, size - len, "; fps=%ld.%ld", fps_tenths / 10, fps_tenths % 10 );
+    return len;
+}
+
 #endif

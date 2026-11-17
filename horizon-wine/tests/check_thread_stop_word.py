@@ -98,6 +98,8 @@ struct nx_prof_thread
     uint64_t end_since;
     unsigned int end_reports;
 };
+/* The look at its core a system call makes (check_thread_cores.py). */
+static void core_note( struct nx_prof_thread *thread ) { (void)thread; }
 @DEFINES@
 static pthread_mutex_t registry_mutex = PTHREAD_MUTEX_INITIALIZER;
 static struct nx_prof_thread registry[NX_PROF_MAX_THREADS];
