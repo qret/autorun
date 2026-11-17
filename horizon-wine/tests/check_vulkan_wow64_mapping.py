@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 import os
 from pathlib import Path
+import re
 import subprocess
 import tempfile
 
@@ -69,11 +70,15 @@ static void horizon_get_address_space_limits(void **start, void **limit)
 { *start = (void *)0x200000; *limit = (void *)host_limit; }
 static void nx_vk_trace(const char *format, ...) { (void)format; }
 static BOOL nx_memory_log_failure(void) { return TRUE; }
+static SIZE_T allocated_size;
+static ULONG allocated_type;
 static NTSTATUS NtAllocateVirtualMemory(HANDLE process, void **p, ULONG_PTR bits,
                                         SIZE_T *size, ULONG type, ULONG protect)
 {
     assert(process == GetCurrentProcess() && !*p && bits == zero_bits);
-    assert(*size && type == MEM_COMMIT && protect == PAGE_READWRITE);
+    assert(*size && (type & ~MEM_TOP_DOWN) == MEM_COMMIT && protect == PAGE_READWRITE);
+    allocated_size = *size;
+    allocated_type = type;
     allocations++;
     if (!allocation_result) *p = allocation_pointer;
     return allocation_result;
@@ -130,7 +135,11 @@ static VkResult host_allocate(VkDevice d, const VkMemoryAllocateInfo *info,
 }
 '''
 
+margin = re.search(r'^#define NX_HOST_IMPORT_MARGIN .*$', source, re.M)
+assert margin, 'NX_HOST_IMPORT_MARGIN'
+fixture += margin.group(0) + '\n'
 for marker in ('static BOOL nx_uses_32bit_address_space(',
+               'static ULONG nx_host_import_placement(',
                'static BOOL nx_driver_maps_preferred(',
                'static BOOL nx_can_import_fragmented_memory(',
                'static VkResult import_external_host_memory(',
@@ -241,6 +250,10 @@ int main(int argc, char **argv)
     VkImportMemoryHostPointerInfoEXT imported = {0};
     assert(allocate_external_host_memory(&device, &alloc, VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT, &imported) == VK_SUCCESS);
     assert(imported.pHostPointer == allocation_pointer && alloc.pNext == &imported && !frees);
+    /* A 32-bit guest's memory goes top-down, as Linux drivers map it, with
+     * 64 KB past the end the driver does not import (Cryostasis). */
+    assert(allocated_type == (MEM_COMMIT | MEM_TOP_DOWN) && allocated_size == 8192 + 0x10000);
+    assert(alloc.allocationSize == 8192);
     memory.vm_map = imported.pHostPointer;
     void *p = NULL;
     maps = unmaps = 0;
@@ -289,6 +302,8 @@ int main(int argc, char **argv)
         assert(!device_allocations && !memory.vm_map);
         assert(retry_fragmented_allocation(VK_ERROR_OUT_OF_HOST_MEMORY, &attempts, &reclaim) == VK_SUCCESS);
         assert(device_allocations == 1 && memory.vm_map == allocation_pointer && attempts == 2 && !reclaim);
+        /* A 64-bit program's retry is placed as before. */
+        assert(allocated_type == MEM_COMMIT && allocated_size == 256 * 1048576);
         SIZE_T size = 0;
         NtFreeVirtualMemory(GetCurrentProcess(), &memory.vm_map, &size, MEM_RELEASE);
         assert(frees == 4);
