@@ -930,13 +930,14 @@ else()
     # File pages (dlls/ntdll/unix/horizon_file_pages.h): the calls that use the
     # program's memory without faulting bring given-up pages back first. The
     # SD swap wraps the same symbols, and file pages stay off in its build.
+    # svcArbitrateLock and svcWaitProcessWideKeyAtomic are wrapped in every
+    # build below, for the lock boost; file_pages_native.c defines them.
     target_sources(wine-nx-runtime PRIVATE source/file_pages_native.c)
     foreach(symbol svcSendSyncRequest svcSendSyncRequestWithUserBuffer
             svcReplyAndReceive svcReplyAndReceiveWithUserBuffer svcSendAsyncRequestWithUserBuffer
             svcCreateTransferMemory nvioctlNvmap_Alloc nvMapCreate svcSetMemoryAttribute svcMapMemory
             svcMapDeviceAddressSpace svcMapDeviceAddressSpaceByForce svcMapDeviceAddressSpaceAligned
-            svcWaitForAddress svcSignalToAddress svcArbitrateLock svcArbitrateUnlock
-            svcWaitProcessWideKeyAtomic svcSignalProcessWideKey)
+            svcWaitForAddress svcSignalToAddress svcArbitrateUnlock svcSignalProcessWideKey)
         target_link_options(wine-nx-runtime PRIVATE "-Wl,--wrap=${symbol}")
     endforeach()
 endif()
