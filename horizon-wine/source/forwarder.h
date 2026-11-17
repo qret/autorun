@@ -42,12 +42,15 @@ extern void (*wine_nx_forwarder_report)( const char *line );
  * step, when given, is left pointing at what was being done. */
 unsigned int wine_nx_forwarder_install( const struct wine_nx_forwarder *request, const char **step );
 
-/* What the NACP's VideoCapture says in every forwarder built now: 0, gameplay
- * cannot be recorded. With 2 (automatic), which forwarders once had, am
- * asks pm to move 96 MB (0x6000000) of the application pool to the system for
- * the recording buffer before the application starts (switchbrew NACP; pm
- * BoostSystemMemoryResourceLimit), and the game had that much less. */
-#define WINE_NX_FORWARDER_VIDEO_CAPTURE 0
+/* What the NACP's VideoCapture says in every forwarder built now: 1, manual,
+ * recorded only into memory the program itself hands over, which ours never
+ * does. With 2 (automatic), which forwarders once had, am asks pm to move
+ * 96 MB (0x6000000) of the application pool to the system for the recording
+ * buffer before the application starts (switchbrew NACP; pm
+ * BoostSystemMemoryResourceLimit), and the game had that much less. Manual
+ * rather than 0: patches that force recording on test the field against 1
+ * (dvr-patches) and would treat 0 as automatic again. */
+#define WINE_NX_FORWARDER_VIDEO_CAPTURE 1
 
 /* Whether the control NACP an installed forwarder has is one of ours, and
  * built as now: 1 it is current, 0 it is ours and built before (it wants

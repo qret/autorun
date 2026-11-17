@@ -504,10 +504,10 @@ static void check_control( const u8 *data, size_t size, const char *name, const 
      * flattened -- only what sphaira patches, and the language, are changed. */
     assert( !memcmp( nacp + 0x3040, nacptool_ratings, sizeof(nacptool_ratings) ) );
     memcpy( &built_nacp, nacp, sizeof(built_nacp) );
-    /* VideoCapture, at 0x3035 where switchbrew has it: 0, not recorded, so am
+    /* VideoCapture, at 0x3035 where switchbrew has it: 1, manual, so am
      * leaves the application pool its 96 MB; screenshots, at 0x3034, allowed. */
     assert( offsetof( NacpStruct, video_capture ) == 0x3035 && offsetof( NacpStruct, screenshot ) == 0x3034 );
-    assert( nacp[0x3035] == 0 && built_nacp.video_capture == WINE_NX_FORWARDER_VIDEO_CAPTURE );
+    assert( nacp[0x3035] == 1 && built_nacp.video_capture == WINE_NX_FORWARDER_VIDEO_CAPTURE );
     assert( nacp[0x3034] == 0 );
     /* What makes it ours, which is what an update looks for. */
     assert( built_nacp.presence_group_id == tid && built_nacp.save_data_owner_id == tid );
@@ -662,8 +662,9 @@ int main( int argc, char **argv )
         assert( wine_nx_forwarder_nacp_state( &other, sizeof(other), tid ) == 1 );
         other.video_capture = 2;
         assert( wine_nx_forwarder_nacp_state( &other, sizeof(other), tid ) == 0 );
-        other.video_capture = 1;
+        other.video_capture = 0;
         assert( wine_nx_forwarder_nacp_state( &other, sizeof(other), tid ) == 0 );
+        other.video_capture = 1;
         assert( wine_nx_forwarder_nacp_state( &other, sizeof(other), tid ^ 0x1000 ) == -1 );
         assert( wine_nx_forwarder_nacp_state( &other, sizeof(other) - 1, tid ) == -1 );
         assert( wine_nx_forwarder_nacp_state( NULL, sizeof(other), tid ) == -1 );
