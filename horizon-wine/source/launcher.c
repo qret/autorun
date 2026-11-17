@@ -443,6 +443,7 @@ static void load_program_settings( struct launcher *l, struct program *p )
     p->settings.verbose = p->settings.profile = p->settings.framebuffer = -1;
     p->settings.address_space = -1;  /* Auto: the header decides */
     p->settings.fex = p->settings.four_cores = 1;
+    p->settings.thread_spread = 1;  /* threads spread over the cores unless thread-spread=0 */
     p->settings.fork_dlls = 1;  /* the fork's modules and FEX unless fork-dlls=0 */
     p->settings.registry_fill = 1;  /* a copied game's missing keys filled in unless registry-fill=0 */
     p->settings.dialog_ok = 1;  /* a hidden box with one button answered unless dialog-ok=0 */
@@ -1765,6 +1766,7 @@ enum program_row
     ROW_NVK_CACHED, ROW_LSFG, ROW_LSFG_DLL, ROW_LSFG_PERFORMANCE, ROW_LSFG_FLOW,
     ROW_UPSCALING, ROW_UPSCALING_SHARPNESS,
     ROW_INPUT, ROW_INPUT_END = ROW_INPUT + INPUT_ROW_COUNT - 1, ROW_BOX64, ROW_FEX, ROW_SYNC, ROW_CPU, ROW_FOUR_CORES,
+    ROW_THREAD_SPREAD,
     ROW_LAZY_FILE_VIEWS, ROW_ADDRESS,
     ROW_HIDE, ROW_LIBRARY, PROGRAM_ROWS
 };
@@ -2554,6 +2556,13 @@ static int program_menu_run( struct launcher *l, struct program *p, char *target
         row->on = p->settings.four_cores;
         snprintf( row->value, sizeof(row->value), "%s", p->settings.four_cores ? "Enabled" : "Disabled" );
 
+        ADD_ROW( ROW_THREAD_SPREAD, SECTION_EMULATION, "Spread threads",
+                 "Moves a graphics worker off core 3 while cores 0-2 have room, and busy threads sharing a core "
+                 "apart. Turn it off to compare or if the game stutters." );
+        row->kind = UI_ROW_SWITCH;
+        row->on = p->settings.thread_spread;
+        snprintf( row->value, sizeof(row->value), "%s", p->settings.thread_spread ? "Enabled" : "Disabled" );
+
         ADD_ROW( ROW_LAZY_FILE_VIEWS, SECTION_EMULATION, "Fast file loading",
                  "Reads only the parts of the game's files it uses. Faster loading for games with large "
                  "data files; turn it off if the game misbehaves." );
@@ -2999,6 +3008,11 @@ static int program_menu_run( struct launcher *l, struct program *p, char *target
             if (action == UI_ACTION_RESET) p->settings.four_cores = 1;
             else if (p->settings.four_cores) p->settings.four_cores = 0;
             else if (l->options->four_cores_available) p->settings.four_cores = 1;
+            save_program_settings( l, p );
+            break;
+
+        case ROW_THREAD_SPREAD:
+            p->settings.thread_spread = action == UI_ACTION_RESET ? 1 : !p->settings.thread_spread;
             save_program_settings( l, p );
             break;
 

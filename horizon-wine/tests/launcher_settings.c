@@ -98,6 +98,24 @@ static void test_settings( const char *dir )
     load_text( &kv, "nvk-cached-commands=maybe\n" );
     launcher_settings_read( &kv, &settings );
     assert( settings.nvk_cached_commands );
+    /* Thread spreading is on unless a game turns it off; on is left out of
+     * the file, off is written as 0 and read back. */
+    load_text( &kv, "" );
+    launcher_settings_read( &kv, &settings );
+    assert( settings.thread_spread && launcher_settings_write( &kv, &settings ) && !strstr( kv.text, "thread-spread" ) );
+    load_text( &kv, "thread-spread=0\n" );
+    launcher_settings_read( &kv, &settings );
+    assert( !settings.thread_spread && launcher_settings_write( &kv, &settings ) );
+    launcher_settings_read( &kv, &back );
+    assert( !back.thread_spread && strstr( kv.text, "thread-spread=0" ) );
+    settings.thread_spread = 1;
+    assert( launcher_settings_write( &kv, &settings ) && !strstr( kv.text, "thread-spread=" ) );
+    load_text( &kv, "thread-spread=off\n" );
+    launcher_settings_read( &kv, &settings );
+    assert( !settings.thread_spread );
+    load_text( &kv, "thread-spread=maybe\n" );
+    launcher_settings_read( &kv, &settings );
+    assert( settings.thread_spread );
     /* Address space: Auto by default and left out of the file; 32-bit and any
      * are written as upstream wrote them, and read back. */
     assert( settings.address_space == -1 );
@@ -343,6 +361,7 @@ static void test_settings( const char *dir )
     load_text( &kv, "# written by hand\n" );
     memset( &settings, 0, sizeof(settings) );
     settings.fex = settings.four_cores = settings.fork_dlls = settings.registry_fill = settings.dialog_ok = 1;
+    settings.thread_spread = 1;
     settings.address_space = -1;
     settings.vsync = settings.lsfg_performance = settings.lsfg_flow = 1;
     settings.nvk_cached_commands = 1;
@@ -363,6 +382,7 @@ static void test_settings( const char *dir )
     /* Back to the global settings: only the comment stays; without it the file goes. */
     memset( &settings, 0, sizeof(settings) );
     settings.fex = settings.four_cores = settings.fork_dlls = settings.registry_fill = settings.dialog_ok = 1;
+    settings.thread_spread = 1;
     settings.address_space = -1;
     settings.d3d = LAUNCHER_D3D_DXVK;
     settings.verbose = settings.profile = settings.framebuffer = -1;

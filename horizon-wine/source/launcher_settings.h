@@ -198,6 +198,9 @@ struct launcher_settings
     int fex;
     int cpu_chosen;   /* cpu= set: the translator chosen for the game, over its profile (games/profiles.h) */
     int four_cores;
+    /* Thread spreading (core_spread.h): graphics workers off core 3 while
+     * cores 0-2 have room, busy neighbours moved apart. thread-spread=0 off. */
+    int thread_spread;
     /* What the program needs of the address space (launcher_catalog.h): -1 read it
      * from the program's own header (a fixed-low one takes the alias window where
      * there is one), 0 any, 1 the low 4 GB of Autorun 32-bit. */
@@ -436,6 +439,7 @@ static inline void launcher_settings_read( const struct launcher_kv *kv, struct 
     settings->cpu_chosen = launcher_kv_get( kv, "cpu", value, sizeof(value) ) != NULL;
     settings->fex = !settings->cpu_chosen || strcasecmp( value, "box64" );
     settings->four_cores = launcher_setting_state( kv, "four-cores" ) != 0;
+    settings->thread_spread = launcher_setting_state( kv, "thread-spread" ) != 0;
     settings->address_space = -1;
     if (launcher_kv_get( kv, "address-space", value, sizeof(value) ))
     {
@@ -535,6 +539,7 @@ static inline int launcher_settings_write( struct launcher_kv *kv, const struct 
                                         settings->sync == LAUNCHER_SYNC_STANDARD ? "standard" : NULL ) &&
            launcher_kv_set( kv, "cpu", !settings->cpu_chosen ? NULL : settings->fex ? "fex" : "box64" ) &&
            launcher_kv_set( kv, "four-cores", settings->four_cores ? NULL : "0" ) &&
+           launcher_kv_set( kv, "thread-spread", settings->thread_spread ? NULL : "0" ) &&
            launcher_kv_set( kv, "address-space", settings->address_space < 0 ? NULL :
                                                  settings->address_space ? "32-bit" : "any" ) &&
            launcher_kv_set( kv, "lazy-file-views", settings->lazy_file_views ? "1" : NULL ) &&
