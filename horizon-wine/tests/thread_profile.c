@@ -113,6 +113,32 @@ int main(void)
     assert( nx_prof_permille( 10, 20, 100 ) == 0 );
     assert( nx_prof_permille( 10, 0, 0 ) == 0 );
 
+    /* Where a thread was seen ([THREADS] @ideal[seen]): the cores with a fifth
+     * of the looks or more, the most first; worth showing for a thread free
+     * on several cores, or seen off its one; "?" without a look. */
+    {
+        static const unsigned int main_thread[4] = { 70, 0, 30, 0 }, fifth[4] = { 4, 1, 0, 0 },
+                                  under[4] = { 0, 81, 0, 19 }, none[4], ties[4] = { 0, 5, 5, 0 },
+                                  all[4] = { 1, 1, 1, 1 }, only1[4] = { 0, 9, 0, 0 };
+        char buf[2 * NX_PROF_CORES];
+
+        assert( nx_prof_seen_cores( buf, sizeof(buf), main_thread, 7 ) && !strcmp( buf, "0+2" ) );
+        assert( nx_prof_seen_cores( buf, sizeof(buf), fifth, 7 ) && !strcmp( buf, "0+1" ) );
+        assert( nx_prof_seen_cores( buf, sizeof(buf), under, 15 ) && !strcmp( buf, "1" ) );
+        assert( nx_prof_seen_cores( buf, sizeof(buf), ties, 6 ) && !strcmp( buf, "1+2" ) );
+        assert( nx_prof_seen_cores( buf, sizeof(buf), all, 15 ) && !strcmp( buf, "0+1+2+3" ) );
+        assert( nx_prof_seen_cores( buf, sizeof(buf), none, 7 ) && !strcmp( buf, "?" ) );
+        /* On its one core: the ideal core says it all, seen or not. */
+        assert( !nx_prof_seen_cores( buf, sizeof(buf), only1, 2 ) && !strcmp( buf, "1" ) );
+        assert( !nx_prof_seen_cores( buf, sizeof(buf), none, 4 ) && !strcmp( buf, "?" ) );
+        /* Seen off it -- moved between looks, or a mask changed: shown, and
+         * the core off its mask listed under a fifth too (19 of 100 on 3). */
+        assert( nx_prof_seen_cores( buf, sizeof(buf), main_thread, 1 ) && !strcmp( buf, "0+2" ) );
+        assert( nx_prof_seen_cores( buf, sizeof(buf), under, 2 ) && !strcmp( buf, "1+3" ) );
+        assert( nx_prof_seen_cores( buf, sizeof(buf), under, 7 ) && !strcmp( buf, "1+3" ) );
+        assert( nx_prof_seen_cores( buf, sizeof(buf), only1, 8 ) && !strcmp( buf, "1" ) );
+    }
+
     /* NFSU2 in build 71: the drawing thread (880) shares core 0 with a worker (87)
      * and a light thread; the main thread (840) runs on any core. */
     {

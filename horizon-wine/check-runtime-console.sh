@@ -95,6 +95,8 @@ python3 "$root/horizon-wine/tests/check_core_affinity.py"
 "${CC:-clang}" $flags -I"$root/horizon-wine/source" "$root/horizon-wine/tests/core_spread.c" -o "$build/core_spread"
 "$build/core_spread"
 TMPDIR="$build" python3 "$root/horizon-wine/tests/check_core_spread.py"
+# Where a thread runs ([THREADS] @ideal[seen]), the kernel's count by core.
+TMPDIR="$build" python3 "$root/horizon-wine/tests/check_thread_cores.py"
 # [SYNC] lock, the lock boost and the processor number (horizon_sync_lock.h).
 "${CC:-clang}" $flags -pthread "$root/horizon-wine/tests/sync_lock.c" -o "$build/sync_lock"
 "$build/sync_lock"

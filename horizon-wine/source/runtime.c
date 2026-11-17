@@ -1470,6 +1470,21 @@ static void runtime_log_versions(void)
               AUTORUN_LIBNX_REVISION, AUTORUN_SWITCH_DEV );
 }
 
+/* Every frame drawn so far, the sum [PROGRESS] frames= gives, for the frames a
+ * second in [CORES] (thread_profile.c, spread_measure): without the presenter's
+ * lock, as the stall watch reads it. The presenter stops while an OpenGL or
+ * Vulkan surface has the screen (wine_nx_gl_acquire_window). */
+unsigned int wine_nx_frames_now(void)
+{
+    extern unsigned int wine_nx_gl_swaps __attribute__((weak));
+    extern unsigned int wine_nx_vk_presents __attribute__((weak));
+
+    return __atomic_load_n( &wine_nx_fb_frames, __ATOMIC_RELAXED ) +
+           (&wine_nx_gl_swaps ? __atomic_load_n( &wine_nx_gl_swaps, __ATOMIC_RELAXED ) : 0) +
+           wine_nx_compositor_frames_fast() +
+           (&wine_nx_vk_presents ? __atomic_load_n( &wine_nx_vk_presents, __ATOMIC_RELAXED ) : 0);
+}
+
 /* Vulkan since the previous [PROGRESS] line (dlls/win32u/vulkan.c): frames
  * presented and the time in the driver's present and acquire, only when there
  * were frames, so a game on a loading screen made with GDI says nothing. Then,

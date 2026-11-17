@@ -190,6 +190,9 @@ static void from_threads_line( struct world *w, int four, const char *line )
             name = copy;
         }
         core = strtol( at + 1, &end, 10 );
+        /* A Wine thread free to run on several cores is
+         * followed by the cores it was seen on: @-1[0+2]. */
+        if (*end == '[') end = strchr( end, ']' ) + 1;
         load = (unsigned int)strtoul( end, &end, 10 ) * 10;
         assert( *end == '.' );
         load += (unsigned int)(end[1] - '0');
@@ -356,6 +359,99 @@ static void old_logs( void )
     add( &w, 4, "", 0, 0, 0 );
     memset( &state, 0, sizeof(state) );
     assert( replay( &w, &state, &move, gloom, 30, 112, 785, 0, 0 ) == NX_SPREAD_NONE );
+}
+
+/* A [THREADS] line's threads put on their cores as spread_measure puts them
+ * (nx_spread_place), over span ticks: a thread on one core there, @-1 free to
+ * run on 0-2 and split by the cores it was seen on, [0+2] (equal looks). */
+static void ours_from_threads_line( struct nx_spread_ours *ours, const char *line, unsigned long long span )
+{
+    const char *p = strstr( line, "cores:" );
+
+    assert( p );
+    memset( ours, 0, sizeof(*ours) );
+    while ((p = strchr( p, '@' )))
+    {
+        unsigned int seen[NX_SPREAD_CORES] = { 0 }, load;
+        char *end;
+        long core = strtol( p + 1, &end, 10 );
+
+        if (*end == '[')
+        {
+            for (end++; *end != ']'; end++) if (*end >= '0' && *end <= '3') seen[*end - '0'] = 1;
+            end++;
+        }
+        load = (unsigned int)strtoul( end, &end, 10 ) * 10;
+        assert( *end == '.' );
+        load += (unsigned int)(end[1] - '0');
+        nx_spread_place( ours, span * load / 1000, core >= 0 ? 1ull << core : 7, seen );
+        p = end;
+    }
+}
+
+/* What the [CORES] line says besides the shares: what else ran
+ * on each core, our time on no known core, the frames a second. */
+static void diagnostics( void )
+{
+    static const unsigned int none[5];
+    const unsigned long long ten = 10 * NX_SPREAD_TICK_HZ, span[NX_SPREAD_CORES] = { ten, ten, ten, ten };
+    const unsigned int seen[NX_SPREAD_CORES] = { 1, 1, 1, 0 }, split[NX_SPREAD_CORES] = { 3, 0, 1, 0 };
+    struct nx_spread_core cores[NX_SPREAD_CORES];
+    struct nx_spread_ours ours;
+    struct world w;
+    char line[400];
+    int len;
+
+    /* DmC 197, the black screen: core 0 99.9% busy, the main thread 66.7% and
+     * the server's pool worker 32.9% on it -- nothing else ran there. */
+    ours_from_threads_line( &ours, "[THREADS] 28 threads use 1.00 cores: 4w@0 66.7% 0s@0 32.9% "
+                                   "88w:wine_dsound_mixer@1 0.7%", ten );
+    from_cores_line( cores, "[CORES] busy over 10 s: 0 99.9% 1 1.0% 2 0.9% 3 8.6%; moves: 0 off core 3, 0 back, "
+                            "0 over, 0 apart" );
+    len = nx_spread_cores_line( line, sizeof(line), cores, 4, 10, 1, none );
+    nx_spread_other_line( line, sizeof(line), len, cores, span, &ours, 4, ten, nx_spread_fps_tenths( 0, ten ) );
+    assert( !strcmp( line, "[CORES] busy over 10 s: 0 99.9% 1 1.0% 2 0.9% 3 8.6%; moves: 0 off core 3, 0 back, "
+                           "0 over, 0 apart; other 0 0.3% 1 0.3% 2 0.9% 3 8.6%; fps=0.0" ) );
+
+    /* Made up: the main thread free on 0-2 and seen on 0 and 2 alike, a
+     * thread on core 1 busier than the core was over the same 10 s (readings
+     * apart: other is 0, not below), one free and never seen (unplaced), core
+     * 3 not read, 299 frames. */
+    ours_from_threads_line( &ours, "[THREADS] 4 threads use 1.30 cores: 4w@-1[0+2] 80.0% "
+                                   "68w:RenderingThread@2 30.0% 41w@1 10.0% 40w@-1 10.0%", ten );
+    from_cores_line( cores, "[CORES] busy over 10 s: 0 60.0% 1 5.0% 2 90.0% 3 20.0%" );
+    cores[3].known = 0;
+    len = nx_spread_cores_line( line, sizeof(line), cores, 4, 10, 0, none );
+    nx_spread_other_line( line, sizeof(line), len, cores, span, &ours, 4, ten, nx_spread_fps_tenths( 299, ten ) );
+    assert( !strcmp( line, "[CORES] busy over 10 s: 0 60.0% 1 5.0% 2 90.0% 3 ?; thread spread off; "
+                           "other 0 20.0% 1 0.0% 2 20.0% 3 ?; ours unplaced 10.0%; fps=29.9" ) );
+    /* No frame count: no fps; four-cores off: cores 0-2. */
+    len = nx_spread_cores_line( line, sizeof(line), cores, 3, 10, 0, none );
+    nx_spread_other_line( line, sizeof(line), len, cores, span, &ours, 3, ten, -1 );
+    assert( !strcmp( line, "[CORES] busy over 10 s: 0 60.0% 1 5.0% 2 90.0%; thread spread off; "
+                           "other 0 20.0% 1 0.0% 2 20.0%; ours unplaced 10.0%" ) );
+    /* The parser of [THREADS] lines takes the seen cores in its stride. */
+    from_threads_line( &w, 1, "[THREADS] 2 threads use 0.90 cores: 4w@-1[0+2] 80.0% 68w:RenderingThread@2 10.0%" );
+    assert( w.count == 2 && w.threads[0].core == -1 && w.threads[0].load == 800 && w.threads[1].load == 100 );
+
+    /* A thread's ticks: all on its one core, 3 included; split by its looks,
+     * the remainder on the last core seen, none lost; without a look or a
+     * known mask, on no core. */
+    memset( &ours, 0, sizeof(ours) );
+    nx_spread_place( &ours, 10, 7, seen );
+    assert( ours.ticks[0] == 3 && ours.ticks[1] == 3 && ours.ticks[2] == 4 && !ours.ticks[3] && !ours.unplaced );
+    nx_spread_place( &ours, 100, 8, seen );
+    nx_spread_place( &ours, 100, 2, split );
+    assert( ours.ticks[3] == 100 && ours.ticks[1] == 103 );
+    nx_spread_place( &ours, 1000, 7, split );
+    assert( ours.ticks[0] == 3 + 750 && ours.ticks[2] == 4 + 250 );
+    nx_spread_place( &ours, 50, 7, none );
+    nx_spread_place( &ours, 50, 0, none );
+    nx_spread_place( &ours, 0, 7, split );
+    assert( ours.unplaced == 100 && ours.ticks[0] == 753 );
+    /* Frames a second, in tenths: 30 over 10 s and over 2 s, none without time. */
+    assert( nx_spread_fps_tenths( 300, ten ) == 300 && nx_spread_fps_tenths( 60, 2 * NX_SPREAD_TICK_HZ ) == 300 );
+    assert( nx_spread_fps_tenths( 5, 0 ) == 0 && nx_spread_fps_tenths( 1, ten ) == 1 );
 }
 
 int main(void)
@@ -604,9 +700,11 @@ int main(void)
     assert( round_of( &w, &state, &move ) == NX_SPREAD_APART && move.to == 1 );
 
     old_logs();
+    diagnostics();
 
     puts( "thread spread: TDU's and The Forest's graphics workers off core 3, back when cores 0-2 fill, "
           "CloverPit's workers apart, the main thread never moved, no move before it is confirmed or while held; "
-          "nothing to move in DmC's black screen, no worker sent to the main thread's core" );
+          "nothing to move in DmC's black screen, no worker sent to the main thread's core; "
+          "[CORES] other, unplaced and fps from DmC's lines and made-up ones" );
     return 0;
 }
