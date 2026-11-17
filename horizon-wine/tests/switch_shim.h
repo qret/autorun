@@ -31,6 +31,7 @@ typedef uint32_t Result;
 #define Module_Libnx 345
 #define LibnxError_OutOfMemory 1
 #define LibnxError_BadInput 2
+#define LibnxError_NotFound 7
 
 typedef struct { u8 c[0x10]; } FsRightsId;
 /* libnx's own NACP, copied so every field is where the console reads it. */
@@ -233,6 +234,20 @@ Result ncmContentMetaDatabaseCommit( NcmContentMetaDatabase *db );
 Result nsGetApplicationManagerInterface( Service *out );
 Service *nsGetServiceSession_ApplicationManagerInterface( void );
 Result nsDeleteApplicationCompletely( u64 id );
+/* What ns has of an installed application's control: its NACP and icon. */
+typedef enum
+{
+    NsApplicationControlSource_CacheOnly = 0,
+    NsApplicationControlSource_Storage = 1,
+    NsApplicationControlSource_StorageOnly = 2,
+} NsApplicationControlSource;
+typedef struct { NacpStruct nacp; u8 icon[0x20000]; } NsApplicationControlData;
+Result nsGetApplicationControlData( NsApplicationControlSource source, u64 application_id,
+                                    NsApplicationControlData *buffer, size_t size, u64 *actual_size );
+/* Which application this process is: an update leaves its program alone. */
+#define CUR_PROCESS_HANDLE 0xFFFF8001
+typedef enum { InfoType_ProgramId = 18 } InfoType;
+Result svcGetInfo( u64 *out, u32 id0, u32 handle, u64 id1 );
 Result nsDeleteApplicationEntity( u64 id );
 void serviceClose( Service *s );
 int hosversionAtLeast( int major, int minor, int micro );

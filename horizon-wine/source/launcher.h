@@ -49,6 +49,11 @@ struct wine_nx_launcher_options
     int (*title_installed)( unsigned long long id );
     int (*launch_title)( unsigned long long id );
     unsigned int (*install_game_forwarder)( const struct wine_nx_forwarder *request, const char **step );
+    /* How many of the forwarders on the HOME menu were built before this
+     * release, and rebuilding them in place (launcher_forwarder.c): returns
+     * how many could not be, with what to say in report. */
+    int forwarders_outdated;
+    int (*update_forwarders)( char *report, size_t size );
     const char *launch_error;
     /* The global settings on entry, as the user left them on return. The
      * runtime keeps them; the launcher only says what they became. */

@@ -6,7 +6,7 @@
 #include "forwarder.h"
 #include "forwarder_launch.h"
 
-enum job_kind { JOB_INITIAL, JOB_FILE, JOB_INSTALL };
+enum job_kind { JOB_INITIAL, JOB_FILE, JOB_INSTALL, JOB_UPDATE };
 
 struct forwarder_job
 {
@@ -17,8 +17,9 @@ struct forwarder_job
     struct wine_nx_forwarder request;
     struct launcher_icon image;
     const char *path;
+    const char *title;   /* the progress screen's, when not "Game forwarder" */
     int ok;
-    char error[256];
+    char error[512];
 };
 
 static int forwarder_worker( void *opaque )
@@ -57,6 +58,9 @@ static int forwarder_worker( void *opaque )
                           step ? step : "writing the forwarder", rc );
         break;
     }
+    case JOB_UPDATE:
+        job->ok = !job->options->update_forwarders( job->error, sizeof(job->error) );
+        break;
     }
     if (image_job && job->ok) job->ok = launcher_image_square( &job->image );
     if (image_job && !job->ok) snprintf( job->error, sizeof(job->error), "Use a PNG or JPEG up to 2048 x 2048 pixels and 16 MiB." );
@@ -74,7 +78,7 @@ static int run_job( struct ui *ui, struct forwarder_job *job, const char *status
     ui_progress_begin( ui );
     while (!SDL_AtomicGet( &job->done ))
     {
-        ui_progress_update( ui, "Game forwarder", status, 0, 0 );
+        ui_progress_update( ui, job->title ? job->title : "Game forwarder", status, 0, 0 );
         SDL_Delay( 16 );
     }
     SDL_WaitThread( thread, NULL );
@@ -268,5 +272,20 @@ done:
     launcher_icon_free( &icon );
     SDL_DestroyTexture( preview );
     SDL_DestroyTexture( background );
+    ui_start_screen( ui );
+}
+
+void launcher_forwarder_update_all( struct ui *ui, const struct wine_nx_launcher_options *options )
+{
+    struct forwarder_job job = { .options = options, .kind = JOB_UPDATE, .title = "HOME Menu forwarders" };
+    char status[96];
+
+    if (!options->forwarders_outdated || !options->update_forwarders) return;
+    snprintf( status, sizeof(status), "Updating %d forwarder%s for more game memory...", options->forwarders_outdated,
+              options->forwarders_outdated == 1 ? "" : "s" );
+    if (run_job( ui, &job, status ))
+        ui_message( ui, "Forwarders updated",
+                    "Autorun's HOME Menu entries no longer record gameplay video, which gives games 96 MB more "
+                    "memory. Screenshots still work.\n\nStart Autorun again from the HOME Menu to use it." );
     ui_start_screen( ui );
 }

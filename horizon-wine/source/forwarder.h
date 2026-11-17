@@ -42,6 +42,36 @@ extern void (*wine_nx_forwarder_report)( const char *line );
  * step, when given, is left pointing at what was being done. */
 unsigned int wine_nx_forwarder_install( const struct wine_nx_forwarder *request, const char **step );
 
+/* What the NACP's VideoCapture says in every forwarder built now: 0, gameplay
+ * cannot be recorded. With 2 (automatic), which forwarders once had, am
+ * asks pm to move 96 MB (0x6000000) of the application pool to the system for
+ * the recording buffer before the application starts (switchbrew NACP; pm
+ * BoostSystemMemoryResourceLimit), and the game had that much less. */
+#define WINE_NX_FORWARDER_VIDEO_CAPTURE 0
+
+/* Whether the control NACP an installed forwarder has is one of ours, and
+ * built as now: 1 it is current, 0 it is ours and built before (it wants
+ * rebuilding), -1 it is not ours to touch. Ours is what nacp_build writes:
+ * the id in the presence group and save owner, "autorun" as the error code
+ * category. */
+int wine_nx_forwarder_nacp_state( const void *nacp, size_t size, unsigned long long tid );
+
+/* The installed control of an application, as ns has it: the NACP into nacp
+ * (0x4000 bytes) and, when icon is given, a copy of its JPEG icon that the
+ * caller frees. Returns 0 or the Result that failed: not installed, among
+ * others. */
+unsigned int wine_nx_forwarder_read_control( unsigned long long tid, void *nacp, size_t nacp_size,
+                                             unsigned char **icon, size_t *icon_size );
+
+/* Rebuild a forwarder that is installed, in place: what is new is written
+ * first, the entry is switched over to it in one commit, and only then are
+ * the contents it no longer uses taken away. Nothing of the entry is removed
+ * before the new one is in place, so a failure leaves it as it was -- which
+ * is what makes it safe for the application that is running. The program a
+ * running application was started from is left on the card. Returns 0 or the
+ * Result that failed; refuses a forwarder that is not installed. */
+unsigned int wine_nx_forwarder_update( const struct wine_nx_forwarder *request, const char **step );
+
 /* What the launcher carries to build one with (generated: forwarder_embed.c).
  * The host test supplies its own, so it declares them as pointers. */
 #ifndef WINE_NX_FORWARDER_EMBED_EXTERN

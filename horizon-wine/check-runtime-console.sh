@@ -62,6 +62,9 @@ TMPDIR="$build" python3 "$root/horizon-wine/tests/check_combase_implicit_mta.py"
 TMPDIR="$build" python3 "$root/horizon-wine/tests/check_metadata_open.py"
 TMPDIR="$build" python3 "$root/horizon-wine/tests/check_commit_no_memory.py"
 TMPDIR="$build" python3 "$root/horizon-wine/tests/check_dialog_answer.py"
+# Forwarders without video capture, and the ones from before updated in place;
+# the builder part needs the loader NPDM of a build ($WINE_NX_HBL_NPDM).
+TMPDIR="$build" python3 "$root/horizon-wine/tests/check_forwarder_update.py"
 TMPDIR="$build" python3 "$root/horizon-wine/tests/check_stall_watch.py"
 TMPDIR="$build" python3 "$root/horizon-wine/tests/check_guest_x86.py"
 TMPDIR="$build" python3 "$root/horizon-wine/tests/check_nx_edid.py"
