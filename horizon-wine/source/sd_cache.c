@@ -60,6 +60,7 @@ static struct sd_cache_pool sd_cache_pool = { .max = SD_CACHE_POOL_MIN, .cap = S
 static int sd_cache_off;
 static struct sd_write_buffer *sd_write_buffers;  /* under sd_cache_mutex */
 static int sd_write_hold;  /* every way of seeing a file sends held writes first */
+static unsigned int sd_cache_shared_files;        /* open files marked shared, under sd_cache_mutex */
 static struct sd_stat_cache sd_stat_cache;        /* under sd_cache_mutex */
 static unsigned int sd_stat_generation;           /* moves on every change, under sd_cache_mutex */
 
@@ -294,6 +295,36 @@ static void sd_cache_flush_path( struct _reent *r, const char *path )
     pthread_mutex_unlock( &sd_cache_mutex );
 }
 
+/* Called with the lock held. */
+static void sd_cache_mark_shared( struct sd_cache_file *file )
+{
+    if (file->shared) return;
+    file->shared = 1;
+    sd_cache_shared_files++;
+}
+
+/* Sends what a read of fd has to see first. Called with the lock held. Only
+ * this open can hold bytes of a path open once: a second open sends the path's
+ * held bytes out before it is made (sd_cache_open), and a shared path's writes
+ * are never held. So the paths of other files are compared only when this one
+ * is shared. Cryostasis reads a few bytes at a time while it writes a log a few
+ * bytes at a time, and matching the log's path on every read took a fifth of
+ * its main thread. */
+static void sd_cache_flush_for_read_locked( struct _reent *r, void *fd )
+{
+    struct sd_write_buffer *wb;
+    const struct sd_cache_file *file;
+
+    if (sd_cache_shared_files && (file = sd_cache_find( sd_cache_files, fd )) && file->shared)
+    {
+        sd_cache_flush_path_locked( r, file->path );
+        return;
+    }
+    if (!(wb = sd_write_find( sd_write_buffers, fd )) || !wb->len) return;
+    wine_nx_sd_flush_path++;
+    sd_cache_flush_locked( r, wb );
+}
+
 /* The size a file will have once what is held reaches the card. stat and
  * fstat say so instead of sending the bytes out: a game can ask for a file's
  * size after every few bytes it writes. */
@@ -333,7 +364,11 @@ static int sd_cache_open( struct _reent *r, void *fd, const char *path, int flag
          * Settled here, as a check on every write cost the main thread of
          * F.E.A.R. half its time while it saved. */
         for (other = file->next; other; other = other->next)
-            if (sd_cache_same_path( other->path, path )) other->shared = file->shared = 1;
+        {
+            if (!sd_cache_same_path( other->path, path )) continue;
+            sd_cache_mark_shared( other );
+            sd_cache_mark_shared( file );
+        }
     }
     else if (writable)
     {
@@ -350,12 +385,14 @@ static int sd_cache_open( struct _reent *r, void *fd, const char *path, int flag
 static int sd_cache_close( struct _reent *r, void *fd )
 {
     struct sd_write_buffer *wb;
+    const struct sd_cache_file *file;
     int flushed, ret;
 
     pthread_mutex_lock( &sd_cache_mutex );
     if ((wb = sd_write_find( sd_write_buffers, fd )) && wb->len) wine_nx_sd_flush_close++;
     flushed = sd_cache_flush_locked( r, wb );
     sd_write_forget( &sd_write_buffers, fd );
+    if ((file = sd_cache_find( sd_cache_files, fd )) && file->shared) sd_cache_shared_files--;
     sd_cache_closed( &sd_cache_files, &sd_cache_pool, fd );
     pthread_mutex_unlock( &sd_cache_mutex );
     ret = sd_cache_base->close_r( r, fd );
@@ -406,8 +443,7 @@ static ssize_t sd_cache_read_file( struct _reent *r, void *fd, char *ptr, size_t
     if (__atomic_load_n( &sd_write_buffers, __ATOMIC_RELAXED ))
     {
         pthread_mutex_lock( &sd_cache_mutex );
-        if ((file = sd_cache_find( sd_cache_files, fd ))) sd_cache_flush_path_locked( r, file->path );
-        else sd_cache_flush_locked( r, sd_write_find( sd_write_buffers, fd ) );
+        sd_cache_flush_for_read_locked( r, fd );
         pthread_mutex_unlock( &sd_cache_mutex );
     }
     if (!len || len >= SD_CACHE_DIRECT || !(copy = malloc( len )))
