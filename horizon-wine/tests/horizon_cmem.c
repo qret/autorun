@@ -424,48 +424,213 @@ static void test_thrash(void)
     assert( !cm_paused( &store, UINT64_C(5002) * CM_SECOND_NS + CM_THRASH_PAUSE_NS ) );
 }
 
-static void test_policy(void)
+/* ---- The pace (cm_pace), against Mewgenics' loading screen ----
+ * A log with compression on: the program's memory by time, MB; it ran
+ * out at about 61.6 s with 2408 MB taken and 96 free.
+ * Past the log it grows on at 84 MB/s to a peak the game was never seen to
+ * reach on the console: 3000, 3400 or 4100 MB (4120 on a PC). */
+static const double load_trace[][2] = { { 16, 136 }, { 26, 432 }, { 36, 808 }, { 46, 1212 }, { 57, 1988 },
+                                        { 62, 2408 } };
+#define REPLAY_CEILING 2430.0   /* MB the program can have at all */
+#define MB 1048576.0
+
+static double load_demand( double t, double peak )
 {
-    struct cm_policy policy;
-    uint64_t t = UINT64_C(1000) * CM_SECOND_NS;
-    size_t free = (size_t)2048 << 20;
     unsigned int i;
 
-    memset( &policy, 0, sizeof(policy) );
-    /* Plenty, falling slowly: nothing works. */
-    for (i = 0; i < 30; i++, t += CM_SAMPLE_NS, free -= (size_t)3 << 20)
-        assert( !cm_policy_sample( &policy, free, free, t ) );
-    assert( policy.rate >= ((size_t)25 << 20) && policy.rate <= ((size_t)35 << 20) );
-    assert( cm_policy_low( &policy ) == CM_LOW_MIN );
-    /* At 110 MB/s the mark is 1.1 GB: on well before 512 MB. */
-    for (i = 0; i < 12; i++, t += CM_SAMPLE_NS, free -= (size_t)11 << 20)
-        cm_policy_sample( &policy, free, free, t );
-    assert( cm_policy_low( &policy ) >= ((size_t)1000 << 20) );
-    while (free > ((size_t)1000 << 20)) { t += CM_SAMPLE_NS; free -= (size_t)11 << 20; cm_policy_sample( &policy, free, free, t ); }
-    assert( policy.background && free > CM_LOW_MIN );
-    /* Steady again: the mark falls back to 512 MB, and the background stops
-     * only 128 MB above it, with the heap fed. */
-    free = (size_t)600 << 20;
-    for (i = 0; i < 30; i++, t += CM_SAMPLE_NS) cm_policy_sample( &policy, free, free, t );
-    assert( policy.rate == 0 && policy.background );
-    free = CM_LOW_MIN + CM_HYSTERESIS - 1;
-    for (i = 0; i < 30; i++, t += CM_SAMPLE_NS) cm_policy_sample( &policy, free, free, t );
-    assert( policy.background );
-    free = CM_LOW_MIN + CM_HYSTERESIS;
-    t += 2 * CM_SECOND_NS;
-    assert( cm_policy_sample( &policy, free, CM_ARENAS_KEEP - 1, t ) );
-    t += CM_SAMPLE_NS;
-    assert( !cm_policy_sample( &policy, free, CM_ARENAS_KEEP, t ) );
-    assert( policy.active_ns && policy.first_active_ns );
-    /* Just at the mark, steady, from the start: still nothing; under it, on. */
-    memset( &policy, 0, sizeof(policy) );
-    for (i = 0; i < 30; i++, t += CM_SAMPLE_NS) assert( !cm_policy_sample( &policy, CM_LOW_MIN, CM_LOW_MIN, t ) );
-    assert( cm_policy_sample( &policy, CM_LOW_MIN - 4096, CM_LOW_MIN, t ) );
+    if (t <= load_trace[0][0]) return load_trace[0][1];
+    for (i = 1; i < sizeof(load_trace) / sizeof(load_trace[0]); i++)
+        if (t <= load_trace[i][0])
+            return load_trace[i - 1][1] + (load_trace[i][1] - load_trace[i - 1][1]) * (t - load_trace[i - 1][0]) /
+                   (load_trace[i][0] - load_trace[i - 1][0]);
+    t = load_trace[i - 1][1] + 84 * (t - load_trace[i - 1][0]);
+    return t < peak ? t : peak;
 }
 
-/* The random run: the program reads and writes, the background probes and
- * compresses, ranges are decommitted, segments compacted; the shadow copy is
- * the truth. */
+struct replay
+{
+    double peak, incompressible, hot, speed;   /* MB a second one compressor does */
+    int old_pace;                                   /* the old numbers: 8 MB/s, probes 5 s old, nobody helps */
+    double out_of_memory;                      /* when, or 0 */
+    double peak_used, flips;
+};
+
+/* Steps of 0.1 s: the program takes memory as the log says; the background
+ * compresses the round's budget (one compressor at most), the allocating
+ * threads help with what cm_assist_bytes says (another), out of what was
+ * allocated min_age ago and is not hot; a chunk saves 0.81 of itself (x4.5,
+ * 15 % of one word) unless incompressible, which the sample tells for 1/16
+ * of the work. */
+static void replay_run( struct replay *r )
+{
+    const double s_packed = 0.85 * (1 - 1 / 4.5) + 0.15;
+    struct cm_policy policy;
+    struct cm_feedback feedback = { 0, 0, 0 };
+    double t, taken = 0, saved = 0, carry = 0, previous = load_demand( 16, r->peak );
+    unsigned int chunk = 0;
+    int was_working = 0;
+
+    cm_pace_init( &policy, UINT64_C(16) * CM_SECOND_NS, 0 );
+    r->out_of_memory = r->peak_used = r->flips = 0;
+    for (t = 16; t < 130; t += 0.1)
+    {
+        double demand = load_demand( t, r->peak ), free = REPLAY_CEILING - (demand - saved), work, cold, cost, in;
+        uint64_t now = (uint64_t)(t * CM_SECOND_NS);
+
+        if (demand - saved > r->peak_used) r->peak_used = demand - saved;
+        if (free <= 0)
+        {
+            r->out_of_memory = t;
+            return;
+        }
+        cm_pace( &policy, (size_t)(free * MB), (size_t)(free * MB), (unsigned long long)(saved * MB), &feedback, now );
+        work = policy.budget / MB;
+        if (r->old_pace && work > 0.8) work = 0.8;
+        if (work > r->speed * 0.1) work = r->speed * 0.1;
+        if (policy.assist && !r->old_pace)
+        {
+            double help = cm_assist_bytes( &policy, (size_t)((demand - previous > 0 ? demand - previous : 0) * MB) ) / MB;
+            work += help < r->speed * 0.1 ? help : r->speed * 0.1;
+        }
+        if ((work > 0) != was_working) r->flips++;
+        was_working = work > 0;
+        previous = demand;
+        cost = (1 - r->incompressible) + r->incompressible / 16;
+        cold = (1 - r->hot) * load_demand( t - (r->old_pace ? 5.0 : policy.min_age_ns / (double)CM_SECOND_NS ), r->peak ) - taken;
+        in = work / cost;
+        if (in > cold) in = cold;
+        if (in <= 0) continue;
+        taken += in;
+        /* Every chunk tells the pace what it saved. */
+        for (carry += in * 16; carry >= 1; carry -= 1, chunk++)
+        {
+            int raw = (chunk % 100) < (unsigned int)(r->incompressible * 100);
+            cm_pace_packed( &policy, raw ? 0 : (size_t)(CM_CHUNK * s_packed) );
+            if (!raw) saved += s_packed / 16;
+        }
+    }
+}
+
+static void test_pace(void)
+{
+    struct cm_policy policy;
+    struct cm_feedback feedback = { 0, 0, 0 };
+    struct replay r;
+    uint64_t t = UINT64_C(1000) * CM_SECOND_NS;
+    unsigned int i;
+    double peaks[3] = { 3000, 3400, 4100 }, shares[2] = { 0, 0.3 };
+
+    /* No growth: no pressure, no budget, nothing woken, however long. */
+    cm_pace_init( &policy, t, 0 );
+    for (i = 0; i < 600; i++, t += CM_SAMPLE_NS)
+        assert( !cm_pace( &policy, (size_t)900 << 20, (size_t)900 << 20, 0, &feedback, t ) && !policy.budget );
+    assert( policy.time_left_ns > 1e17 && !policy.assist );
+    /* At full pressure the probe waits a second, not five. */
+    for (i = 0; i < 100; i++, t += CM_SAMPLE_NS)
+        cm_pace( &policy, (size_t)(300 - i) << 20, (size_t)(300 - i) << 20, 0, &feedback, t );
+    assert( policy.u >= 1 && policy.min_age_ns <= CM_DIRECT_AGE_NS && policy.assist && policy.budget );
+
+    /* The old numbers on the same trace: out of memory before 64 s whatever the data. */
+    memset( &r, 0, sizeof(r) );
+    r.peak = 3400; r.hot = 0.28; r.speed = 70; r.old_pace = 1;
+    replay_run( &r );
+    printf( "pace: the old numbers run out at %.1f s\n", r.out_of_memory );
+    assert( r.out_of_memory && r.out_of_memory < 64 );
+    /* The pace holds to a peak of 4100 MB with up to 30 % incompressible.
+     * At 4100 and 30 % the cold memory itself runs out: 72 % of it cold, a
+     * second old at least, saves 2426 MB of a 2430 MB ceiling at the very
+     * end -- no pace does better (the model passes there by
+     * 6 MB); what the pace must do is keep up all the way up, and then it
+     * fails, if at all, only on the last seconds of the climb. */
+    for (i = 0; i < 6; i++)
+    {
+        memset( &r, 0, sizeof(r) );
+        r.peak = peaks[i % 3]; r.incompressible = shares[i / 3]; r.hot = 0.28; r.speed = 70;
+        replay_run( &r );
+        printf( "pace: peak %.0f MB, %.0f %% incompressible: %s %.1f, at most %.0f MB taken, %.0f switches\n", r.peak,
+                r.incompressible * 100, r.out_of_memory ? "out of memory at" : "holds", r.out_of_memory, r.peak_used,
+                r.flips );
+        if (r.peak == 4100 && r.incompressible > 0.25) assert( !r.out_of_memory || r.out_of_memory > 80 );
+        else assert( !r.out_of_memory );
+    }
+    memset( &r, 0, sizeof(r) );
+    r.peak = 4100; r.incompressible = 0.25; r.hot = 0.28; r.speed = 70;
+    replay_run( &r );
+    printf( "pace: peak 4100 MB, 25 %% incompressible: %s, at most %.0f MB taken\n",
+            r.out_of_memory ? "out of memory" : "holds", r.peak_used );
+    assert( !r.out_of_memory );
+
+    /* What a run that needed 1670 MB saving 0.57 a byte asks of the next: a
+     * head start for one compressor at 70 MB/s; a small need asks nothing. */
+    assert( cm_learned_t_hi( (unsigned long long)1670 << 20, 0.57 ) > 49.0 * CM_SECOND_NS &&
+            cm_learned_t_hi( (unsigned long long)1670 << 20, 0.57 ) < 51.0 * CM_SECOND_NS );
+    assert( cm_learned_t_hi( (unsigned long long)100 << 20, 0.6 ) == CM_T_HI_NS );
+    cm_pace_init( &policy, t, cm_learned_t_hi( (unsigned long long)1670 << 20, 0.57 ) );
+    assert( policy.t_hi_ns > CM_T_HI_NS );
+
+    /* Steady growth, 40 MB/s, compression keeping up: the background does not
+     * flap on and off (demand counts what compression saved). */
+    {
+        double free = 1500, saved = 0;
+        unsigned int flips = 0, on = 0;
+
+        cm_pace_init( &policy, t, 0 );
+        for (i = 0; i < 1200; i++, t += CM_SAMPLE_NS)
+        {
+            double got;
+
+            free -= 4;   /* 40 MB/s taken */
+            cm_pace( &policy, (size_t)(free * MB), (size_t)(free * MB), (unsigned long long)(saved * MB), &feedback, t );
+            got = policy.budget / MB * 0.8;   /* what the round's budget saves */
+            if (got > 7) got = 7;
+            free += got;
+            saved += got;
+            if ((policy.budget > 0) != on) flips++;
+            on = policy.budget > 0;
+        }
+        printf( "pace: steady growth, %u switches in 120 s, %.0f MB free at the end\n", flips, free );
+        assert( flips <= 4 && free > 128 );
+    }
+}
+
+/* The sample tells noise without compressing it whole, and a region of noise
+ * is left alone. */
+static void test_sample(void)
+{
+    unsigned int c;
+
+    reset();
+    for (c = 64; c < 64 + CM_REGION_INCOMPRESSIBLE + 2; c++) fill_chunk( c, 3 );
+    fill_chunk( 96, 2 );
+    for (c = 64; c < 64 + CM_REGION_INCOMPRESSIBLE; c++) assert( probe( c ) );
+    assert( probe( 96 ) );
+    now += CM_PROBE_AGE_NS;
+    while (pack_one( CM_PROBE_AGE_NS, 0 )) {}
+    /* Noise: kept as it is, told by the sample alone; the picture-like chunk packs. */
+    assert( store.st.incompressible == CM_REGION_INCOMPRESSIBLE && store.st.sampled_out == CM_REGION_INCOMPRESSIBLE );
+    assert( page_state[96 * CM_CHUNK_PAGES] == OUT );
+    /* Eight in a row: the rest of their 2 MB region is not tried for a while. */
+    assert( !cm_candidate( &store, chunk_addr( 64 + CM_REGION_INCOMPRESSIBLE ), now + CM_HOT_NS ) );
+    assert( cm_candidate( &store, chunk_addr( 64 + CM_REGION_INCOMPRESSIBLE ), now + CM_INCOMPRESSIBLE_NS ) );
+    now += CM_INCOMPRESSIBLE_NS;
+    /* Noise whose sampled places happen to pack: compressed whole, found
+     * worse than CM_STORED_MAX, and kept as it is all the same. */
+    {
+        unsigned char *at = guest + (size_t)100 * CM_CHUNK;
+        unsigned int k;
+
+        fill_chunk( 100, 3 );
+        for (k = 0; k < 4; k++) memset( at + k * (CM_CHUNK / 4) + CM_CHUNK / 8, 0, CM_SAMPLE / 4 );
+        memcpy( shadow + (size_t)100 * CM_CHUNK, at, CM_CHUNK );
+        assert( probe( 100 ) );
+        now += CM_PROBE_AGE_NS;
+        assert( pack_one( CM_PROBE_AGE_NS, 0 ) );
+        assert( store.st.incompressible == CM_REGION_INCOMPRESSIBLE + 1 &&
+                store.st.sampled_out == CM_REGION_INCOMPRESSIBLE );
+        assert( page_state[100 * CM_CHUNK_PAGES] == MAPPED );
+    }
+}
+
 static void test_random( unsigned int steps )
 {
     unsigned int i, c;
@@ -524,6 +689,8 @@ int main( int argc, char **argv )
 {
     unsigned int steps = argc > 1 ? (unsigned int)atoi( argv[1] ) : 300000;
 
+    setvbuf( stdout, NULL, _IONBF, 0 );   /* what was said before a failed assertion stays */
+
     guest = aligned_alloc( (size_t)1 << CM_REGION_SHIFT, (size_t)CHUNKS * CM_CHUNK );
     shadow = malloc( (size_t)CHUNKS * CM_CHUNK );
     memset( guest, 0, (size_t)CHUNKS * CM_CHUNK );
@@ -536,7 +703,8 @@ int main( int argc, char **argv )
     test_touch_wins();
     test_room_and_compaction();
     test_thrash();
-    test_policy();
+    test_pace();
+    test_sample();
     test_random( steps );
     reset();
     while (!list_empty( &store.spare_records ))

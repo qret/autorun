@@ -84,16 +84,28 @@ mutants = {
                                 '    chunk->out &= (uint16_t)~(pages & 0);\n    store->st.restores++;'),
     # unpacking floods in and compression goes on
     'no thrash pause': ('    return now < store->thrash_until_ns;', '    return now < store->thrash_until_ns && 0;'),
-    # the background at work above the mark
-    'works above the mark': ('    if (!policy->background && free < low)', '    if (!policy->background && free < low + CM_HYSTERESIS)'),
-    # on and off at the same mark
-    'no hysteresis': ('    else if (policy->background && free >= low + CM_HYSTERESIS && heap_free >= CM_ARENAS_KEEP)',
-                      '    else if (policy->background && free >= low && (heap_free || 1))'),
-    # the runtime's heap left without whole arenas
-    'heap not fed': ('    else if (policy->background && free >= low + CM_HYSTERESIS && heap_free >= CM_ARENAS_KEEP)',
-                     '    else if (policy->background && free >= low + CM_HYSTERESIS && (heap_free || 1))'),
-    # the mark not raised by fast growth
-    'growth ignored': ('    return growth > CM_LOW_MIN ? growth : CM_LOW_MIN;', '    return growth > CM_LOW_MIN && 0 ? growth : CM_LOW_MIN;'),
+    # the background compressed 8 MB/s at most
+    'a ceiling of 8 MB a second': ('    policy->budget = (unsigned long long)(budget * CM_SAMPLE_NS / CM_SECOND_NS);',
+                            '    policy->budget = (unsigned long long)((budget > 8 * 1048576.0 ? 8 * 1048576.0 : budget) *'
+                            ' CM_SAMPLE_NS / CM_SECOND_NS);'),
+    # in a rush nobody but the background compresses
+    'no help from the allocating threads': ('    policy->assist = policy->background && (',
+                                            '    policy->assist = 0 && policy->background && ('),
+    # demand from free memory alone: compression working hides the need for it, and the background flaps
+    'demand without what was saved': (
+        '    demand = ((double)policy->last_free - (double)free + (double)saved - (double)policy->last_saved) *',
+        '    demand = ((double)policy->last_free - (double)free + 0 * (double)saved) *'),
+    # the old probe of 5 s in a rush too
+    'a probe of 5 s in a rush': (
+        '    age = (double)CM_PROBE_AGE_NS * (1 - policy->u) + (double)CM_PROBE_AGE_LOW_NS * policy->u;',
+        '    age = (double)CM_PROBE_AGE_NS + 0 * (double)CM_PROBE_AGE_LOW_NS * policy->u;'),
+    # the background at work with no growth at all
+    'works without pressure': ('    if (!policy->background && policy->u > 0)', '    if (!policy->background && policy->u >= 0)'),
+    # noise compressed whole, every chunk of it
+    'no sample': ('        if (!compress( ctx, dst, CM_SAMPLE * 3 / 4, strip, CM_SAMPLE ))',
+                  '        if (!compress( ctx, dst, CM_SAMPLE * 3 / 4, strip, CM_SAMPLE ) && 0)'),
+    # a region of noise tried again and again
+    'noisy regions tried again': ('            region->until_ns = now + CM_INCOMPRESSIBLE_NS;\n', ''),
     # the background compressed the probe's own pages, which a touch
     # takes away: SIGSEGV in the compressor
     'the source compressed, not the copy': ('    cm_pack( copy, dst, compress, ctx, packed );',
@@ -220,20 +232,21 @@ def wiring_error_of(t):
         return 'the mark only on a reservation'
     # Nothing above the mark: the worker sleeps until the policy says so.
     pressure = function(h, 'static void cmem_pressure_locked(')
-    if 'if (cm_policy_sample( &cmem_policy, free, heap, now )) cmem_wake_worker();' not in pressure or \
+    if 'if (cmem_sample_locked( heap, now )) cmem_wake_worker();' not in pressure or \
             pressure.count('cmem_wake_worker()') != 1:
         return 'the background woken above the mark'
-    if pressure.index('if (free >= CM_DIRECT_BELOW + size || cm_paused( cmem, now )) return;') > \
+    if pressure.index('if (!cmem_policy.assist || cm_paused( cmem, now )) return;') > \
             pressure.index('cmem_reclaim_locked('):
-        return 'the allocating thread compresses above 256 MB'
+        return 'the allocating thread compresses without a rush'
     worker = function(h, 'static void cmem_worker(')
     if 'while (!cmem_wake) condvarWait( &cmem_wake_cv, &cmem_wake_lock );' not in worker:
         return 'the background works without being woken'
     rnd = function(h, 'static BOOL cmem_round(')
-    if rnd.index('if (background && !cm_paused( cmem, now ))') > rnd.index('cmem_probe_locked('):
-        return 'the background probes above the mark'
+    if 'budget = background && !cm_paused( cmem, now ) ? cmem_policy.budget : 0;' not in rnd or \
+            rnd.index('    if (budget)\n') > rnd.index('cmem_probe_locked(') or 'CMEM_ROUND_JOBS' in rnd:
+        return 'the background probes above the mark, or by a fixed count'
     # What is compressed outside the lock is the copy made under it.
-    if 'cm_job_take( cmem, now, CM_PROBE_AGE_NS, cmem_job_begin, NULL, &job, cmem_background_copy )' not in rnd or \
+    if 'cm_job_take( cmem, now, min_age, cmem_job_begin, NULL, &job, cmem_background_copy )' not in rnd or \
             'cm_job_pack( &job, cmem_background_copy, ' not in rnd or 'cm_pack(' in rnd or \
             rnd.index('cm_job_take(') > rnd.index('pthread_mutex_unlock( &mapping_mutex );\n        tick') or \
             rnd.index('pthread_mutex_unlock( &mapping_mutex );\n        tick') > rnd.index('cm_job_pack('):
@@ -272,8 +285,8 @@ def wiring_error_of(t):
 texts = {'horizon': horizon, 'virtual': virtual, 'runtime': runtime, 'settings': settings_h, 'launcher': launcher}
 assert wiring_error(texts) is None, wiring_error(texts)
 wiring_mutants = {
-    'compressed before the game starts': ('horizon', '    if (!cmem_active() || page_out_refilling) return;\n    if (cmem_last_sample',
-                                          '    if (page_out_refilling) return;\n    if (cmem_last_sample'),
+    'compressed before the game starts': ('horizon', '    if (!cmem_active() || page_out_refilling) return;\n    if (!cmem_last_sample',
+                                          '    if (page_out_refilling) return;\n    if (!cmem_last_sample'),
     'marked before the game starts': ('horizon', 'static void cmem_mark( const void *addr, size_t size, unsigned char flag )\n{\n'
                                       '    char *cursor;\n\n'
                                       '    if (!__atomic_load_n( &cmem_on, __ATOMIC_RELAXED ) || !size) return;',
@@ -296,11 +309,11 @@ wiring_mutants = {
                             "        !(attributes & MEM_EXTENDED_PARAMETER_EC_CODE))\n        horizon_cmem_track",
                             "                           VPROT_PLACEHOLDER | VPROT_FREE_PLACEHOLDER | SEC_NOCACHE)) &&\n"
                             "        !(attributes & MEM_EXTENDED_PARAMETER_EC_CODE))\n        horizon_cmem_track"),
-    'works above the mark': ('horizon', '    if (cm_policy_sample( &cmem_policy, free, heap, now )) cmem_wake_worker();',
-                             '    cm_policy_sample( &cmem_policy, free, heap, now );\n    cmem_wake_worker();'),
-    'allocating thread above 256 MB': ('horizon', '    if (free >= CM_DIRECT_BELOW + size || cm_paused( cmem, now )) return;\n', ''),
-    'background probes above the mark': ('horizon', '    if (background && !cm_paused( cmem, now ))\n    {\n        cmem_refill_locked();',
-                                         '    if (!cm_paused( cmem, now ))\n    {\n        cmem_refill_locked();'),
+    'works above the mark': ('horizon', '        if (cmem_sample_locked( heap, now )) cmem_wake_worker();',
+                             '        cmem_sample_locked( heap, now );\n        cmem_wake_worker();'),
+    'allocating thread without a rush': ('horizon', '    if (!cmem_policy.assist || cm_paused( cmem, now )) return;\n', ''),
+    'background probes above the mark': ('horizon', 'budget = background && !cm_paused( cmem, now ) ? cmem_policy.budget : 0;',
+                                         'budget = cmem_policy.budget;'),
     'restore compresses': ('horizon', '    page_out_refilling++;\n    backing = create_backing_locked(',
                            '    backing = create_backing_locked('),
     'reserve for anyone': ('horizon', '    if (!cmem_active() || !page_out_refilling || size > CM_CHUNK || !cmem_reserve_count) return NULL;',
@@ -331,8 +344,24 @@ report = function(horizon, 'int horizon_cmem_report(')
 for field in ('[CMEM] on=1', 'active=', 'active_s=', 'first_active_s=', 'free_mb=', 'low_mb=', 'rate_mbs=',
               'probed_mb=', 'out_mb=', 'stored_mb=', 'ratio=', 'comp_mb=', 'comp_ms=', 'bg_ms=', 'direct_ms=',
               'max_direct_ms=', 'restores=', 'restore_ms=', 'max_restore_ms=', 'soft_faults=', 'thrash=',
-              'arenas_free_mb=', 'sysres_used_kb=', 'mismatch=', 'restore_failed='):
+              'arenas_free_mb=', 'sysres_used_kb=', 'mismatch=', 'restore_failed=',
+              # the pace
+              'stale=', 'g_fast_mbs=', 'g_slow_mbs=', 't_s=', 't_hi_s=', 'u=', 'budget_mbs=', 's_est=', 'age_ms=',
+              'assist=', 'hot=', 'need_mb=', 'sampled_out='):
     assert field in report, field
+# first_active_s from the game's start, not the console's (an early build printed ticks since boot)
+assert '(pace.first_active_ns - pace.start_ns) / CM_SECOND_NS' in report
+# stale=1 unless the numbers were had just now
+assert report.index('int stale = 1;') < report.index('if (!pthread_mutex_trylock( &mapping_mutex ))') < \
+    report.index('        stale = 0;')
+# The game's memory: read before compression is configured, kept beside [CMEM].
+configure_site = runtime[runtime.index('runtime_cmem_memory_path_for( target );'):]
+assert configure_site.index('runtime_cmem_memory_load();') < \
+    configure_site.index('horizon_cmem_configure( runtime_compress_memory, line, sizeof(line) )')
+assert runtime.index('if (horizon_cmem_report( pages, sizeof(pages) ))') < runtime.index('runtime_cmem_memory_keep();\n')
+assert '"%.*s.wine-nx-memory.txt"' in function(runtime, 'static void runtime_cmem_memory_path_for(')
+assert 'need < runtime_cmem_need_kept + 32' in function(runtime, 'static void runtime_cmem_memory_keep(')
+assert 'cm_pace_init( &cmem_policy, file_pages_now(), cmem_learned_t_hi_ns );' in function(horizon, 'int horizon_cmem_configure(')
 assert report.index('if (!cmem_active())') < report.index('"[CMEM] on=0"')
 assert 'if (!pthread_mutex_trylock( &mapping_mutex ))' in report  # the log never waits
 init = function(horizon, 'int horizon_cmem_configure(')
@@ -632,6 +661,7 @@ static int horizon_file_pages_armed;
 static u64 ticks;
 static u64 armGetSystemTick( void ) { return ticks += 1000; }
 static u64 armTicksToNs( u64 t ) { return t * 52; }
+static u64 file_pages_now( void ) { return 1000000000; }
 static void mutexInit( Mutex *m ) { (void)m; }
 static void condvarInit( CondVar *c ) { (void)c; }
 static int thread_fail, created, started, closed, last_priority, last_core;

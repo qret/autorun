@@ -66,6 +66,12 @@
 #define CM_REGION_WINDOW_NS     (UINT64_C(10) * CM_SECOND_NS)
 #define CM_REGION_PAUSE_NS      (UINT64_C(30) * CM_SECOND_NS)
 #define CM_REGION_PAUSE_MAX_NS  (UINT64_C(480) * CM_SECOND_NS)
+/* So many chunks in a row of a region kept as they are leave it alone for
+ * CM_INCOMPRESSIBLE_NS (btrfs marks a file it could not compress so). */
+#define CM_REGION_INCOMPRESSIBLE 8
+/* Tried first: 1 KB from four places. Not packed to 3/4 of it, the chunk is
+ * taken for incompressible without compressing it whole (btrfs's heuristic). */
+#define CM_SAMPLE               ((size_t)4096)
 /* Unpacking faster than this for CM_THRASH_SECONDS seconds in a row stops
  * compression and probes for CM_THRASH_PAUSE_NS: the game's working set does
  * not fit, and it is better off running short as before than crawling. */
@@ -123,7 +129,7 @@ struct cm_stats
 {
     unsigned long long probed, soft_faults, packed, packed_bytes, stored_bytes_total, same, incompressible;
     unsigned long long raced, no_room, restores, restore_bytes, mismatch, thrash, compacted_bytes;
-    unsigned long long forgotten;
+    unsigned long long forgotten, sampled_out;
 };
 
 struct cm_region
@@ -131,6 +137,7 @@ struct cm_region
     uintptr_t key;
     uint64_t window_ns, until_ns, pause_ns;
     unsigned int faults;
+    unsigned int incompressible;   /* in a row: at CM_REGION_INCOMPRESSIBLE the region is left alone */
 };
 
 struct cm_store
@@ -490,6 +497,7 @@ struct cm_packed
     enum cm_pack_kind kind;
     uint64_t check;
     size_t length;
+    int sampled;   /* CM_PACK_RAW from the sample alone */
 };
 
 /* Compresses the chunk at src (CM_CHUNK bytes nobody can change now: a copy,
@@ -506,8 +514,27 @@ static inline void cm_pack( const void *src, void *dst, cm_compress_fn compress,
         packed->kind = CM_PACK_SAME;
         packed->check = word[0];
         packed->length = 0;
+        packed->sampled = 0;
         return;
     }
+    /* The sample, staged at the end of dst and packed to its start. */
+    {
+        unsigned char *strip = (unsigned char *)dst + CM_STORED_MAX - CM_SAMPLE;
+        unsigned int k;
+
+        for (k = 0; k < 4; k++)
+            memcpy( strip + k * (CM_SAMPLE / 4), (const unsigned char *)src + k * (CM_CHUNK / 4) + CM_CHUNK / 8,
+                    CM_SAMPLE / 4 );
+        if (!compress( ctx, dst, CM_SAMPLE * 3 / 4, strip, CM_SAMPLE ))
+        {
+            packed->kind = CM_PACK_RAW;
+            packed->check = 0;
+            packed->length = 0;
+            packed->sampled = 1;
+            return;
+        }
+    }
+    packed->sampled = 0;
     packed->length = compress( ctx, dst, CM_STORED_MAX, src, CM_CHUNK );
     packed->kind = packed->length && packed->length <= CM_STORED_MAX ? CM_PACK_DATA : CM_PACK_RAW;
     packed->check = packed->kind == CM_PACK_DATA ? fp_xxh64( src, CM_CHUNK ) : 0;
@@ -520,12 +547,21 @@ static inline void cm_pack( const void *src, void *dst, cm_compress_fn compress,
 static inline int cm_store_packed( struct cm_store *store, struct cm_chunk *chunk, const struct cm_packed *packed,
                                    const void *data, uint64_t now )
 {
+    struct cm_region *region = cm_region_of( store, chunk->addr );
+
     if (packed->kind == CM_PACK_RAW)
     {
         store->st.incompressible++;
+        if (packed->sampled) store->st.sampled_out++;
+        if (++region->incompressible >= CM_REGION_INCOMPRESSIBLE)
+        {
+            region->until_ns = now + CM_INCOMPRESSIBLE_NS;
+            region->incompressible = 0;
+        }
         cm_keep( store, chunk, now + CM_INCOMPRESSIBLE_NS );
         return 1;
     }
+    region->incompressible = 0;
     if (packed->kind == CM_PACK_DATA)
     {
         struct cm_segment *seg;
@@ -743,79 +779,207 @@ static inline void cm_expire( struct cm_store *store, uint64_t now, unsigned int
     if (!entry) *cursor = 0;
 }
 
-/* ---- when to work: only near a shortage ---- */
-
-#define CM_LOW_MIN              ((size_t)512 << 20)   /* background below this much free ... */
-#define CM_GROWTH_SECONDS       10                    /* ... or ten seconds of the last second's growth */
-#define CM_HYSTERESIS           ((size_t)128 << 20)   /* and on until this much above */
-#define CM_DIRECT_BELOW         ((size_t)256 << 20)   /* the allocating thread compresses too */
+/* ---- how fast to work: by the time left until memory runs out
+ * ----
+ *
+ * An early build compressed at most 8 MB/s (32 chunks, then 250 ms asleep) while
+ * Mewgenics grew by 70 to 115 MB/s on its loading screen, and ran out at
+ * 61.6 s. The pace is now continuous. What the program asks for is measured
+ * as demand -- free memory falling plus what compression saved meanwhile, so
+ * that compression working does not hide the need for it -- smoothed over
+ * one second (a burst) and ten (the steady growth), the larger counting.
+ * From it, the time left until free memory reaches CM_FLOOR: below
+ * CM_T_HI_NS the pressure u rises, and at CM_T_LO_NS it is full. The
+ * background compresses, every 100 ms, what it takes to free 1.25 times the
+ * growth at full pressure, given what a byte compressed saves (s_est); with
+ * under three seconds left, the threads that allocate help (Linux's direct
+ * reclaim, the Go collector's assists). Linux's watermarks count free pages;
+ * here growth rivals the compressor, so the margin is counted in seconds.
+ * With no growth the time left is endless and nothing works at all.
+ */
+#define CM_LOW_MIN              ((size_t)512 << 20)   /* slow growth: pressure from here down to CM_FLOOR */
+#define CM_HYSTERESIS           ((size_t)128 << 20)
+#define CM_OFF_FREE             (CM_LOW_MIN + CM_HYSTERESIS)  /* the background stops only above this ... */
+#define CM_DIRECT_BELOW         ((size_t)256 << 20)   /* ... the allocating thread helps below this */
 #define CM_ARENAS_KEEP          ((size_t)64 << 20)    /* the runtime's heap kept this much, whole */
-#define CM_SAMPLES              16
-#define CM_SAMPLE_NS            (CM_SECOND_NS / 10)
+#define CM_FLOOR                ((size_t)128 << 20)   /* "out of memory": an arena, a 63 MB piece, the heap's arenas */
+#define CM_SAMPLE_NS            (CM_SECOND_NS / 10)   /* the pace is looked at this often; a round of the background */
+#define CM_T_HI_NS              (UINT64_C(30) * CM_SECOND_NS)  /* pressure from this much time left ... */
+#define CM_T_LO_NS              (UINT64_C(8) * CM_SECOND_NS)   /* ... full at this much */
+#define CM_ASSIST_NS            (UINT64_C(3) * CM_SECOND_NS)   /* the allocating threads help below this */
+#define CM_TAU_FAST_NS          CM_SECOND_NS
+#define CM_TAU_SLOW_NS          (UINT64_C(10) * CM_SECOND_NS)
+#define CM_GAIN                 1.25                  /* free this much faster than the growth at full pressure */
+#define CM_SAVED_START          0.6                   /* what a byte compressed saves, until measured */
+#define CM_SAVED_FLOOR          0.15
+#define CM_PROBE_AGE_LOW_NS     CM_DIRECT_AGE_NS      /* the probe's wait at full pressure */
+#define CM_PROBE_AGE_MAX_NS     (UINT64_C(10) * CM_SECOND_NS)
+#define CM_FEEDBACK_NS          (UINT64_C(10) * CM_SECOND_NS)
+#define CM_HOT_HIGH             0.3                   /* soft faults per chunk probed: the probe waits twice as long */
+#define CM_HOT_LOW              0.1
+#define CM_STALL_SHARE          0.01                  /* unpacking and helping over 1 % of the time: half the pace */
+#define CM_LEARN_SPEED          (70.0 * 1048576)      /* one compressor on a busy console, bytes a second */
+
+/* What the caller counts, since the game started, for the feedback. */
+struct cm_feedback
+{
+    unsigned long long soft_faults, probed, stall_ns;
+};
 
 struct cm_policy
 {
-    uint64_t at_ns[CM_SAMPLES];
-    size_t free[CM_SAMPLES];
-    unsigned int next, count;
-    size_t rate;              /* bytes a second free memory fell, over the last second */
-    int background;
+    uint64_t last_ns, start_ns;
+    size_t last_free;
+    unsigned long long last_saved;
+    double g_fast, g_slow;      /* bytes a second the program asks for */
+    double s_est;               /* bytes saved per byte compressed */
+    double t_hi_ns;             /* CM_T_HI_NS, or more after a run that needed it */
+    double time_left_ns, u;
+    int background, assist, halved;
+    unsigned int age_shift;
+    unsigned long long budget;  /* bytes to compress in this round of the background */
+    uint64_t min_age_ns;        /* how long a probed chunk waits untouched */
+    uint64_t window_ns;
+    struct cm_feedback window;
+    double hot;                 /* soft faults per chunk probed, the last window */
+    unsigned long long need;    /* most memory compression had to give, over the floor */
     uint64_t active_ns, active_since_ns, first_active_ns;
 };
 
-static inline size_t cm_policy_low( const struct cm_policy *policy )
+static inline void cm_pace_init( struct cm_policy *policy, uint64_t now, double t_hi_ns )
 {
-    size_t growth = policy->rate * CM_GROWTH_SECONDS;
-    return growth > CM_LOW_MIN ? growth : CM_LOW_MIN;
+    memset( policy, 0, sizeof(*policy) );
+    policy->start_ns = now;
+    policy->s_est = CM_SAVED_START;
+    policy->t_hi_ns = t_hi_ns > CM_T_HI_NS ? t_hi_ns : CM_T_HI_NS;
+    policy->time_left_ns = 1e18;
+    policy->min_age_ns = CM_PROBE_AGE_NS;
 }
 
-/* free: the runtime's heap and the page pool; heap_free: the heap alone, which
- * only whole arenas feed. Returns whether the background works now. Above
- * the mark nothing works at all. */
-static inline int cm_policy_sample( struct cm_policy *policy, size_t free, size_t heap_free, uint64_t now )
+/* What a run that needed need bytes from compression, saving s a byte, asks
+ * of the next: the head start to compress that much with one compressor. */
+static inline double cm_learned_t_hi( unsigned long long need, double s )
 {
-    unsigned int i, last = (policy->next + CM_SAMPLES - 1) % CM_SAMPLES;
-    size_t low;
+    double t_hi;
 
-    if (policy->count && now - policy->at_ns[last] < CM_SAMPLE_NS) return policy->background;
-    policy->at_ns[policy->next] = now;
-    policy->free[policy->next] = free;
-    policy->next = (policy->next + 1) % CM_SAMPLES;
-    if (policy->count < CM_SAMPLES) policy->count++;
-    /* Against the oldest sample of the last second, or, when allocations
-     * came further apart, the one before this. */
-    policy->rate = 0;
+    if (s < CM_SAVED_FLOOR) s = CM_SAVED_FLOOR;
+    t_hi = (double)need / (s * CM_LEARN_SPEED) * CM_SECOND_NS + CM_T_LO_NS;
+    return t_hi > CM_T_HI_NS ? t_hi : CM_T_HI_NS;
+}
+
+/* A chunk compressed: saved of its CM_CHUNK bytes went (0 for one kept as it
+ * is). */
+static inline void cm_pace_packed( struct cm_policy *policy, size_t saved )
+{
+    policy->s_est += ((double)saved / CM_CHUNK - policy->s_est) / 32;
+}
+
+static inline double cm_ewma( double average, double sample, uint64_t dt, uint64_t tau )
+{
+    double a = (double)dt / (double)(dt + tau);   /* 1 - exp(-dt/tau), near enough for dt << tau */
+    return average + a * (sample - average);
+}
+
+/*
+ * Looks at the memory: free (the runtime's heap and the page pool), heap_free
+ * (the heap alone, which only whole arenas feed), saved (what compression
+ * saves now) and the feedback. Sets the round's budget, the probe's wait and
+ * whether allocating threads help; returns whether the background works.
+ */
+static inline int cm_pace( struct cm_policy *policy, size_t free, size_t heap_free, unsigned long long saved,
+                           const struct cm_feedback *feedback, uint64_t now )
+{
+    double g, demand, budget, saved_share, time_left, age;
+    uint64_t dt;
+
+    if (!policy->last_ns)
     {
-        unsigned int from = CM_SAMPLES;
-        uint64_t age = 0;
-
-        for (i = 0; i + 1 < policy->count; i++)
-        {
-            unsigned int k = (policy->next + CM_SAMPLES - policy->count + i) % CM_SAMPLES;
-
-            age = now - policy->at_ns[k];
-            if (age <= CM_SECOND_NS + CM_SAMPLE_NS / 2 || i + 2 == policy->count)
-            {
-                from = k;
-                break;
-            }
-        }
-        if (from != CM_SAMPLES && age <= CM_GROWTH_SECONDS * CM_SECOND_NS && policy->free[from] > free)
-            policy->rate = (size_t)((policy->free[from] - free) * (unsigned long long)CM_SECOND_NS / age);
+        policy->last_ns = now;
+        policy->last_free = free;
+        policy->last_saved = saved;
+        policy->window_ns = now;
+        policy->window = *feedback;
+        return policy->background;
     }
-    low = cm_policy_low( policy );
-    if (!policy->background && free < low)
+    dt = now - policy->last_ns;
+    if (dt < CM_SAMPLE_NS / 2) return policy->background;
+    /* Demand: memory taken, whether or not compression gave it back. */
+    demand = ((double)policy->last_free - (double)free + (double)saved - (double)policy->last_saved) *
+             CM_SECOND_NS / dt;
+    policy->g_fast = cm_ewma( policy->g_fast, demand, dt, CM_TAU_FAST_NS );
+    policy->g_slow = cm_ewma( policy->g_slow, demand, dt, CM_TAU_SLOW_NS );
+    policy->last_ns = now;
+    policy->last_free = free;
+    policy->last_saved = saved;
+    g = policy->g_fast > policy->g_slow ? policy->g_fast : policy->g_slow;
+    if (free <= CM_FLOOR) time_left = 0;
+    else if (g <= 1.0) time_left = 1e18;
+    else time_left = (double)(free - CM_FLOOR) / g * CM_SECOND_NS;
+    policy->time_left_ns = time_left;
+    policy->u = (policy->t_hi_ns - time_left) / (policy->t_hi_ns - CM_T_LO_NS);
+    if (policy->u < 0) policy->u = 0;
+    if (policy->u > 1) policy->u = 1;
+    /* Slow growth near the end counts too, as a watermark of Linux's. */
+    if (free < CM_LOW_MIN)
+    {
+        double low = free <= CM_FLOOR ? 1 : (double)(CM_LOW_MIN - free) / (CM_LOW_MIN - CM_FLOOR);
+        if (low > policy->u) policy->u = low;
+    }
+    {
+        /* What compression gives beyond the floor: the next run's head start. */
+        double over = (double)saved - (free > CM_FLOOR ? (double)(free - CM_FLOOR) : 0);
+        if (over > (double)policy->need) policy->need = (unsigned long long)over;
+    }
+
+    /* Feedback, every ten seconds: chunks touched after the probe wait twice
+     * as long (MGLRU's refaults); time lost to unpacking and helping halves
+     * the pace while there is time (PSI, TMO). */
+    if (now - policy->window_ns >= CM_FEEDBACK_NS)
+    {
+        unsigned long long probed = feedback->probed - policy->window.probed;
+        unsigned long long soft = feedback->soft_faults - policy->window.soft_faults;
+        unsigned long long stall = feedback->stall_ns - policy->window.stall_ns;
+
+        policy->hot = probed ? (double)soft / probed : 0;
+        if (policy->hot > CM_HOT_HIGH && policy->age_shift < 4) policy->age_shift++;
+        else if (policy->hot < CM_HOT_LOW) policy->age_shift = 0;
+        policy->halved = (double)stall > CM_STALL_SHARE * (double)(now - policy->window_ns);
+        policy->window_ns = now;
+        policy->window = *feedback;
+    }
+
+    if (!policy->background && policy->u > 0)
     {
         policy->background = 1;
         policy->active_since_ns = now;
         if (!policy->first_active_ns) policy->first_active_ns = now;
     }
-    else if (policy->background && free >= low + CM_HYSTERESIS && heap_free >= CM_ARENAS_KEEP)
+    else if (policy->background && time_left > policy->t_hi_ns && free > CM_OFF_FREE && heap_free >= CM_ARENAS_KEEP)
     {
         policy->background = 0;
         policy->active_ns += now - policy->active_since_ns;
     }
+
+    saved_share = policy->s_est > CM_SAVED_FLOOR ? policy->s_est : CM_SAVED_FLOOR;
+    budget = CM_GAIN * policy->u * g / saved_share;   /* bytes a second to compress */
+    if (policy->halved && policy->u < 1 && time_left >= CM_T_LO_NS) budget /= 2;
+    if (!policy->background || budget < 0) budget = 0;
+    policy->budget = (unsigned long long)(budget * CM_SAMPLE_NS / CM_SECOND_NS);
+    age = (double)CM_PROBE_AGE_NS * (1 - policy->u) + (double)CM_PROBE_AGE_LOW_NS * policy->u;
+    policy->min_age_ns = (uint64_t)age << policy->age_shift;
+    if (policy->min_age_ns > CM_PROBE_AGE_MAX_NS) policy->min_age_ns = CM_PROBE_AGE_MAX_NS;
+    policy->assist = policy->background && (time_left < CM_ASSIST_NS || free < CM_DIRECT_BELOW);
     return policy->background;
+}
+
+/* What an allocation of size bytes compresses itself in a rush: as much as
+ * it takes, given what a byte compressed saves. */
+static inline size_t cm_assist_bytes( const struct cm_policy *policy, size_t size )
+{
+    double share = policy->s_est > CM_SAVED_FLOOR ? policy->s_est : CM_SAVED_FLOOR;
+    size_t bytes = (size_t)(size / share);
+
+    return bytes < CM_CHUNK ? CM_CHUNK : bytes;
 }
 
 #endif
