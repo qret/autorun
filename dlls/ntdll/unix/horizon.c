@@ -23156,8 +23156,9 @@ int horizon_file_pages_crash_line( char *line, size_t size )
  * thread cannot be made where the shortage is seen, inside virtmemLock.
  *
  * The store is under mapping_mutex, as the mappings are; only compressing
- * runs outside it, on pages the program cannot reach (a probe), with a
- * reference on their backing.
+ * runs outside it, on a copy of the chunk made under it (cm_job_take). Its
+ * own pages are not the thread's to read once the lock goes: a touch maps
+ * them back, and the kernel takes the source of an alias from everyone.
  */
 extern int wine_nx_cmem_init( size_t *bytes ) __attribute__((weak));
 extern size_t wine_nx_cmem_compress( int which, void *dst, size_t capacity, const void *src,
@@ -23181,6 +23182,7 @@ static int cmem_on;
 static struct cm_store *cmem;
 static struct cm_policy cmem_policy;
 static unsigned char *cmem_scratch, *cmem_direct_out, *cmem_background_out;
+static unsigned char *cmem_direct_copy, *cmem_background_copy;  /* what is compressed (cm_job_take) */
 static void *cmem_reserve[CMEM_RESERVE_PIECES];
 static unsigned int cmem_reserve_count;
 static uintptr_t cmem_cursor, cmem_expire_cursor;
@@ -23423,42 +23425,33 @@ static void cmem_forget_locked( void *addr, size_t size )
     if (cmem) cm_forget( cmem, (uintptr_t)addr, size );
 }
 
-/* A chunk being compressed: where its pages are, and a reference on their
- * backing, so they stay while the lock is let go. */
-struct cmem_job
+/* cm_job_begin_fn: the chunk's pages, still the probe's, and a reference on
+ * their backing, so they stay while the lock is let go. */
+static int cmem_job_begin( void *ctx, struct cm_job *job )
 {
-    uintptr_t addr;
-    uint32_t attempt;
-    const unsigned char *source;
+    struct horizon_mapping *mapping = find_overlap_mapping( (void *)job->addr, CM_CHUNK );
     struct horizon_backing *backing;
-};
 
-static BOOL cmem_job_begin_locked( struct cm_chunk *chunk, struct cmem_job *job, uint64_t now )
-{
-    struct horizon_mapping *mapping = find_overlap_mapping( (void *)chunk->addr, CM_CHUNK );
-
-    if (!mapping || mapping->fp_freed != PAGE_OUT_PROBE || (uintptr_t)mapping->addr > chunk->addr ||
-        (uintptr_t)mapping->addr + mapping->size < chunk->addr + CM_CHUNK || !mapping->backing->heap_addr)
-    {
-        cm_keep( cmem, chunk, now + CM_HOT_NS );
-        return FALSE;
-    }
-    job->addr = chunk->addr;
-    job->attempt = chunk->attempt;
-    job->backing = mapping->backing;
-    job->source = (const unsigned char *)job->backing->heap_addr + mapping->source_offset +
-                  (chunk->addr - (uintptr_t)mapping->addr);
-    job->backing->refs++;
-    return TRUE;
+    (void)ctx;
+    if (!mapping || mapping->fp_freed != PAGE_OUT_PROBE || (uintptr_t)mapping->addr > job->addr ||
+        (uintptr_t)mapping->addr + mapping->size < job->addr + CM_CHUNK || !mapping->backing->heap_addr)
+        return -1;
+    backing = mapping->backing;
+    job->owner = backing;
+    job->source = (const unsigned char *)backing->heap_addr + mapping->source_offset +
+                  (job->addr - (uintptr_t)mapping->addr);
+    backing->refs++;
+    return 0;
 }
 
 /* What compressing the chunk gave, kept if nothing happened to it meanwhile:
  * its pages go to the pool, or, incompressible, it is mapped back. Returns
  * the bytes given up. */
-static size_t cmem_job_end_locked( struct cmem_job *job, const struct cm_packed *packed, const void *data,
+static size_t cmem_job_end_locked( struct cm_job *job, const struct cm_packed *packed, const void *data,
                                    uint64_t now )
 {
     struct cm_chunk *chunk = cm_pack_find( cmem, job->addr, job->attempt );
+    struct horizon_backing *backing = job->owner;
     struct horizon_mapping *mapping;
     size_t freed = 0;
     int ret;
@@ -23466,7 +23459,7 @@ static size_t cmem_job_end_locked( struct cmem_job *job, const struct cm_packed 
     if (chunk)
     {
         mapping = find_overlap_mapping( (void *)job->addr, CM_CHUNK );
-        if (!mapping || mapping->fp_freed != PAGE_OUT_PROBE || mapping->backing != job->backing ||
+        if (!mapping || mapping->fp_freed != PAGE_OUT_PROBE || mapping->backing != backing ||
             (uintptr_t)mapping->addr > job->addr || (uintptr_t)mapping->addr + mapping->size < job->addr + CM_CHUNK ||
             (const unsigned char *)mapping->backing->heap_addr + mapping->source_offset +
             (job->addr - (uintptr_t)mapping->addr) != job->source)
@@ -23479,7 +23472,7 @@ static size_t cmem_job_end_locked( struct cmem_job *job, const struct cm_packed 
             else freed = CM_CHUNK;
         }
     }
-    release_backing( job->backing );
+    release_backing( backing );
     return freed;
 }
 
@@ -23487,19 +23480,15 @@ static size_t cmem_job_end_locked( struct cmem_job *job, const struct cm_packed 
  * 0 when there is none, or no room for it. */
 static int cmem_pack_locked( uint64_t min_age, uint64_t now, size_t *freed )
 {
-    struct cm_chunk *chunk;
     struct cm_packed packed;
-    struct cmem_job job;
+    struct cm_job job;
     u64 tick;
 
     *freed = 0;
-    if (!cm_can_accept( cmem )) return 0;
-    do
-    {
-        if (!(chunk = cm_pack_next( cmem, now, min_age ))) return 0;
-    } while (!cmem_job_begin_locked( chunk, &job, now ));
+    if (!cm_can_accept( cmem ) || !cm_job_take( cmem, now, min_age, cmem_job_begin, NULL, &job, cmem_direct_copy ))
+        return 0;
     tick = armGetSystemTick();
-    cm_pack( job.source, cmem_direct_out, cmem_compress, (void *)(uintptr_t)CMEM_DIRECT, &packed );
+    cm_job_pack( &job, cmem_direct_copy, cmem_direct_out, cmem_compress, (void *)(uintptr_t)CMEM_DIRECT, &packed );
     __atomic_add_fetch( &cmem_profile.comp_ticks, armGetSystemTick() - tick, __ATOMIC_RELAXED );
     __atomic_add_fetch( &cmem_profile.comp_bytes, CM_CHUNK, __ATOMIC_RELAXED );
     *freed = cmem_job_end_locked( &job, &packed, cmem_direct_out, now );
@@ -23567,12 +23556,13 @@ static void cmem_pressure_locked( size_t size )
 }
 
 /* One round of the background: look, probe, compress what was probed five
- * seconds ago and not touched, outside the lock, copy segments together.
+ * seconds ago and not touched, copy segments together. A chunk is copied
+ * under the lock and the copy compressed outside it: a touch in between maps
+ * the chunk back, and the kernel then takes its pages from this thread too.
  * Returns whether it is to go on. */
 static BOOL cmem_round(void)
 {
-    struct cmem_job jobs[CMEM_ROUND_JOBS];
-    unsigned int count = 0, i;
+    unsigned int count;
     u64 start = armGetSystemTick();
     uint64_t now = armTicksToNs( start );
     size_t lower, heap = wine_nx_native_heap_free_estimate( &lower ), freed = 0;
@@ -23595,33 +23585,27 @@ static BOOL cmem_round(void)
         cmem_refill_locked();
         if (cm_can_accept( cmem ) && !cmem_sysres_high())
             cmem_probe_locked( CMEM_PROBE_BYTES, CM_PROBE_AGE_NS, now, start + armNsToTicks( CMEM_PROBE_NS ) );
-        /* Only with room held ahead and the reserve whole (zswap's acceptance). */
-        while (count < CMEM_ROUND_JOBS && cm_can_accept( cmem ) && cmem_reserve_count == CMEM_RESERVE_PIECES)
-        {
-            struct cm_chunk *chunk = cm_pack_next( cmem, now, CM_PROBE_AGE_NS );
-
-            if (!chunk) break;
-            if (cmem_job_begin_locked( chunk, &jobs[count], now )) count++;
-        }
     }
-    pthread_mutex_unlock( &mapping_mutex );
-
-    for (i = 0; i < count; i++)
+    /* Only with room held ahead and the reserve whole (zswap's acceptance). */
+    for (count = 0; background && count < CMEM_ROUND_JOBS && !releasing_everything && !cm_paused( cmem, now ) &&
+                    cm_can_accept( cmem ) && cmem_reserve_count == CMEM_RESERVE_PIECES; count++)
     {
         struct cm_packed packed;
-        u64 tick = armGetSystemTick();
+        struct cm_job job;
+        u64 tick;
 
-        cm_pack( jobs[i].source, cmem_background_out, cmem_compress, (void *)(uintptr_t)CMEM_BACKGROUND, &packed );
+        if (!cm_job_take( cmem, now, CM_PROBE_AGE_NS, cmem_job_begin, NULL, &job, cmem_background_copy )) break;
+        pthread_mutex_unlock( &mapping_mutex );
+        tick = armGetSystemTick();
+        cm_job_pack( &job, cmem_background_copy, cmem_background_out, cmem_compress,
+                     (void *)(uintptr_t)CMEM_BACKGROUND, &packed );
         __atomic_add_fetch( &cmem_profile.comp_ticks, armGetSystemTick() - tick, __ATOMIC_RELAXED );
         __atomic_add_fetch( &cmem_profile.comp_bytes, CM_CHUNK, __ATOMIC_RELAXED );
         pthread_mutex_lock( &mapping_mutex );
-        if (releasing_everything) release_backing( jobs[i].backing );
-        else freed += cmem_job_end_locked( &jobs[i], &packed, cmem_background_out, file_pages_now() );
-        pthread_mutex_unlock( &mapping_mutex );
+        if (releasing_everything) release_backing( job.owner );
+        else freed += cmem_job_end_locked( &job, &packed, cmem_background_out, file_pages_now() );
     }
-
-    pthread_mutex_lock( &mapping_mutex );
-    if (background) cm_compact( cmem );
+    if (background && !releasing_everything) cm_compact( cmem );
     cm_expire( cmem, now, 256, &cmem_expire_cursor );
     /* Arenas emptied go back to the heap, whole: the runtime's heap and
      * HORIZON_LAZY_MAPPING_CHUNK need them so. */
@@ -23729,7 +23713,9 @@ static void cmem_teardown(void)
     free( cmem_scratch );
     free( cmem_direct_out );
     free( cmem_background_out );
-    cmem_scratch = cmem_direct_out = cmem_background_out = NULL;
+    free( cmem_direct_copy );
+    free( cmem_background_copy );
+    cmem_scratch = cmem_direct_out = cmem_background_out = cmem_direct_copy = cmem_background_copy = NULL;
     if (wine_nx_cmem_fini) wine_nx_cmem_fini();
 }
 
@@ -23752,7 +23738,9 @@ int horizon_cmem_configure( int on, char *line, size_t size )
     else if (on && wine_nx_cmem_init( &context_bytes )) why = "the compressor's contexts could not be made";
     else if (on && (!(cmem = calloc( 1, sizeof(*cmem) )) || !(cmem_scratch = aligned_alloc( CM_PAGE, CM_CHUNK )) ||
                     !(cmem_direct_out = aligned_alloc( 64, CM_STORED_MAX )) ||
-                    !(cmem_background_out = aligned_alloc( 64, CM_STORED_MAX ))))
+                    !(cmem_background_out = aligned_alloc( 64, CM_STORED_MAX )) ||
+                    !(cmem_direct_copy = aligned_alloc( CM_PAGE, CM_CHUNK )) ||
+                    !(cmem_background_copy = aligned_alloc( CM_PAGE, CM_CHUNK ))))
         why = "no memory for it";
     else if (on && cmem_bench()) why = "the compressor failed its own check";
     if (on && !why)

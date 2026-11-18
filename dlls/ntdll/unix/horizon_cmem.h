@@ -30,7 +30,10 @@
  *
  * The store records and decides; the caller (horizon.c) unmaps, frees and
  * maps, and compresses through cm_pack's compressor, outside its locks when
- * it can. It serialises every call with one lock.
+ * it can. It serialises every call with one lock. What is compressed outside
+ * the lock is a copy made under it (cm_job_take): a probed chunk's pages are
+ * nobody's only until a touch maps them back, and then the kernel takes them
+ * from everyone but the alias (Mesosphere's MapCodeMemory, Perm_None).
  */
 #ifndef HORIZON_CMEM_H
 #define HORIZON_CMEM_H
@@ -410,6 +413,57 @@ static inline struct cm_chunk *cm_pack_find( struct cm_store *store, uintptr_t a
     return NULL;
 }
 
+/* A chunk being compressed: the attempt, where its pages are, and whatever
+ * the caller holds to keep them (owner). */
+struct cm_job
+{
+    uintptr_t addr;
+    uint32_t attempt;
+    const void *source;
+    void *owner;
+};
+
+/* The caller's part of taking a job, under its lock: finds the chunk's pages
+ * and holds them (0), or says they are not the probe's any more (-1). */
+typedef int (*cm_job_begin_fn)( void *ctx, struct cm_job *job );
+
+/* Under the caller's lock: the oldest probed chunk min_age old, now being
+ * compressed, with a copy of its bytes in copy (CM_CHUNK). Once the lock
+ * goes, a touch may map the chunk back, and the kernel then takes its source
+ * pages away: the copy is what gets compressed. 0 when there is none. */
+static inline int cm_job_take( struct cm_store *store, uint64_t now, uint64_t min_age, cm_job_begin_fn begin,
+                               void *ctx, struct cm_job *job, void *copy )
+{
+    struct cm_chunk *chunk;
+
+    while ((chunk = cm_pack_next( store, now, min_age )))
+    {
+        job->addr = chunk->addr;
+        job->attempt = chunk->attempt;
+        job->source = NULL;
+        job->owner = NULL;
+        if (!begin( ctx, job ))
+        {
+            memcpy( copy, job->source, CM_CHUNK );
+            return 1;
+        }
+        cm_keep( store, chunk, now + CM_HOT_NS );
+    }
+    return 0;
+}
+
+struct cm_packed;
+static inline void cm_pack( const void *src, void *dst, cm_compress_fn compress, void *ctx, struct cm_packed *packed );
+
+/* Outside the lock: compresses the job's copy, never its source. */
+static inline void cm_job_pack( const struct cm_job *job, const void *copy, void *dst, cm_compress_fn compress,
+                                void *ctx, struct cm_packed *packed )
+{
+    (void)job;
+    (void)copy;
+    cm_pack( copy, dst, compress, ctx, packed );
+}
+
 /* What compressing a chunk gave. */
 enum cm_pack_kind { CM_PACK_DATA, CM_PACK_SAME, CM_PACK_RAW };
 struct cm_packed
@@ -419,8 +473,9 @@ struct cm_packed
     size_t length;
 };
 
-/* Compresses the chunk at src (CM_CHUNK bytes nobody can write now) into dst,
- * CM_STORED_MAX bytes. A chunk of one word repeated is not compressed. */
+/* Compresses the chunk at src (CM_CHUNK bytes nobody can change now: a copy,
+ * or a probe's pages under the caller's lock) into dst, CM_STORED_MAX bytes.
+ * A chunk of one word repeated is not compressed. */
 static inline void cm_pack( const void *src, void *dst, cm_compress_fn compress, void *ctx, struct cm_packed *packed )
 {
     const uint64_t *word = src;

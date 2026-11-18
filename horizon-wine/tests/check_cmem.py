@@ -94,6 +94,12 @@ mutants = {
                      '    else if (policy->background && free >= low + CM_HYSTERESIS && (heap_free || 1))'),
     # the mark not raised by fast growth
     'growth ignored': ('    return growth > CM_LOW_MIN ? growth : CM_LOW_MIN;', '    return growth > CM_LOW_MIN && 0 ? growth : CM_LOW_MIN;'),
+    # the background compressed the probe's own pages, which a touch
+    # takes away: SIGSEGV in the compressor
+    'the source compressed, not the copy': ('    cm_pack( copy, dst, compress, ctx, packed );',
+                                            '    cm_pack( job->source, dst, compress, ctx, packed );'),
+    # nothing copied under the lock: what is compressed is not the chunk
+    'no copy under the lock': ('            memcpy( copy, job->source, CM_CHUNK );\n', '            (void)copy;\n'),
 }
 for name, (old, new) in mutants.items():
     assert header.count(old) == 1, name
@@ -226,6 +232,14 @@ def wiring_error_of(t):
     rnd = function(h, 'static BOOL cmem_round(')
     if rnd.index('if (background && !cm_paused( cmem, now ))') > rnd.index('cmem_probe_locked('):
         return 'the background probes above the mark'
+    # What is compressed outside the lock is the copy made under it.
+    if 'cm_job_take( cmem, now, CM_PROBE_AGE_NS, cmem_job_begin, NULL, &job, cmem_background_copy )' not in rnd or \
+            'cm_job_pack( &job, cmem_background_copy, ' not in rnd or 'cm_pack(' in rnd or \
+            rnd.index('cm_job_take(') > rnd.index('pthread_mutex_unlock( &mapping_mutex );\n        tick') or \
+            rnd.index('pthread_mutex_unlock( &mapping_mutex );\n        tick') > rnd.index('cm_job_pack('):
+        return 'the background compresses a chunk\'s own pages outside the lock'
+    if 'cm_job_pack( &job, cmem_direct_copy, ' not in function(h, 'static int cmem_pack_locked('):
+        return 'the allocating thread compresses a chunk\'s own pages'
     # A range coming back never compresses anything, and may have the reserve.
     refill = function(h, 'static int page_out_refill_locked(')
     if not (refill.index('page_out_refilling++;') < refill.index('create_backing_locked(') <
@@ -293,6 +307,8 @@ wiring_mutants = {
                            '    if (!cmem_active() || size > CM_CHUNK || !cmem_reserve_count) return NULL;'),
     'read into a compressed range': ('horizon', '    if (cmem_active() && horizon_file_pages_resident( buffer, size )) return;\n', ''),
     'decommit keeps it': ('horizon', '    cmem_forget_locked( addr, size );\n', ''),
+    'the background compresses the source': ('horizon', 'cm_job_pack( &job, cmem_background_copy, ',
+                                             'cm_job_pack( &job, job.source, '),
 }
 for name, (key, old, new) in wiring_mutants.items():
     assert texts[key].count(old) == 1, name
