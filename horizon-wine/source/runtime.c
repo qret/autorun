@@ -16,6 +16,7 @@ void wine_nx_runtime_trace( const char *msg );
 #include <strings.h>
 #include <ctype.h>
 #include <sys/stat.h>
+#include <dirent.h>
 #include <unistd.h>
 
 #include "ntstatus.h"
@@ -2339,6 +2340,61 @@ static NTSTATUS runtime_apply_startup_compat( const char *target, void *module, 
 
 static NTSTATUS runtime_prepare_left4dead( const char *target, const char *dos_path, int *enabled );
 
+/* Entries in a folder other than . and .., counted up to two; -1 when it is not there. */
+static int runtime_folder_entries( const char *path )
+{
+    DIR *dir = opendir( path );
+    struct dirent *entry;
+    int count = 0;
+
+    if (!dir) return -1;
+    while (count < 2 && (entry = readdir( dir )))
+        if (strcmp( entry->d_name, "." ) && strcmp( entry->d_name, ".." )) count++;
+    closedir( dir );
+    return count;
+}
+
+/* Whether DXVK finds its state cache, and if not, why: a game that compiles
+ * its pipelines again stutters for its first minutes, and DXVK's own "No state
+ * cache file found" leaves a fresh install, a first run and a cache removed by
+ * hand looking the same. DXVK keeps it as <LOCALAPPDATA>/dxvk/<exe name>.dxvk-cache
+ * (DxvkStateCache::getCacheDir; no DXVK_STATE_CACHE_PATH here), the version
+ * not in the path. */
+static void runtime_report_dxvk_state_cache( const char *target )
+{
+    char path[512], name[160];
+    const char *base = strrchr( target, '/' ), *dot;
+    struct stat st;
+    int entries, mesa;
+
+    base = base ? base + 1 : target;
+    dot = strrchr( base, '.' );
+    snprintf( name, sizeof(name), "%.*s", dot ? (int)(dot - base) : (int)strlen( base ), base );
+    snprintf( path, sizeof(path), WINE_USER_DIR "/AppData/Local/dxvk/%s.dxvk-cache", name );
+    if (!stat( path, &st ))
+    {
+        if (st.st_size) log_line( "[DXVK] state cache %s.dxvk-cache: %lld KB from earlier runs", name,
+                                  (long long)st.st_size >> 10 );
+        else log_line( "[DXVK] state cache %s.dxvk-cache: an empty file, the last run wrote nothing to it", name );
+        return;
+    }
+    entries = runtime_folder_entries( WINE_USER_DIR "/AppData/Local/dxvk" );
+    mesa = runtime_folder_entries( WINE_USER_DIR "/AppData/Local/mesa-shader-cache" );
+    if (entries <= 0 && mesa <= 0)
+        log_line( "[DXVK] state cache %s.dxvk-cache: none -- no game's DXVK cache and Mesa's shader cache empty too: "
+                  "switch/wine installed afresh or its AppData/Local removed; shaders compile again for the first "
+                  "minutes and the cache builds up over the next runs", name );
+    else if (entries < 0)
+        log_line( "[DXVK] state cache %s.dxvk-cache: none -- no DXVK cache folder yet: no game has run with DXVK "
+                  "here, or the folder was removed", name );
+    else if (!entries)
+        log_line( "[DXVK] state cache %s.dxvk-cache: none -- the cache folder is there but empty: its files were "
+                  "removed", name );
+    else
+        log_line( "[DXVK] state cache %s.dxvk-cache: none -- other games have theirs: this one has not run with "
+                  "DXVK here before, or its file was removed", name );
+}
+
 static RTL_USER_PROCESS_PARAMETERS *runtime_create_process_params( const char *target,
                                                                    UNICODE_STRING *main_nt_name,
                                                                    char *dos_path, size_t dos_path_size )
@@ -2394,6 +2450,7 @@ static RTL_USER_PROCESS_PARAMETERS *runtime_create_process_params( const char *t
         else
             log_line( "[DXVK] %s bundled payload C:\\%s; application-local DLLs take priority",
                       main_image_info.Machine == IMAGE_FILE_MACHINE_AMD64 ? "AMD64" : "x86", dxvk_dir );
+        runtime_report_dxvk_state_cache( target );
     }
     else if (runtime_d3d != LAUNCHER_D3D_WINE)
         log_line( "[DXVK] selected payload is not installed; using Wine Direct3D" );
