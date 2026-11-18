@@ -23195,7 +23195,7 @@ static struct
 {
     unsigned long long comp_bytes, comp_ticks, background_ticks, direct_ticks, max_direct_ticks;
     unsigned long long restore_ticks, max_restore_ticks, restore_failed, remap_failed, busy, reserve_taken;
-    unsigned long long sysres_used, sysres_total, sysres_stops, trimmed;
+    unsigned long long sysres_used, sysres_total, sysres_stops, trimmed, no_memory;
     unsigned long long bench_comp_mbs, bench_decomp_mbs, bench_ratio10, context_bytes;
     size_t free, heap_free;
 } cmem_profile;
@@ -23289,13 +23289,23 @@ static void *cmem_reserve_take_locked( size_t size )
 }
 
 /* Takes [start, start + size), all of one usable mapping, out of the address
- * space with its pages kept: a probe. Returns what it took. */
+ * space with its pages kept: a probe. Returns what it took. What may fail
+ * for want of memory -- the piece of the tree -- is had first, while the
+ * range is still mapped: a range the kernel no longer maps but the tree
+ * still calls mapped would have every fault on it "handled" with nothing
+ * done, for ever (horizon_commit_lazy_fault). */
 static size_t cmem_take_out_locked( struct horizon_mapping *mapping, char *start, size_t size, uint64_t now )
 {
     char *heap = (char *)mapping->backing->heap_addr + mapping->source_offset + (start - (char *)mapping->addr);
     struct horizon_mapping *piece;
     size_t at;
 
+    if (!(piece = split_backing_mapping_metadata( mapping, start, size )))
+    {
+        cmem_profile.no_memory++;
+        return 0;
+    }
+    /* A piece that stays mapped is as good as the mapping it came from. */
     if (R_FAILED( svcUnmapProcessCodeMemory( envGetOwnProcessHandle(), (u64)(uintptr_t)start,
                                              (u64)(uintptr_t)heap, size ) ))
     {
@@ -23309,11 +23319,6 @@ static size_t cmem_take_out_locked( struct horizon_mapping *mapping, char *start
         return 0;
     }
     note_alias_source( heap, start, size, FALSE );
-    if (!(piece = split_backing_mapping_metadata( mapping, start, size )))
-    {
-        if (map_code_memory_range( start, heap, size, mapping->prot, ENOMEM )) cmem_profile.remap_failed++;
-        return 0;
-    }
     piece->fp_freed = PAGE_OUT_PROBE;
     page_out_account( (uintptr_t)start, size, PAGE_OUT_NONE, PAGE_OUT_PROBE );
     for (at = 0; at < size; at += CM_CHUNK) cm_probe_note( cmem, (uintptr_t)start + at, now );
@@ -23862,7 +23867,7 @@ int horizon_cmem_report( char *line, size_t size )
               "restore_mb=%llu restore_ms=%llu max_restore_ms=%llu soft_faults=%llu raced=%llu no_room=%llu "
               "busy=%llu thrash=%llu paused=%d segments_mb=%llu compacted_mb=%llu reserve_kb=%u reserve_taken=%llu "
               "arenas_free_mb=%llu trim_mb=%llu sysres_used_kb=%llu sysres_total_kb=%llu sysres_stops=%llu "
-              "mismatch=%llu restore_failed=%llu remap_failed=%llu",
+              "mismatch=%llu restore_failed=%llu remap_failed=%llu no_memory=%llu",
               background, (unsigned long long)(active_ns / CM_SECOND_NS),
               first_ns ? (unsigned long long)(first_ns / CM_SECOND_NS) : 0ull,
               (unsigned long long)cmem_profile.free >> 20, (unsigned long long)low >> 20,
@@ -23881,7 +23886,8 @@ int horizon_cmem_report( char *line, size_t size )
               (unsigned long long)segments >> 20, st.compacted_bytes >> 20, (unsigned int)((reserve * CM_CHUNK) >> 10),
               cmem_profile.reserve_taken, (unsigned long long)arenas >> 20, cmem_profile.trimmed >> 20,
               cmem_profile.sysres_used >> 10, cmem_profile.sysres_total >> 10, cmem_profile.sysres_stops,
-              st.mismatch, __atomic_load_n( &cmem_profile.restore_failed, __ATOMIC_RELAXED ), cmem_profile.remap_failed );
+              st.mismatch, __atomic_load_n( &cmem_profile.restore_failed, __ATOMIC_RELAXED ), cmem_profile.remap_failed,
+              cmem_profile.no_memory );
     return 1;
 }
 
@@ -25153,6 +25159,24 @@ static BOOL horizon_swap_fault( unsigned long long address, unsigned int esr )
 }
 #endif
 
+/* Whether a fault at address -- its page -- has come back 256 times in a row:
+ * memory the tree says is mapped that the kernel does not map. Resumed for
+ * ever it would hang the thread; not handled, it ends the run with a reason.
+ * One exception at a time per process, as horizon_transient_page_fault. */
+static BOOL horizon_fault_repeats( unsigned long long address )
+{
+    static unsigned long long last_page;
+    static unsigned int repeats;
+    unsigned long long page = address & ~0xfffull;
+
+    if (__atomic_exchange_n( &last_page, page, __ATOMIC_RELAXED ) != page)
+    {
+        __atomic_store_n( &repeats, 0, __ATOMIC_RELAXED );
+        return FALSE;
+    }
+    return __atomic_add_fetch( &repeats, 1, __ATOMIC_RELAXED ) > 256;
+}
+
 static BOOL horizon_commit_lazy_fault( unsigned long long address, unsigned int esr )
 {
     static unsigned int failures;
@@ -25188,6 +25212,19 @@ static BOOL horizon_commit_lazy_fault( unsigned long long address, unsigned int 
     {
         handled = mapping->backing != NULL;
         if (handled && mapping->fp_freed) handled = file_pages_refault_locked( mapping, address );
+        /* Mapped as far as the tree knows: the access is simply taken again.
+         * Only once something can be given up (horizon_file_pages_armed) is
+         * a repeat counted, as only then can the two disagree. */
+        else if (handled && __atomic_load_n( &horizon_file_pages_armed, __ATOMIC_RELAXED ) &&
+                 horizon_fault_repeats( address ))
+        {
+            char message[160];
+
+            snprintf( message, sizeof(message), "[HMAP] fault at %#llx again and again on memory mapped as far as "
+                      "the tree knows: not handled", address );
+            wine_nx_runtime_trace( message );
+            handled = FALSE;
+        }
 #ifdef WINE_NX_SWAP_POC
         if (handled && mapping->backing->swap.detached)
             handled = !swap_restore_locked( mapping->backing );
