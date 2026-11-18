@@ -22173,9 +22173,10 @@ static BOOL file_pages_in_stack( uintptr_t start, uintptr_t end, uintptr_t low, 
  * it would be taken on the stack the handler is called for. Two stacks per
  * thread: libnx's, which the code runs on, and the one Wine allocated, whose
  * base DeallocationStack still gives. Its top does not: horizon_bind_native_stack
- * points StackLimit and StackBase at libnx's stack, so DeallocationStack to
- * StackBase spans whatever lies between the two -- in an early build every buffer
- * Mewgenics read into, and nothing was recorded (stack=78469). */
+ * points StackLimit and StackBase at libnx's stack for a thread that is not
+ * ARM64EC, so DeallocationStack to StackBase would span whatever lies between
+ * the two. (Mewgenics' stack=78469 on an early build was its own: ARM64EC, 64 KB reads
+ * into an array on its stack.) */
 static BOOL file_pages_on_stack( const void *buffer, size_t size )
 {
     TEB *teb = NtCurrentTeb();
