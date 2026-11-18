@@ -508,4 +508,74 @@ for name, (old, new) in flag_mutants.items():
     assert result.returncode != 0, f'mutant survived: {name}'
     print(f'mutant fails as it should: {name}')
 
+
+# ---- The compressor's own check (cmem_bench) with the real zstd ----
+# An early build shipped with bench data that zstd-1 packed to 56 KB, past CM_STORED_MAX:
+# the check failed on every console and compression never started.
+# Built here with cmem_zstd.c and the host's libzstd; the old data must fail it.
+bench = function(horizon, 'static int cmem_bench(')
+constants = '\n'.join(line for line in header.split('\n') if line.startswith((
+    '#define CM_CHUNK ', '#define CM_PAGE ', '#define CM_STORED_MAX ')))
+bench_defines = '\n'.join(line for line in horizon.split('\n') if line.startswith((
+    '#define CMEM_BENCH_CHUNKS', '#define CMEM_DIRECT ')))
+bench_host = r'''
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+typedef uint64_t u64;
+''' + constants + '\n' + bench_defines + r'''
+static struct { unsigned long long bench_comp_mbs, bench_decomp_mbs, bench_ratio10; } cmem_profile;
+static u64 ticks;
+static u64 armGetSystemTick( void ) { return ticks += 1000; }
+static u64 armTicksToNs( u64 t ) { return t * 52; }
+int wine_nx_cmem_init( size_t *bytes );
+size_t wine_nx_cmem_compress( int which, void *dst, size_t capacity, const void *src, size_t size );
+int wine_nx_cmem_decompress( void *dst, size_t size, const void *src, size_t length );
+''' + bench + r'''
+int main( void )
+{
+    if (wine_nx_cmem_init( NULL )) { printf( "FAIL contexts\n" ); return 1; }
+    if (cmem_bench()) { printf( "FAIL the compressor's own check\n" ); return 1; }
+    if (cmem_profile.bench_ratio10 < 20) { printf( "FAIL ratio x%llu/10\n", cmem_profile.bench_ratio10 ); return 1; }
+    printf( "compressor check: passes with the real zstd, ratio x%llu.%llu\n",
+            cmem_profile.bench_ratio10 / 10, cmem_profile.bench_ratio10 % 10 );
+    return 0;
+}
+'''
+
+
+def run_bench(name, text):
+    tree = work / ('bench-' + name)
+    tree.mkdir()
+    (tree / 'test.c').write_text(text)
+    (tree / 'cmem_zstd.c').write_text(zstd_c)
+    built = subprocess.run([cc, '-std=gnu11', '-Wall', '-Wextra', '-Werror', '-Wno-unused-function',
+                            '-fsanitize=address,undefined', str(tree / 'test.c'), str(tree / 'cmem_zstd.c'),
+                            '-lzstd', '-o', str(tree / 'test')], capture_output=True, text=True)
+    assert not built.returncode, f'{name} does not build:\n{built.stderr}'
+    return subprocess.run([str(tree / 'test')], capture_output=True, text=True, timeout=120,
+                          env=dict(os.environ, ASAN_OPTIONS='detect_leaks=0'))
+
+
+result = run_bench('original', bench_host)
+print(result.stdout, end='')
+assert result.returncode == 0, result.stdout + result.stderr
+bench_data = ('        data[i] = channel == 3 ? ((pixel / 1024) % 4 ? 0xff : 0)\n'
+            '                               : (unsigned char)(((pixel % 256) + channel * 40) / 4 * 4 +\n'
+            '                                                 (pixel % 4 ? 0 : ((seed >> 16) & 7)));\n')
+bench_mutants = {
+    # the data it shipped with: packed past CM_STORED_MAX, the check must fail
+    'the shipped data, packed past the limit': (bench_data, '        (void)channel; (void)pixel;\n'
+        '        data[i] = (unsigned char)(i % 4 == 3 ? 0xff : ((i / 4) % 512) / 2 + ((seed >> 16) & 7));\n'),
+    # a chunk that comes back changed must fail the check
+    'a changed chunk let through': ('        if (memcmp( back, data + i * CM_CHUNK, CM_CHUNK )) goto done;\n',
+                                    '        back[0] ^= 1;\n        if (memcmp( back, data + i * CM_CHUNK, CM_CHUNK )) goto done;\n'),
+}
+for name, (old, new) in bench_mutants.items():
+    assert bench_host.count(old) == 1, name
+    result = run_bench(name.replace(' ', '-').replace(',', ''), bench_host.replace(old, new))
+    assert result.returncode != 0, f'mutant survived: {name}'
+    print(f'mutant fails as it should: {name}')
+
 print(f'Compressed memory check passed; scratch in {work}')

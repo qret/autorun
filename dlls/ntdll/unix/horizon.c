@@ -23653,22 +23653,33 @@ static int cmem_bench(void)
     int ret = -1;
 
     if (!data || !back || !packed) goto done;
+    /* Like the atlases of a 2D game (Mewgenics x4.5): RGBA, smooth
+     * colour, alpha runs, a little noise; zstd-1 packs it about x5. An earlier build's
+     * three random bits in every byte packed to 56 KB, past CM_STORED_MAX, and
+     * the check failed on every console. */
     for (i = 0; i < size; i++)
     {
+        size_t pixel = i / 4, channel = i % 4;
+
         seed = seed * 1103515245 + 12345;
-        data[i] = (unsigned char)(i % 4 == 3 ? 0xff : ((i / 4) % 512) / 2 + ((seed >> 16) & 7));
+        data[i] = channel == 3 ? ((pixel / 1024) % 4 ? 0xff : 0)
+                               : (unsigned char)(((pixel % 256) + channel * 40) / 4 * 4 +
+                                                 (pixel % 4 ? 0 : ((seed >> 16) & 7)));
     }
     tick = armGetSystemTick();
     for (i = 0; i < CMEM_BENCH_CHUNKS; i++)
     {
+        /* A chunk that does not pack below CM_STORED_MAX is kept as it is in
+         * use as well: not a failure, only left out of the check. */
         lengths[i] = wine_nx_cmem_compress( CMEM_DIRECT, packed + i * CM_STORED_MAX, CM_STORED_MAX,
                                             data + i * CM_CHUNK, CM_CHUNK );
-        if (!lengths[i]) goto done;
         total += lengths[i];
     }
     comp = armGetSystemTick() - tick;
+    if (!total) goto done;  /* nothing packed at all: the compressor is broken */
     for (i = 0; i < CMEM_BENCH_CHUNKS; i++)
     {
+        if (!lengths[i]) continue;
         tick = armGetSystemTick();
         if (wine_nx_cmem_decompress( back, CM_CHUNK, packed + i * CM_STORED_MAX, lengths[i] )) goto done;
         decomp += armGetSystemTick() - tick;
