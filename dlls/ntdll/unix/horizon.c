@@ -20691,6 +20691,7 @@ static struct
 {
     unsigned long long note_bytes, note_ticks, reclaim_ticks, max_reclaim_ticks, refault_ticks, max_refault_ticks;
     unsigned long long pressure, native_calls, native_busy, no_path, writable, stack, open_failed, remap_failed;
+    unsigned long long block;  /* pieces of a block that goes only whole, not taken */
     unsigned long long trimmed, last_empty_tick, last_exact_tick, restore_failed;
 } file_pages_profile;
 
@@ -22319,7 +22320,10 @@ static int file_pages_piece( void *ctx, uintptr_t addr, uintptr_t limit, uintptr
     /* A block the pool cannot free in part goes whole, with its one mapping. */
     if (mapping->addr != backing->code_addr || mapping->size != backing->size || backing->refs != 1 ||
         map_start < addr || map_end > limit)
+    {
+        __atomic_add_fetch( &file_pages_profile.block, 1, __ATOMIC_RELAXED );
         return 0;
+    }
     *start = map_start;
     *size = mapping->size;
     *whole = 1;
@@ -22871,7 +22875,7 @@ int horizon_file_pages_report( char *line, size_t size )
               "refault_mb=%llu refault_ms=%llu max_refault_ms=%llu hash_mb=%llu hash_ms=%llu hash_all_mb=%llu "
               "reclaim_calls=%llu reclaim_ms=%llu max_reclaim_ms=%llu pressure=%llu native=%llu native_busy=%llu "
               "trim_mb=%llu busy=%llu raced=%llu mismatch=%llu thrash=%llu refused=%llu evicted=%llu "
-              "no_path=%llu writable=%llu stack=%llu open_failed=%llu restore_failed=%llu verify_failed=%llu",
+              "no_path=%llu writable=%llu stack=%llu block=%llu open_failed=%llu restore_failed=%llu verify_failed=%llu",
               sources, open, recorded >> 20, extents, clean >> 20, dirty >> 20, zero >> 20,
               (sampled * FP_PAGE) >> 20, (st.freed_pages_total * FP_PAGE) >> 20, freed >> 20, st.refaults,
               st.refault_bytes >> 20,
@@ -22888,6 +22892,7 @@ int horizon_file_pages_report( char *line, size_t size )
               __atomic_load_n( &file_pages_profile.no_path, __ATOMIC_RELAXED ),
               __atomic_load_n( &file_pages_profile.writable, __ATOMIC_RELAXED ),
               __atomic_load_n( &file_pages_profile.stack, __ATOMIC_RELAXED ),
+              __atomic_load_n( &file_pages_profile.block, __ATOMIC_RELAXED ),
               __atomic_load_n( &file_pages_profile.open_failed, __ATOMIC_RELAXED ),
               __atomic_load_n( &file_pages_profile.restore_failed, __ATOMIC_RELAXED ), st.verify_failed );
     return 1;

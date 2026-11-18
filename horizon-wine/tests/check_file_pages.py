@@ -140,7 +140,7 @@ report = function(horizon, 'int horizon_file_pages_report(')
 assert report.index('if (!file_pages_active())') < report.index('"[FILEPAGE] on=0"') < report.index('fp_survey(')
 for field in ('[FILEPAGE] on=1', 'clean_mb=', 'dirty_mb=', 'zero_mb=', 'dropped_mb=', 'freed_mb=', 'refaults=',
               'refault_ms=', 'max_refault_ms=', 'hash_mb=', 'hash_ms=', 'reclaim_ms=', 'max_reclaim_ms=',
-              'busy=', 'raced=', 'mismatch=', 'thrash='):
+              'busy=', 'raced=', 'mismatch=', 'thrash=', 'stack=', 'block='):
     assert field in report, field
 assert 'if (!pthread_mutex_trylock( &mapping_mutex ))' in report  # the survey never waits
 
