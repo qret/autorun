@@ -20717,6 +20717,28 @@ static void write_fd_at( int fd, const void *buffer, size_t size, off_t offset )
  * The card is read on a session of the FS service of the runtime's own
  * (file_pages_io.c), never through newlib or the SD cache, whose locks the
  * faulting thread may hold.
+ *
+ * The order of locks, for file pages and compressed memory alike:
+ *
+ *   virtual_mutex (virtual.c) -> mapping_mutex -> virtmemLock (libnx)
+ *                                mapping_mutex -> file_pages_mutex
+ *                                mapping_mutex -> the heap's lock (newlib)
+ *
+ * - Under virtmemLock nothing waits for mapping_mutex. libnx's threadCreate
+ *   maps every new stack with svcMapMemory holding virtmemLock, and that
+ *   call's wrapper (file_pages_native.c) reaches cmem_mark and
+ *   horizon_file_pages_resident; a lazy commit or a backing being made holds
+ *   mapping_mutex and takes virtmemLock (an earlier build hung Mewgenics so). The wrappers
+ *   count virtmemLock (wine_nx_virtmem_held), and everything they reach takes
+ *   mapping_mutex through mapping_lock_from_wrapper: a mark it cannot have
+ *   waits in a ring (page_out_defer_mark) applied before any probe.
+ * - The heap's lock reaches mapping_mutex only with trylock
+ *   (horizon_file_pages_native_reclaim): its holder may be one an allocation
+ *   under mapping_mutex is waiting for.
+ * - file_pages_mutex is never held while virtmemLock or mapping_mutex is
+ *   taken, and its holders do not take virtmemLock.
+ * - The exception handler takes mapping_mutex: nothing holding it touches
+ *   memory that may be given up (the program's), or the fault waits for ever.
  */
 #define FILE_PAGES_CHUNK       ((size_t)64 * 1024)  /* read back at a time: one exception at a time per process */
 #define FILE_PAGES_OPEN_MAX    32                   /* files held open to read pages back from */
