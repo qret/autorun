@@ -3901,6 +3901,22 @@ enum horizon_section_state
     SECTION_NATIVE,
 };
 
+/* What a range given up is now (horizon_mapping.fp_freed). Every kind is
+ * unmapped and counted in horizon_file_pages_freed_bytes and file_pages_index,
+ * so the system call wrappers (file_pages_native.c) and everything that makes
+ * memory resident first serve them all alike; only the way back differs. */
+enum page_out_kind
+{
+    PAGE_OUT_NONE,     /* mapped */
+    PAGE_OUT_FILE,     /* its pages in the pool, read back from the file (file pages) */
+    PAGE_OUT_PROBE,    /* taken out to see whether it is used: its pages still in the backing */
+    PAGE_OUT_STORE,    /* its pages in the pool, its bytes compressed (horizon_cmem.h) */
+    PAGE_OUT_KINDS
+};
+
+#define PAGE_OUT_PROGRAM 0x01
+#define PAGE_OUT_KEEP    0x02
+
 struct horizon_mapping
 {
     void *addr;
@@ -3913,9 +3929,15 @@ struct horizon_mapping
     void *anchor_source;              /* SECTION_ANCHOR: the pages it was mapped from */
     size_t section_offset;
     unsigned char section_state;
-    /* File pages given up (file_pages_release): not mapped, the backing's
-     * pages for it in the pool, read back from the file on a fault. */
+    /* Given up (page_out_release), one of PAGE_OUT_*: not mapped, and a
+     * fault brings it back by kind -- from the file, from the compressed
+     * store, or, for a range only taken out to see whether it is used,
+     * mapped as it was. 0 for a range that is mapped. */
     unsigned char fp_freed;
+    /* PAGE_OUT_PROGRAM: memory the program allocated (NtAllocateVirtualMemory),
+     * which compression may take; PAGE_OUT_KEEP: never compressed (a stack, a
+     * TEB, memory lent to a device or another process). horizon_cmem_track. */
+    unsigned char page_out_flags;
 #ifdef WINE_NX_SWAP_POC
     unsigned char swap_unmapped, swap_managed, swap_excluded;
 #endif
@@ -20677,7 +20699,8 @@ static void write_fd_at( int fd, const void *buffer, size_t size, off_t offset )
 #define FILE_PAGES_BATCH       ((size_t)16 * 1048576)
 
 int wine_nx_file_pages_verify;          /* debugging: compare with the file byte for byte as well */
-unsigned long long horizon_file_pages_freed_bytes;  /* given up now; read without a lock */
+unsigned long long horizon_file_pages_freed_bytes;  /* given up now, of every kind; read without a lock */
+static unsigned long long page_out_bytes[PAGE_OUT_KINDS];  /* given up now, by kind */
 /* Set once, when a game starts with file pages on (horizon_file_pages_configure).
  * Until then -- the launcher, a game with them off -- nothing of file pages
  * runs: the system call wrappers (file_pages_native.c) and the exception
@@ -20705,6 +20728,7 @@ extern void wine_nx_native_ballast_keep( int keep ) __attribute__((weak));
 extern void *wine_nx_window_address( const void *addr );  /* virtual.c */
 
 static BOOL file_pages_active(void);
+static void page_out_account( uintptr_t addr, size_t size, unsigned char from, unsigned char to );
 static void file_pages_free_kept( struct horizon_backing *backing );
 static void file_pages_pressure_locked( size_t size );
 static size_t file_pages_reclaim_locked( size_t size, BOOL try_store );
@@ -20822,6 +20846,12 @@ static void inherit_file_source( struct horizon_mapping *piece, const struct hor
     if (!piece || !from->file) return;
     piece->file = file_source_ref( from->file );
     piece->file_offset = from->file_offset + ((char *)piece->addr - (char *)from->addr);
+}
+
+/* A piece of a mapping is memory of the same kind (horizon_cmem_track). */
+static void inherit_page_out( struct horizon_mapping *piece, const struct horizon_mapping *from )
+{
+    if (piece) piece->page_out_flags = from->page_out_flags;
 }
 
 static void free_mapping( struct horizon_mapping *mapping )
@@ -21813,6 +21843,7 @@ static int replace_reservation_mapping( struct horizon_mapping *mapping, char *s
             goto failed;
         }
         inherit_file_source( left, mapping );
+        inherit_page_out( left, mapping );
     }
 
     if (end < mapping_end)
@@ -21827,6 +21858,7 @@ static int replace_reservation_mapping( struct horizon_mapping *mapping, char *s
             goto failed;
         }
         inherit_file_source( right, mapping );
+        inherit_page_out( right, mapping );
     }
 
     list_remove_mapping( mapping );
@@ -21845,6 +21877,18 @@ static int replace_reservation_mapping( struct horizon_mapping *mapping, char *s
          * Releasing them here turns a retry into an unrecoverable hole. */
         list_add_mapping( mapping );
         goto failed;
+    }
+    /* What the program allocated stays its memory once committed. */
+    if (map_range && mapping->page_out_flags)
+    {
+        char *cursor = start;
+        struct horizon_mapping *mapped;
+
+        while (cursor < end && (mapped = find_overlap_mapping( cursor, end - cursor )))
+        {
+            inherit_page_out( mapped, mapping );
+            cursor = (char *)mapped->addr + mapped->size;
+        }
     }
 #ifdef WINE_NX_SWAP_POC
     if (left) { left->swap_managed = mapping->swap_managed; left->swap_excluded = mapping->swap_excluded; }
@@ -21930,6 +21974,9 @@ static int protect_reservation_mapping( struct horizon_mapping *mapping, char *s
     inherit_file_source( left, mapping );
     inherit_file_source( middle, mapping );
     inherit_file_source( right, mapping );
+    inherit_page_out( left, mapping );
+    inherit_page_out( middle, mapping );
+    inherit_page_out( right, mapping );
 
 #ifdef WINE_NX_SWAP_POC
     if (left) { left->swap_managed = mapping->swap_managed; left->swap_excluded = mapping->swap_excluded; }
@@ -21996,6 +22043,8 @@ static int split_backing_mapping( struct horizon_mapping *mapping, char *start, 
 
     if (left) left->fp_freed = mapping->fp_freed;
     if (right) right->fp_freed = mapping->fp_freed;
+    inherit_page_out( left, mapping );
+    inherit_page_out( right, mapping );
 #ifdef WINE_NX_SWAP_POC
     if (left) left->swap_unmapped = mapping->swap_unmapped;
     if (right) right->swap_unmapped = mapping->swap_unmapped;
@@ -22022,11 +22071,7 @@ static int split_backing_mapping( struct horizon_mapping *mapping, char *start, 
 
     if (left) list_add_mapping( left );
     if (right) list_add_mapping( right );
-    if (mapping->fp_freed)
-    {
-        swap_index_update( &file_pages_index, (uintptr_t)start, size, 0 );
-        __atomic_sub_fetch( &horizon_file_pages_freed_bytes, size, __ATOMIC_RELEASE );
-    }
+    page_out_account( (uintptr_t)start, size, mapping->fp_freed, PAGE_OUT_NONE );
 
     release_backing( mapping->backing );
     free_mapping( mapping );
@@ -22064,6 +22109,9 @@ static struct horizon_mapping *split_backing_mapping_metadata( struct horizon_ma
     if (left) left->fp_freed = mapping->fp_freed;
     if (right) right->fp_freed = mapping->fp_freed;
     middle->fp_freed = mapping->fp_freed;
+    inherit_page_out( left, mapping );
+    inherit_page_out( right, mapping );
+    inherit_page_out( middle, mapping );
 #ifdef WINE_NX_SWAP_POC
     if (left) left->swap_unmapped = mapping->swap_unmapped;
     if (right) right->swap_unmapped = mapping->swap_unmapped;
@@ -22379,13 +22427,40 @@ static void file_pages_attach( void *ctx, uintptr_t addr, size_t size, const voi
     }
 }
 
-static int file_pages_release( void *ctx, uintptr_t addr, size_t size, const void *source )
+/*
+ * Giving a range up, whatever brings it back (enum page_out_kind): file pages
+ * and compressed memory share the way out and the way back in, and differ
+ * only in what fills the pages again.
+ */
+
+/* A range goes from one kind to another: the counts the wrappers and the log
+ * read without a lock. Under mapping_mutex. */
+static void page_out_account( uintptr_t addr, size_t size, unsigned char from, unsigned char to )
+{
+    if (from == to) return;
+    if (from) __atomic_sub_fetch( &page_out_bytes[from], size, __ATOMIC_RELAXED );
+    if (to) __atomic_add_fetch( &page_out_bytes[to], size, __ATOMIC_RELAXED );
+    if (!from)
+    {
+        swap_index_update( &file_pages_index, addr, size, 1 );
+        __atomic_add_fetch( &horizon_file_pages_freed_bytes, size, __ATOMIC_RELEASE );
+    }
+    else if (!to)
+    {
+        swap_index_update( &file_pages_index, addr, size, 0 );
+        __atomic_sub_fetch( &horizon_file_pages_freed_bytes, size, __ATOMIC_RELEASE );
+    }
+}
+
+/* The range, unmapped already (file_pages_detach), gives its pages to the
+ * pool and becomes kind; source is where its pages are. Under mapping_mutex. */
+static int page_out_release( uintptr_t addr, size_t size, const void *source, unsigned char kind )
 {
     struct horizon_mapping *mapping = find_overlap_mapping( (void *)addr, size ), *piece;
     struct horizon_backing *backing = mapping->backing;
+    unsigned char from = mapping->fp_freed;
     BOOL arena = file_pages_in_arena( source );
 
-    (void)ctx;
     /* Its first part given up, a block of its own becomes arenas of the pool:
      * its pages still in use stay so, and those given up serve the next
      * backings. The block goes back to the heap once all of it is free. Taken
@@ -22400,7 +22475,7 @@ static int file_pages_release( void *ctx, uintptr_t addr, size_t size, const voi
         !(backing->fp_holes = calloc( (backing->size / FP_PAGE + 63) / 64, sizeof(*backing->fp_holes) )))
         return -1;
     if (!(piece = split_backing_mapping_metadata( mapping, (char *)addr, size ))) return -1;
-    piece->fp_freed = 1;
+    piece->fp_freed = kind;
     if (arena)
     {
         size_t first = ((const char *)source - (char *)backing->heap_addr) / FP_PAGE, i;
@@ -22413,9 +22488,14 @@ static int file_pages_release( void *ctx, uintptr_t addr, size_t size, const voi
         if (!horizon_pages_free( &backing_pages, backing->heap_addr, backing->size )) free( backing->heap_addr );
         backing->heap_addr = NULL;
     }
-    swap_index_update( &file_pages_index, addr, size, 1 );
-    __atomic_add_fetch( &horizon_file_pages_freed_bytes, size, __ATOMIC_RELEASE );
+    page_out_account( addr, size, from, kind );
     return 0;
+}
+
+static int file_pages_release( void *ctx, uintptr_t addr, size_t size, const void *source )
+{
+    (void)ctx;
+    return page_out_release( addr, size, source, PAGE_OUT_FILE );
 }
 
 /* Pages of a file go only while it can be read back: open on the runtime's
@@ -22553,16 +22633,21 @@ static int file_pages_read_source( void *ctx, struct fp_source *source, uint64_t
     return source->io ? wine_nx_file_pages_read( source->io, offset, dst, size ) : -1;
 }
 
-/* Reads [start, start + size) of a range given up back into a backing of its
- * own, checks it against the fingerprints, and maps it. Under mapping_mutex. */
-static int file_pages_restore_locked( struct horizon_mapping *mapping, char *start, size_t size )
+/* Fills dst, a backing of the caller's, with what [start, start + size) held:
+ * 0, or -1 when that cannot be had, its reason in the log already. */
+typedef int (*page_out_fill_fn)( void *ctx, char *start, size_t size, void *dst );
+
+/* Brings [start, start + size) of a range given up back into a backing of its
+ * own, filled by fill, and maps it. Under mapping_mutex. A fill that fails
+ * leaves the range given up, and the fault that wanted it ends the run
+ * (file_pages_fault_lost). */
+static int page_out_refill_locked( struct horizon_mapping *mapping, char *start, size_t size,
+                                   page_out_fill_fn fill, void *ctx )
 {
     struct horizon_mapping *piece;
     struct horizon_backing *backing, *old;
     VirtmemReservation *reservation;
-    enum fp_fill_result result;
-    struct fp_source *source = NULL;
-    u64 tick = armGetSystemTick(), elapsed;
+    unsigned char kind = mapping->fp_freed;
 
     if (!(piece = split_backing_mapping_metadata( mapping, start, size ))) return -1;
     /* This may give other pages up first; never this range, which is given up. */
@@ -22571,26 +22656,13 @@ static int file_pages_restore_locked( struct horizon_mapping *mapping, char *sta
         __atomic_add_fetch( &file_pages_profile.restore_failed, 1, __ATOMIC_RELAXED );
         return -1;
     }
-    pthread_mutex_lock( &file_pages_mutex );
-    result = fp_fill( &file_pages, (uintptr_t)start, size, backing->heap_addr, file_pages_read_source, NULL );
-    if (result != FP_FILL_OK)
+    if (fill( ctx, start, size, backing->heap_addr ))
     {
-        struct fp_extent *ext = fp_find( &file_pages, (uintptr_t)start );
-        char message[700];
-
-        snprintf( message, sizeof(message), "[FILEPAGE] refault %s at %p+0x%lx: %s, offset %#llx; "
-                  "the program's memory cannot be given back as it was",
-                  result == FP_FILL_MISMATCH ? "mismatch" : result == FP_FILL_IO ? "read failed" : "without a record",
-                  start, (unsigned long)size, ext ? ext->source->path : "no file",
-                  ext ? (unsigned long long)(ext->offset + ((uintptr_t)start - ext->addr)) : 0ull );
-        pthread_mutex_unlock( &file_pages_mutex );
-        wine_nx_runtime_trace( message );
         destroy_backing( backing );
         file_pages_fault_lost = 1;
         errno = EIO;
         return -1;
     }
-    pthread_mutex_unlock( &file_pages_mutex );
 
     virtmemLock();
     reservation = reserve_fixed_range_locked( start, size );
@@ -22612,12 +22684,48 @@ static int file_pages_restore_locked( struct horizon_mapping *mapping, char *sta
     old = piece->backing;
     piece->backing = backing;
     piece->source_offset = 0;
-    piece->fp_freed = 0;
+    piece->fp_freed = PAGE_OUT_NONE;
     backing->refs = 1;
     release_backing( old );
-    swap_index_update( &file_pages_index, (uintptr_t)start, size, 0 );
-    __atomic_sub_fetch( &horizon_file_pages_freed_bytes, size, __ATOMIC_RELEASE );
+    page_out_account( (uintptr_t)start, size, kind, PAGE_OUT_NONE );
+    return 0;
+}
 
+/* page_out_fill_fn of file pages: read from the file, checked against the
+ * fingerprints. */
+static int file_pages_fill( void *ctx, char *start, size_t size, void *dst )
+{
+    enum fp_fill_result result;
+
+    (void)ctx;
+    pthread_mutex_lock( &file_pages_mutex );
+    result = fp_fill( &file_pages, (uintptr_t)start, size, dst, file_pages_read_source, NULL );
+    if (result != FP_FILL_OK)
+    {
+        struct fp_extent *ext = fp_find( &file_pages, (uintptr_t)start );
+        char message[700];
+
+        snprintf( message, sizeof(message), "[FILEPAGE] refault %s at %p+0x%lx: %s, offset %#llx; "
+                  "the program's memory cannot be given back as it was",
+                  result == FP_FILL_MISMATCH ? "mismatch" : result == FP_FILL_IO ? "read failed" : "without a record",
+                  start, (unsigned long)size, ext ? ext->source->path : "no file",
+                  ext ? (unsigned long long)(ext->offset + ((uintptr_t)start - ext->addr)) : 0ull );
+        pthread_mutex_unlock( &file_pages_mutex );
+        wine_nx_runtime_trace( message );
+        return -1;
+    }
+    pthread_mutex_unlock( &file_pages_mutex );
+    return 0;
+}
+
+/* Reads [start, start + size) of a range given up back into a backing of its
+ * own, checks it against the fingerprints, and maps it. Under mapping_mutex. */
+static int file_pages_restore_locked( struct horizon_mapping *mapping, char *start, size_t size )
+{
+    struct fp_source *source = NULL;
+    u64 tick = armGetSystemTick(), elapsed;
+
+    if (page_out_refill_locked( mapping, start, size, file_pages_fill, NULL )) return -1;
     pthread_mutex_lock( &file_pages_mutex );
     {
         struct fp_extent *ext = fp_find( &file_pages, (uintptr_t)start );
@@ -22632,6 +22740,18 @@ static int file_pages_restore_locked( struct horizon_mapping *mapping, char *sta
     __atomic_add_fetch( &file_pages_profile.refault_ticks, elapsed, __ATOMIC_RELAXED );
     file_pages_max( &file_pages_profile.max_refault_ticks, elapsed );
     return 0;
+}
+
+/* Brings [start, start + size), all of one range given up, back by its kind.
+ * Under mapping_mutex. */
+static int page_out_restore_locked( struct horizon_mapping *mapping, char *start, size_t size )
+{
+    switch (mapping->fp_freed)
+    {
+    case PAGE_OUT_FILE: return file_pages_restore_locked( mapping, start, size );
+    }
+    errno = EFAULT;
+    return -1;
 }
 
 /* Brings back every range given up in [addr, addr + size), a chunk at a time.
@@ -22652,7 +22772,7 @@ static int file_pages_resident_locked( const void *addr, size_t size )
             char *stop = min( map_end, chunk + FILE_PAGES_CHUNK );
 
             chunk = max( chunk, (char *)mapping->addr );
-            if (file_pages_restore_locked( mapping, chunk, stop - chunk )) return -1;
+            if (page_out_restore_locked( mapping, chunk, stop - chunk )) return -1;
             cursor = stop;
             continue;
         }
@@ -22813,7 +22933,7 @@ static BOOL file_pages_refault_locked( struct horizon_mapping *mapping, unsigned
     chunk = max( chunk, (char *)mapping->addr );
     stop = min( stop, map_end );
     memcpy( ipc, armGetTls(), sizeof(ipc) );
-    ok = !file_pages_restore_locked( mapping, chunk, stop - chunk );
+    ok = !page_out_restore_locked( mapping, chunk, stop - chunk );
     memcpy( armGetTls(), ipc, sizeof(ipc) );
     return ok;
 }
