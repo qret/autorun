@@ -19,7 +19,8 @@
  * for CM_PROBE_AGE_NS, it is compressed. Chunks that repeat one word, zeros
  * most of all, keep no data; a chunk that compresses worse than
  * CM_STORED_MAX stays as it was and is not tried again for a while (zram's
- * "huge" pages).
+ * "huge" pages): long without pressure, briefly with it, and no longer once
+ * its memory is freed or allocated again.
  *
  * Unlike file pages there is no second copy anywhere: what is lost here is
  * the program's memory. Every chunk keeps its XXH64 and is checked as it is
@@ -57,7 +58,11 @@
 #define CM_PROBE_AGE_NS         (UINT64_C(5) * CM_SECOND_NS)   /* untouched this long after a probe: cold */
 #define CM_DIRECT_AGE_NS        (UINT64_C(1) * CM_SECOND_NS)   /* below CM_DIRECT_BELOW, by age alone */
 #define CM_HOT_NS               (UINT64_C(60) * CM_SECOND_NS)  /* touched: left alone this long */
-#define CM_INCOMPRESSIBLE_NS    (UINT64_C(300) * CM_SECOND_NS)
+#define CM_INCOMPRESSIBLE_NS    (UINT64_C(300) * CM_SECOND_NS)   /* not compressed, without pressure */
+/* ... and with it (cm_pace's u above 0). On a loading screen what is read raw
+ * is decoded and freed within seconds, and pictures take its place: an early build left
+ * such memory alone for 300 s and ran out. */
+#define CM_INCOMPRESSIBLE_SHORT_NS (UINT64_C(10) * CM_SECOND_NS)
 /* Soft faults this many in a window make a 2 MB region skipped, for a pause
  * that doubles each time (DAMON adjusts its regions by what it sees). */
 #define CM_REGION_SHIFT         21
@@ -66,8 +71,8 @@
 #define CM_REGION_WINDOW_NS     (UINT64_C(10) * CM_SECOND_NS)
 #define CM_REGION_PAUSE_NS      (UINT64_C(30) * CM_SECOND_NS)
 #define CM_REGION_PAUSE_MAX_NS  (UINT64_C(480) * CM_SECOND_NS)
-/* So many chunks in a row of a region kept as they are leave it alone for
- * CM_INCOMPRESSIBLE_NS (btrfs marks a file it could not compress so). */
+/* So many chunks in a row of a region kept as they are leave it alone as
+ * long as such a chunk (btrfs marks a file it could not compress so). */
 #define CM_REGION_INCOMPRESSIBLE 8
 /* Tried first: 1 KB from four places. Not packed to 3/4 of it, the chunk is
  * taken for incompressible without compressing it whole (btrfs's heuristic). */
@@ -97,12 +102,13 @@ struct cm_chunk
     struct list link;           /* PROBED, PACKING: the probe line, oldest first; STORED: its segment's */
     uintptr_t addr;
     uint64_t check;             /* STORED: XXH64 of the chunk; SAME: the word */
-    uint64_t since_ns;          /* PROBED: when; KEEP: until when */
+    uint64_t since_ns;          /* PROBED: when; KEEP: until when, or since when if raw */
     uint32_t offset, length;    /* STORED: where in its segment */
     uint32_t attempt;           /* PACKING: which, so a result of an earlier one is not taken */
     uint16_t segment;
     uint16_t out;
     uint8_t state;
+    uint8_t raw;                /* KEEP: for not compressing, left alone for the store's hold_ns */
 };
 
 struct cm_segment
@@ -130,6 +136,8 @@ struct cm_stats
     unsigned long long probed, soft_faults, packed, packed_bytes, stored_bytes_total, same, incompressible;
     unsigned long long raced, no_room, restores, restore_bytes, mismatch, thrash, compacted_bytes;
     unsigned long long forgotten, sampled_out;
+    unsigned long long unheld_new, unheld_freed;   /* raw chunks let go: allocated again, freed */
+    unsigned long long unheld_regions;             /* regions let go so */
 };
 
 struct cm_region
@@ -138,6 +146,7 @@ struct cm_region
     uint64_t window_ns, until_ns, pause_ns;
     unsigned int faults;
     unsigned int incompressible;   /* in a row: at CM_REGION_INCOMPRESSIBLE the region is left alone */
+    uint64_t raw_ns;               /* left alone since then for not compressing, or 0 */
 };
 
 struct cm_store
@@ -161,6 +170,8 @@ struct cm_store
     size_t segment_bytes;            /* segments held, spare included */
     unsigned int records;
     unsigned int spare_count;        /* records held ahead (cm_reserve_records) */
+    unsigned int raw_chunks;         /* chunks left alone for not compressing */
+    uint64_t hold_ns;                /* for how long, now: CM_INCOMPRESSIBLE_NS or the short one (cm_pace) */
     struct cm_stats st;
 };
 
@@ -180,6 +191,7 @@ static inline void cm_store_init( struct cm_store *store, const struct cm_segmen
     store->open = -1;
     store->ops = ops;
     store->ctx = ctx;
+    store->hold_ns = CM_INCOMPRESSIBLE_NS;
 }
 
 static inline uintptr_t cm_chunk_addr( uintptr_t addr ) { return addr & ~(uintptr_t)(CM_CHUNK - 1); }
@@ -232,6 +244,7 @@ static inline struct cm_chunk *cm_record( struct cm_store *store, uintptr_t addr
  * frees them, and the faulting thread may hold the heap's lock. */
 static inline void cm_record_free( struct cm_store *store, struct cm_chunk *chunk )
 {
+    if (chunk->state == CM_KEEP && chunk->raw) store->raw_chunks--;
     rb_remove( &store->chunks, &chunk->entry );
     list_remove( &chunk->link );
     list_add_head( &store->spare_records, &chunk->link );
@@ -335,13 +348,38 @@ static inline int cm_refill_spare( struct cm_store *store )
 
 /* ---- the program's side: probes, soft faults, thrash ---- */
 
+static inline unsigned int cm_region_slot( uintptr_t key )
+{
+    return (unsigned int)((key * UINT64_C(0x9E3779B97F4A7C15)) >> 54 & (CM_REGIONS - 1));
+}
+
 static inline struct cm_region *cm_region_of( struct cm_store *store, uintptr_t addr )
 {
     uintptr_t key = (addr >> CM_REGION_SHIFT) + 1;
-    struct cm_region *region = &store->regions[(key * UINT64_C(0x9E3779B97F4A7C15)) >> 54 & (CM_REGIONS - 1)];
+    struct cm_region *region = &store->regions[cm_region_slot( key )];
 
     if (region->key != key) memset( region, 0, sizeof(*region) ), region->key = key;
     return region;
+}
+
+/* Whether what did not compress at since is left alone still: by the hold of
+ * now, so that one set without pressure is cut short when pressure comes. */
+static inline int cm_held( const struct cm_store *store, uint64_t since, uint64_t now )
+{
+    return now < since + store->hold_ns;
+}
+
+/* Whether a chunk left alone may be tried again. */
+static inline int cm_keep_over( const struct cm_store *store, const struct cm_chunk *chunk, uint64_t now )
+{
+    return chunk->raw ? !cm_held( store, chunk->since_ns, now ) : now >= chunk->since_ns;
+}
+
+/* Whether a region is skipped: touched often, or it did not compress. */
+static inline int cm_region_skipped( const struct cm_store *store, struct cm_region *region, uint64_t now )
+{
+    if (region->raw_ns && !cm_held( store, region->raw_ns, now )) region->raw_ns = 0;
+    return now < region->until_ns || region->raw_ns;
 }
 
 static inline int cm_paused( const struct cm_store *store, uint64_t now )
@@ -358,11 +396,11 @@ static inline int cm_candidate( struct cm_store *store, uintptr_t addr, uint64_t
 
     if (chunk)
     {
-        if (chunk->state != CM_KEEP || now < chunk->since_ns) return 0;
+        if (chunk->state != CM_KEEP || !cm_keep_over( store, chunk, now )) return 0;
         cm_record_free( store, chunk );
     }
     region = cm_region_of( store, addr );
-    return now >= region->until_ns;
+    return !cm_region_skipped( store, region, now );
 }
 
 /* The caller took the chunk out (unmapped, pages kept). */
@@ -381,6 +419,8 @@ static inline struct cm_chunk *cm_probe_note( struct cm_store *store, uintptr_t 
 
 static inline void cm_keep( struct cm_store *store, struct cm_chunk *chunk, uint64_t until )
 {
+    if (chunk->state == CM_KEEP && chunk->raw) store->raw_chunks--;
+    chunk->raw = 0;
     if (chunk->state == CM_PROBED || chunk->state == CM_PACKING) store->probed_bytes -= CM_CHUNK;
     cm_drop_data( store, chunk );
     list_remove( &chunk->link );
@@ -542,8 +582,8 @@ static inline void cm_pack( const void *src, void *dst, cm_compress_fn compress,
 
 /* Keeps what cm_pack gave for chunk (CM_PACKING or CM_PROBED). 0: the caller
  * now gives its pages up (and calls cm_unstore if that fails); 1: the chunk
- * stays as it is, kept for a while (incompressible), mapped back by the
- * caller; -1: no room, it stays probed. */
+ * stays as it is, left alone for the store's hold (incompressible), mapped
+ * back by the caller; -1: no room, it stays probed. */
 static inline int cm_store_packed( struct cm_store *store, struct cm_chunk *chunk, const struct cm_packed *packed,
                                    const void *data, uint64_t now )
 {
@@ -555,10 +595,12 @@ static inline int cm_store_packed( struct cm_store *store, struct cm_chunk *chun
         if (packed->sampled) store->st.sampled_out++;
         if (++region->incompressible >= CM_REGION_INCOMPRESSIBLE)
         {
-            region->until_ns = now + CM_INCOMPRESSIBLE_NS;
+            region->raw_ns = now ? now : 1;
             region->incompressible = 0;
         }
-        cm_keep( store, chunk, now + CM_INCOMPRESSIBLE_NS );
+        cm_keep( store, chunk, now );
+        chunk->raw = 1;
+        store->raw_chunks++;
         return 1;
     }
     region->incompressible = 0;
@@ -695,14 +737,83 @@ static inline void cm_restored( struct cm_store *store, uintptr_t addr, size_t s
     cm_keep( store, chunk, now + CM_HOT_NS );
 }
 
+static inline int cm_region_unhold( struct cm_region *region )
+{
+    int held = region->raw_ns != 0;
+
+    region->raw_ns = 0;
+    region->incompressible = 0;
+    return held;
+}
+
+/* The regions of [addr, addr + size) left alone for not compressing are not
+ * any more: memory there was freed or allocated again. */
+static inline void cm_unhold_regions( struct cm_store *store, uintptr_t addr, size_t size )
+{
+    uintptr_t first = (addr >> CM_REGION_SHIFT) + 1, last = ((addr + size - 1) >> CM_REGION_SHIFT) + 1, key;
+    unsigned int i;
+
+    if (!size || addr + size < addr) return;
+    if (last - first >= CM_REGIONS)
+    {
+        for (i = 0; i < CM_REGIONS; i++)
+            if (store->regions[i].key >= first && store->regions[i].key <= last)
+                store->st.unheld_regions += cm_region_unhold( &store->regions[i] );
+    }
+    else for (key = first; key <= last; key++)
+    {
+        struct cm_region *region = &store->regions[cm_region_slot( key )];
+        if (region->key == key) store->st.unheld_regions += cm_region_unhold( region );
+    }
+}
+
+/* The first record at addr or above it, or NULL. */
+static inline struct cm_chunk *cm_first_from( const struct cm_store *store, uintptr_t addr )
+{
+    struct rb_entry *entry = store->chunks.root, *found = NULL;
+
+    while (entry)
+    {
+        if (RB_ENTRY_VALUE( entry, struct cm_chunk, entry )->addr >= addr) found = entry, entry = entry->left;
+        else entry = entry->right;
+    }
+    return found ? RB_ENTRY_VALUE( found, struct cm_chunk, entry ) : NULL;
+}
+
+/* [addr, addr + size) is allocated again (NtAllocateVirtualMemory): what did
+ * not compress there was something else, and its chunks and regions are
+ * tried again. Returns the chunks let go. */
+static inline unsigned int cm_unhold( struct cm_store *store, uintptr_t addr, size_t size )
+{
+    struct cm_chunk *chunk = cm_first_from( store, cm_chunk_addr( addr ) );
+    unsigned int count = 0;
+
+    if (!size || addr + size < addr) return 0;
+    cm_unhold_regions( store, addr, size );
+    while (chunk && chunk->addr < addr + size)
+    {
+        struct rb_entry *next = rb_next( &chunk->entry );
+
+        if (chunk->state == CM_KEEP && chunk->raw)
+        {
+            cm_record_free( store, chunk );
+            count++;
+        }
+        chunk = next ? RB_ENTRY_VALUE( next, struct cm_chunk, entry ) : NULL;
+    }
+    store->st.unheld_new += count;
+    return count;
+}
+
 /* [addr, addr + size) is unmapped or decommitted: what was recorded there
- * goes, so memory committed there again is zeros. Returns how many pages
- * given up were in it. */
+ * goes, so memory committed there again is zeros, and what did not compress
+ * there is tried again. Returns how many pages given up were in it. */
 static inline unsigned int cm_forget( struct cm_store *store, uintptr_t addr, size_t size )
 {
     uintptr_t at = cm_chunk_addr( addr ), end = addr + size;
     unsigned int forgotten = 0;
 
+    cm_unhold_regions( store, addr, size );
     if (!size || end < addr || !store->records) return 0;
     for (; at < end; at += CM_CHUNK)
     {
@@ -720,6 +831,7 @@ static inline unsigned int cm_forget( struct cm_store *store, uintptr_t addr, si
             cm_drop_data( store, chunk );
         }
         else if (chunk->state == CM_PROBED || chunk->state == CM_PACKING) store->probed_bytes -= CM_CHUNK;
+        else if (chunk->state == CM_KEEP && chunk->raw) store->st.unheld_freed++;
         cm_record_free( store, chunk );
         store->st.forgotten++;
     }
@@ -774,7 +886,7 @@ static inline void cm_expire( struct cm_store *store, uint64_t now, unsigned int
         struct cm_chunk *chunk = RB_ENTRY_VALUE( entry, struct cm_chunk, entry );
         entry = rb_next( entry );
         *cursor = chunk->addr + CM_CHUNK;
-        if (chunk->state == CM_KEEP && now >= chunk->since_ns) cm_record_free( store, chunk );
+        if (chunk->state == CM_KEEP && cm_keep_over( store, chunk, now )) cm_record_free( store, chunk );
     }
     if (!entry) *cursor = 0;
 }
@@ -791,7 +903,7 @@ static inline void cm_expire( struct cm_store *store, uint64_t now, unsigned int
  * From it, the time left until free memory reaches CM_FLOOR: below
  * CM_T_HI_NS the pressure u rises, and at CM_T_LO_NS it is full. The
  * background compresses, every 100 ms, what it takes to free 1.25 times the
- * growth at full pressure, given what a byte compressed saves (s_est); with
+ * growth at full pressure, given what a byte tried saves (cm_saved_share); with
  * under three seconds left, the threads that allocate help (Linux's direct
  * reclaim, the Go collector's assists). Linux's watermarks count free pages;
  * here growth rivals the compressor, so the margin is counted in seconds.
@@ -812,6 +924,7 @@ static inline void cm_expire( struct cm_store *store, uint64_t now, unsigned int
 #define CM_GAIN                 1.25                  /* free this much faster than the growth at full pressure */
 #define CM_SAVED_START          0.6                   /* what a byte compressed saves, until measured */
 #define CM_SAVED_FLOOR          0.15
+#define CM_RAW_SHARE_MAX        0.75                  /* of what is tried, counted as not compressing at most */
 #define CM_PROBE_AGE_LOW_NS     CM_DIRECT_AGE_NS      /* the probe's wait at full pressure */
 #define CM_PROBE_AGE_MAX_NS     (UINT64_C(10) * CM_SECOND_NS)
 #define CM_FEEDBACK_NS          (UINT64_C(10) * CM_SECOND_NS)
@@ -832,7 +945,9 @@ struct cm_policy
     size_t last_free;
     unsigned long long last_saved;
     double g_fast, g_slow;      /* bytes a second the program asks for */
-    double s_est;               /* bytes saved per byte compressed */
+    double s_est;               /* bytes saved per byte compressed, of chunks that did compress */
+    double raw_share;           /* of the chunks tried, the share kept as they are */
+    uint64_t hold_ns;           /* how long what did not compress is left alone (cm_store's hold_ns) */
     double t_hi_ns;             /* CM_T_HI_NS, or more after a run that needed it */
     double time_left_ns, u;
     int background, assist, halved;
@@ -854,6 +969,7 @@ static inline void cm_pace_init( struct cm_policy *policy, uint64_t now, double 
     policy->t_hi_ns = t_hi_ns > CM_T_HI_NS ? t_hi_ns : CM_T_HI_NS;
     policy->time_left_ns = 1e18;
     policy->min_age_ns = CM_PROBE_AGE_NS;
+    policy->hold_ns = CM_INCOMPRESSIBLE_NS;
 }
 
 /* What a run that needed need bytes from compression, saving s a byte, asks
@@ -867,11 +983,26 @@ static inline double cm_learned_t_hi( unsigned long long need, double s )
     return t_hi > CM_T_HI_NS ? t_hi : CM_T_HI_NS;
 }
 
-/* A chunk compressed: saved of its CM_CHUNK bytes went (0 for one kept as it
- * is). */
-static inline void cm_pace_packed( struct cm_policy *policy, size_t saved )
+/* A chunk compressed, saved of its CM_CHUNK bytes gone; or one kept as it is
+ * (raw), which says how much of what is tried does not compress, not what a
+ * chunk that does saves: an early build counted it as saving nothing, and a loading
+ * screen of raw data took s_est to 0. */
+static inline void cm_pace_packed( struct cm_policy *policy, size_t saved, int raw )
 {
+    policy->raw_share += ((raw ? 1.0 : 0.0) - policy->raw_share) / 32;
+    if (raw) return;
     policy->s_est += ((double)saved / CM_CHUNK - policy->s_est) / 32;
+}
+
+/* What a byte tried saves: s_est of what compresses, nothing of the raw
+ * share. That share counts up to CM_RAW_SHARE_MAX: memory that does not
+ * compress is tried four times as fast at most, not ever faster for nothing. */
+static inline double cm_saved_share( const struct cm_policy *policy )
+{
+    double saved = policy->s_est > CM_SAVED_FLOOR ? policy->s_est : CM_SAVED_FLOOR;
+    double raw = policy->raw_share < CM_RAW_SHARE_MAX ? policy->raw_share : CM_RAW_SHARE_MAX;
+
+    return saved * (1 - raw);
 }
 
 static inline double cm_ewma( double average, double sample, uint64_t dt, uint64_t tau )
@@ -889,7 +1020,7 @@ static inline double cm_ewma( double average, double sample, uint64_t dt, uint64
 static inline int cm_pace( struct cm_policy *policy, size_t free, size_t heap_free, unsigned long long saved,
                            const struct cm_feedback *feedback, uint64_t now )
 {
-    double g, demand, budget, saved_share, time_left, age;
+    double g, demand, budget, time_left, age;
     uint64_t dt;
 
     if (!policy->last_ns)
@@ -960,8 +1091,7 @@ static inline int cm_pace( struct cm_policy *policy, size_t free, size_t heap_fr
         policy->active_ns += now - policy->active_since_ns;
     }
 
-    saved_share = policy->s_est > CM_SAVED_FLOOR ? policy->s_est : CM_SAVED_FLOOR;
-    budget = CM_GAIN * policy->u * g / saved_share;   /* bytes a second to compress */
+    budget = CM_GAIN * policy->u * g / cm_saved_share( policy );   /* bytes a second to try */
     if (policy->halved && policy->u < 1 && time_left >= CM_T_LO_NS) budget /= 2;
     if (!policy->background || budget < 0) budget = 0;
     policy->budget = (unsigned long long)(budget * CM_SAMPLE_NS / CM_SECOND_NS);
@@ -969,15 +1099,17 @@ static inline int cm_pace( struct cm_policy *policy, size_t free, size_t heap_fr
     policy->min_age_ns = (uint64_t)age << policy->age_shift;
     if (policy->min_age_ns > CM_PROBE_AGE_MAX_NS) policy->min_age_ns = CM_PROBE_AGE_MAX_NS;
     policy->assist = policy->background && (time_left < CM_ASSIST_NS || free < CM_DIRECT_BELOW);
+    /* Under pressure what did not compress is tried again soon: it may be
+     * gone, and something else in its place. */
+    policy->hold_ns = policy->u > 0 ? CM_INCOMPRESSIBLE_SHORT_NS : CM_INCOMPRESSIBLE_NS;
     return policy->background;
 }
 
 /* What an allocation of size bytes compresses itself in a rush: as much as
- * it takes, given what a byte compressed saves. */
+ * it takes, given what a byte tried saves. */
 static inline size_t cm_assist_bytes( const struct cm_policy *policy, size_t size )
 {
-    double share = policy->s_est > CM_SAVED_FLOOR ? policy->s_est : CM_SAVED_FLOOR;
-    size_t bytes = (size_t)(size / share);
+    size_t bytes = (size_t)(size / cm_saved_share( policy ));
 
     return bytes < CM_CHUNK ? CM_CHUNK : bytes;
 }

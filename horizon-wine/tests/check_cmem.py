@@ -6,8 +6,11 @@ is about to run short and unpacked when touched.
 Three parts, each with mutants that must fail:
  1. horizon-wine/tests/horizon_cmem.c against the header, with the host's
     libzstd: a chunk is checked as it unpacks, a touch during compression
-    wins, nothing works above the mark, and a random run against a shadow
-    copy of the program's memory reads back every byte it wrote.
+    wins, nothing works above the mark, what did not compress is tried again
+    soon under pressure and at once when its memory is freed or allocated
+    again (earlier it was left 300 s), the pace on a recorded trace, and a
+    random run against a shadow copy of the program's memory reads back
+    every byte it wrote.
  2. The wiring in horizon.c, virtual.c, the runtime and the launcher: nothing
     before the game starts, the switch obeyed, only the program's own memory
     taken (no stack, no TEB), nothing above the mark, and a range coming back
@@ -105,18 +108,57 @@ mutants = {
     'no sample': ('        if (!compress( ctx, dst, CM_SAMPLE * 3 / 4, strip, CM_SAMPLE ))',
                   '        if (!compress( ctx, dst, CM_SAMPLE * 3 / 4, strip, CM_SAMPLE ) && 0)'),
     # a region of noise tried again and again
-    'noisy regions tried again': ('            region->until_ns = now + CM_INCOMPRESSIBLE_NS;\n', ''),
+    'noisy regions tried again': ('            region->raw_ns = now ? now : 1;\n', ''),
     # the background compressed the probe's own pages, which a touch
     # takes away: SIGSEGV in the compressor
     'the source compressed, not the copy': ('    cm_pack( copy, dst, compress, ctx, packed );',
                                             '    cm_pack( job->source, dst, compress, ctx, packed );'),
     # nothing copied under the lock: what is compressed is not the chunk
     'no copy under the lock': ('            memcpy( copy, job->source, CM_CHUNK );\n', '            (void)copy;\n'),
+    # ---- what did not compress ----
+    # 300 s, pressure or not
+    'a hold of 300 s always': ('    policy->hold_ns = policy->u > 0 ? CM_INCOMPRESSIBLE_SHORT_NS : CM_INCOMPRESSIBLE_NS;',
+                               '    policy->hold_ns = CM_INCOMPRESSIBLE_NS;'),
+    # noise tried over and over with nothing to gain
+    'a short hold without pressure': ('    policy->hold_ns = policy->u > 0 ? CM_INCOMPRESSIBLE_SHORT_NS : CM_INCOMPRESSIBLE_NS;',
+                                      '    policy->hold_ns = CM_INCOMPRESSIBLE_SHORT_NS;'),
+    # a hold set without pressure runs on as long when it comes
+    'the hold of when it was set': ('    return chunk->raw ? !cm_held( store, chunk->since_ns, now ) : now >= chunk->since_ns;',
+                                    '    return chunk->raw ? now >= chunk->since_ns + 0 * store->hold_ns + CM_INCOMPRESSIBLE_NS : now >= chunk->since_ns;'),
+    # memory allocated again keeps the mark
+    'the mark kept on allocation': ('    if (!size || addr + size < addr) return 0;\n    cm_unhold_regions( store, addr, size );',
+                                    '    if (size) return 0;\n    cm_unhold_regions( store, addr, size );'),
+    'the region kept on allocation': ('    cm_unhold_regions( store, addr, size );\n    while (chunk', '    while (chunk'),
+    # a region freed is still left alone
+    'the region kept when freed': ('    cm_unhold_regions( store, addr, size );\n    if (!size || end < addr || !store->records) return 0;',
+                                   '    if (!size || end < addr || !store->records) return 0;'),
+    # what did not compress counted as saving nothing, s_est to 0
+    's_est by what did not compress': ('    if (raw) return;\n', '    if (raw) saved = 0;\n'),
+    # the budget blind to what does not compress
+    'the raw share not in the budget': ('    return saved * (1 - raw);', '    return saved + 0 * raw;'),
+    # nothing compresses: tried ever faster, for nothing
+    'the raw share without a cap': ('    double raw = policy->raw_share < CM_RAW_SHARE_MAX ? policy->raw_share : CM_RAW_SHARE_MAX;',
+                                    '    double raw = policy->raw_share;'),
+    # the count of chunks held goes wrong
+    'held chunks miscounted': ('    if (chunk->state == CM_KEEP && chunk->raw) store->raw_chunks--;\n    rb_remove(', '    rb_remove('),
+    # the early rules all together: the loading screen's pictures never compressed
+    "early holds": [('    policy->hold_ns = policy->u > 0 ? CM_INCOMPRESSIBLE_SHORT_NS : CM_INCOMPRESSIBLE_NS;',
+                     '    policy->hold_ns = CM_INCOMPRESSIBLE_NS;'),
+                    ('    if (!size || addr + size < addr) return 0;\n    cm_unhold_regions( store, addr, size );',
+                     '    if (size) return 0;\n    cm_unhold_regions( store, addr, size );'),
+                    ('    cm_unhold_regions( store, addr, size );\n    if (!size || end < addr || !store->records) return 0;',
+                     '    if (!size || end < addr || !store->records) return 0;')],
 }
-for name, (old, new) in mutants.items():
-    assert header.count(old) == 1, name
-    result = run(name.replace(' ', '-'), header.replace(old, new), 60000)
+for name, change in mutants.items():
+    mutated = header
+    for old, new in change if isinstance(change, list) else [change]:
+        assert header.count(old) == 1, name
+        mutated = mutated.replace(old, new)
+    result = run(name.replace(' ', '-').replace("'", ''), mutated, 60000)
     assert result.returncode != 0, f'mutant survived: {name}'
+    if name == "early holds":
+        assert 'hold: under pressure, raw data then pictures in one region: 0 of 32' in result.stdout, result.stdout
+        print("early holds: raw data then pictures in one region under pressure: 0 of 32 chunks compressed (red)")
     print(f'mutant fails as it should: {name}')
 
 
@@ -276,6 +318,27 @@ def wiring_error_of(t):
         return 'kept only after it came back'
     if 'cmem_forget_locked( addr, size );' not in function(h, 'static int unmap_range_locked('):
         return 'a decommitted range comes back compressed'
+    # What did not compress: tried again at once where the program allocates
+    # (a mark put off in the ring too: it is applied by cmem_mark_locked),
+    # held as the pace says, and counted apart from what compressing saves.
+    mark = function(h, 'static void cmem_mark_locked(')
+    if not mark[mark.index('{') + 1:].split(';', 1)[1].lstrip().startswith(
+            'if (flag & PAGE_OUT_PROGRAM) cmem_unhold_locked( cursor, end - cursor );'):
+        return 'memory allocated again keeps what did not compress there'
+    if 'cmem_mark_locked( (char *)mark->addr, (char *)mark->addr + mark->size, mark->flag );' not in \
+            function(h, 'static void page_out_drain_marks_locked(') or \
+            'cmem_mark_locked( cursor, cursor + size, flag );' not in function(h, 'static void cmem_mark('):
+        return 'a mark not made through cmem_mark_locked'
+    if 'if (cmem) cm_unhold( cmem, (uintptr_t)addr, size );' not in function(h, 'static void cmem_unhold_locked('):
+        return 'nothing let go'
+    if 'cmem->hold_ns = cmem_policy.hold_ns;' not in function(h, 'static BOOL cmem_sample_locked('):
+        return 'the hold not set by the pace'
+    end = function(h, 'static size_t cmem_job_end_locked(')
+    if 'cm_pace_packed( &cmem_policy, 0, 1 );' not in end or \
+            'packed->kind == CM_PACK_DATA ? CM_CHUNK - packed->length : CM_CHUNK, 0 );' not in end:
+        return 'what did not compress counted as saving nothing'
+    if 'cmem_policy.s_est * (1 - cmem_policy.raw_share)' not in function(h, 'int horizon_cmem_memory('):
+        return 'the next run learns what compressing saves, not what trying does'
     if 'cmem_reclaim_locked( min( size - trimmed + FILE_PAGES_CHUNK, FILE_PAGES_BATCH ), FALSE )' not in \
             function(h, 'size_t horizon_file_pages_native_reclaim('):
         return 'the runtime\'s heap probes while refused'
@@ -322,6 +385,12 @@ wiring_mutants = {
     'decommit keeps it': ('horizon', '    cmem_forget_locked( addr, size );\n', ''),
     'the background compresses the source': ('horizon', 'cm_job_pack( &job, cmem_background_copy, ',
                                              'cm_job_pack( &job, job.source, '),
+    'allocation keeps the hold': ('horizon', '    if (flag & PAGE_OUT_PROGRAM) cmem_unhold_locked( cursor, end - cursor );\n', ''),
+    'nothing let go': ('horizon', '    if (cmem) cm_unhold( cmem, (uintptr_t)addr, size );\n', ''),
+    'the hold not from the pace': ('horizon', '    cmem->hold_ns = cmem_policy.hold_ns;\n', ''),
+    'raw counted as saving nothing': ('horizon', 'cm_pace_packed( &cmem_policy, 0, 1 );', 'cm_pace_packed( &cmem_policy, 0, 0 );'),
+    'the next run learns s_est alone': ('horizon', 'cmem_policy.s_est * (1 - cmem_policy.raw_share) * 100',
+                                        'cmem_policy.s_est * 100'),
 }
 for name, (key, old, new) in wiring_mutants.items():
     assert texts[key].count(old) == 1, name
@@ -347,7 +416,9 @@ for field in ('[CMEM] on=1', 'active=', 'active_s=', 'first_active_s=', 'free_mb
               'arenas_free_mb=', 'sysres_used_kb=', 'mismatch=', 'restore_failed=',
               # the pace
               'stale=', 'g_fast_mbs=', 'g_slow_mbs=', 't_s=', 't_hi_s=', 'u=', 'budget_mbs=', 's_est=', 'age_ms=',
-              'assist=', 'hot=', 'need_mb=', 'sampled_out='):
+              'assist=', 'hot=', 'need_mb=', 'sampled_out=',
+              # what did not compress
+              'raw_share=', 'hold_s=', 'held_mb=', 'unheld_new=', 'unheld_freed=', 'unheld_regions='):
     assert field in report, field
 # first_active_s from the game's start, not the console's (an early build printed ticks since boot)
 assert '(pace.first_active_ns - pace.start_ns) / CM_SECOND_NS' in report
@@ -780,6 +851,102 @@ for name, text in (('horizon.c', horizon), ('runtime.c', runtime)):
 assert [p for _, p, _ in thread_priorities(horizon.replace('0x10000, 0x3b, -2 )', '0x10000, 0x3f, -2 )')) if p > 0x3b], \
     'the priority check sees no thread'
 print('no thread asks for a priority below 0x3b on cores 0 to 2')
+
+
+# ---- The [CMEM] line, the real horizon_cmem_report on the host ----
+# Built with -Wformat: every field has its argument. Numbers that reach 1
+# print as such (an early s_est=0.%02u printed 1.00 as 0.00), and the line fits
+# log_line's 1024 bytes with every counter large.
+report_host = r'''
+#include <assert.h>
+#include <pthread.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+typedef uint64_t u64;
+typedef int BOOL;
+#define TRUE 1
+#define FALSE 0
+typedef struct { int unused; } Thread, Mutex, CondVar;
+#include "horizon_pool.h"
+#include "horizon_cmem.h"
+static struct horizon_page_pool backing_pages;
+static pthread_mutex_t mapping_mutex = PTHREAD_MUTEX_INITIALIZER;
+static unsigned long long page_out_marks_deferred, page_out_resident_skipped;
+static int page_out_marks_lost;
+static size_t wine_nx_native_heap_free_estimate( size_t *lower ) { *lower = 0; return (size_t)900 << 20; }
+static uint64_t file_pages_now( void ) { return UINT64_C(40) * CM_SECOND_NS; }
+static unsigned long long file_pages_ms( unsigned long long ticks ) { return ticks; }
+''' + '\n'.join(line for line in horizon.split('\n') if line.startswith('#define CMEM_')) + '\n' \
+    + section(horizon, 'static int cmem_on;\n', '} cmem_profile;') + '\n' \
+    + function(horizon, 'static BOOL cmem_active(') + '\n' \
+    + 'static BOOL cmem_sysres_high( void ) { cmem_profile.sysres_total = 16384 << 10; return FALSE; }\n' \
+    + function(horizon, 'int horizon_cmem_report(') + r'''
+int main( void )
+{
+    char line[1400];
+    unsigned long long *counter;
+
+    cmem_on = 1;
+    cmem = calloc( 1, sizeof(*cmem) );
+    cm_store_init( cmem, NULL, NULL );
+    cm_pace_init( &cmem_policy, UINT64_C(5) * CM_SECOND_NS, 0 );
+    cmem_policy.s_est = 1.0;
+    cmem_policy.raw_share = 0.65;
+    cmem_policy.hot = 1.5;
+    cmem->hold_ns = CM_INCOMPRESSIBLE_SHORT_NS;
+    cmem->raw_chunks = 3756;
+    cmem->st.unheld_new = 41;
+    cmem->st.unheld_freed = 42;
+    cmem->st.unheld_regions = 43;
+    assert( horizon_cmem_report( line, sizeof(line) ) );
+    puts( line );
+    assert( strstr( line, " s_est=1.00 " ) && strstr( line, " raw_share=0.65 " ) && strstr( line, " hot=1.50 " ) );
+    assert( strstr( line, " hold_s=10 held_mb=234 unheld_new=41 unheld_freed=42 unheld_regions=43 " ) );
+    /* Every counter large: the line still fits log_line's 1024 bytes (runtime.c), newline and all. */
+    for (counter = (unsigned long long *)&cmem->st; counter < (unsigned long long *)(&cmem->st + 1); counter++)
+        *counter = 99999999999ull;
+    cmem_policy.need = (unsigned long long)1 << 40;
+    assert( horizon_cmem_report( line, sizeof(line) ) );
+    assert( strlen( line ) <= 1022 );
+    printf( "[CMEM] line: %zu bytes with every counter at 11 digits\n", strlen( line ) );
+    free( cmem );
+    return 0;
+}
+'''
+
+
+def run_report(name, text):
+    tree = work / ('report-' + name)
+    tree.mkdir()
+    (tree / 'test.c').write_text(text)
+    built = subprocess.run([cc, '-std=gnu11', '-Wall', '-Wextra', '-Werror', '-Wformat=2', '-Wno-format-nonliteral',
+                            '-Wno-unused-function', '-Wno-unused-variable', '-fsanitize=address,undefined',
+                            f'-I{unix}', f'-I{root / "include"}', str(tree / 'test.c'), '-pthread',
+                            '-o', str(tree / 'test')], capture_output=True, text=True)
+    if built.returncode:
+        return subprocess.CompletedProcess([], 1, '', built.stderr)
+    return subprocess.run([str(tree / 'test')], capture_output=True, text=True, timeout=60,
+                          env=dict(os.environ, ASAN_OPTIONS='detect_leaks=0'))
+
+
+result = run_report('original', report_host)
+print(result.stdout, end='')
+assert result.returncode == 0, result.stdout + result.stderr
+report_mutants = {
+    # 1.00 printed as 0.00
+    's_est as a fraction': ('"s_est=%u.%02u raw_share=', '"s_est=0.%u%02u raw_share='),
+    # a field without its argument
+    'held_mb without its number': ('((unsigned long long)raw_chunks * CM_CHUNK) >> 20,\n', ''),
+    # the hold of the policy, not the store's
+    'the hold not read': ('        hold_ns = cmem->hold_ns;\n', ''),
+}
+for name, (old, new) in report_mutants.items():
+    assert report_host.count(old) == 1, name
+    result = run_report(name.replace(' ', '-'), report_host.replace(old, new))
+    assert result.returncode != 0, f'mutant survived: {name}'
+    print(f'mutant fails as it should: {name}')
 
 
 # ---- A probe that fails half way, and a fault that would repeat for ever

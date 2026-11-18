@@ -76,8 +76,7 @@ def vulkan_sites(vulkan):
 
 
 def runtime_memuse(runtime):
-    a = runtime.index('        struct mallinfo heap = mallinfo();\n')
-    b = runtime.index('        /* read_mb is what the program asked for', a)
+    memory = function(runtime, 'static void runtime_report_memory( struct mallinfo *heap_out, unsigned long long *free_out )\n{')
     reserve = re.search(r'^static struct\n\{\n    size_t held, largest;\n.*?^\} runtime_reserve;\n',
                         runtime, re.M | re.S).group(0)
     # What a crash report reads back without the heap's lock (wine_nx_native_crash).
@@ -110,10 +109,10 @@ static int horizon_cmem_report( char *text, size_t size ) { (void)text; (void)si
 static void runtime_cmem_memory_keep( void ) {}
 static char line[1024];
 #define log_line(...) snprintf( line, sizeof(line), __VA_ARGS__ )
-''' + reserve + r'''
+''' + reserve + memory + r'''
 static void report(void)
 {
-''' + runtime[a:b] + r'''
+    runtime_report_memory( NULL, NULL );
 }
 int main(void)
 {

@@ -20843,11 +20843,16 @@ static void page_out_defer_mark( const void *addr, size_t size, unsigned char fl
     __atomic_store_n( &page_out_marks_lost, 1, __ATOMIC_RELEASE );
 }
 
-/* Marks every mapping [cursor, end) touches, whole. Under mapping_mutex. */
+static void cmem_unhold_locked( const void *addr, size_t size );
+
+/* Marks every mapping [cursor, end) touches, whole. Memory the program
+ * allocated there is new: what did not compress there is tried again
+ * (cmem_unhold_locked). Under mapping_mutex. */
 static void cmem_mark_locked( char *cursor, char *end, unsigned char flag )
 {
     struct horizon_mapping *mapping;
 
+    if (flag & PAGE_OUT_PROGRAM) cmem_unhold_locked( cursor, end - cursor );
     while (cursor < end && (mapping = find_overlap_mapping( cursor, end - cursor )))
     {
         mapping->page_out_flags |= flag;
@@ -23575,6 +23580,14 @@ static void cmem_forget_locked( void *addr, size_t size )
     if (cmem) cm_forget( cmem, (uintptr_t)addr, size );
 }
 
+/* A range the program allocated again (cmem_mark_locked, from
+ * NtAllocateVirtualMemory): what did not compress there was something else.
+ * Under mapping_mutex. */
+static void cmem_unhold_locked( const void *addr, size_t size )
+{
+    if (cmem) cm_unhold( cmem, (uintptr_t)addr, size );
+}
+
 /* cm_job_begin_fn: the chunk's pages, still the probe's, and a reference on
  * their backing, so they stay while the lock is let go. */
 static int cmem_job_begin( void *ctx, struct cm_job *job )
@@ -23616,12 +23629,12 @@ static size_t cmem_job_end_locked( struct cm_job *job, const struct cm_packed *p
             cm_keep( cmem, chunk, now + CM_HOT_NS );
         else if ((ret = cm_store_packed( cmem, chunk, packed, data, now )) == 1)
         {
-            cm_pace_packed( &cmem_policy, 0 );
+            cm_pace_packed( &cmem_policy, 0, 1 );
             cmem_put_back_locked( mapping, (char *)job->addr, CM_CHUNK, FALSE );
         }
         else if (!ret)
         {
-            cm_pace_packed( &cmem_policy, packed->kind == CM_PACK_DATA ? CM_CHUNK - packed->length : CM_CHUNK );
+            cm_pace_packed( &cmem_policy, packed->kind == CM_PACK_DATA ? CM_CHUNK - packed->length : CM_CHUNK, 0 );
             if (page_out_release( job->addr, CM_CHUNK, job->source, PAGE_OUT_STORE )) cm_unstore( cmem, chunk, now );
             else freed = CM_CHUNK;
         }
@@ -23692,6 +23705,7 @@ static void cmem_wake_worker(void)
 static BOOL cmem_sample_locked( size_t heap, uint64_t now )
 {
     struct cm_feedback feedback;
+    BOOL background;
 
     cmem_profile.free = heap + file_pages_pool_free();
     cmem_profile.heap_free = heap;
@@ -23699,7 +23713,10 @@ static BOOL cmem_sample_locked( size_t heap, uint64_t now )
     feedback.probed = cmem->st.probed;
     feedback.stall_ns = armTicksToNs( __atomic_load_n( &cmem_profile.restore_ticks, __ATOMIC_RELAXED ) +
                                       __atomic_load_n( &cmem_profile.direct_ticks, __ATOMIC_RELAXED ) );
-    return cm_pace( &cmem_policy, cmem_profile.free, heap, cmem->out_bytes - cmem->stored_bytes, &feedback, now );
+    background = cm_pace( &cmem_policy, cmem_profile.free, heap, cmem->out_bytes - cmem->stored_bytes, &feedback, now );
+    /* What did not compress is tried again soon under pressure (cm_pace). */
+    cmem->hold_ns = cmem_policy.hold_ns;
+    return background;
 }
 
 /* Before a backing is made (create_backing_locked): a look at the pace every
@@ -24021,7 +24038,8 @@ int horizon_cmem_report( char *line, size_t size )
     static struct cm_stats st;
     static struct cm_policy pace;
     static size_t probed, out, stored, segments, arenas;
-    static unsigned int reserve;
+    static unsigned int reserve, raw_chunks;
+    static uint64_t hold_ns;
     static uint64_t paused_until;
     size_t lower, heap;
     uint64_t now = file_pages_now(), active_ns;
@@ -24047,6 +24065,8 @@ int horizon_cmem_report( char *line, size_t size )
         stored = cmem->stored_bytes;
         segments = cmem->segment_bytes;
         reserve = cmem_reserve_count;
+        raw_chunks = cmem->raw_chunks;
+        hold_ns = cmem->hold_ns;
         paused_until = cmem->thrash_until_ns;
         for (i = 0, arenas = heap; i < backing_pages.capacity; i++)
             if (backing_pages.arenas[i].memory && backing_pages.arenas[i].free_pages == HORIZON_POOL_PAGES)
@@ -24059,8 +24079,9 @@ int horizon_cmem_report( char *line, size_t size )
     active_ns = pace.active_ns + (pace.background ? now - pace.active_since_ns : 0);
     snprintf( line, size, "[CMEM] on=1 stale=%d active=%d active_s=%llu first_active_s=%llu free_mb=%llu low_mb=%llu "
               "rate_mbs=%llu g_fast_mbs=%lld g_slow_mbs=%lld t_s=%llu t_hi_s=%llu u=%u.%02u budget_mbs=%llu "
-              "s_est=0.%02u age_ms=%llu assist=%d hot=0.%02u need_mb=%llu "
+              "s_est=%u.%02u raw_share=%u.%02u age_ms=%llu assist=%d hot=%u.%02u need_mb=%llu "
               "probed_mb=%llu out_mb=%llu stored_mb=%llu ratio=%llu.%llu same=%llu incompressible=%llu sampled_out=%llu "
+              "hold_s=%llu held_mb=%llu unheld_new=%llu unheld_freed=%llu unheld_regions=%llu "
               "packed=%llu comp_mb=%llu comp_ms=%llu bg_ms=%llu direct_ms=%llu max_direct_ms=%llu restores=%llu "
               "restore_mb=%llu restore_ms=%llu max_restore_ms=%llu soft_faults=%llu raced=%llu no_room=%llu "
               "busy=%llu thrash=%llu paused=%d segments_mb=%llu compacted_mb=%llu reserve_kb=%u reserve_taken=%llu "
@@ -24076,11 +24097,14 @@ int horizon_cmem_report( char *line, size_t size )
               (unsigned long long)(pace.time_left_ns > 999.0 * CM_SECOND_NS ? 999 : pace.time_left_ns / CM_SECOND_NS),
               (unsigned long long)(pace.t_hi_ns / CM_SECOND_NS), (unsigned int)pace.u,
               (unsigned int)(pace.u * 100) % 100, pace.budget * (CM_SECOND_NS / CM_SAMPLE_NS) >> 20,
-              (unsigned int)(pace.s_est * 100) % 100, (unsigned long long)(pace.min_age_ns / 1000000), pace.assist,
-              (unsigned int)(pace.hot * 100) % 100, pace.need >> 20,
+              (unsigned int)pace.s_est, (unsigned int)(pace.s_est * 100) % 100, (unsigned int)pace.raw_share,
+              (unsigned int)(pace.raw_share * 100) % 100, (unsigned long long)(pace.min_age_ns / 1000000), pace.assist,
+              (unsigned int)pace.hot, (unsigned int)(pace.hot * 100) % 100, pace.need >> 20,
               (unsigned long long)probed >> 20, (unsigned long long)out >> 20,
               (unsigned long long)stored >> 20, stored ? (unsigned long long)(out * 10 / stored) / 10 : 0ull,
               stored ? (unsigned long long)(out * 10 / stored) % 10 : 0ull, st.same, st.incompressible, st.sampled_out,
+              (unsigned long long)(hold_ns / CM_SECOND_NS), ((unsigned long long)raw_chunks * CM_CHUNK) >> 20,
+              st.unheld_new, st.unheld_freed, st.unheld_regions,
               st.packed, __atomic_load_n( &cmem_profile.comp_bytes, __ATOMIC_RELAXED ) >> 20,
               file_pages_ms( __atomic_load_n( &cmem_profile.comp_ticks, __ATOMIC_RELAXED ) ),
               file_pages_ms( __atomic_load_n( &cmem_profile.background_ticks, __ATOMIC_RELAXED ) ),
@@ -24115,7 +24139,8 @@ int horizon_cmem_memory( unsigned long long *need_mb, unsigned int *saved_pct )
 {
     if (!cmem_active() || pthread_mutex_trylock( &mapping_mutex )) return 0;
     *need_mb = cmem_policy.need >> 20;
-    *saved_pct = (unsigned int)(cmem_policy.s_est * 100 + 0.5);
+    /* Per byte tried, as cm_learned_t_hi counts: what did not compress saved nothing. */
+    *saved_pct = (unsigned int)(cmem_policy.s_est * (1 - cmem_policy.raw_share) * 100 + 0.5);
     pthread_mutex_unlock( &mapping_mutex );
     return *need_mb > 0;
 }

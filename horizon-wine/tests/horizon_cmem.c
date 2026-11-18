@@ -1,8 +1,10 @@
 /* Host test for compressed memory (dlls/ntdll/unix/horizon_cmem.h), with the
  * host's libzstd at level 1 as on the console. Directed cases first: chunks
- * of one word keep no data, incompressible ones stay and are left alone, a
- * chunk is checked as it is unpacked, a touch during compression wins, a
- * shortage policy that does nothing above its mark. Then a random run against
+ * of one word keep no data, incompressible ones stay and are left alone -- for
+ * long without pressure, briefly with it, and no longer once their memory is
+ * freed or allocated again --, a chunk is checked as it is unpacked, a touch
+ * during compression wins, a shortage policy that does nothing above its
+ * mark, and the pace on the trace of a loading screen. Then a random run against
  * a shadow copy of the program's memory: whatever happens, every byte the
  * program reads back is the byte it wrote. The "guest" is ordinary memory
  * here; a page given up is filled with a pattern, as an unmapped page reads
@@ -247,9 +249,24 @@ static int pack_one( uint64_t min_age, int touch_during )
     return 1;
 }
 
+/* store.raw_chunks is the chunks held for not compressing, counted anew. */
+static void check_raw_count(void)
+{
+    struct rb_entry *entry;
+    unsigned int count = 0;
+
+    for (entry = rb_head( store.chunks.root ); entry; entry = rb_next( entry ))
+    {
+        const struct cm_chunk *chunk = RB_ENTRY_VALUE( entry, const struct cm_chunk, entry );
+        if (chunk->state == CM_KEEP && chunk->raw) count++;
+    }
+    assert( count == store.raw_chunks );
+}
+
 static void check_all(void)
 {
     unsigned int p;
+    check_raw_count();
     for (p = 0; p < PAGES; p++)
     {
         if (page_state[p] != MAPPED) fault( p );
@@ -275,7 +292,7 @@ static void reset(void)
         list_remove( &chunk->link );
         free( chunk );
     }
-    assert( !store.records && !store.probed_bytes && !store.out_bytes && !store.stored_bytes );
+    assert( !store.records && !store.probed_bytes && !store.out_bytes && !store.stored_bytes && !store.raw_chunks );
     for (c = 0; c < store.segment_count; c++) assert( !store.segments[c].base || store.segments[c].live == 0 );
     for (c = 0; c < store.segment_count; c++) if (store.segments[c].base) seg_free( NULL, store.segments[c].base );
     if (store.spare) seg_free( NULL, store.spare );
@@ -505,7 +522,7 @@ static void replay_run( struct replay *r )
         for (carry += in * 16; carry >= 1; carry -= 1, chunk++)
         {
             int raw = (chunk % 100) < (unsigned int)(r->incompressible * 100);
-            cm_pace_packed( &policy, raw ? 0 : (size_t)(CM_CHUNK * s_packed) );
+            cm_pace_packed( &policy, raw ? 0 : (size_t)(CM_CHUNK * s_packed), raw );
             if (!raw) saved += s_packed / 16;
         }
     }
@@ -631,6 +648,205 @@ static void test_sample(void)
     }
 }
 
+/* ---- What did not compress, and the memory taken again ----
+ * An early build left a chunk that did not compress alone for 300 s, and its 2 MB region
+ * after eight in a row, whatever became of the memory. Mewgenics' loading
+ * screen reads raw data, decodes it into pictures and frees it in seconds. */
+
+/* The pace under pressure (memory falling 40 MB/s near the end) or with none,
+ * and the store's hold from it, as cmem_sample_locked sets it. */
+static void pace_hold( int pressure )
+{
+    struct cm_policy policy;
+    struct cm_feedback feedback = { 0, 0, 0 };
+    uint64_t t = UINT64_C(7000) * CM_SECOND_NS;
+    unsigned int i;
+
+    cm_pace_init( &policy, t, 0 );
+    for (i = 0; i < 100; i++, t += CM_SAMPLE_NS)
+    {
+        size_t free = pressure ? ((size_t)900 << 20) - ((size_t)i << 22) : (size_t)900 << 20;
+        cm_pace( &policy, free, free, 0, &feedback, t );
+    }
+    assert( pressure ? policy.u > 0 : policy.u == 0 );
+    store.hold_ns = policy.hold_ns;
+}
+
+/* Raw data in chunks [first, first + count): probed, found incompressible. */
+static void raw_data( unsigned int first, unsigned int count )
+{
+    unsigned int c;
+
+    for (c = first; c < first + count; c++) fill_chunk( c, 3 );
+    for (c = first; c < first + count; c++) assert( probe( c ) );
+    now += CM_PROBE_AGE_NS;
+    while (pack_one( CM_PROBE_AGE_NS, 0 )) {}
+    for (c = first; c < first + count; c++) assert( page_state[c * CM_CHUNK_PAGES] == MAPPED );
+}
+
+/* Pictures in chunks [first, first + count), probed and compressed if they
+ * may be: how many went out. */
+static unsigned int pictures( unsigned int first, unsigned int count )
+{
+    unsigned int c, out = 0;
+
+    for (c = first; c < first + count; c++) fill_chunk( c, 2 );
+    for (c = first; c < first + count; c++) probe( c );
+    now += CM_PROBE_AGE_NS;
+    while (pack_one( CM_PROBE_AGE_NS, 0 )) {}
+    for (c = first; c < first + count; c++) out += page_state[c * CM_CHUNK_PAGES] == OUT;
+    return out;
+}
+
+static void test_hold(void)
+{
+    unsigned int region = 2 * 1048576 / CM_CHUNK;   /* chunks in a region; guest starts on one */
+
+    /* The loading screen under pressure: raw data in a region, then pictures
+     * in its place, no system call between (the game's own heap). Before: not
+     * looked at for 300 s. Now: the hold of 10 s, and they compress. */
+    reset();
+    pace_hold( 1 );
+    raw_data( 4 * region, CM_REGION_INCOMPRESSIBLE + 2 );
+    assert( store.raw_chunks == CM_REGION_INCOMPRESSIBLE + 2 );
+    assert( !cm_candidate( &store, chunk_addr( 4 * region ), now ) );
+    assert( !cm_candidate( &store, chunk_addr( 4 * region + 20 ), now ) );   /* the rest of the region */
+    now += CM_INCOMPRESSIBLE_SHORT_NS;
+    {
+        unsigned int out = pictures( 4 * region, region );
+        printf( "hold: under pressure, raw data then pictures in one region: %u of %u chunks compressed after %llu s\n",
+                out, region, (unsigned long long)(CM_INCOMPRESSIBLE_SHORT_NS / CM_SECOND_NS) );
+        assert( out == region && !store.raw_chunks );
+        assert( store.hold_ns == CM_INCOMPRESSIBLE_SHORT_NS );
+    }
+
+    /* Without pressure the hold is long: noise is not tried over and over. */
+    reset();
+    pace_hold( 0 );
+    assert( store.hold_ns == CM_INCOMPRESSIBLE_NS );
+    raw_data( 5 * region, CM_REGION_INCOMPRESSIBLE );
+    assert( !cm_candidate( &store, chunk_addr( 5 * region ), now + CM_INCOMPRESSIBLE_SHORT_NS ) );
+    assert( !cm_candidate( &store, chunk_addr( 5 * region + 9 ), now + CM_INCOMPRESSIBLE_SHORT_NS ) );
+    /* ... until pressure comes: a hold set before it is cut short. */
+    now += CM_INCOMPRESSIBLE_SHORT_NS;
+    pace_hold( 1 );
+    assert( cm_candidate( &store, chunk_addr( 5 * region ), now ) );
+    assert( cm_candidate( &store, chunk_addr( 5 * region + 9 ), now ) );
+
+    /* Freed (MEM_RELEASE, MEM_DECOMMIT): the chunks and the whole region go,
+     * long hold or not. */
+    reset();
+    pace_hold( 0 );
+    raw_data( 3 * region, CM_REGION_INCOMPRESSIBLE + 1 );
+    assert( !cm_candidate( &store, chunk_addr( 3 * region + 12 ), now ) );
+    cm_forget( &store, chunk_addr( 3 * region ), (CM_REGION_INCOMPRESSIBLE + 1) * CM_CHUNK );
+    assert( store.st.unheld_freed == CM_REGION_INCOMPRESSIBLE + 1 && store.st.unheld_regions == 1 && !store.raw_chunks );
+    memset( guest + (size_t)3 * region * CM_CHUNK, 0, (CM_REGION_INCOMPRESSIBLE + 1) * CM_CHUNK );
+    memset( shadow + (size_t)3 * region * CM_CHUNK, 0, (CM_REGION_INCOMPRESSIBLE + 1) * CM_CHUNK );
+    assert( cm_candidate( &store, chunk_addr( 3 * region + 12 ), now ) );
+    assert( pictures( 3 * region, region ) == region );
+
+    /* Allocated again (NtAllocateVirtualMemory) over memory that did not
+     * compress: what was there is tried at once. A range across two regions,
+     * from the middle of a chunk. */
+    reset();
+    pace_hold( 0 );
+    raw_data( 2 * region - 4, CM_REGION_INCOMPRESSIBLE + 4 );   /* 4 in region 1, 8 in region 2 */
+    assert( cm_unhold( &store, chunk_addr( 2 * region - 3 ) + CM_PAGE, 5 * CM_CHUNK - CM_PAGE ) == 5 );
+    assert( store.st.unheld_new == 5 && store.st.unheld_regions == 1 && store.raw_chunks == CM_REGION_INCOMPRESSIBLE - 1 );
+    assert( !cm_candidate( &store, chunk_addr( 2 * region - 4 ), now ) );   /* not in the range: held */
+    assert( cm_candidate( &store, chunk_addr( 2 * region - 2 ), now ) );
+    assert( cm_candidate( &store, chunk_addr( 2 * region + 20 ), now ) );   /* its region let go */
+    /* A range with nothing held: nothing changes. */
+    assert( !cm_unhold( &store, chunk_addr( 0 ), 16 * CM_CHUNK ) && store.st.unheld_new == 5 );
+    /* A reservation of 64 GB: every region of it, the table walked once. */
+    raw_data( 5 * region, CM_REGION_INCOMPRESSIBLE );
+    cm_unhold( &store, chunk_addr( 0 ) & ~(((uintptr_t)1 << 36) - 1), (size_t)1 << 36 );
+    assert( !store.raw_chunks && cm_candidate( &store, chunk_addr( 5 * region + 9 ), now ) );
+    check_all();
+}
+
+/* ---- The pace on a trace of Mewgenics' loading screen ----
+ * [CMEM] every 10 s: free_mb 1922, 1575, 1259; out_mb - stored_mb (saved) 19,
+ * 46, 144; packed 313, 902, 2914 (same 293, 314, 851); incompressible 0, 0,
+ * 3756. Between 25 and 35 s 65 % of what was tried did not compress, and an earlier build
+ * took s_est to 0. Before 15 s the trace goes on back at the same slope. */
+static const double trace_256[][6] = {
+    /* s, free, saved, packed, same, raw */
+    { 5, 2269, 0, 0, 0, 0 }, { 15, 1922, 19, 313, 293, 0 }, { 25, 1575, 46, 902, 314, 0 },
+    { 35, 1259, 144, 2914, 851, 3756 } };
+
+static double trace_at( double t, unsigned int column )
+{
+    unsigned int i;
+
+    for (i = 1; i < 3 && t > trace_256[i][0]; i++) {}
+    return trace_256[i - 1][column] + (trace_256[i][column] - trace_256[i - 1][column]) * (t - trace_256[i - 1][0]) /
+           (trace_256[i][0] - trace_256[i - 1][0]);
+}
+
+static void test_pace_256(void)
+{
+    struct cm_policy policy;
+    struct cm_feedback feedback = { 0, 0, 0 };
+    double t, data = 0, same = 0, raw = 0, high = 0;
+    unsigned int pressured = 0;
+
+    cm_pace_init( &policy, UINT64_C(5) * CM_SECOND_NS, 0 );
+    for (t = 5; t <= 35.0001; t += 0.1)
+    {
+        uint64_t now_ns = (uint64_t)(t * CM_SECOND_NS + 0.5);
+        double share, bound, expected;
+
+        cm_pace( &policy, (size_t)(trace_at( t, 1 ) * MB), (size_t)(trace_at( t, 1 ) * MB),
+                 (unsigned long long)(trace_at( t, 2 ) * MB), &feedback, now_ns );
+        if (t >= 30 && policy.u > 0)
+        {
+            /* Under pressure, as the log had at 35 s: s_est is what
+             * compressing saves, the budget is there and counts the raw
+             * share, four times at most, and what did not compress is held
+             * 10 s. */
+            pressured++;
+            share = policy.s_est > CM_SAVED_FLOOR ? policy.s_est : CM_SAVED_FLOOR;
+            bound = CM_GAIN * policy.u * (policy.g_fast > policy.g_slow ? policy.g_fast : policy.g_slow) / share;
+            assert( policy.s_est >= 0.6 && policy.raw_share > 0.4 );
+            assert( policy.budget > 0 && policy.hold_ns == CM_INCOMPRESSIBLE_SHORT_NS );
+            /* bound / (1 - raw share): the raw share counted, to 3/4 */
+            expected = bound / (1 - (policy.raw_share < CM_RAW_SHARE_MAX ? policy.raw_share : CM_RAW_SHARE_MAX));
+            assert( policy.budget * 10.0 >= expected * 0.999 && policy.budget * 10.0 <= expected * 1.001 );
+            if (policy.budget * 10.0 / bound > high) high = policy.budget * 10.0 / bound;
+        }
+        /* The chunks of the log, in its order: a zstd-1 chunk of pictures
+         * saves 0.8 of itself (x4.9), one word all of it. */
+        for (; same < trace_at( t, 4 ); same++) cm_pace_packed( &policy, CM_CHUNK, 0 );
+        while (data + raw < trace_at( t, 3 ) - trace_at( t, 4 ) + trace_at( t, 5 ))
+        {
+            if (raw < trace_at( t, 5 ) && raw * (trace_at( t, 3 ) - trace_at( t, 4 ) + trace_at( t, 5 )) <=
+                    trace_at( t, 5 ) * (data + raw))
+                cm_pace_packed( &policy, 0, 1 ), raw++;
+            else cm_pace_packed( &policy, (size_t)(CM_CHUNK * 0.8), 0 ), data++;
+        }
+    }
+    printf( "pace on a recorded trace: at 35 s u=%.2f budget %.0f MB/s, s_est=%.2f raw_share=%.2f (x%.1f for it), "
+            "hold %llu s, %u samples under pressure\n", policy.u, policy.budget * 10.0 / MB, policy.s_est,
+            policy.raw_share, high, (unsigned long long)(policy.hold_ns / CM_SECOND_NS), pressured );
+    assert( pressured >= 10 );
+    /* Nothing compresses at all: the raw share counts to 3/4, the budget is
+     * finite, four times what compressible memory asks. */
+    {
+        unsigned int i;
+        double bound;
+
+        for (i = 0; i < 400; i++) cm_pace_packed( &policy, 0, 1 );
+        cm_pace( &policy, (size_t)(1250 * MB), (size_t)(1250 * MB), (unsigned long long)(144 * MB), &feedback,
+                 UINT64_C(35) * CM_SECOND_NS + CM_SAMPLE_NS );
+        bound = CM_GAIN * policy.u * (policy.g_fast > policy.g_slow ? policy.g_fast : policy.g_slow) / policy.s_est;
+        assert( policy.raw_share > 0.99 && policy.s_est >= 0.6 && policy.u > 0 );
+        assert( policy.budget > 0 && policy.budget * 10.0 <= 4 * bound * 1.001 );
+        assert( cm_assist_bytes( &policy, CM_CHUNK ) <= (size_t)(CM_CHUNK / (policy.s_est * (1 - CM_RAW_SHARE_MAX))) + 1 );
+    }
+}
+
 static void test_random( unsigned int steps )
 {
     unsigned int i, c;
@@ -674,14 +890,20 @@ static void test_random( unsigned int steps )
         else if (op < 95) cm_compact( &store );
         else if (op < 96) cm_refill_spare( &store );
         else if (op < 97) { uintptr_t cursor = 0; cm_expire( &store, now, 64, &cursor ); }
+        else if (op < 98)
+        {
+            /* allocated again over a few chunks, or the pressure comes and goes */
+            if (rnd() % 2) cm_unhold( &store, (uintptr_t)page_ptr( page ), (size_t)(1 + rnd() % 64) * CM_PAGE );
+            else store.hold_ns = rnd() % 2 ? CM_INCOMPRESSIBLE_SHORT_NS : CM_INCOMPRESSIBLE_NS;
+        }
         else now += CM_SECOND_NS * (1 + rnd() % 3);
         if (i % 50000 == 0) check_all();
     }
     check_all();
     printf( "random run: %u steps, %llu packed (%llu same, %llu incompressible), %llu restores, "
-            "%llu soft faults, %llu raced, %llu compacted bytes\n", steps, store.st.packed, store.st.same,
-            store.st.incompressible, store.st.restores, store.st.soft_faults, store.st.raced,
-            store.st.compacted_bytes );
+            "%llu soft faults, %llu raced, %llu compacted bytes, %llu let go allocated again\n", steps, store.st.packed,
+            store.st.same, store.st.incompressible, store.st.restores, store.st.soft_faults, store.st.raced,
+            store.st.compacted_bytes, store.st.unheld_new );
     assert( store.st.packed > 100 && store.st.restores > 100 && store.st.soft_faults > 100 && store.st.raced );
 }
 
@@ -705,6 +927,8 @@ int main( int argc, char **argv )
     test_thrash();
     test_pace();
     test_sample();
+    test_hold();
+    test_pace_256();
     test_random( steps );
     reset();
     while (!list_empty( &store.spare_records ))
