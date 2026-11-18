@@ -240,11 +240,16 @@ static char log_file_buffer[64 * 1024];
 static int log_flusher_running;
 
 /* Lines that must reach the SD card even if the process dies right after. */
+/* [STALL] and [WAIT] (stall_watch, on a core of its own) and [HMAP] say where
+ * threads stand and what the mappings refused: a hang can stop log_flusher
+ * too, and an early Mewgenics build left none of them on the card
+ * */
 static int log_line_is_urgent( const char *line )
 {
     return !strncmp( line, "[EXC]", 5 ) || !strncmp( line, "[EXIT]", 6 ) ||
            !strncmp( line, "[FAIL]", 6 ) || !strncmp( line, "[PE32 TEST]", 11 ) ||
-           !strncmp( line, "[DIALOG]", 8 ) ||
+           !strncmp( line, "[DIALOG]", 8 ) || !strncmp( line, "[STALL]", 7 ) || !strncmp( line, "[WAIT]", 6 ) ||
+           !strncmp( line, "[HMAP]", 6 ) ||
            !strncmp( line, "[LIFECYCLE] final", 17 ) || !strncmp( line, "[LIFECYCLE] verdict", 19 );
 }
 
