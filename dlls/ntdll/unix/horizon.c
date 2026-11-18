@@ -22500,13 +22500,13 @@ static void page_out_account( uintptr_t addr, size_t size, unsigned char from, u
     }
 }
 
-/* The range, unmapped already (file_pages_detach), gives its pages to the
- * pool and becomes kind; source is where its pages are. Under mapping_mutex. */
-static int page_out_release( uintptr_t addr, size_t size, const void *source, unsigned char kind )
+/* What giving pages of a backing up needs that may fail for want of memory:
+ * a block of its own taken into the pool, and the mask of its pages given
+ * up. Compression has it when it probes (cmem_take_out_locked), so the
+ * compressing never allocates them where the heap has just said no. Returns
+ * whether the pages go in part (in arenas), or -1 with no memory for it. */
+static int page_out_prepare( struct horizon_backing *backing, const void *source )
 {
-    struct horizon_mapping *mapping = find_overlap_mapping( (void *)addr, size ), *piece;
-    struct horizon_backing *backing = mapping->backing;
-    unsigned char from = mapping->fp_freed;
     BOOL arena = file_pages_in_arena( source );
 
     /* Its first part given up, a block of its own becomes arenas of the pool:
@@ -22522,6 +22522,19 @@ static int page_out_release( uintptr_t addr, size_t size, const void *source, un
     if (arena && !backing->fp_holes &&
         !(backing->fp_holes = calloc( (backing->size / FP_PAGE + 63) / 64, sizeof(*backing->fp_holes) )))
         return -1;
+    return arena;
+}
+
+/* The range, unmapped already (file_pages_detach), gives its pages to the
+ * pool and becomes kind; source is where its pages are. Under mapping_mutex. */
+static int page_out_release( uintptr_t addr, size_t size, const void *source, unsigned char kind )
+{
+    struct horizon_mapping *mapping = find_overlap_mapping( (void *)addr, size ), *piece;
+    struct horizon_backing *backing = mapping->backing;
+    unsigned char from = mapping->fp_freed;
+    int arena = page_out_prepare( backing, source );
+
+    if (arena < 0) return -1;
     if (!(piece = split_backing_mapping_metadata( mapping, (char *)addr, size ))) return -1;
     piece->fp_freed = kind;
     if (arena)
@@ -23300,7 +23313,11 @@ static size_t cmem_take_out_locked( struct horizon_mapping *mapping, char *start
     struct horizon_mapping *piece;
     size_t at;
 
-    if (!(piece = split_backing_mapping_metadata( mapping, start, size )))
+    /* Its records too, and what giving its pages up will need: compressing
+     * it may happen where the runtime's heap has just refused
+     * (horizon_file_pages_native_reclaim), and allocates nothing then. */
+    if (cm_reserve_records( cmem, (unsigned int)(size / CM_CHUNK) ) || page_out_prepare( mapping->backing, heap ) < 0 ||
+        !(piece = split_backing_mapping_metadata( mapping, start, size )))
     {
         cmem_profile.no_memory++;
         return 0;

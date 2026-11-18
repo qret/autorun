@@ -153,6 +153,7 @@ struct cm_store
     size_t stored_bytes;             /* compressed bytes in segments, live */
     size_t segment_bytes;            /* segments held, spare included */
     unsigned int records;
+    unsigned int spare_count;        /* records held ahead (cm_reserve_records) */
     struct cm_stats st;
 };
 
@@ -209,6 +210,7 @@ static inline struct cm_chunk *cm_record( struct cm_store *store, uintptr_t addr
     {
         chunk = LIST_ENTRY( list_head( &store->spare_records ), struct cm_chunk, link );
         list_remove( &chunk->link );
+        store->spare_count--;
     }
     else if (!(chunk = malloc( sizeof(*chunk) ))) return NULL;
     memset( chunk, 0, sizeof(*chunk) );
@@ -226,7 +228,24 @@ static inline void cm_record_free( struct cm_store *store, struct cm_chunk *chun
     rb_remove( &store->chunks, &chunk->entry );
     list_remove( &chunk->link );
     list_add_head( &store->spare_records, &chunk->link );
+    store->spare_count++;
     store->records--;
+}
+
+/* count records held ahead, so that recording them cannot fail later: a
+ * probe has them before the kernel takes its range away. 0, or -1 with no
+ * memory for them. */
+static inline int cm_reserve_records( struct cm_store *store, unsigned int count )
+{
+    while (store->spare_count < count)
+    {
+        struct cm_chunk *chunk = malloc( sizeof(*chunk) );
+
+        if (!chunk) return -1;
+        list_add_head( &store->spare_records, &chunk->link );
+        store->spare_count++;
+    }
+    return 0;
 }
 
 static inline void cm_segment_release( struct cm_store *store, unsigned int index )

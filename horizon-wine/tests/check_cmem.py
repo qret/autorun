@@ -776,9 +776,13 @@ static void *test_malloc( size_t size ) { return fail_malloc ? NULL : malloc( si
 #include "horizon_cmem.h"
 #undef malloc
 ''' + horizon[horizon.index('enum page_out_kind\n'):horizon.index('};', horizon.index('enum page_out_kind\n')) + 2] + r'''
+#include <malloc.h>
+#include "horizon_pool.h"
 struct horizon_backing { void *heap_addr; size_t size; uint64_t *fp_holes; unsigned int refs; };
 struct horizon_mapping { void *addr; size_t size; size_t source_offset; int prot; struct horizon_backing *backing;
                          unsigned char fp_freed, used; };
+static struct horizon_page_pool backing_pages;
+static struct { unsigned long long adopted; } file_pages_profile;
 #define BASE ((uintptr_t)0x40000000)
 #define PAGES 512
 static struct horizon_mapping maps[64];
@@ -809,8 +813,10 @@ static void note_alias_source( const void *source, const void *addr, size_t size
 { (void)source; (void)addr; (void)size; (void)mapped; }
 static void page_out_account( uintptr_t addr, size_t size, unsigned char from, unsigned char to )
 { (void)addr; (void)size; (void)from; (void)to; }
-static int page_out_prepare( struct horizon_backing *b, const void *source )
-{ (void)source; if (fail_malloc) return -1; if (!b->fp_holes) b->fp_holes = calloc( 8, sizeof(uint64_t) ); return 0; }
+static int fail_calloc;
+#define calloc( n, s ) (fail_calloc ? NULL : calloc( n, s ))
+''' + function(horizon, 'static BOOL file_pages_in_arena(') + function(horizon, 'static BOOL file_pages_block_parts(') \
+    + function(horizon, 'static int page_out_prepare(') + r'''
 static struct horizon_mapping *add( uintptr_t addr, size_t size, unsigned char kind )
 {
     unsigned int i;
@@ -867,9 +873,9 @@ static size_t attempt( int split, int unmap, int map, int no_memory )
     memset( kernel_mapped, 1, sizeof(kernel_mapped) );
     if (cmem->records) cm_forget( cmem, BASE, (size_t)PAGES * CM_PAGE );
     add( BASE, (size_t)PAGES * CM_PAGE, PAGE_OUT_NONE );
-    fail_split = split; fail_unmap = unmap; fail_map = map; fail_malloc = no_memory;
+    fail_split = split; fail_unmap = unmap; fail_map = map; fail_malloc = no_memory & 1; fail_calloc = no_memory & 2;
     taken = cmem_take_out_locked( &maps[0], (char *)BASE + 0x80000, 0x80000, 1000 );
-    fail_split = fail_unmap = fail_map = fail_malloc = 0;
+    fail_split = fail_unmap = fail_map = fail_malloc = fail_calloc = 0;
     check_agree();
     return taken;
 }
@@ -878,8 +884,13 @@ int main( void )
 {
     cmem = calloc( 1, sizeof(*cmem) );
     cm_store_init( cmem, &ops, NULL );
-    backing.heap_addr = (void *)(uintptr_t)0x10000000;
+    backing.size = 0x200000;
+    backing.heap_addr = horizon_pages_alloc( &backing_pages, backing.size );
+    assert( attempt( 0, 0, 0, 1 ) == 0 );                          /* no memory for its records */
+    assert( attempt( 0, 0, 0, 2 ) == 0 && !backing.fp_holes );     /* nor for the mask of its pages */
     assert( attempt( 0, 0, 0, 0 ) == 0x80000 );
+    /* What giving its pages up needs is had now, not where the heap refused. */
+    assert( backing.fp_holes && cmem->spare_count == 0 );
     assert( !attempt( 0, 1, 0, 0 ) && cmem_profile.busy == 1 );   /* lent to IPC or a device */
     assert( !attempt( 1, 0, 0, 0 ) );                              /* no memory for the piece */
     assert( !attempt( 1, 0, 1, 0 ) );                              /* ... nor for mapping it back */
@@ -893,7 +904,13 @@ assert result.returncode == 0, result.stdout + result.stderr
 # The early cmem_take_out_locked: unmapped first, the piece made after.
 old_take_out = 'static size_t cmem_take_out_locked( struct horizon_mapping *mapping, char *start, size_t size, uint64_t now )\n{\n    char *heap = (char *)mapping->backing->heap_addr + mapping->source_offset + (start - (char *)mapping->addr);\n    struct horizon_mapping *piece;\n    size_t at;\n\n    if (R_FAILED( svcUnmapProcessCodeMemory( envGetOwnProcessHandle(), (u64)(uintptr_t)start,\n                                             (u64)(uintptr_t)heap, size ) ))\n    {\n        /* Lent to IPC or a device: the kernel keeps it, and so do we, for a while. */\n        for (at = 0; at < size; at += CM_CHUNK)\n        {\n            struct cm_chunk *chunk = cm_record( cmem, (uintptr_t)start + at );\n            if (chunk) cm_keep( cmem, chunk, now + CM_HOT_NS );\n        }\n        cmem_profile.busy++;\n        return 0;\n    }\n    note_alias_source( heap, start, size, FALSE );\n    if (!(piece = split_backing_mapping_metadata( mapping, start, size )))\n    {\n        if (map_code_memory_range( start, heap, size, mapping->prot, ENOMEM )) cmem_profile.remap_failed++;\n        return 0;\n    }\n    piece->fp_freed = PAGE_OUT_PROBE;\n    page_out_account( (uintptr_t)start, size, PAGE_OUT_NONE, PAGE_OUT_PROBE );\n    for (at = 0; at < size; at += CM_CHUNK) cm_probe_note( cmem, (uintptr_t)start + at, now );\n    return size;\n}\n'
 take_out = function(take_out_host, 'static size_t cmem_take_out_locked(')
-take_out_mutants = {'unmapped before the piece is made': (take_out, old_take_out)}
+take_out_mutants = {
+    'unmapped before the piece is made': (take_out, old_take_out),
+    # records made only once the kernel took the range: none, with no memory
+    'no records held ahead': ('cm_reserve_records( cmem, (unsigned int)(size / CM_CHUNK) ) || ', ''),
+    # the mask of pages given up made where the runtime's heap has refused
+    'nothing prepared at the probe': (' || page_out_prepare( mapping->backing, heap ) < 0', ''),
+}
 for name, (old, new) in take_out_mutants.items():
     assert take_out_host.count(old) == 1, name
     result = run_host('take-out-' + name.replace(' ', '-'), take_out_host.replace(old, new))
