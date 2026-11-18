@@ -156,6 +156,18 @@ static void *lazy_commit( void *arg )
     return NULL;
 }
 
+/* Memory the program allocated, marked under virtmemLock while the tree is
+ * held elsewhere: the mark, and letting go what did not compress there, wait
+ * in the ring. */
+static void *allocated_in_wrapper( void *arg )
+{
+    (void)arg;
+    virtmemLock();
+    cmem_mark( game_heap + 0x30000, 0x8000, PAGE_OUT_PROGRAM );
+    virtmemUnlock();
+    return NULL;
+}
+
 /* A game buffer lent to a device under virtmemLock, the tree held elsewhere. */
 static void *lent_to_device( void *arg )
 {
@@ -200,6 +212,26 @@ int main( void )
         assert( heap_map.page_out_flags & PAGE_OUT_KEEP );
         pthread_mutex_unlock( &mapping_mutex );
     }
+    /* Memory allocated again lets go what did not compress there: at once,
+     * or with the mark put off, when it is applied -- under mapping_mutex. */
+    cmem_mark( game_heap + 0x8000, 0x4000, PAGE_OUT_PROGRAM );
+    assert( unheld_from == (uintptr_t)(game_heap + 0x8000) && unheld_to == (uintptr_t)(game_heap + 0xc000) );
+    {
+        pthread_t t;
+
+        unheld_from = unheld_to = 0;
+        pthread_mutex_lock( &mapping_mutex );
+        assert( !pthread_create( &t, NULL, allocated_in_wrapper, NULL ) );
+        pthread_join( t, NULL );
+        assert( !unheld_from );
+        page_out_drain_marks_locked();
+        assert( unheld_from == (uintptr_t)(game_heap + 0x30000) && unheld_to == (uintptr_t)(game_heap + 0x38000) );
+        pthread_mutex_unlock( &mapping_mutex );
+    }
+    /* An exclusion lets nothing go. */
+    unheld_from = unheld_to = 0;
+    horizon_file_pages_exclude( game_heap, 0x1000 );
+    assert( !unheld_from );
     /* Outside virtmemLock a mark is made at once. */
     heap_map.page_out_flags = 0;
     horizon_file_pages_exclude( game_heap, 0x1000 );
@@ -245,6 +277,10 @@ mutants = {
     'depth ignored': ('    if (wine_nx_virtmem_depth) return FALSE;\n', ''),
     # a mark put off and never applied
     'marks put off for ever': ('        cmem_mark_locked( (char *)mark->addr, (char *)mark->addr + mark->size, mark->flag );\n', ''),
+    # memory allocated again keeps what did not compress there
+    'allocation lets nothing go': ('    if (flag & PAGE_OUT_PROGRAM) cmem_unhold_locked( cursor, end - cursor );\n', ''),
+    # ... or lets it go for an exclusion too
+    'an exclusion lets go': ('    if (flag & PAGE_OUT_PROGRAM) cmem_unhold_locked(', '    if (flag) cmem_unhold_locked('),
 }
 for name, (old, new) in mutants.items():
     assert fixture.count(old) == 1, name
