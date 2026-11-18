@@ -107,6 +107,7 @@ uint64_t wine_nx_box64_arena_bytes = 16ull << 20;
 /* [FILEPAGE], written after [MEMUSE], is check_file_pages.py's. */
 static int horizon_file_pages_report( char *text, size_t size ) { (void)text; (void)size; return 0; }
 static int horizon_cmem_report( char *text, size_t size ) { (void)text; (void)size; return 0; }
+static void runtime_cmem_memory_keep( void ) {}
 static char line[1024];
 #define log_line(...) snprintf( line, sizeof(line), __VA_ARGS__ )
 ''' + reserve + r'''

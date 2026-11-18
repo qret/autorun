@@ -172,6 +172,17 @@ extern int horizon_cmem_configure( int on, char *line, size_t size );
 extern int horizon_cmem_report( char *line, size_t size );
 extern int horizon_cmem_crash_line( char *line, size_t size );
 static int runtime_compress_memory = 1;
+/* What compression needed in the game's last run, kept for the next
+ * (horizon_cmem_learn): beside its settings, <exe>.wine-nx-memory.txt (or in
+ * program-settings for a game on a USB drive), Autorun's file and not the
+ * game's. A file of its own and not a key of the settings: it is written as
+ * the game runs, every time the need grows, and a run that ends badly then
+ * spoils nothing the player chose, nor races the launcher saving them. */
+extern void horizon_cmem_learn( unsigned long long need_mb, unsigned int saved_pct );
+extern int horizon_cmem_memory( unsigned long long *need_mb, unsigned int *saved_pct );
+static char runtime_cmem_memory_path[540];
+static unsigned long long runtime_cmem_need_kept;
+
 extern void wine_nx_sd_cache_flush(void);
 #ifdef WINE_NX_USB_STORAGE
 extern int wine_nx_usb_list( struct wine_nx_launcher_usb_volume *volumes, int max );
@@ -293,6 +304,54 @@ static void runtime_alternate_clean(void)
  * kept there would be stuck in the same place and say nothing, which is what a
  * hang looked like until now. */
 static void log_line( const char *fmt, ... ) __attribute__((format(printf,1,2)));
+
+static void runtime_cmem_memory_path_for( const char *target )
+{
+    static const char suffix[] = ".wine-nx.txt";
+    char path[sizeof(runtime_cmem_memory_path)];
+    size_t length;
+
+    runtime_cmem_memory_path[0] = 0;
+    if (target[1] == ':' || !launcher_program_settings_path( RUNTIME_DIR, target, path, sizeof(path) - 8 )) return;
+    length = strlen( path );
+    if (length < sizeof(suffix) - 1 || strcmp( path + length - (sizeof(suffix) - 1), suffix )) return;
+    snprintf( runtime_cmem_memory_path, sizeof(runtime_cmem_memory_path), "%.*s.wine-nx-memory.txt",
+              (int)(length - (sizeof(suffix) - 1)), path );
+}
+
+/* need_mb=<MB> saved_pct=<%>: read before compression is configured. */
+static void runtime_cmem_memory_load( void )
+{
+    unsigned long long need = 0;
+    unsigned int saved = 0;
+    FILE *file;
+
+    if (!runtime_cmem_memory_path[0] || !(file = fopen( runtime_cmem_memory_path, "r" ))) return;
+    if (fscanf( file, "need_mb=%llu saved_pct=%u", &need, &saved ) == 2 && need && saved <= 100)
+    {
+        horizon_cmem_learn( need, saved );
+        runtime_cmem_need_kept = need;
+    }
+    fclose( file );
+}
+
+/* Every 10 s beside [CMEM]: what this run needed, once it grew by 32 MB. */
+static void runtime_cmem_memory_keep( void )
+{
+    unsigned long long need;
+    unsigned int saved;
+    FILE *file;
+
+    if (!runtime_cmem_memory_path[0] || !horizon_cmem_memory( &need, &saved ) ||
+        need < runtime_cmem_need_kept + 32) return;
+    if (!(file = fopen( runtime_cmem_memory_path, "w" ))) return;
+    fprintf( file, "need_mb=%llu saved_pct=%u\n", need, saved );
+    fclose( file );
+    runtime_cmem_need_kept = need;
+    wine_nx_sd_cache_flush();
+    log_line( "[CMEM] kept for the next run: compression needed %llu MB, saving %u %% of what it compressed (%s)",
+              need, saved, runtime_cmem_memory_path );
+}
 
 #ifdef WINE_NX_SWAP_POC
 static void runtime_report_swap_io(void)
@@ -1845,6 +1904,7 @@ static void runtime_report_interpreter(void)
 
                 if (horizon_file_pages_report( pages, sizeof(pages) )) log_line( "%s", pages );
                 if (horizon_cmem_report( pages, sizeof(pages) )) log_line( "%s", pages );
+                runtime_cmem_memory_keep();
             }
         }
 
@@ -6521,6 +6581,8 @@ int main( int argc, char **argv )
     {
         char line[600];
 
+        runtime_cmem_memory_path_for( target );
+        if (runtime_compress_memory) runtime_cmem_memory_load();
         runtime_compress_memory = horizon_cmem_configure( runtime_compress_memory, line, sizeof(line) );
         log_line( "%s", line );
     }

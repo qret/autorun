@@ -354,6 +354,13 @@ assert '(pace.first_active_ns - pace.start_ns) / CM_SECOND_NS' in report
 # stale=1 unless the numbers were had just now
 assert report.index('int stale = 1;') < report.index('if (!pthread_mutex_trylock( &mapping_mutex ))') < \
     report.index('        stale = 0;')
+# The game's memory: read before compression is configured, kept beside [CMEM].
+configure_site = runtime[runtime.index('runtime_cmem_memory_path_for( target );'):]
+assert configure_site.index('runtime_cmem_memory_load();') < \
+    configure_site.index('horizon_cmem_configure( runtime_compress_memory, line, sizeof(line) )')
+assert runtime.index('if (horizon_cmem_report( pages, sizeof(pages) ))') < runtime.index('runtime_cmem_memory_keep();\n')
+assert '"%.*s.wine-nx-memory.txt"' in function(runtime, 'static void runtime_cmem_memory_path_for(')
+assert 'need < runtime_cmem_need_kept + 32' in function(runtime, 'static void runtime_cmem_memory_keep(')
 assert 'cm_pace_init( &cmem_policy, file_pages_now(), cmem_learned_t_hi_ns );' in function(horizon, 'int horizon_cmem_configure(')
 assert report.index('if (!cmem_active())') < report.index('"[CMEM] on=0"')
 assert 'if (!pthread_mutex_trylock( &mapping_mutex ))' in report  # the log never waits
