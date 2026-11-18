@@ -161,6 +161,7 @@ static void wine_nx_runtime_trace(const char *msg) { puts(msg); }
 static unsigned int horizon_lazy_file_chunks;
 /* File pages are check_file_pages.py's: none is ever given up here. */
 static unsigned long long horizon_file_pages_freed_bytes;
+static int horizon_file_pages_armed;  /* nor anything armed */
 static void *wine_nx_window_address(const void *p) { return (void *)p; }
 static BOOL file_pages_refault_locked(struct horizon_mapping *m, unsigned long long address)
 { (void)m; (void)address; abort(); }
@@ -170,6 +171,7 @@ static int add_lazy_file_mapping(void *p, size_t size, int prot, int fd, off_t o
 { (void)p; (void)size; (void)prot; (void)fd; (void)offset; abort(); }
 '''
 fixture += function('static int add_lazy_mapping_locked(')
+fixture += function('static BOOL horizon_fault_repeats(')
 fixture += function('static BOOL horizon_commit_lazy_fault(')
 fixture += function('static void *horizon_mmap_fixed(')
 fixture += r'''

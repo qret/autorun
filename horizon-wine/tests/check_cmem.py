@@ -17,6 +17,7 @@ Three parts, each with mutants that must fail:
     committed and split into -- the Wine heap's large blocks among them."""
 from pathlib import Path
 import os
+import re
 import subprocess
 import tempfile
 
@@ -93,6 +94,12 @@ mutants = {
                      '    else if (policy->background && free >= low + CM_HYSTERESIS && (heap_free || 1))'),
     # the mark not raised by fast growth
     'growth ignored': ('    return growth > CM_LOW_MIN ? growth : CM_LOW_MIN;', '    return growth > CM_LOW_MIN && 0 ? growth : CM_LOW_MIN;'),
+    # the background compressed the probe's own pages, which a touch
+    # takes away: SIGSEGV in the compressor
+    'the source compressed, not the copy': ('    cm_pack( copy, dst, compress, ctx, packed );',
+                                            '    cm_pack( job->source, dst, compress, ctx, packed );'),
+    # nothing copied under the lock: what is compressed is not the chunk
+    'no copy under the lock': ('            memcpy( copy, job->source, CM_CHUNK );\n', '            (void)copy;\n'),
 }
 for name, (old, new) in mutants.items():
     assert header.count(old) == 1, name
@@ -225,6 +232,14 @@ def wiring_error_of(t):
     rnd = function(h, 'static BOOL cmem_round(')
     if rnd.index('if (background && !cm_paused( cmem, now ))') > rnd.index('cmem_probe_locked('):
         return 'the background probes above the mark'
+    # What is compressed outside the lock is the copy made under it.
+    if 'cm_job_take( cmem, now, CM_PROBE_AGE_NS, cmem_job_begin, NULL, &job, cmem_background_copy )' not in rnd or \
+            'cm_job_pack( &job, cmem_background_copy, ' not in rnd or 'cm_pack(' in rnd or \
+            rnd.index('cm_job_take(') > rnd.index('pthread_mutex_unlock( &mapping_mutex );\n        tick') or \
+            rnd.index('pthread_mutex_unlock( &mapping_mutex );\n        tick') > rnd.index('cm_job_pack('):
+        return 'the background compresses a chunk\'s own pages outside the lock'
+    if 'cm_job_pack( &job, cmem_direct_copy, ' not in function(h, 'static int cmem_pack_locked('):
+        return 'the allocating thread compresses a chunk\'s own pages'
     # A range coming back never compresses anything, and may have the reserve.
     refill = function(h, 'static int page_out_refill_locked(')
     if not (refill.index('page_out_refilling++;') < refill.index('create_backing_locked(') <
@@ -292,6 +307,8 @@ wiring_mutants = {
                            '    if (!cmem_active() || size > CM_CHUNK || !cmem_reserve_count) return NULL;'),
     'read into a compressed range': ('horizon', '    if (cmem_active() && horizon_file_pages_resident( buffer, size )) return;\n', ''),
     'decommit keeps it': ('horizon', '    cmem_forget_locked( addr, size );\n', ''),
+    'the background compresses the source': ('horizon', 'cm_job_pack( &job, cmem_background_copy, ',
+                                             'cm_job_pack( &job, job.source, '),
 }
 for name, (key, old, new) in wiring_mutants.items():
     assert texts[key].count(old) == 1, name
@@ -477,7 +494,8 @@ def run_host(name, text):
     tree.mkdir()
     (tree / 'test.c').write_text(text)
     built = subprocess.run([cc, '-std=gnu11', '-Wall', '-Wextra', '-Werror', '-Wno-unused-function',
-                            '-fsanitize=address,undefined', str(tree / 'test.c'), '-o', str(tree / 'test')],
+                            '-fsanitize=address,undefined', f'-I{unix}', f'-I{root / "include"}',
+                            str(tree / 'test.c'), '-o', str(tree / 'test')],
                            capture_output=True, text=True)
     assert not built.returncode, f'{name} does not build:\n{built.stderr}'
     try:
@@ -577,5 +595,365 @@ for name, (old, new) in bench_mutants.items():
     result = run_bench(name.replace(' ', '-').replace(',', ''), bench_host.replace(old, new))
     assert result.returncode != 0, f'mutant survived: {name}'
     print(f'mutant fails as it should: {name}')
+
+
+# ---- Configuration on the host: the thread the console will make, and what
+# a refusal leaves behind ----
+# Horizon gives an application's threads on cores 0 to 2 no priority below
+# 0x3b (runtime.c, tls_placeholder: build 238 was refused all 96 at 0x3f).
+def maybe(text, head):
+    return function(text, head) if head in text else ''
+
+
+def section(text, first, last):
+    start = text.index(first)
+    return text[start:text.index(last, start) + len(last)]
+
+
+config_host = r'''
+#include <assert.h>
+#include <pthread.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+typedef uint64_t u64;
+typedef uint32_t Result;
+typedef int BOOL;
+#define TRUE 1
+#define FALSE 0
+#define R_FAILED( rc ) ((rc) != 0)
+typedef struct { int unused; } Thread, Mutex, CondVar;
+#include "horizon_pool.h"
+#include "horizon_cmem.h"
+static struct horizon_page_pool backing_pages;
+static pthread_mutex_t mapping_mutex = PTHREAD_MUTEX_INITIALIZER;
+static int horizon_file_pages_armed;
+static u64 ticks;
+static u64 armGetSystemTick( void ) { return ticks += 1000; }
+static u64 armTicksToNs( u64 t ) { return t * 52; }
+static void mutexInit( Mutex *m ) { (void)m; }
+static void condvarInit( CondVar *c ) { (void)c; }
+static int thread_fail, created, started, closed, last_priority, last_core;
+/* Horizon: an application's threads on cores 0 to 2 go no lower than 0x3b. */
+static Result threadCreate( Thread *t, void (*entry)( void * ), void *arg, void *stack, size_t size, int prio, int core )
+{
+    (void)t; (void)entry; (void)arg; (void)stack; (void)size;
+    last_priority = prio;
+    last_core = core;
+    if (prio > 0x3b && core != 3) return 0xe001;  /* InvalidPriority */
+    if (thread_fail == 1) return 0xca01;
+    created++;
+    return 0;
+}
+static Result threadStart( Thread *t ) { (void)t; if (thread_fail == 2) return 0xfa01; started++; return 0; }
+static Result threadClose( Thread *t ) { (void)t; closed++; return 0; }
+static void cmem_worker( void *arg ) { (void)arg; }
+long zstd_live;  /* the compressor's own allocations, cmem_zstd.c built to count them */
+void *test_aligned_alloc( size_t align, size_t size ) { void *p = aligned_alloc( align, size ); if (p) zstd_live++; return p; }
+void test_free( void *p ) { if (p) zstd_live--; free( p ); }
+''' + section(horizon, 'extern int wine_nx_cmem_init(', '\n#define CMEM_')[:-len('#define CMEM_')] \
+    + '\n'.join(line for line in horizon.split('\n') if line.startswith('#define CMEM_')) + '\n' \
+    + section(horizon, 'static int cmem_on;\n', '} cmem_profile;') + '\n' \
+    + function(horizon, 'static void *cmem_segment_alloc(') + '\n' \
+    + function(horizon, 'static void cmem_segment_free(') + '\n' \
+    + 'static const struct cm_segment_ops cmem_segment_ops = { cmem_segment_alloc, cmem_segment_free };\n' \
+    + maybe(horizon, 'static void cmem_segment_free_pages(') + '\n' \
+    + function(horizon, 'static void cmem_refill_locked(') + '\n' \
+    + maybe(horizon, 'static void cmem_teardown(') + '\n' \
+    + function(horizon, 'static int cmem_bench(') + '\n' \
+    + function(horizon, 'int horizon_cmem_configure(') + r'''
+/* After a refusal nothing of compression is left: no store, no buffers, no
+ * pool pages, no compressor, and nothing armed. */
+static void check_nothing_left( const char *line, const char *rc )
+{
+    assert( strstr( line, "off: its thread could not be made" ) && strstr( line, rc ) );
+    assert( !cmem && !cmem_scratch && !cmem_direct_out && !cmem_background_out && !cmem_reserve_count );
+    assert( !backing_pages.active_arenas && !zstd_live );
+    assert( !cmem_on && !horizon_file_pages_armed );
+}
+
+int main( void )
+{
+    char line[700];
+
+    thread_fail = 1;
+    assert( !horizon_cmem_configure( 1, line, sizeof(line) ) );
+    check_nothing_left( line, "rc=0xca01" );
+    thread_fail = 2;
+    assert( !horizon_cmem_configure( 1, line, sizeof(line) ) );
+    check_nothing_left( line, "rc=0xfa01" );
+    assert( closed == 1 );
+    /* As the console does it: the thread is made, at a priority it allows. */
+    thread_fail = 0;
+    created = started = 0;
+    assert( horizon_cmem_configure( 1, line, sizeof(line) ) == 1 );
+    assert( strstr( line, "on=1" ) && cmem && cmem_on && horizon_file_pages_armed && created == 1 && started == 1 );
+    assert( last_priority <= 0x3b );
+    printf( "configuration: the thread at priority %#x on core %d; a refusal leaves nothing behind\n",
+            last_priority, last_core );
+    return 0;
+}
+'''
+
+
+def run_config(name, text):
+    tree = work / ('config-' + name)
+    tree.mkdir()
+    (tree / 'test.c').write_text(text)
+    (tree / 'cmem_zstd.c').write_text(zstd_c)
+    built = subprocess.run([cc, '-std=gnu11', '-Wall', '-Wextra', '-Werror', '-Wno-unused-function',
+                            '-fsanitize=address,undefined', '-c', str(tree / 'cmem_zstd.c'),
+                            '-Daligned_alloc=test_aligned_alloc', '-Dfree=test_free',
+                            '-o', str(tree / 'cmem_zstd.o')], capture_output=True, text=True)
+    assert not built.returncode, f'{name}: cmem_zstd.c does not build:\n{built.stderr}'
+    built = subprocess.run([cc, '-std=gnu11', '-Wall', '-Wextra', '-Werror', '-Wno-unused-function',
+                            '-Wno-unused-variable', '-fsanitize=address,undefined', f'-I{unix}', f'-I{root / "include"}', str(tree / 'test.c'),
+                            str(tree / 'cmem_zstd.o'), '-lzstd', '-pthread', '-o', str(tree / 'test')],
+                           capture_output=True, text=True)
+    assert not built.returncode, f'{name} does not build:\n{built.stderr}'
+    return subprocess.run([str(tree / 'test')], capture_output=True, text=True, timeout=120,
+                          env=dict(os.environ, ASAN_OPTIONS='detect_leaks=1'))
+
+
+result = run_config('original', config_host)
+print(result.stdout, end='')
+assert result.returncode == 0, result.stdout + result.stderr
+config_mutants = {
+    # the priority the console refuses
+    'priority 0x3f': ('0x10000, 0x3b, -2 )', '0x10000, 0x3f, -2 )'),
+    # a refusal leaves the store, its buffers and its pool pages behind
+    'nothing given back': ('    if (why) cmem_teardown();\n', ''),
+    # the compressor's contexts kept
+    'contexts kept': ('    if (wine_nx_cmem_fini) wine_nx_cmem_fini();\n', ''),
+    # [INIT] does not say what the kernel answered
+    'no result code': ('"its thread could not be made (rc=%#x)", rc', '"its thread could not be made (rc=%#x)", 0u'),
+}
+for name, (old, new) in config_mutants.items():
+    assert config_host.count(old) == 1, name
+    result = run_config(name.replace(' ', '-'), config_host.replace(old, new))
+    assert result.returncode != 0, f'mutant survived: {name}'
+    print(f'mutant fails as it should: {name}')
+
+
+# And as text: no thread of horizon.c or runtime.c asks for a priority the
+# console refuses on cores 0 to 2 (or on the default core, -2).
+def thread_priorities(text):
+    for call in re.finditer(r'threadCreate\(([^;]*?)\)\s*\)', text):
+        args = [a.strip() for a in call.group(1).split(',')]
+        yield call.group(0), int(args[5], 0), int(args[6], 0)
+
+
+for name, text in (('horizon.c', horizon), ('runtime.c', runtime)):
+    for call, priority, core in thread_priorities(text):
+        assert priority <= 0x3b or core == 3, f'{name}: {call}: priority {priority:#x} on core {core}'
+assert [p for _, p, _ in thread_priorities(horizon.replace('0x10000, 0x3b, -2 )', '0x10000, 0x3f, -2 )')) if p > 0x3b], \
+    'the priority check sees no thread'
+print('no thread asks for a priority below 0x3b on cores 0 to 2')
+
+
+# ---- A probe that fails half way, and a fault that would repeat for ever
+# ----
+# The real cmem_take_out_locked against a kernel and a heap that refuse. A
+# range the kernel has taken away must be a probe in the tree: one the tree
+# still calls mapped is "handled" by every fault on it with nothing done.
+take_out_host = r'''
+#include <assert.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+typedef uint64_t u64;
+typedef uint32_t Result;
+typedef int BOOL;
+#define TRUE 1
+#define FALSE 0
+#define R_FAILED( rc ) ((rc) != 0)
+#define ENOMEM 12
+static int fail_malloc;
+static void *test_malloc( size_t size ) { return fail_malloc ? NULL : malloc( size ); }
+#define malloc test_malloc
+#include "horizon_cmem.h"
+#undef malloc
+''' + horizon[horizon.index('enum page_out_kind\n'):horizon.index('};', horizon.index('enum page_out_kind\n')) + 2] + r'''
+#include <malloc.h>
+#include "horizon_pool.h"
+struct horizon_backing { void *heap_addr; size_t size; uint64_t *fp_holes; unsigned int refs; };
+struct horizon_mapping { void *addr; size_t size; size_t source_offset; int prot; struct horizon_backing *backing;
+                         unsigned char fp_freed, used; };
+static struct horizon_page_pool backing_pages;
+static struct { unsigned long long adopted; } file_pages_profile;
+#define BASE ((uintptr_t)0x40000000)
+#define PAGES 512
+static struct horizon_mapping maps[64];
+static struct horizon_backing backing;
+static unsigned char kernel_mapped[PAGES];   /* the kernel's view, a page at a time */
+static int fail_split, fail_unmap, fail_map;
+static struct cm_store *cmem;
+static struct { unsigned long long busy, remap_failed, no_memory; } cmem_profile;
+static Result envGetOwnProcessHandle( void ) { return 0; }
+static unsigned int page_of( uintptr_t addr ) { return (unsigned int)((addr - BASE) / CM_PAGE); }
+static Result svcUnmapProcessCodeMemory( Result process, u64 addr, u64 heap, u64 size )
+{
+    u64 at;
+    (void)process; (void)heap;
+    if (fail_unmap) return 0xd401;
+    for (at = addr; at < addr + size; at += CM_PAGE) kernel_mapped[page_of( at )] = 0;
+    return 0;
+}
+static int map_code_memory_range( void *addr, void *source, size_t size, int prot, int err )
+{
+    uintptr_t at;
+    (void)source; (void)prot; (void)err;
+    if (fail_map) return -1;
+    for (at = (uintptr_t)addr; at < (uintptr_t)addr + size; at += CM_PAGE) kernel_mapped[page_of( at )] = 1;
+    return 0;
+}
+static void note_alias_source( const void *source, const void *addr, size_t size, BOOL mapped )
+{ (void)source; (void)addr; (void)size; (void)mapped; }
+static void page_out_account( uintptr_t addr, size_t size, unsigned char from, unsigned char to )
+{ (void)addr; (void)size; (void)from; (void)to; }
+static int fail_calloc;
+#define calloc( n, s ) (fail_calloc ? NULL : calloc( n, s ))
+''' + function(horizon, 'static BOOL file_pages_in_arena(') + function(horizon, 'static BOOL file_pages_block_parts(') \
+    + function(horizon, 'static int page_out_prepare(') + r'''
+static struct horizon_mapping *add( uintptr_t addr, size_t size, unsigned char kind )
+{
+    unsigned int i;
+    for (i = 0; maps[i].used; i++) {}
+    memset( &maps[i], 0, sizeof(maps[i]) );
+    maps[i].used = 1; maps[i].addr = (void *)addr; maps[i].size = size; maps[i].backing = &backing;
+    maps[i].source_offset = addr - BASE; maps[i].fp_freed = kind;
+    return &maps[i];
+}
+static struct horizon_mapping *split_backing_mapping_metadata( struct horizon_mapping *m, char *start, size_t size )
+{
+    uintptr_t from = (uintptr_t)m->addr, to = from + m->size, s = (uintptr_t)start, e = s + size;
+    unsigned char kind = m->fp_freed;
+    if (fail_split) return NULL;
+    m->used = 0;
+    if (from < s) add( from, s - from, kind );
+    if (e < to) add( e, to - e, kind );
+    return add( s, size, kind );
+}
+static unsigned char kind_at( uintptr_t addr )
+{
+    unsigned int i;
+    for (i = 0; i < 64; i++)
+        if (maps[i].used && (uintptr_t)maps[i].addr <= addr && addr < (uintptr_t)maps[i].addr + maps[i].size)
+            return maps[i].fp_freed;
+    abort();
+}
+''' + function(horizon, 'static size_t cmem_take_out_locked(') + r'''
+static void *seg_alloc( void *ctx ) { (void)ctx; return NULL; }
+static void seg_free( void *ctx, void *s ) { (void)ctx; (void)s; }
+static const struct cm_segment_ops ops = { seg_alloc, seg_free };
+
+/* The tree and the kernel agree page by page, and a probe has its records. */
+static void check_agree( void )
+{
+    unsigned int p;
+    for (p = 0; p < PAGES; p++)
+    {
+        unsigned char kind = kind_at( BASE + (uintptr_t)p * CM_PAGE );
+        struct cm_chunk *chunk = cm_find( cmem, BASE + (uintptr_t)p * CM_PAGE );
+        if (kernel_mapped[p] != (kind == PAGE_OUT_NONE))
+        {
+            fprintf( stderr, "page %u: the kernel says %s, the tree %u\n", p, kernel_mapped[p] ? "mapped" : "unmapped", kind );
+            abort();
+        }
+        if (kind == PAGE_OUT_PROBE) assert( chunk && chunk->state == CM_PROBED );
+    }
+}
+
+static size_t attempt( int split, int unmap, int map, int no_memory )
+{
+    size_t taken;
+    memset( maps, 0, sizeof(maps) );
+    memset( kernel_mapped, 1, sizeof(kernel_mapped) );
+    if (cmem->records) cm_forget( cmem, BASE, (size_t)PAGES * CM_PAGE );
+    add( BASE, (size_t)PAGES * CM_PAGE, PAGE_OUT_NONE );
+    fail_split = split; fail_unmap = unmap; fail_map = map; fail_malloc = no_memory & 1; fail_calloc = no_memory & 2;
+    taken = cmem_take_out_locked( &maps[0], (char *)BASE + 0x80000, 0x80000, 1000 );
+    fail_split = fail_unmap = fail_map = fail_malloc = fail_calloc = 0;
+    check_agree();
+    return taken;
+}
+
+int main( void )
+{
+    cmem = calloc( 1, sizeof(*cmem) );
+    cm_store_init( cmem, &ops, NULL );
+    backing.size = 0x200000;
+    backing.heap_addr = horizon_pages_alloc( &backing_pages, backing.size );
+    assert( attempt( 0, 0, 0, 1 ) == 0 );                          /* no memory for its records */
+    assert( attempt( 0, 0, 0, 2 ) == 0 && !backing.fp_holes );     /* nor for the mask of its pages */
+    assert( attempt( 0, 0, 0, 0 ) == 0x80000 );
+    /* What giving its pages up needs is had now, not where the heap refused. */
+    assert( backing.fp_holes && cmem->spare_count == 0 );
+    assert( !attempt( 0, 1, 0, 0 ) && cmem_profile.busy == 1 );   /* lent to IPC or a device */
+    assert( !attempt( 1, 0, 0, 0 ) );                              /* no memory for the piece */
+    assert( !attempt( 1, 0, 1, 0 ) );                              /* ... nor for mapping it back */
+    puts( "probe: the tree and the kernel agree whatever fails" );
+    return 0;
+}
+'''
+result = run_host('take-out', take_out_host)
+print(result.stdout, end='')
+assert result.returncode == 0, result.stdout + result.stderr
+# The early cmem_take_out_locked: unmapped first, the piece made after.
+old_take_out = 'static size_t cmem_take_out_locked( struct horizon_mapping *mapping, char *start, size_t size, uint64_t now )\n{\n    char *heap = (char *)mapping->backing->heap_addr + mapping->source_offset + (start - (char *)mapping->addr);\n    struct horizon_mapping *piece;\n    size_t at;\n\n    if (R_FAILED( svcUnmapProcessCodeMemory( envGetOwnProcessHandle(), (u64)(uintptr_t)start,\n                                             (u64)(uintptr_t)heap, size ) ))\n    {\n        /* Lent to IPC or a device: the kernel keeps it, and so do we, for a while. */\n        for (at = 0; at < size; at += CM_CHUNK)\n        {\n            struct cm_chunk *chunk = cm_record( cmem, (uintptr_t)start + at );\n            if (chunk) cm_keep( cmem, chunk, now + CM_HOT_NS );\n        }\n        cmem_profile.busy++;\n        return 0;\n    }\n    note_alias_source( heap, start, size, FALSE );\n    if (!(piece = split_backing_mapping_metadata( mapping, start, size )))\n    {\n        if (map_code_memory_range( start, heap, size, mapping->prot, ENOMEM )) cmem_profile.remap_failed++;\n        return 0;\n    }\n    piece->fp_freed = PAGE_OUT_PROBE;\n    page_out_account( (uintptr_t)start, size, PAGE_OUT_NONE, PAGE_OUT_PROBE );\n    for (at = 0; at < size; at += CM_CHUNK) cm_probe_note( cmem, (uintptr_t)start + at, now );\n    return size;\n}\n'
+take_out = function(take_out_host, 'static size_t cmem_take_out_locked(')
+take_out_mutants = {
+    'unmapped before the piece is made': (take_out, old_take_out),
+    # records made only once the kernel took the range: none, with no memory
+    'no records held ahead': ('cm_reserve_records( cmem, (unsigned int)(size / CM_CHUNK) ) || ', ''),
+    # the mask of pages given up made where the runtime's heap has refused
+    'nothing prepared at the probe': (' || page_out_prepare( mapping->backing, heap ) < 0', ''),
+}
+for name, (old, new) in take_out_mutants.items():
+    assert take_out_host.count(old) == 1, name
+    result = run_host('take-out-' + name.replace(' ', '-'), take_out_host.replace(old, new))
+    assert result.returncode != 0, f'mutant survived: {name}'
+    print(f'mutant fails as it should: {name}')
+
+# The fault handler: a fault that repeats at one address on memory the tree
+# says is mapped ends the run with a reason after 256 tries, armed only.
+repeats_host = r'''
+#include <assert.h>
+#include <stdio.h>
+typedef int BOOL;
+#define TRUE 1
+#define FALSE 0
+''' + maybe(horizon, 'static BOOL horizon_fault_repeats(') + r'''
+int main( void )
+{
+    unsigned int i;
+    for (i = 0; i < 257; i++) assert( !horizon_fault_repeats( 0x5000123 ) );  /* the first and 256 repeats */
+    assert( horizon_fault_repeats( 0x5000123 ) );
+    assert( horizon_fault_repeats( 0x5000ff0 ) );          /* the same page */
+    assert( !horizon_fault_repeats( 0x7000000 ) );         /* another address starts again */
+    for (i = 0; i < 255; i++) assert( !horizon_fault_repeats( 0x7000000 ) );
+    assert( !horizon_fault_repeats( 0x5000123 ) );
+    puts( "a fault repeating at one address is given up after 256 tries" );
+    return 0;
+}
+'''
+result = run_host('repeats', repeats_host)
+print(result.stdout, end='')
+assert result.returncode == 0, result.stdout + result.stderr
+repeat_mutants = {
+    'repeats never counted': ('    return __atomic_add_fetch( &repeats, 1, __ATOMIC_RELAXED ) > 256;',
+                              '    return __atomic_add_fetch( &repeats, 1, __ATOMIC_RELAXED ) > 256 && 0;'),
+    'the count never restarts': ('        __atomic_store_n( &repeats, 0, __ATOMIC_RELAXED );\n', ''),
+}
+for name, (old, new) in repeat_mutants.items():
+    assert repeats_host.count(old) == 1, name
+    result = run_host('repeats-' + name.replace(' ', '-'), repeats_host.replace(old, new))
+    assert result.returncode != 0, f'mutant survived: {name}'
+    print(f'mutant fails as it should: {name}')
+fault = function(horizon, 'static BOOL horizon_commit_lazy_fault(')
+assert ('        else if (handled && __atomic_load_n( &horizon_file_pages_armed, __ATOMIC_RELAXED ) &&\n'
+        '                 horizon_fault_repeats( address ))') in fault, 'the handler does not count repeats'
 
 print(f'Compressed memory check passed; scratch in {work}')

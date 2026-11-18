@@ -524,6 +524,7 @@ static unsigned long long page_out_bytes[8];
     + maybe(horizon, 'static BOOL file_pages_block_parts(') + '\n' \
     + function(horizon, 'static int file_pages_piece(') + '\n' \
     + function(horizon, 'static void page_out_account(') + '\n' \
+    + function(horizon, 'static int page_out_prepare(') + '\n' \
     + function(horizon, 'static int page_out_release(') + '\n' \
     + function(horizon, 'static int file_pages_release(') + '\n' \
     + function(horizon, 'static void file_pages_free_kept(') + r"""
@@ -671,7 +672,8 @@ for name, (old, new) in block_mutants.items():
     print(f'mutant fails as it should: {name}')
 # The pool takes a block in only here, and only a reclaim, armed, gets here.
 assert horizon.count('horizon_pages_adopt(') == 1
-assert 'horizon_pages_adopt(' in function(horizon, 'static int page_out_release(')
+assert 'horizon_pages_adopt(' in function(horizon, 'static int page_out_prepare(')
+assert 'int arena = page_out_prepare( backing, source );' in function(horizon, 'static int page_out_release(')
 assert 'return page_out_release( addr, size, source, PAGE_OUT_FILE );' in function(horizon, 'static int file_pages_release(')
 assert horizon.count('file_pages_release, file_pages_usable') == 2
 

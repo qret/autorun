@@ -12,6 +12,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/mman.h>
 #include <zstd.h>
 #include "horizon_cmem.h"
 
@@ -58,11 +59,52 @@ static void seg_free( void *ctx, void *segment )
 
 static const struct cm_segment_ops seg_ops = { seg_alloc, seg_free };
 
+static void fault( unsigned int page );
+/* A touch that lands while the background compresses, from inside the
+ * compressor, before it reads: the chunk is mapped back, and its source
+ * pages are taken away as the kernel takes an alias's source. */
+static int touch_in_compress = -1;
+
 static size_t compress( void *ctx, void *dst, size_t capacity, const void *src, size_t size )
 {
-    size_t length = ZSTD_compressCCtx( cctx, dst, capacity, src, size, 1 );
+    size_t length;
+
     (void)ctx;
+    if (touch_in_compress >= 0)
+    {
+        unsigned int page = (unsigned int)touch_in_compress;
+        touch_in_compress = -1;
+        fault( page );
+    }
+    length = ZSTD_compressCCtx( cctx, dst, capacity, src, size, 1 );
     return ZSTD_isError( length ) ? 0 : length;
+}
+
+/* A probe's pages, as the kernel has them: readable until the chunk is mapped
+ * back, then nobody's (retired, given back at reset). */
+static void *retired[4096];
+static unsigned int retired_count;
+
+static unsigned char *backing_alloc( void )
+{
+    void *pages = mmap( NULL, CM_CHUNK, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0 );
+    assert( pages != MAP_FAILED );
+    return pages;
+}
+
+static void backing_mapped_back( unsigned int c )
+{
+    assert( !mprotect( backing[c], CM_CHUNK, PROT_NONE ) );
+    if (retired_count == 4096)
+        while (retired_count) munmap( retired[--retired_count], CM_CHUNK );
+    retired[retired_count++] = backing[c];
+    backing[c] = NULL;
+}
+
+static void backing_free( unsigned int c )
+{
+    munmap( backing[c], CM_CHUNK );
+    backing[c] = NULL;
 }
 
 static int decompress( void *ctx, void *dst, size_t size, const void *src, size_t length )
@@ -103,7 +145,7 @@ static int probe( unsigned int c )
 
     for (p = 0; p < CM_CHUNK_PAGES; p++) if (page_state[c * CM_CHUNK_PAGES + p] != MAPPED) return 0;
     if (!cm_candidate( &store, chunk_addr( c ), now )) return 0;
-    backing[c] = aligned_alloc( 4096, CM_CHUNK );
+    backing[c] = backing_alloc();
     memcpy( backing[c], guest + (size_t)c * CM_CHUNK, CM_CHUNK );
     memset( guest + (size_t)c * CM_CHUNK, POISON, CM_CHUNK );
     for (p = 0; p < CM_CHUNK_PAGES; p++) page_state[c * CM_CHUNK_PAGES + p] = PROBED;
@@ -115,8 +157,7 @@ static void free_backing_if_unused( unsigned int c )
 {
     unsigned int p;
     for (p = 0; p < CM_CHUNK_PAGES; p++) if (page_state[c * CM_CHUNK_PAGES + p] == PROBED) return;
-    free( backing[c] );
-    backing[c] = NULL;
+    backing_free( c );
 }
 
 /* A fault on a page given up: a probed range comes back as it was, a
@@ -135,8 +176,7 @@ static void fault( unsigned int page )
             memcpy( page_ptr( q ), backing[c] + p * CM_PAGE, CM_PAGE );
             page_state[q] = MAPPED;
         }
-        free( backing[c] );
-        backing[c] = NULL;
+        backing_mapped_back( c );
         cm_touched( &store, chunk_addr( c ), now );
         return;
     }
@@ -157,24 +197,35 @@ static void fault( unsigned int page )
     cm_restored( &store, (uintptr_t)page_ptr( first ), (size_t)(last - first) * CM_PAGE, now );
 }
 
-/* The background's step: compress one probed chunk old enough, with a touch
- * landing during the compression now and then. */
+/* cm_job_begin_fn: the probe's pages, if it still has them all. */
+static int job_begin( void *ctx, struct cm_job *job )
+{
+    unsigned int c = (unsigned int)((job->addr - (uintptr_t)guest) / CM_CHUNK);
+
+    (void)ctx;
+    if (!backing[c]) return -1;
+    job->source = backing[c];
+    return 0;
+}
+
+/* The background's step, as horizon.c's cmem_round takes it: under the lock
+ * the chunk and a copy of it, outside it the compression -- with a touch
+ * landing in it now and then -- and under the lock again the result. */
 static int pack_one( uint64_t min_age, int touch_during )
 {
-    struct cm_chunk *chunk = cm_pack_next( &store, now, min_age );
+    static unsigned char copy[CM_CHUNK];
+    struct cm_chunk *chunk;
     struct cm_packed packed;
-    uintptr_t addr;
-    uint32_t attempt;
+    struct cm_job job;
     unsigned int c, p;
     int ret;
 
-    if (!chunk) return 0;
-    addr = chunk->addr;
-    attempt = chunk->attempt;
-    c = (unsigned int)((addr - (uintptr_t)guest) / CM_CHUNK);
-    cm_pack( backing[c], packed_buf, compress, NULL, &packed );   /* outside the lock */
-    if (touch_during) fault( c * CM_CHUNK_PAGES );
-    if (!(chunk = cm_pack_find( &store, addr, attempt ))) return 1;
+    if (!cm_job_take( &store, now, min_age, job_begin, NULL, &job, copy )) return 0;
+    c = (unsigned int)((job.addr - (uintptr_t)guest) / CM_CHUNK);
+    if (touch_during) touch_in_compress = (int)(c * CM_CHUNK_PAGES);
+    cm_job_pack( &job, copy, packed_buf, compress, NULL, &packed );   /* outside the lock */
+    touch_in_compress = -1;
+    if (!(chunk = cm_pack_find( &store, job.addr, job.attempt ))) return 1;
     ret = cm_store_packed( &store, chunk, &packed, packed_buf, now );
     if (ret == 1)
     {
@@ -191,8 +242,7 @@ static int pack_one( uint64_t min_age, int touch_during )
     else if (!ret)
     {
         for (p = 0; p < CM_CHUNK_PAGES; p++) page_state[c * CM_CHUNK_PAGES + p] = OUT;
-        free( backing[c] );
-        backing[c] = NULL;
+        backing_free( c );
     }
     return 1;
 }
@@ -218,6 +268,7 @@ static void reset(void)
     check_all();
     cm_forget( &store, (uintptr_t)guest, (size_t)CHUNKS * CM_CHUNK );
     for (c = 0; c < CHUNKS; c++) assert( !backing[c] );
+    while (retired_count) munmap( retired[--retired_count], CM_CHUNK );
     while (!list_empty( &store.spare_records ))
     {
         struct cm_chunk *chunk = LIST_ENTRY( list_head( &store.spare_records ), struct cm_chunk, link );

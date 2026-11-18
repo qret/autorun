@@ -17,7 +17,23 @@
 
 static ZSTD_CCtx *contexts[2];
 static ZSTD_DCtx *unpacker;
+static void *memory[3];
 static size_t context_bytes;
+
+/* Gives the contexts back: compression could not start after all. */
+void wine_nx_cmem_fini( void )
+{
+    unsigned int i;
+
+    for (i = 0; i < 3; i++)
+    {
+        free( memory[i] );
+        memory[i] = NULL;
+    }
+    contexts[0] = contexts[1] = NULL;
+    unpacker = NULL;
+    context_bytes = 0;
+}
 
 /* 0 once every context is there; the size they took in *bytes. */
 int wine_nx_cmem_init( size_t *bytes )
@@ -29,25 +45,21 @@ int wine_nx_cmem_init( size_t *bytes )
     if (unpacker) goto done;
     for (i = 0; i < 2; i++)
     {
-        void *memory = aligned_alloc( 64, (size + 63) & ~(size_t)63 );
-
-        if (!memory || !(contexts[i] = ZSTD_initStaticCCtx( memory, size )))
+        if (!(memory[i] = aligned_alloc( 64, (size + 63) & ~(size_t)63 )) ||
+            !(contexts[i] = ZSTD_initStaticCCtx( memory[i], size )))
         {
-            free( memory );
+            wine_nx_cmem_fini();
             return -1;
         }
         context_bytes += size;
     }
+    if (!(memory[2] = aligned_alloc( 64, (dsize + 63) & ~(size_t)63 )) ||
+        !(unpacker = ZSTD_initStaticDCtx( memory[2], dsize )))
     {
-        void *memory = aligned_alloc( 64, (dsize + 63) & ~(size_t)63 );
-
-        if (!memory || !(unpacker = ZSTD_initStaticDCtx( memory, dsize )))
-        {
-            free( memory );
-            return -1;
-        }
-        context_bytes += dsize;
+        wine_nx_cmem_fini();
+        return -1;
     }
+    context_bytes += dsize;
 done:
     if (bytes) *bytes = context_bytes;
     return 0;
