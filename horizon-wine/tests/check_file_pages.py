@@ -160,7 +160,8 @@ done = read[read.index('\ndone:'):]
 assert done.index('horizon_file_pages_note( buffer, total, unix_handle, file_pages_offset );') \
     < done.index('if (needs_close) close( unix_handle );')
 prepare = function(horizon, 'void horizon_file_pages_prepare_read(')
-assert prepare.index('fp_freed_in(') < prepare.index('fp_forget(') < prepare.index('horizon_file_pages_resident(')
+loop = prepare[prepare.index('for (tries = 0; tries < 4; tries++)'):]
+assert loop.index('fp_freed_in(') < loop.index('fp_forget(') < loop.index('horizon_file_pages_resident(')
 # The socket service writes received data without faulting.
 recv = function(socket_c, 'static NTSTATUS try_recv(')
 assert recv.index('horizon_touch_buffer( async->iov[i].iov_base, async->iov[i].iov_len );') \

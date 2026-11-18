@@ -105,6 +105,10 @@
 #include "wine/debug.h"
 
 #ifdef __SWITCH__
+/* Compressed memory (horizon.c): what the program allocated, and what it must
+ * never take. Both do nothing until a game starts with it on. */
+extern void horizon_cmem_track( const void *addr, size_t size );
+extern void horizon_cmem_exclude( const void *addr, size_t size );
 #ifndef PATH_MAX
 #define PATH_MAX 4096
 #endif
@@ -5378,6 +5382,8 @@ struct thread_data *virtual_alloc_first_thread_data(void)
     }
 #if defined(__SWITCH__) && defined(WINE_NX_SWAP_POC)
     horizon_swap_exclude( view->base, view->size );
+#elif defined(__SWITCH__)
+    horizon_cmem_exclude( view->base, view->size );
 #endif
     thread_data = init_thread_data( view->base );
     pthread_setspecific( thread_data_key, thread_data );
@@ -5433,6 +5439,9 @@ void virtual_alloc_first_teb(void)
 #if defined(__SWITCH__) && defined(WINE_NX_SWAP_POC)
     horizon_swap_exclude( teb_block, 16 * teb_block_size );
     horizon_swap_exclude( user_shared_data, page_size );
+#elif defined(__SWITCH__)
+    horizon_cmem_exclude( teb_block, 16 * teb_block_size );
+    horizon_cmem_exclude( user_shared_data, page_size );
 #endif
 
     if (arm64ec_view) peb->EcCodeBitMap = arm64ec_view->base;
@@ -5478,6 +5487,8 @@ NTSTATUS virtual_alloc_teb( struct thread_data *data )
             teb_block_pos = 32;
 #if defined(__SWITCH__) && defined(WINE_NX_SWAP_POC)
             horizon_swap_exclude( teb_block, 32 * teb_block_size );
+#elif defined(__SWITCH__)
+            horizon_cmem_exclude( teb_block, 32 * teb_block_size );
 #endif
         }
         ptr = ((char *)teb_block + --teb_block_pos * teb_block_size);
@@ -5528,6 +5539,8 @@ struct thread_data *virtual_alloc_thread_data(void)
     {
 #if defined(__SWITCH__) && defined(WINE_NX_SWAP_POC)
         horizon_swap_exclude( view->base, view->size );
+#elif defined(__SWITCH__)
+        horizon_cmem_exclude( view->base, view->size );
 #endif
         data = init_thread_data( view->base );
         VIRTUAL_DEBUG_DUMP_VIEW( view );
@@ -5827,6 +5840,8 @@ NTSTATUS virtual_alloc_thread_stack( INITIAL_TEB *stack, ULONG_PTR limit_low, UL
 
 #if defined(__SWITCH__) && defined(WINE_NX_SWAP_POC)
     horizon_swap_exclude( view->base, view->size );
+#elif defined(__SWITCH__)
+    horizon_cmem_exclude( view->base, view->size );
 #endif
 #ifdef VALGRIND_STACK_REGISTER
     VALGRIND_STACK_REGISTER( view->base, (char *)view->base + view->size );
@@ -6819,6 +6834,17 @@ static NTSTATUS allocate_virtual_memory( void **ret, SIZE_T *size_ptr, ULONG typ
         !(protect & (PAGE_GUARD | PAGE_NOCACHE | PAGE_WRITECOMBINE)) &&
         !(attributes & MEM_EXTENDED_PARAMETER_EC_CODE))
         horizon_swap_track( base, size );
+#elif defined(__SWITCH__)
+    /* Compressed memory takes only what the program allocated (horizon.c,
+     * horizon_cmem_track): the conditions of the SD swap's tracking above. */
+    if (!status && (protect & PAGE_GUARD)) horizon_cmem_exclude( view->base, view->size );
+    if (!status && (type & (MEM_RESERVE | MEM_COMMIT)) && !(type & MEM_WRITE_WATCH) &&
+        is_view_valloc( view ) &&
+        !(view->protect & (VPROT_SYSTEM | VPROT_WRITEWATCH | VPROT_GUARD |
+                           VPROT_PLACEHOLDER | VPROT_FREE_PLACEHOLDER | SEC_NOCACHE)) &&
+        !(protect & (PAGE_GUARD | PAGE_NOCACHE | PAGE_WRITECOMBINE)) &&
+        !(attributes & MEM_EXTENDED_PARAMETER_EC_CODE))
+        horizon_cmem_track( base, size );
 #endif
 
     if (!status) VIRTUAL_DEBUG_DUMP_VIEW( view );
@@ -7264,6 +7290,9 @@ NTSTATUS WINAPI NtProtectVirtualMemory( HANDLE process, PVOID *addr_ptr, SIZE_T 
 #if defined(__SWITCH__) && defined(WINE_NX_SWAP_POC)
     if (!status && (new_prot & PAGE_GUARD)) horizon_swap_exclude( view->base, view->size );
     else if (!status && (new_prot & (PAGE_NOCACHE | PAGE_WRITECOMBINE))) horizon_swap_exclude( base, size );
+#elif defined(__SWITCH__)
+    if (!status && (new_prot & PAGE_GUARD)) horizon_cmem_exclude( view->base, view->size );
+    else if (!status && (new_prot & (PAGE_NOCACHE | PAGE_WRITECOMBINE))) horizon_cmem_exclude( base, size );
 #endif
 
     server_leave_uninterrupted_section( &virtual_mutex, &sigset );

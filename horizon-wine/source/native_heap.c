@@ -34,7 +34,8 @@ static int ballast_give( struct _reent *reent, size_t size );
 
 /* File pages (dlls/ntdll/unix/horizon.c): memory a game read from its files
  * and left as it was, given up -- the arenas that empties handed back to this
- * heap -- before the reserve goes. Only when mapping_mutex is free: the
+ * heap -- before the reserve goes; then memory it left untouched, compressed
+ * into the segment held ahead for it. Only when mapping_mutex is free: the
  * caller may hold this heap's lock, which its holder may be waiting for. */
 extern size_t horizon_file_pages_native_reclaim( size_t size ) __attribute__((weak));
 static int file_pages_give( size_t size )
