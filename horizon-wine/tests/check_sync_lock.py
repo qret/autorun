@@ -291,7 +291,7 @@ for name, (old, new) in {
     must_fail('[SYNC] lock, ' + name, lambda: lock_run(re.sub(r'\W+', '-', name), mutate(counting, name, old, new)))
 
 # 3. The lock boost on a mocked kernel.
-boost_names = ('wine_nx_lock_boost_configure', 'lock_boost_begin', 'lock_boost_end', 'lock_boost_arbitrate_lock',
+boost_names = ('wine_nx_lock_boost_configure', 'lock_wait_counted', 'lock_boost_begin', 'lock_boost_end', 'lock_boost_arbitrate_lock',
                'lock_boost_wait_key', 'wine_nx_lock_boost_arbitrate_lock', 'wine_nx_lock_boost_wait_key',
                'offload_claimed_locked', 'offload_thread_locked', 'restore_claimed_locked', 'restore_thread_locked')
 # Wrapped where the memory is kept resident (file_pages_native.c, or
@@ -393,6 +393,8 @@ int main(void) {
     /* Off until the settings are read. */
     lock_wait();
     assert(seen_priority == 59 && prio[1] == 59 && waits() == 1 && !boosted());
+    /* By priority only once a game runs ([SYNC] wakes). */
+    for (int i = 0; i < NX_LOCK_WAIT_BUCKETS; i++) assert(!wine_nx_lock_boost_stats.by_priority[i]);
     wine_nx_lock_boost_configure(1);
     assert(strstr(last_line, "[SYNC] lock boost on"));
     /* At 59: the wait at 58, back to 59, the word free again; both wrappers. */
@@ -401,6 +403,22 @@ int main(void) {
     cond_wait();
     assert(seen_priority == 58 && prio[1] == 59 && registry[0].boost == NX_LOCK_BOOST_IDLE);
     assert(waits() == 3 && boosted() == 2);
+    /* Counted under the priority read before the boost: 59, not 58. */
+    assert(wine_nx_lock_boost_stats.by_priority[NX_LOCK_WAIT_59] == 2);
+    /* Read again only every NX_LOCK_WAIT_PRIORITY_EVERY waits of the thread. */
+    prio[1] = 57; lock_wait_reads = 0;
+    lock_wait();
+    assert(wine_nx_lock_boost_stats.by_priority[NX_LOCK_WAIT_57] == 1);
+    prio[1] = 63;
+    lock_wait();
+    assert(wine_nx_lock_boost_stats.by_priority[NX_LOCK_WAIT_57] == 2 && !wine_nx_lock_boost_stats.by_priority[NX_LOCK_WAIT_63]);
+    lock_wait_reads = NX_LOCK_WAIT_PRIORITY_EVERY;
+    lock_wait();
+    assert(wine_nx_lock_boost_stats.by_priority[NX_LOCK_WAIT_63] == 1);
+    prio[1] = 44; lock_wait_reads = 0;
+    lock_wait();
+    assert(wine_nx_lock_boost_stats.by_priority[NX_LOCK_WAIT_OTHER] == 1 && waits() == 7 && boosted() == 2);
+    prio[1] = 59; lock_wait_reads = 0;
     /* Other priorities keep theirs: the server, audio, the profiler, core 3. */
     s32 others[] = { 57, 56, 36, 63, 44, 58 };
     for (unsigned i = 0; i < sizeof(others) / sizeof(others[0]); i++) {
@@ -498,6 +516,7 @@ def boost_run(name, text):
     shapes = between(text, 'enum nx_shader_affinity', '/* horizon.c:', inclusive=False)
     part = shapes + 'static __thread struct nx_prof_thread *self_thread;\nstatic int four_cores_enabled;\n'
     part += 'static int lock_boost_enabled;\nstruct nx_lock_boost_stats wine_nx_lock_boost_stats;\n'
+    part += between(text, 'static int lock_waits_by_priority;', 'static __thread int lock_wait_bucket;\n')
     part += ''.join(function(text, f) for f in boost_names)
     return compile_run('boost-' + name, {'horizon_sync_lock.h': lock_h, 'test.c': boost_fixture + part + boost_tests},
                        asan)
@@ -540,6 +559,11 @@ for name, (old, new) in {
     'restore ignores the word': ('    if (helper && !nx_lock_boost_claim( &thread->boost, NX_LOCK_BOOST_SETTING )) return 0;\n', ''),
     'lent priority kept': ("    if (thread->kind == 'w') thread->app_priority = nx_lock_boost_base( thread->app_priority );\n", ''),
     '58 used where not allowed': ('!(priorities & (1ull << NX_LOCK_BOOST_TO))', '!(priorities & 1)'),
+    'waits by priority before the game': ('    if (!__atomic_load_n( &lock_waits_by_priority, __ATOMIC_RELAXED )) return;\n', ''),
+    'priority never read again': ('if (!(lock_wait_reads++ % NX_LOCK_WAIT_PRIORITY_EVERY))', 'if (!lock_wait_reads++)'),
+    'counted under another priority': ('? nx_lock_wait_bucket( priority ) : NX_LOCK_WAIT_OTHER;',
+                                 '? nx_lock_wait_bucket( priority - 1 ) : NX_LOCK_WAIT_OTHER;'),
+    'never armed': ('    __atomic_store_n( &lock_waits_by_priority, 1, __ATOMIC_RELAXED );\n', ''),
 }.items():
     must_fail('lock boost, ' + name, lambda: boost_run(re.sub(r'\W+', '-', name), mutate(profile, name, old, new)))
 

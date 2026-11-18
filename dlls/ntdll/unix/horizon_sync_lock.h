@@ -68,11 +68,52 @@ static inline int nx_lock_boost_base( int priority )
     return priority < NX_LOCK_BOOST_FROM ? NX_LOCK_BOOST_FROM : priority;
 }
 
+/* The priority a lock wait is counted under in [SYNC] wakes: the server's
+ * threads (57), the program's (59), graphics workers on core 3 (63), any other
+ * (a lent 58, the audio feeder, Mesa's own threads). */
+enum nx_lock_wait_bucket
+{
+    NX_LOCK_WAIT_57,
+    NX_LOCK_WAIT_59,
+    NX_LOCK_WAIT_63,
+    NX_LOCK_WAIT_OTHER,
+    NX_LOCK_WAIT_BUCKETS
+};
+
+static inline int nx_lock_wait_bucket( int priority )
+{
+    switch (priority)
+    {
+    case 57: return NX_LOCK_WAIT_57;
+    case 59: return NX_LOCK_WAIT_59;
+    case 63: return NX_LOCK_WAIT_63;
+    default: return NX_LOCK_WAIT_OTHER;
+    }
+}
+
+/* A thread reads its priority again after this many of its lock waits: a
+ * system call on each of 170,000 waits a second would cost more than what it
+ * counts, and a priority changes seldom (the balancer's 63 and back). */
+#define NX_LOCK_WAIT_PRIORITY_EVERY 256
+
 /* Waits through the lock boost's wrappers: every libnx mutex and condition
- * variable wait with contention, boosted or not. */
+ * variable wait with contention, boosted or not, and the same waits by the
+ * waiting thread's priority once a game runs. */
 struct nx_lock_boost_stats
 {
     unsigned long long waits, boosted;
+    unsigned long long by_priority[NX_LOCK_WAIT_BUCKETS];
+};
+
+/* How the server's waits slept and were woken ([SYNC] wakes, horizon.c):
+ * sleeps in the queue of waiters, each woken by a change of its own objects
+ * (queued), and on the shared condition variable (shared); the broadcasts on
+ * it and how many sleeps they ended (all, all_woke); the targeted wake-ups and
+ * how many queued sleeps they ended (one, one_woke). Written under the
+ * server's object lock, like nx_sync_lock_stats. */
+struct nx_sync_wake_stats
+{
+    unsigned long long queued, shared, broadcasts, broadcast_woken, targeted, targeted_woken;
 };
 
 /* The server's object lock (horizon.c): how often it was taken, how often that
