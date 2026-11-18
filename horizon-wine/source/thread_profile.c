@@ -56,6 +56,10 @@ extern const char *wine_nx_server_names[] __attribute__((weak));
 /* dlls/ntdll/unix/horizon.c: the server's object lock and NtGetCurrentProcessorNumber. */
 extern struct nx_sync_lock_stats wine_nx_sync_lock_stats __attribute__((weak));
 extern unsigned long long wine_nx_processor_number_calls __attribute__((weak));
+/* ... how its waits slept and were woken, and whether targeted wakes are on. */
+extern struct nx_sync_wake_stats wine_nx_sync_wake_stats __attribute__((weak));
+extern int horizon_sync_targeted_wakes __attribute__((weak));
+extern int horizon_fast_sync_enabled __attribute__((weak));
 
 enum nx_shader_affinity
 {
@@ -161,6 +165,13 @@ Result __wrap_svcSetThreadCoreMask( Handle handle, s32 core, u32 mask )
  * settings say lock-boost=0. */
 static int lock_boost_enabled;
 struct nx_lock_boost_stats wine_nx_lock_boost_stats;
+/* [SYNC] wakes: the lock waits by the waiting thread's priority, from when a
+ * game starts (wine_nx_lock_boost_configure); before that a wait is only
+ * counted in waits, as it always was. A thread reads its priority on its
+ * first wait and again every NX_LOCK_WAIT_PRIORITY_EVERY waits. */
+static int lock_waits_by_priority;
+static __thread unsigned int lock_wait_reads;
+static __thread int lock_wait_bucket;
 
 void wine_nx_lock_boost_configure( int enabled )
 {
@@ -177,6 +188,21 @@ void wine_nx_lock_boost_configure( int enabled )
                                           "(lock-boost=0 turns it off)"
                                         : "[SYNC] lock boost off (lock-boost=0)" );
     __atomic_store_n( &lock_boost_enabled, enabled, __ATOMIC_RELAXED );
+    __atomic_store_n( &lock_waits_by_priority, 1, __ATOMIC_RELAXED );
+}
+
+/* One wait more, and once a game runs, one more under its thread's priority:
+ * read before any boost, so a boosted wait counts under its own 59. */
+static inline __attribute__((always_inline)) void lock_wait_counted( void )
+{
+    s32 priority;
+
+    __atomic_add_fetch( &wine_nx_lock_boost_stats.waits, 1, __ATOMIC_RELAXED );
+    if (!__atomic_load_n( &lock_waits_by_priority, __ATOMIC_RELAXED )) return;
+    if (!(lock_wait_reads++ % NX_LOCK_WAIT_PRIORITY_EVERY))
+        lock_wait_bucket = R_SUCCEEDED( svcGetThreadPriority( &priority, CUR_THREAD_HANDLE ) )
+                           ? nx_lock_wait_bucket( priority ) : NX_LOCK_WAIT_OTHER;
+    __atomic_add_fetch( &wine_nx_lock_boost_stats.by_priority[lock_wait_bucket], 1, __ATOMIC_RELAXED );
 }
 
 /* Before a wait for a lock: 1 if the thread now waits at 58. Nothing here may
@@ -190,7 +216,7 @@ static inline __attribute__((always_inline)) int lock_boost_begin( void )
     int enabled = __atomic_load_n( &lock_boost_enabled, __ATOMIC_RELAXED );
     s32 priority;
 
-    __atomic_add_fetch( &wine_nx_lock_boost_stats.waits, 1, __ATOMIC_RELAXED );
+    lock_wait_counted();
     if (!enabled) return 0;
     if (thread && !nx_lock_boost_claim( &thread->boost, NX_LOCK_BOOST_WAITING )) return 0;
     if (R_FAILED( svcGetThreadPriority( &priority, CUR_THREAD_HANDLE ) ) ||
@@ -1606,6 +1632,58 @@ static void server_report( void )
     wine_nx_runtime_trace( line );
 }
 
+/* [SYNC] wakes, profiler or not, after [SYNC] lock: how the server's waits
+ * slept since the last report (horizon_sync_lock.h, nx_sync_wake_stats) --
+ * queued, each woken by its own objects, or on the shared condition variable
+ * that every change broadcasts -- the broadcasts and the sleeps they ended,
+ * the targeted wake-ups and the sleeps they ended; targeted= on or off with
+ * Standard sync, horizon with Horizon sync (whose waits are queued anyway);
+ * then the libnx lock waits by the waiting thread's priority: the server's
+ * 57, the program's 59, core 3's 63, any other. */
+static void wake_report( u64 interval )
+{
+    static struct nx_sync_wake_stats last;
+    static unsigned long long last_priority[NX_LOCK_WAIT_BUCKETS];
+    struct nx_sync_wake_stats now = {0}, delta;
+    unsigned long long priority[NX_LOCK_WAIT_BUCKETS];
+    char line[NX_PROF_LINE];
+    int i;
+
+    if (&wine_nx_sync_wake_stats)
+    {
+        now.queued = __atomic_load_n( &wine_nx_sync_wake_stats.queued, __ATOMIC_RELAXED );
+        now.shared = __atomic_load_n( &wine_nx_sync_wake_stats.shared, __ATOMIC_RELAXED );
+        now.broadcasts = __atomic_load_n( &wine_nx_sync_wake_stats.broadcasts, __ATOMIC_RELAXED );
+        now.broadcast_woken = __atomic_load_n( &wine_nx_sync_wake_stats.broadcast_woken, __ATOMIC_RELAXED );
+        now.targeted = __atomic_load_n( &wine_nx_sync_wake_stats.targeted, __ATOMIC_RELAXED );
+        now.targeted_woken = __atomic_load_n( &wine_nx_sync_wake_stats.targeted_woken, __ATOMIC_RELAXED );
+    }
+    delta.queued = now.queued - last.queued;
+    delta.shared = now.shared - last.shared;
+    delta.broadcasts = now.broadcasts - last.broadcasts;
+    delta.broadcast_woken = now.broadcast_woken - last.broadcast_woken;
+    delta.targeted = now.targeted - last.targeted;
+    delta.targeted_woken = now.targeted_woken - last.targeted_woken;
+    last = now;
+    for (i = 0; i < NX_LOCK_WAIT_BUCKETS; i++)
+    {
+        unsigned long long count = __atomic_load_n( &wine_nx_lock_boost_stats.by_priority[i], __ATOMIC_RELAXED );
+
+        priority[i] = count - last_priority[i];
+        last_priority[i] = count;
+    }
+    if (!interval) return;
+    appendf( line, 0, "[SYNC] wakes %llus: queued=%llu shared=%llu all=%llu all_woke=%llu one=%llu one_woke=%llu "
+             "targeted=%s libnx_waits_57=%llu libnx_waits_59=%llu libnx_waits_63=%llu libnx_waits_other=%llu",
+             (unsigned long long)armTicksToNs( interval ) / 1000000000ull, delta.queued, delta.shared,
+             delta.broadcasts, delta.broadcast_woken, delta.targeted, delta.targeted_woken,
+             &horizon_fast_sync_enabled && horizon_fast_sync_enabled ? "horizon" :
+             &horizon_sync_targeted_wakes && horizon_sync_targeted_wakes ? "on" : "off",
+             priority[NX_LOCK_WAIT_57], priority[NX_LOCK_WAIT_59], priority[NX_LOCK_WAIT_63],
+             priority[NX_LOCK_WAIT_OTHER] );
+    wine_nx_runtime_trace( line );
+}
+
 /* [SYNC] lock, profiler or not: the server's object lock since the last
  * report (horizon_sync_lock.h), the libnx lock waits and how many of them
  * waited at 58 (the lock boost), and the calls for the processor number. */
@@ -1627,7 +1705,11 @@ static void sync_report( u64 interval )
     last_waits += waits;
     last_boosted += boosted;
     last_cpu += cpu;
-    if (!interval) return;
+    if (!interval)
+    {
+        wake_report( 0 );
+        return;
+    }
     appendf( line, 0, "[SYNC] lock %llus: taken=%llu waited=%llu wait_ms=%llu wait_max_us=%llu held_ms=%llu "
              "held_max_us=%llu libnx_waits=%llu boosted=%llu boost=%s cpu_number=%llu",
              (unsigned long long)armTicksToNs( interval ) / 1000000000ull, lock.taken, lock.waited,
@@ -1637,6 +1719,7 @@ static void sync_report( u64 interval )
              (unsigned long long)armTicksToNs( lock.held_max ) / 1000, waits, boosted,
              __atomic_load_n( &lock_boost_enabled, __ATOMIC_RELAXED ) ? "on" : "off", cpu );
     wine_nx_runtime_trace( line );
+    wake_report( interval );
 }
 
 /* Once, for a busy thread of the program: whether this kernel keeps a thread's

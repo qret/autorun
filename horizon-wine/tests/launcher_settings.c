@@ -133,6 +133,20 @@ static void test_settings( const char *dir )
     load_text( &kv, "lock-boost=maybe\n" );
     launcher_settings_read( &kv, &settings );
     assert( settings.lock_boost );
+    /* Targeted wakes the same way: on unless targeted-wakes=0, which is kept. */
+    load_text( &kv, "" );
+    launcher_settings_read( &kv, &settings );
+    assert( settings.targeted_wakes && launcher_settings_write( &kv, &settings ) && !strstr( kv.text, "targeted-wakes" ) );
+    load_text( &kv, "targeted-wakes=0\n" );
+    launcher_settings_read( &kv, &settings );
+    assert( !settings.targeted_wakes && settings.lock_boost && launcher_settings_write( &kv, &settings ) );
+    launcher_settings_read( &kv, &back );
+    assert( !back.targeted_wakes && strstr( kv.text, "targeted-wakes=0" ) && !strstr( kv.text, "lock-boost" ) );
+    settings.targeted_wakes = 1;
+    assert( launcher_settings_write( &kv, &settings ) && !strstr( kv.text, "targeted-wakes=" ) );
+    load_text( &kv, "targeted-wakes=off\n" );
+    launcher_settings_read( &kv, &settings );
+    assert( !settings.targeted_wakes );
     /* Turning it over saves the game's settings, and leaves FEX's options,
      * which only the FEX options menu writes, as they were: set or not. DmC's
      * a log had FEX_MAXINST=2500 its user says he never chose. */
@@ -400,7 +414,7 @@ static void test_settings( const char *dir )
     load_text( &kv, "# written by hand\n" );
     memset( &settings, 0, sizeof(settings) );
     settings.fex = settings.four_cores = settings.fork_dlls = settings.registry_fill = settings.dialog_ok = 1;
-    settings.thread_spread = settings.lock_boost = settings.file_pages = 1;
+    settings.thread_spread = settings.lock_boost = settings.targeted_wakes = settings.file_pages = 1;
     settings.address_space = -1;
     settings.vsync = settings.lsfg_performance = settings.lsfg_flow = 1;
     settings.nvk_cached_commands = 1;
@@ -421,7 +435,7 @@ static void test_settings( const char *dir )
     /* Back to the global settings: only the comment stays; without it the file goes. */
     memset( &settings, 0, sizeof(settings) );
     settings.fex = settings.four_cores = settings.fork_dlls = settings.registry_fill = settings.dialog_ok = 1;
-    settings.thread_spread = settings.lock_boost = settings.file_pages = 1;
+    settings.thread_spread = settings.lock_boost = settings.targeted_wakes = settings.file_pages = 1;
     settings.address_space = -1;
     settings.d3d = LAUNCHER_D3D_DXVK;
     settings.verbose = settings.profile = settings.framebuffer = -1;

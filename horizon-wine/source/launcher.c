@@ -445,6 +445,7 @@ static void load_program_settings( struct launcher *l, struct program *p )
     p->settings.fex = p->settings.four_cores = 1;
     p->settings.thread_spread = 1;  /* threads spread over the cores unless thread-spread=0 */
     p->settings.lock_boost = 1;  /* lock waits at priority 58 unless lock-boost=0 */
+    p->settings.targeted_wakes = 1;  /* Standard sync wakes waiters one by one unless targeted-wakes=0 */
     p->settings.fork_dlls = 1;  /* the fork's modules and FEX unless fork-dlls=0 */
     p->settings.file_pages = 1;  /* file pages unless file-pages=0 */
     p->settings.registry_fill = 1;  /* a copied game's missing keys filled in unless registry-fill=0 */
@@ -1768,7 +1769,7 @@ enum program_row
     ROW_NVK_CACHED, ROW_LSFG, ROW_LSFG_DLL, ROW_LSFG_PERFORMANCE, ROW_LSFG_FLOW,
     ROW_UPSCALING, ROW_UPSCALING_SHARPNESS,
     ROW_INPUT, ROW_INPUT_END = ROW_INPUT + INPUT_ROW_COUNT - 1, ROW_BOX64, ROW_FEX, ROW_SYNC, ROW_CPU, ROW_FOUR_CORES,
-    ROW_THREAD_SPREAD, ROW_LOCK_BOOST,
+    ROW_THREAD_SPREAD, ROW_LOCK_BOOST, ROW_TARGETED_WAKES,
     ROW_LAZY_FILE_VIEWS, ROW_FILE_PAGES, ROW_ADDRESS,
     ROW_HIDE, ROW_LIBRARY, PROGRAM_ROWS
 };
@@ -2572,6 +2573,13 @@ static int program_menu_run( struct launcher *l, struct program *p, char *target
         row->on = p->settings.lock_boost;
         snprintf( row->value, sizeof(row->value), "%s", p->settings.lock_boost ? "Enabled" : "Disabled" );
 
+        ADD_ROW( ROW_TARGETED_WAKES, SECTION_EMULATION, "Targeted wakes",
+                 "With Standard sync, a change wakes only the threads waiting for it instead of every waiting "
+                 "thread. Turn it off to compare or if the game hangs or stutters." );
+        row->kind = UI_ROW_SWITCH;
+        row->on = p->settings.targeted_wakes;
+        snprintf( row->value, sizeof(row->value), "%s", p->settings.targeted_wakes ? "Enabled" : "Disabled" );
+
         ADD_ROW( ROW_LAZY_FILE_VIEWS, SECTION_EMULATION, "Fast file loading",
                  "Reads only the parts of the game's files it uses. Faster loading for games with large "
                  "data files; turn it off if the game misbehaves." );
@@ -3035,6 +3043,11 @@ static int program_menu_run( struct launcher *l, struct program *p, char *target
 
         case ROW_LOCK_BOOST:
             p->settings.lock_boost = action == UI_ACTION_RESET ? 1 : !p->settings.lock_boost;
+            save_program_settings( l, p );
+            break;
+
+        case ROW_TARGETED_WAKES:
+            p->settings.targeted_wakes = action == UI_ACTION_RESET ? 1 : !p->settings.targeted_wakes;
             save_program_settings( l, p );
             break;
 

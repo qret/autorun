@@ -83,8 +83,10 @@ fixture = r'''
 #include <string.h>
 #include <time.h>
 #include <unistd.h>
+#include "horizon_sync_lock.h"
 #define min(a, b) ((a) < (b) ? (a) : (b))
 typedef uint64_t u64;
+struct nx_sync_wake_stats wine_nx_sync_wake_stats;
 typedef long LONG;
 struct _reent;
 static void horizon_set_reent_errno(struct _reent *r, int e) { (void)r; errno = e; }
@@ -121,12 +123,12 @@ static unsigned long long armGetSystemTick(void) {
 }
 static unsigned long long armTicksToNs(unsigned long long ticks) { return ticks; }
 /* condvarWaitTimeout as libnx has it: ns. */
-static void condvarWaitTimeout(pthread_cond_t *cond, pthread_mutex_t *mutex, u64 ns) {
+static unsigned condvarWaitTimeout(pthread_cond_t *cond, pthread_mutex_t *mutex, u64 ns) {
     struct timespec ts;
     clock_gettime(CLOCK_REALTIME, &ts);
     ts.tv_sec += ns / 1000000000ull; ts.tv_nsec += ns % 1000000000ull;
     if (ts.tv_nsec >= 1000000000L) { ts.tv_sec++; ts.tv_nsec -= 1000000000L; }
-    pthread_cond_timedwait(cond, mutex, &ts);
+    return pthread_cond_timedwait(cond, mutex, &ts) ? 0xea01 : 0;
 }
 
 /* Pipes by fd: the read end of client i is fd 100+i. */
@@ -437,7 +439,7 @@ with tempfile.TemporaryDirectory(prefix='horizon-server-pool-') as tmp:
     c.write_text(fixture.replace('@PIPES@', pipe_types) + pieces + tests)
     for sanitizer in ('address,undefined', 'thread'):
         subprocess.run(['clang', '-std=gnu11', '-g', '-O1', '-Wall', '-Wextra', '-Werror', '-Wno-unused-variable', '-pthread',
-                        '-fsanitize=' + sanitizer, '-fno-sanitize-recover=all', str(c), '-o', str(exe)], check=True)
+                        '-I' + str(root / 'dlls/ntdll/unix'), '-fsanitize=' + sanitizer, '-fno-sanitize-recover=all', str(c), '-o', str(exe)], check=True)
         env = dict(os.environ, TSAN_OPTIONS='halt_on_error=1', ASAN_OPTIONS='detect_leaks=0')
         subprocess.run([str(exe)], check=True, timeout=200, env=env)
         print('PASS under', sanitizer)

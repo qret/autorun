@@ -103,6 +103,8 @@ TMPDIR="$build" python3 "$root/horizon-wine/tests/check_shader_affinity.py"
 "${CC:-clang}" $flags -pthread "$root/horizon-wine/tests/sync_lock.c" -o "$build/sync_lock"
 "$build/sync_lock"
 TMPDIR="$build" python3 "$root/horizon-wine/tests/check_sync_lock.py"
+# Targeted wakes with Standard sync and [SYNC] wakes (horizon.c, thread_profile.c).
+TMPDIR="$build" python3 "$root/horizon-wine/tests/check_sync_wakes.py"
 "${CC:-clang}" $flags "$root/horizon-wine/tests/box64_options.c" -o "$build/box64_options"
 "$build/box64_options"
 "${CC:-clang}" $flags "$root/horizon-wine/tests/fex_options.c" -o "$build/fex_options"
