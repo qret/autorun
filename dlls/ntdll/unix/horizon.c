@@ -22157,22 +22157,45 @@ static int file_pages_path( const char *path, char *out, size_t size )
     return n ? 0 : -1;
 }
 
+#define FILE_PAGES_STACK_MAX ((uintptr_t)64 << 20)  /* no thread's stack Wine allocates is larger */
+
+/* Whether [start, end) touches the stack from low up to high. A high the TEB
+ * no longer gives (see below) or one past the largest stack is taken as
+ * low + FILE_PAGES_STACK_MAX. */
+static BOOL file_pages_in_stack( uintptr_t start, uintptr_t end, uintptr_t low, uintptr_t high )
+{
+    if (!low) return FALSE;
+    if (high <= low || high - low > FILE_PAGES_STACK_MAX) high = low + FILE_PAGES_STACK_MAX;
+    return start < high && end > low;
+}
+
 /* A thread's stack is never recorded: it changes all the time, and a fault on
- * it would be taken on the stack the handler is called for. */
+ * it would be taken on the stack the handler is called for. Two stacks per
+ * thread: libnx's, which the code runs on, and the one Wine allocated, whose
+ * base DeallocationStack still gives. Its top does not: horizon_bind_native_stack
+ * points StackLimit and StackBase at libnx's stack, so DeallocationStack to
+ * StackBase spans whatever lies between the two -- in an early build every buffer
+ * Mewgenics read into, and nothing was recorded (stack=78469). */
 static BOOL file_pages_on_stack( const void *buffer, size_t size )
 {
     TEB *teb = NtCurrentTeb();
+    Thread *thread = threadGetSelf();
     uintptr_t start = (uintptr_t)buffer, end = start + size;
 
+    if (thread && thread->stack_mirror &&
+        file_pages_in_stack( start, end, (uintptr_t)thread->stack_mirror,
+                             (uintptr_t)thread->stack_mirror + thread->stack_sz ))
+        return TRUE;
     if (!teb) return FALSE;
-    if (start < (uintptr_t)teb->Tib.StackBase && end > (uintptr_t)teb->DeallocationStack) return TRUE;
+    if (file_pages_in_stack( start, end, (uintptr_t)teb->DeallocationStack, (uintptr_t)teb->Tib.StackBase ))
+        return TRUE;
     if (teb->WowTebOffset)
     {
         const TEB32 *teb32 = (const TEB32 *)((const char *)teb + teb->WowTebOffset);
         uintptr_t base = (uintptr_t)wine_nx_window_address( ULongToPtr( teb32->Tib.StackBase ) );
         uintptr_t low = (uintptr_t)wine_nx_window_address( ULongToPtr( teb32->DeallocationStack ) );
 
-        if (start < base && end > low) return TRUE;
+        if (file_pages_in_stack( start, end, low, base )) return TRUE;
     }
     return FALSE;
 }

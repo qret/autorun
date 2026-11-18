@@ -414,4 +414,52 @@ for name, (old, new) in host_mutants.items():
     assert result.returncode != 0, f'mutant survived: {name}'
     print(f'mutant fails as it should: {name}')
 
+
+# The stack test (file_pages_in_stack), with the layout of an early Mewgenics run:
+# Wine's stack at 0x80020000-0x80120000, StackBase pointed at libnx's stack far
+# above, a heap buffer in between. In an early build every read was refused as on a stack.
+in_stack = function(horizon, 'static BOOL file_pages_in_stack(')
+max_line = [line for line in horizon.split('\n') if line.startswith('#define FILE_PAGES_STACK_MAX ')][0]
+stack_host = r'''
+#include <assert.h>
+#include <stdint.h>
+#include <stdio.h>
+''' + max_line + '\n' + in_stack + r'''
+int main(void)
+{
+    uintptr_t low = 0x80020000, top = 0x80120000, native = 0x7ff0000000;
+
+    /* StackBase rebound to libnx's stack: a heap buffer between is no stack. */
+    assert( !file_pages_in_stack( 0x5831b00000, 0x5831b10000, low, native ) );
+    /* Wine's stack itself still is, from its base up. */
+    assert( file_pages_in_stack( 0x80110000, 0x80111000, low, native ) );
+    /* Not rebound: exactly Wine's stack, nothing past its top. */
+    assert( file_pages_in_stack( 0x80020000, 0x80021000, low, top ) );
+    assert( !file_pages_in_stack( 0x80120000, 0x80121000, low, top ) );
+    assert( !file_pages_in_stack( 0x80010000, 0x80020000, low, top ) );
+    /* No base, no stack. */
+    assert( !file_pages_in_stack( 0x1000, 0x2000, 0, native ) );
+    printf( "stack test: a rebound StackBase spans no heap\n" );
+    return 0;
+}
+'''
+result = run_host('stack', stack_host)
+print(result.stdout, end='')
+assert result.returncode == 0, result.stdout + result.stderr
+stack_mutants = {
+    'span to the rebound top': ('    if (high <= low || high - low > FILE_PAGES_STACK_MAX) high = low + FILE_PAGES_STACK_MAX;\n', ''),
+    'no base taken as stack': ('    if (!low) return FALSE;\n', ''),
+    'top included': ('return start < high && end > low;', 'return start <= high && end > low;'),
+}
+for name, (old, new) in stack_mutants.items():
+    assert stack_host.count(old) == 1, name
+    result = run_host('stack-' + name.replace(' ', '-'), stack_host.replace(old, new))
+    assert result.returncode != 0, f'mutant survived: {name}'
+    print(f'mutant fails as it should: {name}')
+note = function(horizon, 'void horizon_file_pages_note(')
+assert 'file_pages_on_stack( buffer, size )' in note
+on_stack = function(horizon, 'static BOOL file_pages_on_stack(')
+assert 'end > (uintptr_t)teb->DeallocationStack' not in on_stack  # the span
+assert on_stack.count('file_pages_in_stack(') == 3
+
 print(f'File pages check passed; scratch in {work}')
