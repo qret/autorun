@@ -856,7 +856,7 @@ print('no thread asks for a priority below 0x3b on cores 0 to 2')
 # ---- The [CMEM] line, the real horizon_cmem_report on the host ----
 # Built with -Wformat: every field has its argument. Numbers that reach 1
 # print as such (an early s_est=0.%02u printed 1.00 as 0.00), and the line fits
-# runtime.c's buffer with every counter large.
+# log_line's 1024 bytes with every counter large.
 report_host = r'''
 #include <assert.h>
 #include <pthread.h>
@@ -904,12 +904,12 @@ int main( void )
     puts( line );
     assert( strstr( line, " s_est=1.00 " ) && strstr( line, " raw_share=0.65 " ) && strstr( line, " hot=1.50 " ) );
     assert( strstr( line, " hold_s=10 held_mb=234 unheld_new=41 unheld_freed=42 unheld_regions=43 " ) );
-    /* Every counter large: the line still fits runtime.c's 1400 bytes. */
+    /* Every counter large: the line still fits log_line's 1024 bytes (runtime.c), newline and all. */
     for (counter = (unsigned long long *)&cmem->st; counter < (unsigned long long *)(&cmem->st + 1); counter++)
         *counter = 99999999999ull;
     cmem_policy.need = (unsigned long long)1 << 40;
     assert( horizon_cmem_report( line, sizeof(line) ) );
-    assert( strlen( line ) < sizeof(line) - 100 );
+    assert( strlen( line ) <= 1022 );
     printf( "[CMEM] line: %zu bytes with every counter at 11 digits\n", strlen( line ) );
     free( cmem );
     return 0;

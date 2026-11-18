@@ -267,6 +267,41 @@ static int log_line_is_urgent( const char *line )
 
 static void runtime_tick_std_streams(void);
 static void runtime_report_interpreter(void);
+static void runtime_report_memory( struct mallinfo *heap_out, unsigned long long *free_out );
+
+/* Memory refused -- a commit, a backing, NtAllocateVirtualMemory -- says so in
+ * a line of its own (horizon.c, virtual.c), from any thread, under any lock.
+ * Seen here with no lock taken, it has the memory lines written at the
+ * flusher's next tick, not at the next 10 s report: an early Mewgenics run ran out
+ * between two, with 1259 MB free at the last, and left none. */
+static int runtime_memory_refused;
+static unsigned int runtime_memory_refusals;
+
+static int runtime_line_is_refusal( const char *line )
+{
+    return !strncmp( line, "[VAFAIL]", 8 ) || !strncmp( line, "[VA] out of address space", 25 ) ||
+           (!strncmp( line, "[HMAP]", 6 ) && strstr( line, " failed" ) && strstr( line, "errno=12" ));
+}
+
+static void runtime_note_refusal( const char *line )
+{
+    if (!runtime_line_is_refusal( line )) return;
+    __atomic_add_fetch( &runtime_memory_refusals, 1, __ATOMIC_RELAXED );
+    __atomic_store_n( &runtime_memory_refused, 1, __ATOMIC_RELEASE );
+}
+
+/* log_flusher, every tick: whether memory was refused since the memory lines
+ * were last written by it, at most once a second -- a run out of memory
+ * refuses many times a second, and each one says so. */
+static int runtime_memory_report_due( u64 now )
+{
+    static u64 last;
+
+    if (last && armTicksToNs( now - last ) < 1000000000ull) return 0;
+    if (!__atomic_exchange_n( &runtime_memory_refused, 0, __ATOMIC_ACQUIRE )) return 0;
+    last = now;
+    return 1;
+}
 
 /* Set at startup unless gl-noclean.txt or gl-clean.txt chose: the cache clean
  * of pinned GPU buffers before each submission goes off and on. */
@@ -455,6 +490,12 @@ static void *log_flusher( void *arg )
     {
         svcSleepThread( 200000000LL );
         runtime_tick_std_streams();
+        if (runtime_memory_report_due( armGetSystemTick() ))
+        {
+            log_line( "[MEMSHORT] memory refused (%u lines so far): what holds it now",
+                      __atomic_load_n( &runtime_memory_refusals, __ATOMIC_RELAXED ) );
+            runtime_report_memory( NULL, NULL );
+        }
         if (++ticks % 25 == 0)
         {
             /* Just before [MEMUSE], which comes every other time. */
@@ -738,6 +779,7 @@ static void runtime_wine_mono_missing(void)
 void wine_nx_runtime_trace( const char *msg )
 {
     log_line( "%s", msg );
+    runtime_note_refusal( msg );
     if (wine_mono_missing_line( msg )) runtime_wine_mono_missing();
 }
 
@@ -1843,77 +1885,10 @@ static void runtime_report_interpreter(void)
                       usb_hits,
                       &wine_nx_usb_failures ?
                           __atomic_load_n( &wine_nx_usb_failures, __ATOMIC_RELAXED ) : 0 );
-        /* The libnx heap backs everything: Wine's guest memory, the GPU's
-         * buffers and translated code. Under a 32-bit address space it is only
-         * the heap region (1 GiB, or 2 GiB without the alias region). Free is
-         * what malloc holds unused plus what it has not taken from the heap. */
-        struct mallinfo heap = mallinfo();
-        extern char *fake_heap_start, *fake_heap_end;
-        unsigned long long heap_size = (unsigned long long)(fake_heap_end - fake_heap_start);
-        unsigned long long heap_free = heap.fordblks + (heap_size > heap.arena ? heap_size - heap.arena : 0);
-        {
-            /* Who holds the heap: the program's pages (Wine's page pools), its
-             * Vulkan memory (DXVK's, through win32u), our card cache, and the
-             * rest -- the GPU driver's own buffers and shader compiles, FEX's
-             * translated code, Wine itself, modules and thread stacks. */
-            extern unsigned long long horizon_memory_program_bytes(void) __attribute__((weak));
-            extern unsigned long long wine_nx_vulkan_live_bytes(void) __attribute__((weak));
-            extern unsigned int wine_nx_sd_cache_mb( void );
-            unsigned long long used = heap_size > heap_free ? heap_size - heap_free : 0;
-            unsigned long long program = horizon_memory_program_bytes ? horizon_memory_program_bytes() : 0;
-            unsigned long long vulkan = wine_nx_vulkan_live_bytes ? wine_nx_vulkan_live_bytes() : 0;
-            unsigned long long cache = (unsigned long long)wine_nx_sd_cache_mb() << 20;
-            /* The reserve is in used too, as a block of the heap: not the rest. */
-            unsigned long long known = program + vulkan + cache + runtime_reserve.held;
-            unsigned long long rest = used > known ? used - known : 0;
-            /* The rest taken apart where it can be counted, every field after
-             * those the log parsers read: the code memory of
-             * FEX's arenas (and what of it FEX was handed) and of Box64's,
-             * the native stacks of the threads the profiler lists, and what
-             * is left -- the GPU driver, Wine, modules, other threads. Then
-             * the size of the request the reserve last went to and how often
-             * FEX's arenas were refused it (native_heap.c). */
-            size_t fex_mapped = 0, reserve_request = 0;
-            unsigned int fex_arenas = 0, stack_threads = 0, reserve_kept = 0;
-            unsigned long long fex_code = 0, box64_code = 0, stacks, counted;
+        struct mallinfo heap;
+        unsigned long long heap_free;
 
-            __atomic_store_n( &runtime_memuse_free_mb, (unsigned int)(heap_free >> 20), __ATOMIC_RELAXED );
-            __atomic_store_n( &runtime_memuse_largest_mb, (unsigned int)(runtime_reserve.largest >> 20),
-                              __ATOMIC_RELAXED );
-            __atomic_store_n( &runtime_memuse_seen, 1, __ATOMIC_RELEASE );
-
-#ifdef WINE_NX_FEX
-            fex_code = wine_nx_fex_code_bytes( &fex_mapped, &fex_arenas );
-#endif
-#ifdef WINE_NX_BOX64_DYNAREC
-            {
-                extern uint64_t wine_nx_box64_arena_bytes;
-                box64_code = __atomic_load_n( &wine_nx_box64_arena_bytes, __ATOMIC_RELAXED );
-            }
-#endif
-            stacks = wine_nx_thread_stack_bytes( &stack_threads );
-            counted = fex_code + box64_code + stacks;
-            wine_nx_native_ballast_info( &reserve_request, &reserve_kept );
-            log_line( "[MEMUSE] used_mb=%llu program_mb=%llu vulkan_mb=%llu sdcache_mb=%llu rest_mb=%llu free_mb=%llu "
-                      "largest_free_mb=%zu reserve=%s reserve_given=%u reserve_taken=%u "
-                      "fex_code_mb=%llu fex_mapped_mb=%llu fex_arenas=%u box64_code_mb=%llu stacks_mb=%llu "
-                      "stack_threads=%u other_mb=%llu reserve_last_kb=%llu reserve_kept=%u "
-                      "(rest: FEX and Box64 code, stacks, other: GPU driver, Wine, modules; reserve: 192 MB given "
-                      "back when an allocation fails, for FEX code only at 16 MB)", used >> 20, program >> 20, vulkan >> 20,
-                      cache >> 20, rest >> 20, heap_free >> 20,
-                      runtime_reserve.largest >> 20, runtime_reserve.held ? "held" : "free", runtime_reserve.given,
-                      runtime_reserve.taken, fex_code >> 20, (unsigned long long)fex_mapped >> 20, fex_arenas,
-                      box64_code >> 20, stacks >> 20, stack_threads, rest > counted ? (rest - counted) >> 20 : 0,
-                      (unsigned long long)reserve_request >> 10, reserve_kept );
-            /* Beside it, what file pages hold and have given up. */
-            {
-                char pages[1400];
-
-                if (horizon_file_pages_report( pages, sizeof(pages) )) log_line( "%s", pages );
-                if (horizon_cmem_report( pages, sizeof(pages) )) log_line( "%s", pages );
-                runtime_cmem_memory_keep();
-            }
-        }
+        runtime_report_memory( &heap, &heap_free );
 
         /* read_mb is what the program asked for and sd_mb what the card gave:
          * apart they say whether a run is reading a lot or reading the same
@@ -1976,6 +1951,88 @@ static void runtime_report_interpreter(void)
     last_executed = executed;
     last_runs = runs;
     last_tick = now;
+}
+
+/* [MEMUSE], with [FILEPAGE] and [CMEM] beside it: who holds the memory. Every
+ * 10 s with [PROGRESS], and at once when memory is refused
+ * (runtime_memory_report_due). heap_out and free_out, if given, get what the
+ * heap said, for [PROGRESS]. */
+static void runtime_report_memory( struct mallinfo *heap_out, unsigned long long *free_out )
+{
+    /* The libnx heap backs everything: Wine's guest memory, the GPU's
+     * buffers and translated code. Under a 32-bit address space it is only
+     * the heap region (1 GiB, or 2 GiB without the alias region). Free is
+     * what malloc holds unused plus what it has not taken from the heap. */
+    extern char *fake_heap_start, *fake_heap_end;
+    struct mallinfo heap = mallinfo();
+    unsigned long long heap_size = (unsigned long long)(fake_heap_end - fake_heap_start);
+    unsigned long long heap_free = heap.fordblks + (heap_size > heap.arena ? heap_size - heap.arena : 0);
+
+    {
+        /* Who holds the heap: the program's pages (Wine's page pools), its
+         * Vulkan memory (DXVK's, through win32u), our card cache, and the
+         * rest -- the GPU driver's own buffers and shader compiles, FEX's
+         * translated code, Wine itself, modules and thread stacks. */
+        extern unsigned long long horizon_memory_program_bytes(void) __attribute__((weak));
+        extern unsigned long long wine_nx_vulkan_live_bytes(void) __attribute__((weak));
+        extern unsigned int wine_nx_sd_cache_mb( void );
+        unsigned long long used = heap_size > heap_free ? heap_size - heap_free : 0;
+        unsigned long long program = horizon_memory_program_bytes ? horizon_memory_program_bytes() : 0;
+        unsigned long long vulkan = wine_nx_vulkan_live_bytes ? wine_nx_vulkan_live_bytes() : 0;
+        unsigned long long cache = (unsigned long long)wine_nx_sd_cache_mb() << 20;
+        /* The reserve is in used too, as a block of the heap: not the rest. */
+        unsigned long long known = program + vulkan + cache + runtime_reserve.held;
+        unsigned long long rest = used > known ? used - known : 0;
+        /* The rest taken apart where it can be counted, every field after
+         * those the log parsers read: the code memory of
+         * FEX's arenas (and what of it FEX was handed) and of Box64's,
+         * the native stacks of the threads the profiler lists, and what
+         * is left -- the GPU driver, Wine, modules, other threads. Then
+         * the size of the request the reserve last went to and how often
+         * FEX's arenas were refused it (native_heap.c). */
+        size_t fex_mapped = 0, reserve_request = 0;
+        unsigned int fex_arenas = 0, stack_threads = 0, reserve_kept = 0;
+        unsigned long long fex_code = 0, box64_code = 0, stacks, counted;
+
+        __atomic_store_n( &runtime_memuse_free_mb, (unsigned int)(heap_free >> 20), __ATOMIC_RELAXED );
+        __atomic_store_n( &runtime_memuse_largest_mb, (unsigned int)(runtime_reserve.largest >> 20),
+                          __ATOMIC_RELAXED );
+        __atomic_store_n( &runtime_memuse_seen, 1, __ATOMIC_RELEASE );
+
+#ifdef WINE_NX_FEX
+        fex_code = wine_nx_fex_code_bytes( &fex_mapped, &fex_arenas );
+#endif
+#ifdef WINE_NX_BOX64_DYNAREC
+        {
+            extern uint64_t wine_nx_box64_arena_bytes;
+            box64_code = __atomic_load_n( &wine_nx_box64_arena_bytes, __ATOMIC_RELAXED );
+        }
+#endif
+        stacks = wine_nx_thread_stack_bytes( &stack_threads );
+        counted = fex_code + box64_code + stacks;
+        wine_nx_native_ballast_info( &reserve_request, &reserve_kept );
+        log_line( "[MEMUSE] used_mb=%llu program_mb=%llu vulkan_mb=%llu sdcache_mb=%llu rest_mb=%llu free_mb=%llu "
+                  "largest_free_mb=%zu reserve=%s reserve_given=%u reserve_taken=%u "
+                  "fex_code_mb=%llu fex_mapped_mb=%llu fex_arenas=%u box64_code_mb=%llu stacks_mb=%llu "
+                  "stack_threads=%u other_mb=%llu reserve_last_kb=%llu reserve_kept=%u "
+                  "(rest: FEX and Box64 code, stacks, other: GPU driver, Wine, modules; reserve: 192 MB given "
+                  "back when an allocation fails, for FEX code only at 16 MB)", used >> 20, program >> 20, vulkan >> 20,
+                  cache >> 20, rest >> 20, heap_free >> 20,
+                  runtime_reserve.largest >> 20, runtime_reserve.held ? "held" : "free", runtime_reserve.given,
+                  runtime_reserve.taken, fex_code >> 20, (unsigned long long)fex_mapped >> 20, fex_arenas,
+                  box64_code >> 20, stacks >> 20, stack_threads, rest > counted ? (rest - counted) >> 20 : 0,
+                  (unsigned long long)reserve_request >> 10, reserve_kept );
+        /* Beside it, what file pages hold and have given up. */
+        {
+            char pages[1400];
+
+            if (horizon_file_pages_report( pages, sizeof(pages) )) log_line( "%s", pages );
+            if (horizon_cmem_report( pages, sizeof(pages) )) log_line( "%s", pages );
+            runtime_cmem_memory_keep();
+        }
+    }
+    if (heap_out) *heap_out = heap;
+    if (free_out) *free_out = heap_free;
 }
 
 /* A file of one line, replacing what was there. */
