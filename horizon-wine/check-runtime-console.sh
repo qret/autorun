@@ -69,6 +69,7 @@ TMPDIR="$build" python3 "$root/horizon-wine/tests/check_dialog_answer.py"
 # the builder part needs the loader NPDM of a build ($WINE_NX_HBL_NPDM).
 TMPDIR="$build" python3 "$root/horizon-wine/tests/check_forwarder_update.py"
 TMPDIR="$build" python3 "$root/horizon-wine/tests/check_stall_watch.py"
+TMPDIR="$build" python3 "$root/horizon-wine/tests/check_crash_close.py"
 TMPDIR="$build" python3 "$root/horizon-wine/tests/check_guest_x86.py"
 TMPDIR="$build" python3 "$root/horizon-wine/tests/check_nx_edid.py"
 "${CC:-clang}" $flags "$root/horizon-wine/tests/horizon_keyboard.c" -o "$build/keyboard"

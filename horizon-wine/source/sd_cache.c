@@ -354,6 +354,25 @@ void wine_nx_sd_cache_flush(void)
     if (sd_cache_base) sd_cache_flush_all( _REENT );
 }
 
+/* Whether the lock comes free within ms. A thread stopped by a crash while it
+ * held it holds it for good, and the process is then closed without another
+ * write to the card (runtime.c, runtime_close_now). */
+int wine_nx_sd_cache_idle( unsigned int ms )
+{
+    unsigned int i;
+
+    for (i = 0; i <= ms; i++)
+    {
+        if (!pthread_mutex_trylock( &sd_cache_mutex ))
+        {
+            pthread_mutex_unlock( &sd_cache_mutex );
+            return 1;
+        }
+        svcSleepThread( 1000000LL );
+    }
+    return 0;
+}
+
 static int sd_cache_open( struct _reent *r, void *fd, const char *path, int flags, int mode )
 {
     int writable = (flags & O_ACCMODE) != O_RDONLY;
