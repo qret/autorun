@@ -5788,26 +5788,48 @@ static unsigned long long runtime_title_id( void )
  * with 2, am gave 96 MB of the application pool to the recording buffer
  * before this process started, and [INIT] memory= is that much lower. A
  * forwarder from an early build, or a game taken over from the homebrew menu. */
+/* The same, kept for the game's own log: a game's log starts after these
+ * lines, and it is the one people send. */
+static char runtime_video_capture_note[320];
+
 static void runtime_log_video_capture( void )
 {
     unsigned long long id = runtime_title_id();
     NacpStruct *nacp;
     unsigned int rc;
     int state;
+    u64 limit_handle = 0;
+    s64 limit = 0, current = 0;
+    char pool[96] = "pool limit unknown";
 
     if (appletGetAppletType() != AppletType_Application || !id || !(nacp = malloc( sizeof(*nacp) ))) return;
+    /* What the kernel lets this process have and what is taken: 3285 MB with
+     * the recording buffer left out, 3189 MB with it. */
+    if (R_SUCCEEDED( svcGetInfo( &limit_handle, InfoType_ResourceLimit, INVALID_HANDLE, 0 ) ) && limit_handle)
+    {
+        if (R_SUCCEEDED( svcGetResourceLimitLimitValue( &limit, (Handle)limit_handle, LimitableResource_Memory ) ) &&
+            R_SUCCEEDED( svcGetResourceLimitCurrentValue( &current, (Handle)limit_handle, LimitableResource_Memory ) ))
+            snprintf( pool, sizeof(pool), "pool limit %lld MB, %lld MB in use", (long long)limit >> 20,
+                      (long long)current >> 20 );
+        svcCloseHandle( (Handle)limit_handle );
+    }
     rc = wine_nx_forwarder_read_control( id, nacp, sizeof(*nacp), NULL, NULL );
-    if (rc) log_line( "[FORWARDER] this title's NACP could not be read: rc=0x%x", rc );
+    if (rc) snprintf( runtime_video_capture_note, sizeof(runtime_video_capture_note),
+                      "this title's NACP could not be read: rc=0x%x; %s", rc, pool );
     else
     {
         state = wine_nx_forwarder_nacp_state( nacp, sizeof(*nacp), id );
-        log_line( "[FORWARDER] this title's video capture: %u (%s); %s", nacp->video_capture,
+        snprintf( runtime_video_capture_note, sizeof(runtime_video_capture_note),
+                  "this title's video capture: %u (%s); %s; %s; %s", nacp->video_capture,
                   nacp->video_capture == 2 ? "automatic: 96 MB of the application pool went to the recording buffer" :
                   nacp->video_capture == 1 ? "manual: nothing is set aside unless the program asks" :
                   nacp->video_capture == 0 ? "off: the application pool keeps the 96 MB" : "unknown",
                   state > 0 ? "an Autorun forwarder as built now" :
-                  !state ? "an Autorun forwarder built before this release" : "not an Autorun forwarder" );
+                  !state ? "an Autorun forwarder built before this release" : "not an Autorun forwarder",
+                  pool, access( RUNTIME_FORWARDER_RESTART_FILE, F_OK ) ? "started from the HOME Menu or hbmenu" :
+                  "started again by Autorun itself after its forwarders were rebuilt" );
     }
+    log_line( "[FORWARDER] %s", runtime_video_capture_note );
     free( nacp );
 }
 
@@ -6744,6 +6766,7 @@ int main( int argc, char **argv )
         horizon_get_memory_info( &total, &used );
         log_line( "[INIT] processors=%u memory=%llu MB used=%llu MB", (unsigned int)teb->Peb->NumberOfProcessors,
                   total >> 20, used >> 20 );
+        if (runtime_video_capture_note[0]) log_line( "[FORWARDER] %s", runtime_video_capture_note );
     }
     wine_nx_start_user_shared_data_clock();
     log_line( "[INIT] shared data clock initialized" );

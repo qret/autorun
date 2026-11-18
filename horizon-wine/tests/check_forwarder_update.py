@@ -145,6 +145,14 @@ def runtime_checks(runtime, launcher, launcher_forwarder):
     assert runtime.index('    runtime_log_video_capture();\n') == lowva + len(
         '    log_line( "[LOWVA] forwarder title %016llx", runtime_title_id() );\n')
     assert 'nacp->video_capture' in logged and 'off: the application pool keeps the 96 MB' in logged
+    # And what the kernel let this process have, and whether Autorun started it
+    # again itself; the game's own log, the one people send, repeats it.
+    assert 'svcGetResourceLimitLimitValue( &limit, (Handle)limit_handle, LimitableResource_Memory )' in logged
+    assert 'svcGetResourceLimitCurrentValue( &current, (Handle)limit_handle, LimitableResource_Memory )' in logged
+    assert 'access( RUNTIME_FORWARDER_RESTART_FILE, F_OK )' in logged
+    init = runtime.index('log_line( "[INIT] processors=%u memory=%llu MB used=%llu MB"')
+    repeat = runtime.index('if (runtime_video_capture_note[0]) log_line( "[FORWARDER] %s", runtime_video_capture_note );')
+    assert 0 < repeat - init < 300
 
 
 runtime_checks(runtime, launcher, launcher_forwarder)
@@ -160,6 +168,10 @@ runtime_mutants = {
     'the shortcut\'s icon lost': ('.icon = icon, .icon_size = icon_size, .game_id = stale->game_id',
                                   '.icon = wine_nx_icon_any, .icon_size = wine_nx_icon_any_size, .game_id = stale->game_id'),
     'the title\'s NACP not logged': ('    runtime_log_video_capture();\n', ''),
+    'the pool limit not logged': ('svcGetResourceLimitLimitValue( &limit, (Handle)limit_handle, LimitableResource_Memory )',
+                                  'svcGetResourceLimitPeakValue( &limit, (Handle)limit_handle, LimitableResource_Memory )'),
+    'not repeated in the game\'s log': (
+        '        if (runtime_video_capture_note[0]) log_line( "[FORWARDER] %s", runtime_video_capture_note );\n', ''),
 }
 for name, (old, new) in runtime_mutants.items():
     assert runtime.count(old) == 1, name
