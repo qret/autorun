@@ -6335,6 +6335,12 @@ int main( int argc, char **argv )
     if (runtime_file_pages && wine_nx_file_pages_verify)
         log_line( "[INIT] file pages are also compared with their file byte for byte (file-pages-verify.txt): "
                   "slower, for checking only" );
+    /* On the card before the game runs: an earlier build hung with no log at all, so a run
+     * that stops from here on still says how far it came and with what on. */
+    pthread_mutex_lock( &log_mutex );
+    if (log_file) fflush( log_file );
+    pthread_mutex_unlock( &log_mutex );
+    wine_nx_sd_cache_flush();
     if (windows_locale_name_valid( runtime_locale_setting ))
         log_line( "[NLS] system locale %s for programs without Unicode, from locale= in the game's settings",
                   runtime_locale );
