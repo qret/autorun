@@ -218,7 +218,7 @@ restore = function(horizon, 'static int file_pages_restore_locked(')
 assert restore.index('fp_fill(') < restore.index('map_code_memory_range(')
 assert 'file_pages_fault_lost = 1;' in restore and '[FILEPAGE] refault %s' in restore
 handler = function(horizon, 'void __libnx_exception_handler(')
-assert handler.index('horizon_commit_lazy_fault( ctx->far.x, ctx->esr )') < handler.index('if (file_pages_fault_lost)')
+assert handler.index('horizon_commit_lazy_fault( ctx->far.x, ctx->esr )') <     handler.index('if (__atomic_load_n( &horizon_file_pages_armed, __ATOMIC_RELAXED ) && file_pages_fault_lost)')
 assert 'status = STATUS_IN_PAGE_ERROR;\n        goto unhandled_exception;' in handler
 
 # A file about to change gives its pages back first, then is forgotten.
@@ -246,6 +246,85 @@ for symbol in ours:
 assert cmake.index('if(WINE_NX_SWAP_POC)') < cmake.index('source/file_pages_native.c') < \
     cmake.index('target_sources(wine-nx-runtime PRIVATE source/file_pages_io.c)')
 assert 'return __atomic_load_n( &horizon_file_pages_freed_bytes, __ATOMIC_ACQUIRE ) && !wine_nx_file_pages_io;' in native
+
+
+# Armed: until a game starts with file pages on, nothing of them runs.
+# (68922afe) hung at the launcher with them built in and off; whatever ran
+# there, the launcher and a game with them off now take no path of theirs.
+def armed_error(native, horizon, symbols):
+    if ('#define ARMED() __builtin_expect( __atomic_load_n( &horizon_file_pages_armed, __ATOMIC_RELAXED ), 0 )'
+            not in native):
+        return 'no armed test'
+    for symbol in symbols:
+        body = function(native, f'__wrap_{symbol}(')
+        body = body[body.index('{') + 1:].strip()
+        # The first statement tests the word, and only then reaches a slow path.
+        if not body.startswith('if (ARMED()'):
+            return f'{symbol} does work before the armed test'
+        if 'wine_nx_file_pages_io' in body:
+            return f'{symbol} reads TLS on its fast path'
+    for helper in ('static SLOW void resident_ipc(', 'static SLOW void resident_word(',
+                   'static SLOW void exclude_ipc(', 'static SLOW void exclude_nvmap(',
+                   'static SLOW void exclude_slow(', 'static SLOW void exclude_process_buffer('):
+        if helper not in native:
+            return f'{helper} may be inlined into a fast path'
+    exclude = function(native, 'static int exclude_buffer(')
+    if exclude.index('horizon_file_pages_enabled()') > exclude.index('wine_nx_file_pages_io'):
+        return 'exclude reads TLS before the switch'
+    configure = function(horizon, 'int horizon_file_pages_configure(')
+    if 'if (on) __atomic_store_n( &horizon_file_pages_armed, 1, __ATOMIC_RELEASE );' not in configure:
+        return 'armed without file pages on'
+    if 'if (on && !file_pages.extents.compare) fp_store_init( &file_pages );' not in configure:
+        return 'the store is made with file pages off'
+    handler = function(horizon, 'void __libnx_exception_handler(')
+    if 'if (__atomic_load_n( &horizon_file_pages_armed, __ATOMIC_RELAXED ) && file_pages_fault_lost)' not in handler:
+        return 'the exception handler reads file pages TLS unarmed'
+    changing = function(horizon, 'void wine_nx_file_pages_path_changing(')
+    if ('if (!__atomic_load_n( &horizon_file_pages_armed, __ATOMIC_ACQUIRE ) || !file_pages.extents.compare ||'
+            not in changing):
+        return 'a file opened for writing goes through file pages unarmed'
+    fex = function(horizon, 'int horizon_protect_fex_page(')
+    if ('if (__atomic_load_n( &horizon_file_pages_freed_bytes, __ATOMIC_ACQUIRE )) '
+            'file_pages_resident_locked( base, 0x1000 );' not in fex):
+        return 'every FEX page walk goes through file pages'
+    return None
+
+
+# The two lock waits are wrapped in every build (the lock boost), here too.
+wrapped = ours + ['svcArbitrateLock', 'svcWaitProcessWideKeyAtomic']
+assert armed_error(native, horizon, wrapped) is None, armed_error(native, horizon, wrapped)
+armed_mutants = {
+    'send unarmed': (native.replace(
+        '    if (ARMED()) resident_ipc( armGetTls(), 0x100 );\n    return __real_svcSendSyncRequest(',
+        '    resident_ipc( armGetTls(), 0x100 );\n    return __real_svcSendSyncRequest(', 1), horizon),
+    'lock unarmed': (native.replace(
+        '    if (ARMED()) resident_word( addr, sizeof(*addr) );\n    return wine_nx_lock_boost',
+        '    resident_word( addr, sizeof(*addr) );\n    return wine_nx_lock_boost', 1), horizon),
+    'nvmap unarmed': (native.replace(
+        '    if (ARMED() && addr) exclude_slow( addr, size );\n    return __real_nvMapCreate',
+        '    if (addr) exclude_slow( addr, size );\n    return __real_nvMapCreate', 1), horizon),
+    'slow path inlined': (native.replace('static SLOW void resident_ipc(', 'static void resident_ipc(', 1), horizon),
+    'TLS before switch': (native.replace('horizon_file_pages_enabled() && !wine_nx_file_pages_io',
+                                         '!wine_nx_file_pages_io && horizon_file_pages_enabled()', 1), horizon),
+    'armed when off': (native, horizon.replace('    if (on) __atomic_store_n( &horizon_file_pages_armed',
+                                               '    __atomic_store_n( &horizon_file_pages_armed', 1)),
+    'store when off': (native, horizon.replace('if (on && !file_pages.extents.compare) fp_store_init',
+                                               'if (!file_pages.extents.compare) fp_store_init', 1)),
+    'handler unarmed': (native, horizon.replace(
+        'if (__atomic_load_n( &horizon_file_pages_armed, __ATOMIC_RELAXED ) && file_pages_fault_lost)',
+        'if (file_pages_fault_lost)', 1)),
+    'path hook unarmed': (native, horizon.replace(
+        'if (!__atomic_load_n( &horizon_file_pages_armed, __ATOMIC_ACQUIRE ) || !file_pages.extents.compare ||',
+        'if (!file_pages.extents.compare ||', 1)),
+    'FEX walk unarmed': (native, horizon.replace(
+        'if (__atomic_load_n( &horizon_file_pages_freed_bytes, __ATOMIC_ACQUIRE )) '
+        'file_pages_resident_locked( base, 0x1000 );',
+        'file_pages_resident_locked( base, 0x1000 );', 1)),
+}
+for name, (nat, hor) in armed_mutants.items():
+    assert (nat, hor) != (native, horizon), 'mutant did not apply: ' + name
+    assert armed_error(nat, hor, wrapped) is not None, 'mutant survived: ' + name
+print('file pages armed only for a game with them on (%d mutants caught)' % len(armed_mutants))
 # The reads back: their own FS session, TLS put back, nothing allocated.
 assert 'serviceClone( fsGetServiceSession(), &session )' in io_c
 assert 'malloc' not in io_c and 'open(' not in io_c.replace('fsFsOpenFile(', '').replace('file_pages_open(', '')

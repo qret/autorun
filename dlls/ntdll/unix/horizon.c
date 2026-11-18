@@ -20062,6 +20062,7 @@ static BOOL horizon_swap_fault( unsigned long long address, unsigned int esr );
 
 /* A refault of file pages the file could not give back (file_pages_restore_locked). */
 static __thread int file_pages_fault_lost;
+extern int horizon_file_pages_armed;  /* below, with the rest of file pages */
 extern __thread volatile int *wine_nx_stop_word;
 extern void wine_nx_stop_end( void );
 extern const void *wine_nx_kernel_enter( const void *frame );
@@ -20123,7 +20124,7 @@ void __libnx_exception_handler( ThreadExceptionDump *ctx )
     /* File pages the file could not give back as they were: the program's
      * memory is lost, which Windows reports as an in-page error. The run ends
      * with a reason ([FILEPAGE] refault ...), never with other data. */
-    if (file_pages_fault_lost)
+    if (__atomic_load_n( &horizon_file_pages_armed, __ATOMIC_RELAXED ) && file_pages_fault_lost)
     {
         file_pages_fault_lost = 0;
         status = STATUS_IN_PAGE_ERROR;
@@ -20676,6 +20677,11 @@ static void write_fd_at( int fd, const void *buffer, size_t size, off_t offset )
 
 int wine_nx_file_pages_verify;          /* debugging: compare with the file byte for byte as well */
 unsigned long long horizon_file_pages_freed_bytes;  /* given up now; read without a lock */
+/* Set once, when a game starts with file pages on (horizon_file_pages_configure).
+ * Until then -- the launcher, a game with them off -- nothing of file pages
+ * runs: the system call wrappers (file_pages_native.c) and the exception
+ * handler test this word alone and go straight on. */
+int horizon_file_pages_armed;
 static int file_pages_on;
 static pthread_mutex_t file_pages_mutex = PTHREAD_MUTEX_INITIALIZER;
 static struct fp_store file_pages;
@@ -22109,10 +22115,13 @@ int horizon_file_pages_configure( int on )
     on = 0;
 #endif
     if (!wine_nx_file_pages_open || !wine_nx_file_pages_read || !wine_nx_sd_cache_key_path) on = 0;
+    /* Off, the store is never made: every hook below finds no store and
+     * returns at once, as if file pages were not built in. */
     pthread_mutex_lock( &file_pages_mutex );
-    if (!file_pages.extents.compare) fp_store_init( &file_pages );
+    if (on && !file_pages.extents.compare) fp_store_init( &file_pages );
     pthread_mutex_unlock( &file_pages_mutex );
     __atomic_store_n( &file_pages_on, on, __ATOMIC_RELEASE );
+    if (on) __atomic_store_n( &horizon_file_pages_armed, 1, __ATOMIC_RELEASE );
     return on;
 }
 
@@ -22677,7 +22686,8 @@ void wine_nx_file_pages_path_changing( const char *raw )
     unsigned int count, i, rounds = 0;
     BOOL locked = FALSE;
 
-    if (!file_pages.extents.compare || file_pages_path( raw, path, sizeof(path) )) return;
+    if (!__atomic_load_n( &horizon_file_pages_armed, __ATOMIC_ACQUIRE ) || !file_pages.extents.compare ||
+        file_pages_path( raw, path, sizeof(path) )) return;
     length = strlen( path );
     do
     {
@@ -22934,7 +22944,7 @@ int horizon_protect_fex_page( void *base, BOOL enable )
     int prot = enable ? PROT_READ : PROT_READ | PROT_WRITE;
 
     pthread_mutex_lock( &mapping_mutex );
-    file_pages_resident_locked( base, 0x1000 );
+    if (__atomic_load_n( &horizon_file_pages_freed_bytes, __ATOMIC_ACQUIRE )) file_pages_resident_locked( base, 0x1000 );
     mapping = find_overlap_mapping( base, 0x1000 );
     if (!mapping || mapping->addr > base || mapping->fp_freed ||
         (char *)base + 0x1000 > (char *)mapping->addr + mapping->size ||
