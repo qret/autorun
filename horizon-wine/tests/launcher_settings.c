@@ -396,10 +396,22 @@ static void test_settings( const char *dir )
     settings.dialog_ok = 1;
     assert( launcher_settings_write( &kv, &settings ) && !strstr( kv.text, "dialog-ok" ) );
 
+    /* The game's own settings file set: on unless game-config=0, which is kept. */
+    load_text( &kv, "" );
+    launcher_settings_read( &kv, &settings );
+    assert( settings.game_config == 1 );
+    load_text( &kv, "game-config=0\n" );
+    launcher_settings_read( &kv, &settings );
+    assert( settings.game_config == 0 );
+    assert( launcher_settings_write( &kv, &settings ) && strstr( kv.text, "game-config=0" ) );
+    settings.game_config = 1;
+    assert( launcher_settings_write( &kv, &settings ) && !strstr( kv.text, "game-config" ) );
+
     snprintf( path, sizeof(path), "%s/game.wine-nx.txt", dir );
     load_text( &kv, "# written by hand\n" );
     memset( &settings, 0, sizeof(settings) );
     settings.fex = settings.four_cores = settings.fork_dlls = settings.registry_fill = settings.dialog_ok = 1;
+    settings.game_config = 1;
     settings.thread_spread = settings.lock_boost = settings.file_pages = 1;
     settings.address_space = -1;
     settings.vsync = settings.lsfg_performance = settings.lsfg_flow = 1;
@@ -421,6 +433,7 @@ static void test_settings( const char *dir )
     /* Back to the global settings: only the comment stays; without it the file goes. */
     memset( &settings, 0, sizeof(settings) );
     settings.fex = settings.four_cores = settings.fork_dlls = settings.registry_fill = settings.dialog_ok = 1;
+    settings.game_config = 1;
     settings.thread_spread = settings.lock_boost = settings.file_pages = 1;
     settings.address_space = -1;
     settings.d3d = LAUNCHER_D3D_DXVK;

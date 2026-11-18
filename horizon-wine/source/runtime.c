@@ -49,6 +49,7 @@ void wine_nx_runtime_trace( const char *msg );
 #include "games/left4dead.h"
 #include "games/generals.h"
 #include "games/deus_ex_hr.h"
+#include "games/mewgenics.h"
 #include "games/gog_script.h"
 #include "launcher_pe.h"
 #include "horizon_registry_fill.h"
@@ -690,6 +691,9 @@ static int runtime_fork_game;
 /* The registry server fills in a copied game's own keys and values as it asks
  * for them (horizon_registry_fill.h) unless registry-fill=0 in its settings. */
 static int runtime_registry_fill_game = 1;
+/* A game's own settings file set for the Switch (games/mewgenics.h) unless
+ * game-config=0 in its settings or no-game-config.txt in its folder. */
+static int runtime_game_config = 1;
 /* A dialog box hidden behind the game's OpenGL or Vulkan surface that has one
  * button is answered with it (dialog_answer.h, winnx_drv.c) unless dialog-ok=0
  * in the game's settings. */
@@ -3502,6 +3506,39 @@ static void runtime_dxhr_settings( const char *target )
               written && !kept ? " (first start)" : "", now[0], now[1], now[2], now[3], now[4] );
 }
 
+/* Settings of a game of Tyler Glaiel's engine (games/mewgenics.h), before
+ * the game reads them: smaller textures and caches, since with its defaults
+ * Mewgenics does not fit in the Switch's memory. Each key once; the player's
+ * later choices stay. game-config=0 in its settings or no-game-config.txt in
+ * its folder leaves the file alone. */
+static void runtime_mewgenics_settings( const char *target )
+{
+    const struct glaiel_game *game = glaiel_target( target );
+    struct glaiel_result result;
+    char dir[768];
+
+    if (!game) return;
+    path_dirname( target, dir, sizeof(dir) );
+    if (!glaiel_folder( dir, game ))
+    {
+        log_line( "[GAME] %s without %s beside it: settings left alone", path_basename( target ), game->data );
+        return;
+    }
+    if (!runtime_game_config)
+    {
+        log_line( "[GAME] %s: settings.txt left alone (game-config=0 in its settings or "
+                  "no-game-config.txt in its folder)", game->folder );
+        return;
+    }
+    glaiel_settings( WINE_USER_DIR "/AppData/Roaming", game, dir, &result );
+    log_line( "[GAME] %s: settings.txt in %u player folder(s), last %s: %u key(s) set now%s, %u line(s) changed, "
+              "%u key(s) set before and left to the player%s; texture_scale_big/small 0.5, texture_atlas_size 2048, "
+              "curve_resolution 2, antialias 0, soundeffect_cache_size_mb 64 (" GLAIEL_DEFAULTS "); "
+              "game-config=0 turns it off", game->folder, result.files, result.last[0] ? result.last : "none",
+              result.set, result.made ? " (file made)" : "", result.changed, result.kept,
+              result.failed ? ", some not read or written" : "" );
+}
+
 /* What runtime_gog_registry keeps while it reads one script. */
 struct runtime_gog
 {
@@ -6102,6 +6139,7 @@ int main( int argc, char **argv )
         runtime_fork_game = 1;
         runtime_file_pages = 1;
         runtime_registry_fill_game = 1;
+        runtime_game_config = 1;
         wine_nx_dialog_answer = 1;
 #ifdef WINE_NX_FEX
         runtime_fex = 1;
@@ -6141,6 +6179,7 @@ int main( int argc, char **argv )
             runtime_file_pages = settings.file_pages;
             runtime_fork_game = settings.fork_dlls;
             runtime_registry_fill_game = settings.registry_fill;
+            runtime_game_config = settings.game_config;
             wine_nx_dialog_answer = settings.dialog_ok;
 #ifdef WINE_NX_FEX
             runtime_fex = settings.fex;
@@ -6247,6 +6286,16 @@ int main( int argc, char **argv )
                                        (int)(slash + 1 - target), target ) : -1;
 
         if (length > 0 && (size_t)length < sizeof(marker) && !access( marker, F_OK )) runtime_fork_game = 0;
+    }
+    /* The game's own settings file left alone: no-game-config.txt in its folder. */
+    if (runtime_game_config)
+    {
+        char marker[520];
+        const char *slash = strrchr( target, '/' );
+        int length = slash ? snprintf( marker, sizeof(marker), "%.*sno-game-config.txt",
+                                       (int)(slash + 1 - target), target ) : -1;
+
+        if (length > 0 && (size_t)length < sizeof(marker) && !access( marker, F_OK )) runtime_game_config = 0;
     }
     /* File pages left off for one game: no-file-pages.txt in its folder. With
      * file-pages-verify.txt there, a page is also compared with the file byte
@@ -6654,6 +6703,7 @@ int main( int argc, char **argv )
         runtime_dxhr_settings( target );
         runtime_gog_registry( target );
         runtime_registry_fill_prepare( target );
+        runtime_mewgenics_settings( target );
 
 #ifdef WINE_NX_AMD64
         if (target_machine == IMAGE_FILE_MACHINE_AMD64)

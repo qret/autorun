@@ -213,6 +213,7 @@ struct launcher_settings
     int fork_dlls;        /* the fork's own Windows modules and FEX; fork-dlls=0 turns them off for the game */
     int registry_fill;    /* a copied game's missing keys filled in (horizon_registry_fill.h); registry-fill=0 off */
     int dialog_ok;        /* a hidden box with one button answered (dialog_answer.h); dialog-ok=0 off */
+    int game_config;      /* the game's own settings file set for the Switch (games/mewgenics.h); game-config=0 off */
     int framebuffer;  /* 1: windows go to the framebuffer, 0: through the compositor */
     enum launcher_d3d_renderer d3d;
     enum dxvk_source dxvk_source;
@@ -472,6 +473,7 @@ static inline void launcher_settings_read( const struct launcher_kv *kv, struct 
     settings->fork_dlls = launcher_setting_state( kv, "fork-dlls" ) != 0;
     settings->registry_fill = launcher_setting_state( kv, "registry-fill" ) != 0;
     settings->dialog_ok = launcher_setting_state( kv, "dialog-ok" ) != 0;
+    settings->game_config = launcher_setting_state( kv, "game-config" ) != 0;
     settings->framebuffer = -1;
     if (launcher_kv_get( kv, "windows", value, sizeof(value) ))
     {
@@ -568,6 +570,7 @@ static inline int launcher_settings_write( struct launcher_kv *kv, const struct 
            launcher_kv_set( kv, "fork-dlls", settings->fork_dlls ? NULL : "0" ) &&
            launcher_kv_set( kv, "registry-fill", settings->registry_fill ? NULL : "0" ) &&
            launcher_kv_set( kv, "dialog-ok", settings->dialog_ok ? NULL : "0" ) &&
+           launcher_kv_set( kv, "game-config", settings->game_config ? NULL : "0" ) &&
            launcher_kv_set( kv, "windows", settings->framebuffer < 0 ? NULL :
                                            settings->framebuffer ? "framebuffer" : "compositor" ) &&
            launcher_kv_set( kv, "d3d9", NULL ) &&

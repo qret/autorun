@@ -449,6 +449,7 @@ static void load_program_settings( struct launcher *l, struct program *p )
     p->settings.file_pages = 1;  /* file pages unless file-pages=0 */
     p->settings.registry_fill = 1;  /* a copied game's missing keys filled in unless registry-fill=0 */
     p->settings.dialog_ok = 1;  /* a hidden box with one button answered unless dialog-ok=0 */
+    p->settings.game_config = 1;  /* the game's own settings file set unless game-config=0 */
     p->settings.nvk_cached_commands = 1;
     if (launcher_program_settings_path( l->options->runtime_dir, p->path, path, sizeof(path) ) &&
         launcher_kv_load( &kv, path ))
