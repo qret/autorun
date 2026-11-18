@@ -23163,6 +23163,7 @@ extern int wine_nx_cmem_init( size_t *bytes ) __attribute__((weak));
 extern size_t wine_nx_cmem_compress( int which, void *dst, size_t capacity, const void *src,
                                      size_t size ) __attribute__((weak));
 extern int wine_nx_cmem_decompress( void *dst, size_t size, const void *src, size_t length ) __attribute__((weak));
+extern void wine_nx_cmem_fini(void) __attribute__((weak));
 extern size_t wine_nx_native_heap_free_estimate( size_t *lower_bound );
 
 #define CMEM_BACKGROUND       0                     /* the compressor's contexts (cmem_zstd.c) */
@@ -23215,6 +23216,11 @@ static void cmem_segment_free( void *ctx, void *segment )
 }
 
 static const struct cm_segment_ops cmem_segment_ops = { cmem_segment_alloc, cmem_segment_free };
+
+static void cmem_segment_free_pages( void *pages, size_t size )
+{
+    horizon_pages_free( &backing_pages, pages, size );
+}
 
 static size_t cmem_compress( void *ctx, void *dst, size_t capacity, const void *src, size_t size )
 {
@@ -23696,6 +23702,37 @@ done:
     return ret;
 }
 
+/* Gives back everything horizon_cmem_configure made when it cannot go on: the
+ * store and its segments, the reserve, the buffers, the compressor. */
+static void cmem_teardown(void)
+{
+    unsigned int i;
+
+    pthread_mutex_lock( &mapping_mutex );
+    while (cmem_reserve_count) cmem_segment_free_pages( cmem_reserve[--cmem_reserve_count], CM_CHUNK );
+    if (cmem)
+    {
+        for (i = 0; i < cmem->segment_count; i++)
+            if (cmem->segments[i].base) cmem_segment_free( NULL, cmem->segments[i].base );
+        if (cmem->spare) cmem_segment_free( NULL, cmem->spare );
+        while (!list_empty( &cmem->spare_records ))
+        {
+            struct cm_chunk *chunk = LIST_ENTRY( list_head( &cmem->spare_records ), struct cm_chunk, link );
+            list_remove( &chunk->link );
+            free( chunk );
+        }
+        free( cmem );
+        cmem = NULL;
+    }
+    horizon_pages_trim( &backing_pages );
+    pthread_mutex_unlock( &mapping_mutex );
+    free( cmem_scratch );
+    free( cmem_direct_out );
+    free( cmem_background_out );
+    cmem_scratch = cmem_direct_out = cmem_background_out = NULL;
+    if (wine_nx_cmem_fini) wine_nx_cmem_fini();
+}
+
 /* The runtime's switch for the game (compress-memory in its settings), before
  * it starts. Off, nothing of compression is made and nothing runs: the
  * allocation path tests one word. line gets the [INIT] line. */
@@ -23703,6 +23740,8 @@ int horizon_cmem_configure( int on, char *line, size_t size )
 {
     const char *why = NULL;
     size_t context_bytes = 0;
+    char reason[80];
+    Result rc;
 
 #ifdef WINE_NX_SWAP_POC
     on = 0;
@@ -23724,11 +23763,18 @@ int horizon_cmem_configure( int on, char *line, size_t size )
         pthread_mutex_unlock( &mapping_mutex );
         mutexInit( &cmem_wake_lock );
         condvarInit( &cmem_wake_cv );
-        /* Lowest priority, any core: the game's threads go first. */
-        if (R_FAILED( threadCreate( &cmem_thread, cmem_worker, NULL, NULL, 0x10000, 0x3f, -2 ) ) ||
-            R_FAILED( threadStart( &cmem_thread ) ))
-            why = "its thread could not be made";
+        /* 0x3b, the lowest priority an application may give a thread on cores
+         * 0 to 2 (0x3f is core 3's, refused here: runtime.c, tls_placeholder),
+         * on the process's default core. */
+        if (R_FAILED( rc = threadCreate( &cmem_thread, cmem_worker, NULL, NULL, 0x10000, 0x3b, -2 ) ) ||
+            (R_FAILED( rc = threadStart( &cmem_thread ) ) && (threadClose( &cmem_thread ), 1)))
+        {
+            snprintf( reason, sizeof(reason), "its thread could not be made (rc=%#x)", rc );
+            why = reason;
+        }
     }
+    /* Whatever was made goes back: 4 to 5 MB a game otherwise. */
+    if (why) cmem_teardown();
     if (why) on = 0;
     cmem_profile.context_bytes = context_bytes;
     if (on)

@@ -17,6 +17,7 @@ Three parts, each with mutants that must fail:
     committed and split into -- the Wine heap's large blocks among them."""
 from pathlib import Path
 import os
+import re
 import subprocess
 import tempfile
 
@@ -577,5 +578,160 @@ for name, (old, new) in bench_mutants.items():
     result = run_bench(name.replace(' ', '-').replace(',', ''), bench_host.replace(old, new))
     assert result.returncode != 0, f'mutant survived: {name}'
     print(f'mutant fails as it should: {name}')
+
+
+# ---- Configuration on the host: the thread the console will make, and what
+# a refusal leaves behind ----
+# Horizon gives an application's threads on cores 0 to 2 no priority below
+# 0x3b (runtime.c, tls_placeholder: build 238 was refused all 96 at 0x3f).
+def maybe(text, head):
+    return function(text, head) if head in text else ''
+
+
+def section(text, first, last):
+    start = text.index(first)
+    return text[start:text.index(last, start) + len(last)]
+
+
+config_host = r'''
+#include <assert.h>
+#include <pthread.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+typedef uint64_t u64;
+typedef uint32_t Result;
+typedef int BOOL;
+#define TRUE 1
+#define FALSE 0
+#define R_FAILED( rc ) ((rc) != 0)
+typedef struct { int unused; } Thread, Mutex, CondVar;
+#include "horizon_pool.h"
+#include "horizon_cmem.h"
+static struct horizon_page_pool backing_pages;
+static pthread_mutex_t mapping_mutex = PTHREAD_MUTEX_INITIALIZER;
+static int horizon_file_pages_armed;
+static u64 ticks;
+static u64 armGetSystemTick( void ) { return ticks += 1000; }
+static u64 armTicksToNs( u64 t ) { return t * 52; }
+static void mutexInit( Mutex *m ) { (void)m; }
+static void condvarInit( CondVar *c ) { (void)c; }
+static int thread_fail, created, started, closed, last_priority, last_core;
+/* Horizon: an application's threads on cores 0 to 2 go no lower than 0x3b. */
+static Result threadCreate( Thread *t, void (*entry)( void * ), void *arg, void *stack, size_t size, int prio, int core )
+{
+    (void)t; (void)entry; (void)arg; (void)stack; (void)size;
+    last_priority = prio;
+    last_core = core;
+    if (prio > 0x3b && core != 3) return 0xe001;  /* InvalidPriority */
+    if (thread_fail == 1) return 0xca01;
+    created++;
+    return 0;
+}
+static Result threadStart( Thread *t ) { (void)t; if (thread_fail == 2) return 0xfa01; started++; return 0; }
+static Result threadClose( Thread *t ) { (void)t; closed++; return 0; }
+static void cmem_worker( void *arg ) { (void)arg; }
+long zstd_live;  /* the compressor's own allocations, cmem_zstd.c built to count them */
+void *test_aligned_alloc( size_t align, size_t size ) { void *p = aligned_alloc( align, size ); if (p) zstd_live++; return p; }
+void test_free( void *p ) { if (p) zstd_live--; free( p ); }
+''' + section(horizon, 'extern int wine_nx_cmem_init(', '\n#define CMEM_')[:-len('#define CMEM_')] \
+    + '\n'.join(line for line in horizon.split('\n') if line.startswith('#define CMEM_')) + '\n' \
+    + section(horizon, 'static int cmem_on;\n', '} cmem_profile;') + '\n' \
+    + function(horizon, 'static void *cmem_segment_alloc(') + '\n' \
+    + function(horizon, 'static void cmem_segment_free(') + '\n' \
+    + 'static const struct cm_segment_ops cmem_segment_ops = { cmem_segment_alloc, cmem_segment_free };\n' \
+    + maybe(horizon, 'static void cmem_segment_free_pages(') + '\n' \
+    + function(horizon, 'static void cmem_refill_locked(') + '\n' \
+    + maybe(horizon, 'static void cmem_teardown(') + '\n' \
+    + function(horizon, 'static int cmem_bench(') + '\n' \
+    + function(horizon, 'int horizon_cmem_configure(') + r'''
+/* After a refusal nothing of compression is left: no store, no buffers, no
+ * pool pages, no compressor, and nothing armed. */
+static void check_nothing_left( const char *line, const char *rc )
+{
+    assert( strstr( line, "off: its thread could not be made" ) && strstr( line, rc ) );
+    assert( !cmem && !cmem_scratch && !cmem_direct_out && !cmem_background_out && !cmem_reserve_count );
+    assert( !backing_pages.active_arenas && !zstd_live );
+    assert( !cmem_on && !horizon_file_pages_armed );
+}
+
+int main( void )
+{
+    char line[700];
+
+    thread_fail = 1;
+    assert( !horizon_cmem_configure( 1, line, sizeof(line) ) );
+    check_nothing_left( line, "rc=0xca01" );
+    thread_fail = 2;
+    assert( !horizon_cmem_configure( 1, line, sizeof(line) ) );
+    check_nothing_left( line, "rc=0xfa01" );
+    assert( closed == 1 );
+    /* As the console does it: the thread is made, at a priority it allows. */
+    thread_fail = 0;
+    created = started = 0;
+    assert( horizon_cmem_configure( 1, line, sizeof(line) ) == 1 );
+    assert( strstr( line, "on=1" ) && cmem && cmem_on && horizon_file_pages_armed && created == 1 && started == 1 );
+    assert( last_priority <= 0x3b );
+    printf( "configuration: the thread at priority %#x on core %d; a refusal leaves nothing behind\n",
+            last_priority, last_core );
+    return 0;
+}
+'''
+
+
+def run_config(name, text):
+    tree = work / ('config-' + name)
+    tree.mkdir()
+    (tree / 'test.c').write_text(text)
+    (tree / 'cmem_zstd.c').write_text(zstd_c)
+    built = subprocess.run([cc, '-std=gnu11', '-Wall', '-Wextra', '-Werror', '-Wno-unused-function',
+                            '-fsanitize=address,undefined', '-c', str(tree / 'cmem_zstd.c'),
+                            '-Daligned_alloc=test_aligned_alloc', '-Dfree=test_free',
+                            '-o', str(tree / 'cmem_zstd.o')], capture_output=True, text=True)
+    assert not built.returncode, f'{name}: cmem_zstd.c does not build:\n{built.stderr}'
+    built = subprocess.run([cc, '-std=gnu11', '-Wall', '-Wextra', '-Werror', '-Wno-unused-function',
+                            '-Wno-unused-variable', '-fsanitize=address,undefined', f'-I{unix}', f'-I{root / "include"}', str(tree / 'test.c'),
+                            str(tree / 'cmem_zstd.o'), '-lzstd', '-pthread', '-o', str(tree / 'test')],
+                           capture_output=True, text=True)
+    assert not built.returncode, f'{name} does not build:\n{built.stderr}'
+    return subprocess.run([str(tree / 'test')], capture_output=True, text=True, timeout=120,
+                          env=dict(os.environ, ASAN_OPTIONS='detect_leaks=1'))
+
+
+result = run_config('original', config_host)
+print(result.stdout, end='')
+assert result.returncode == 0, result.stdout + result.stderr
+config_mutants = {
+    # the priority the console refuses
+    'priority 0x3f': ('0x10000, 0x3b, -2 )', '0x10000, 0x3f, -2 )'),
+    # a refusal leaves the store, its buffers and its pool pages behind
+    'nothing given back': ('    if (why) cmem_teardown();\n', ''),
+    # the compressor's contexts kept
+    'contexts kept': ('    if (wine_nx_cmem_fini) wine_nx_cmem_fini();\n', ''),
+    # [INIT] does not say what the kernel answered
+    'no result code': ('"its thread could not be made (rc=%#x)", rc', '"its thread could not be made (rc=%#x)", 0u'),
+}
+for name, (old, new) in config_mutants.items():
+    assert config_host.count(old) == 1, name
+    result = run_config(name.replace(' ', '-'), config_host.replace(old, new))
+    assert result.returncode != 0, f'mutant survived: {name}'
+    print(f'mutant fails as it should: {name}')
+
+
+# And as text: no thread of horizon.c or runtime.c asks for a priority the
+# console refuses on cores 0 to 2 (or on the default core, -2).
+def thread_priorities(text):
+    for call in re.finditer(r'threadCreate\(([^;]*?)\)\s*\)', text):
+        args = [a.strip() for a in call.group(1).split(',')]
+        yield call.group(0), int(args[5], 0), int(args[6], 0)
+
+
+for name, text in (('horizon.c', horizon), ('runtime.c', runtime)):
+    for call, priority, core in thread_priorities(text):
+        assert priority <= 0x3b or core == 3, f'{name}: {call}: priority {priority:#x} on core {core}'
+assert [p for _, p, _ in thread_priorities(horizon.replace('0x10000, 0x3b, -2 )', '0x10000, 0x3f, -2 )')) if p > 0x3b], \
+    'the priority check sees no thread'
+print('no thread asks for a priority below 0x3b on cores 0 to 2')
 
 print(f'Compressed memory check passed; scratch in {work}')
