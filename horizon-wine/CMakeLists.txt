@@ -940,6 +940,8 @@ else()
             svcWaitForAddress svcSignalToAddress svcArbitrateUnlock svcSignalProcessWideKey)
         target_link_options(wine-nx-runtime PRIVATE "-Wl,--wrap=${symbol}")
     endforeach()
+    # libnx's virtmemLock, counted: under it nothing waits for mapping_mutex.
+    target_link_options(wine-nx-runtime PRIVATE -Wl,--wrap=virtmemLock -Wl,--wrap=virtmemUnlock)
 endif()
 # File pages read back on an FS session of their own, in every build.
 target_sources(wine-nx-runtime PRIVATE source/file_pages_io.c)

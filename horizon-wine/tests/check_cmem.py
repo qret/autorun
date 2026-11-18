@@ -275,10 +275,10 @@ wiring_mutants = {
     'compressed before the game starts': ('horizon', '    if (!cmem_active() || page_out_refilling) return;\n    if (cmem_last_sample',
                                           '    if (page_out_refilling) return;\n    if (cmem_last_sample'),
     'marked before the game starts': ('horizon', 'static void cmem_mark( const void *addr, size_t size, unsigned char flag )\n{\n'
-                                      '    char *cursor, *end;\n    struct horizon_mapping *mapping;\n\n'
+                                      '    char *cursor;\n\n'
                                       '    if (!__atomic_load_n( &cmem_on, __ATOMIC_RELAXED ) || !size) return;',
                                       'static void cmem_mark( const void *addr, size_t size, unsigned char flag )\n{\n'
-                                      '    char *cursor, *end;\n    struct horizon_mapping *mapping;\n\n'
+                                      '    char *cursor;\n\n'
                                       '    if (!size) return;'),
     'armed with the switch off': ('horizon', '    if (why) on = 0;\n', ''),
     'switch ignored': ('runtime', 'runtime_compress_memory = horizon_cmem_configure( runtime_compress_memory, line, sizeof(line) );',
@@ -780,7 +780,7 @@ static void *test_malloc( size_t size ) { return fail_malloc ? NULL : malloc( si
 #include "horizon_pool.h"
 struct horizon_backing { void *heap_addr; size_t size; uint64_t *fp_holes; unsigned int refs; };
 struct horizon_mapping { void *addr; size_t size; size_t source_offset; int prot; struct horizon_backing *backing;
-                         unsigned char fp_freed, used; };
+                         unsigned char fp_freed, used, page_out_flags; };
 static struct horizon_page_pool backing_pages;
 static struct { unsigned long long adopted; } file_pages_profile;
 #define BASE ((uintptr_t)0x40000000)
@@ -791,6 +791,9 @@ static unsigned char kernel_mapped[PAGES];   /* the kernel's view, a page at a t
 static int fail_split, fail_unmap, fail_map;
 static struct cm_store *cmem;
 static struct { unsigned long long busy, remap_failed, no_memory; } cmem_profile;
+#define PAGE_OUT_KEEP 0x02
+static int page_out_marks_lost __attribute__((unused));  /* nothing put off here (check_cmem_locks.py) */
+static void page_out_drain_marks_locked( void ) {}
 static Result envGetOwnProcessHandle( void ) { return 0; }
 static unsigned int page_of( uintptr_t addr ) { return (unsigned int)((addr - BASE) / CM_PAGE); }
 static Result svcUnmapProcessCodeMemory( Result process, u64 addr, u64 heap, u64 size )

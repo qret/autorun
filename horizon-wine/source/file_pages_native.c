@@ -193,6 +193,25 @@ Result __wrap_svcMapDeviceAddressSpace( u64 *mapped, Handle handle, Handle proce
     return __real_svcMapDeviceAddressSpace( mapped, handle, process, addr, size, dst, perm );
 }
 
+/* libnx's virtmemLock, counted once armed: a thread that holds it never waits
+ * for mapping_mutex (horizon.c, mapping_lock_from_wrapper). threadCreate maps
+ * every new stack through __wrap_svcMapMemory with it held. Counted after it
+ * is taken and before it is let go. */
+extern void __real_virtmemLock( void );
+extern void __real_virtmemUnlock( void );
+extern void wine_nx_virtmem_held( int held );
+void __wrap_virtmemLock( void )
+{
+    __real_virtmemLock();
+    if (ARMED()) wine_nx_virtmem_held( 1 );
+}
+
+void __wrap_virtmemUnlock( void )
+{
+    if (ARMED()) wine_nx_virtmem_held( 0 );
+    __real_virtmemUnlock();
+}
+
 extern Result __real_svcWaitForAddress( void *, u32, s64, s64 );
 Result __wrap_svcWaitForAddress( void *addr, u32 type, s64 value, s64 timeout )
 {
