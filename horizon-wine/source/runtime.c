@@ -164,6 +164,14 @@ extern int horizon_file_pages_configure( int on );
 extern int horizon_file_pages_report( char *line, size_t size );
 extern int horizon_file_pages_crash_line( char *line, size_t size );
 static int runtime_file_pages = 1;
+/* Compressed memory (dlls/ntdll/unix/horizon.c, horizon_cmem.h): memory a game
+ * has not touched for a while, compressed when memory is about to run short
+ * and unpacked when touched; nothing above the mark. On for every game unless
+ * compress-memory=0 in its settings or no-compress-memory.txt in its folder. */
+extern int horizon_cmem_configure( int on, char *line, size_t size );
+extern int horizon_cmem_report( char *line, size_t size );
+extern int horizon_cmem_crash_line( char *line, size_t size );
+static int runtime_compress_memory = 1;
 extern void wine_nx_sd_cache_flush(void);
 #ifdef WINE_NX_USB_STORAGE
 extern int wine_nx_usb_list( struct wine_nx_launcher_usb_volume *volumes, int max );
@@ -1828,9 +1836,10 @@ static void runtime_report_interpreter(void)
                       (unsigned long long)reserve_request >> 10, reserve_kept );
             /* Beside it, what file pages hold and have given up. */
             {
-                char pages[1000];
+                char pages[1400];
 
                 if (horizon_file_pages_report( pages, sizeof(pages) )) log_line( "%s", pages );
+                if (horizon_cmem_report( pages, sizeof(pages) )) log_line( "%s", pages );
             }
         }
 
@@ -4801,9 +4810,10 @@ void wine_nx_native_crash( unsigned int status, unsigned long long pc, unsigned 
         log_line( "[CRASH] memory looked sufficient: no allocation refused; at the last [MEMUSE] %u MB free, %u MB "
                   "of it in one piece", free_mb, largest_mb );
     {
-        char pages[256];
+        char pages[400];
 
         if (horizon_file_pages_crash_line( pages, sizeof(pages) )) log_line( "%s", pages );
+        if (horizon_cmem_crash_line( pages, sizeof(pages) )) log_line( "%s", pages );
     }
     if (teb && wine_nx_guest_x86_here( teb, x86, sizeof(x86) ))
         log_line( "[CRASH] thread %04x's %s", tid, x86 );
@@ -6199,6 +6209,7 @@ int main( int argc, char **argv )
         runtime_dxvk_hud = 0;
         runtime_fork_game = 1;
         runtime_file_pages = 1;
+        runtime_compress_memory = 1;
         runtime_registry_fill_game = 1;
         runtime_game_config = 1;
         wine_nx_dialog_answer = 1;
@@ -6239,6 +6250,7 @@ int main( int argc, char **argv )
             memcpy( runtime_settings_path, settings_path, sizeof(runtime_settings_path) );
             wine_nx_lazy_file_views = settings.lazy_file_views;
             runtime_file_pages = settings.file_pages;
+            runtime_compress_memory = settings.compress_memory;
             runtime_fork_game = settings.fork_dlls;
             runtime_registry_fill_game = settings.registry_fill;
             runtime_game_config = settings.game_config;
@@ -6374,6 +6386,16 @@ int main( int argc, char **argv )
                                    (int)(slash + 1 - target), target ) : -1;
         wine_nx_file_pages_verify = length > 0 && (size_t)length < sizeof(marker) && !access( marker, F_OK );
     }
+    /* Compressed memory left off for one game: no-compress-memory.txt in its folder. */
+    if (runtime_compress_memory)
+    {
+        char marker[520];
+        const char *slash = strrchr( target, '/' );
+        int length = slash ? snprintf( marker, sizeof(marker), "%.*sno-compress-memory.txt",
+                                       (int)(slash + 1 - target), target ) : -1;
+
+        if (length > 0 && (size_t)length < sizeof(marker) && !access( marker, F_OK )) runtime_compress_memory = 0;
+    }
     /* Targeted wakes left off for one game: no-targeted-wakes.txt in its folder. */
     if (runtime_targeted_wakes)
     {
@@ -6468,6 +6490,13 @@ int main( int argc, char **argv )
     if (runtime_file_pages && wine_nx_file_pages_verify)
         log_line( "[INIT] file pages are also compared with their file byte for byte (file-pages-verify.txt): "
                   "slower, for checking only" );
+    /* Only now, for the game: the launcher ran as if it were not built in. */
+    {
+        char line[600];
+
+        runtime_compress_memory = horizon_cmem_configure( runtime_compress_memory, line, sizeof(line) );
+        log_line( "%s", line );
+    }
     /* On the card before the game runs: an earlier build hung with no log at all, so a run
      * that stops from here on still says how far it came and with what on. */
     pthread_mutex_lock( &log_mutex );

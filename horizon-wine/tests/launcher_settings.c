@@ -388,6 +388,18 @@ static void test_settings( const char *dir )
     settings.file_pages = 1;
     assert( launcher_settings_write( &kv, &settings ) && !strstr( kv.text, "file-pages" ) );
 
+    /* Compressed memory the same way: on unless compress-memory=0, which is kept. */
+    load_text( &kv, "" );
+    launcher_settings_read( &kv, &settings );
+    assert( settings.compress_memory == 1 );
+    load_text( &kv, "compress-memory=0\n" );
+    launcher_settings_read( &kv, &settings );
+    assert( settings.compress_memory == 0 && settings.file_pages == 1 );
+    assert( launcher_settings_write( &kv, &settings ) && strstr( kv.text, "compress-memory=0" ) );
+    assert( !strstr( kv.text, "file-pages" ) );
+    settings.compress_memory = 1;
+    assert( launcher_settings_write( &kv, &settings ) && !strstr( kv.text, "compress-memory" ) );
+
     /* The registry's filling-in: on unless registry-fill=0, which is kept. */
     load_text( &kv, "" );
     launcher_settings_read( &kv, &settings );
@@ -427,6 +439,7 @@ static void test_settings( const char *dir )
     settings.fex = settings.four_cores = settings.fork_dlls = settings.registry_fill = settings.dialog_ok = 1;
     settings.game_config = 1;
     settings.thread_spread = settings.lock_boost = settings.targeted_wakes = settings.file_pages = 1;
+    settings.compress_memory = 1;
     settings.address_space = -1;
     settings.vsync = settings.lsfg_performance = settings.lsfg_flow = 1;
     settings.nvk_cached_commands = 1;
@@ -449,6 +462,7 @@ static void test_settings( const char *dir )
     settings.fex = settings.four_cores = settings.fork_dlls = settings.registry_fill = settings.dialog_ok = 1;
     settings.game_config = 1;
     settings.thread_spread = settings.lock_boost = settings.targeted_wakes = settings.file_pages = 1;
+    settings.compress_memory = 1;
     settings.address_space = -1;
     settings.d3d = LAUNCHER_D3D_DXVK;
     settings.verbose = settings.profile = settings.framebuffer = -1;

@@ -214,6 +214,7 @@ struct launcher_settings
     int address_space;
     int lazy_file_views;  /* views of files read from the card on demand */
     int file_pages;       /* memory read from files given up under pressure and read again; file-pages=0 off */
+    int compress_memory;  /* memory left untouched compressed near a shortage; compress-memory=0 off */
     int fork_dlls;        /* the fork's own Windows modules and FEX; fork-dlls=0 turns them off for the game */
     int registry_fill;    /* a copied game's missing keys filled in (horizon_registry_fill.h); registry-fill=0 off */
     int dialog_ok;        /* a hidden box with one button answered (dialog_answer.h); dialog-ok=0 off */
@@ -475,6 +476,7 @@ static inline void launcher_settings_read( const struct launcher_kv *kv, struct 
     }
     settings->lazy_file_views = launcher_setting_state( kv, "lazy-file-views" ) == 1;
     settings->file_pages = launcher_setting_state( kv, "file-pages" ) != 0;
+    settings->compress_memory = launcher_setting_state( kv, "compress-memory" ) != 0;
     settings->fork_dlls = launcher_setting_state( kv, "fork-dlls" ) != 0;
     settings->registry_fill = launcher_setting_state( kv, "registry-fill" ) != 0;
     settings->dialog_ok = launcher_setting_state( kv, "dialog-ok" ) != 0;
@@ -573,6 +575,7 @@ static inline int launcher_settings_write( struct launcher_kv *kv, const struct 
                                                  settings->address_space ? "32-bit" : "any" ) &&
            launcher_kv_set( kv, "lazy-file-views", settings->lazy_file_views ? "1" : NULL ) &&
            launcher_kv_set( kv, "file-pages", settings->file_pages ? NULL : "0" ) &&
+           launcher_kv_set( kv, "compress-memory", settings->compress_memory ? NULL : "0" ) &&
            launcher_kv_set( kv, "fork-dlls", settings->fork_dlls ? NULL : "0" ) &&
            launcher_kv_set( kv, "registry-fill", settings->registry_fill ? NULL : "0" ) &&
            launcher_kv_set( kv, "dialog-ok", settings->dialog_ok ? NULL : "0" ) &&
