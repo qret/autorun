@@ -20653,12 +20653,13 @@ static void write_fd_at( int fd, const void *buffer, size_t size, off_t offset )
  *
  * A range given up stays in the tree as its mapping, marked fp_freed: the
  * kernel no longer maps it (svcUnmapProcessCodeMemory), its pages are back in
- * the pool -- the backing's fp_holes say which, or a block given up whole has
- * no heap left at all -- and a fault on it reads a 64 KB chunk into a backing
- * of its own (file_pages_restore_locked). No libnx reservation is made on the
- * way out: the backing's code_reservation still covers the range, and the
- * reclaim runs from create_backing_locked inside virtmemLock, which does not
- * nest.
+ * the pool -- the backing's fp_holes say which; a block of its own is taken
+ * into the pool first (file_pages_block_parts), and one that cannot be is
+ * given up whole and has no heap left at all -- and a fault on it reads a
+ * 64 KB chunk into a backing of its own (file_pages_restore_locked). No libnx
+ * reservation is made on the way out: the backing's code_reservation still
+ * covers the range, and the reclaim runs from create_backing_locked inside
+ * virtmemLock, which does not nest.
  *
  * Locks: mapping_mutex, then file_pages_mutex (the store). A read records
  * under the store's lock alone, fingerprinting first, outside it: the
@@ -20691,6 +20692,8 @@ static struct
 {
     unsigned long long note_bytes, note_ticks, reclaim_ticks, max_reclaim_ticks, refault_ticks, max_refault_ticks;
     unsigned long long pressure, native_calls, native_busy, no_path, writable, stack, open_failed, remap_failed;
+    unsigned long long block;    /* pieces of a block that goes only whole, not taken */
+    unsigned long long adopted;  /* blocks the pool took in to give them up in part */
     unsigned long long trimmed, last_empty_tick, last_exact_tick, restore_failed;
 } file_pages_profile;
 
@@ -22284,8 +22287,25 @@ static void file_pages_close_idle_locked(void)
 /* fp_reclaim_ops, under mapping_mutex and the store's lock. */
 struct file_pages_budget { u64 start; };
 
-/* Private memory of the program, readable, not code, of plain pool pages or a
- * block it owns whole; not a view of a file or a section, not given up. */
+/* A backing larger than an arena has a block of its own
+ * (horizon_pages_alloc_dedicated), aligned and sized like arenas: the pool can
+ * take it in (horizon_pages_adopt) and have its pages back in part. Wine's
+ * heap puts a large block's data 0x40 past its start, so a read never covers
+ * such a backing from its first page, and given up only whole, none of it
+ * ever went. Pages that only share a kernel block with the heap
+ * (horizon_pages_alloc_any's last resort) cannot be taken in, and still go
+ * whole. Only for a backing outside the arenas. */
+static BOOL file_pages_block_parts( const struct horizon_backing *backing )
+{
+    size_t rounded = (backing->size + HORIZON_POOL_ARENA - 1) & ~(HORIZON_POOL_ARENA - 1);
+
+    return !((uintptr_t)backing->heap_addr % HORIZON_POOL_ARENA) &&
+           malloc_usable_size( backing->heap_addr ) >= rounded;
+}
+
+/* Private memory of the program, readable, not code, of pool pages or a block
+ * the pool can take in, or a block it owns whole; not a view of a file or a
+ * section, not given up. */
 static int file_pages_piece( void *ctx, uintptr_t addr, uintptr_t limit, uintptr_t *start, size_t *size,
                              int *whole, uintptr_t *next )
 {
@@ -22307,7 +22327,7 @@ static int file_pages_piece( void *ctx, uintptr_t addr, uintptr_t limit, uintptr
         mapping->fp_freed || !(mapping->prot & PROT_READ) || (mapping->prot & PROT_EXEC) ||
         backing->fd != -1 || backing->write_back || !backing->heap_addr)
         return 0;
-    if (file_pages_in_arena( backing->heap_addr ))
+    if (file_pages_in_arena( backing->heap_addr ) || file_pages_block_parts( backing ))
     {
         *start = max( addr, map_start );
         end = min( limit, map_end );
@@ -22319,7 +22339,10 @@ static int file_pages_piece( void *ctx, uintptr_t addr, uintptr_t limit, uintptr
     /* A block the pool cannot free in part goes whole, with its one mapping. */
     if (mapping->addr != backing->code_addr || mapping->size != backing->size || backing->refs != 1 ||
         map_start < addr || map_end > limit)
+    {
+        __atomic_add_fetch( &file_pages_profile.block, 1, __ATOMIC_RELAXED );
         return 0;
+    }
     *start = map_start;
     *size = mapping->size;
     *whole = 1;
@@ -22363,6 +22386,16 @@ static int file_pages_release( void *ctx, uintptr_t addr, size_t size, const voi
     BOOL arena = file_pages_in_arena( source );
 
     (void)ctx;
+    /* Its first part given up, a block of its own becomes arenas of the pool:
+     * its pages still in use stay so, and those given up serve the next
+     * backings. The block goes back to the heap once all of it is free. Taken
+     * in and nothing more done, it is still a whole backing (free_backing). */
+    if (!arena && file_pages_block_parts( backing ))
+    {
+        if (!horizon_pages_adopt( &backing_pages, backing->heap_addr, backing->size )) return -1;
+        __atomic_add_fetch( &file_pages_profile.adopted, 1, __ATOMIC_RELAXED );
+        arena = TRUE;
+    }
     if (arena && !backing->fp_holes &&
         !(backing->fp_holes = calloc( (backing->size / FP_PAGE + 63) / 64, sizeof(*backing->fp_holes) )))
         return -1;
@@ -22871,7 +22904,8 @@ int horizon_file_pages_report( char *line, size_t size )
               "refault_mb=%llu refault_ms=%llu max_refault_ms=%llu hash_mb=%llu hash_ms=%llu hash_all_mb=%llu "
               "reclaim_calls=%llu reclaim_ms=%llu max_reclaim_ms=%llu pressure=%llu native=%llu native_busy=%llu "
               "trim_mb=%llu busy=%llu raced=%llu mismatch=%llu thrash=%llu refused=%llu evicted=%llu "
-              "no_path=%llu writable=%llu stack=%llu open_failed=%llu restore_failed=%llu verify_failed=%llu",
+              "no_path=%llu writable=%llu stack=%llu block=%llu adopted=%llu open_failed=%llu "
+              "restore_failed=%llu verify_failed=%llu",
               sources, open, recorded >> 20, extents, clean >> 20, dirty >> 20, zero >> 20,
               (sampled * FP_PAGE) >> 20, (st.freed_pages_total * FP_PAGE) >> 20, freed >> 20, st.refaults,
               st.refault_bytes >> 20,
@@ -22888,6 +22922,8 @@ int horizon_file_pages_report( char *line, size_t size )
               __atomic_load_n( &file_pages_profile.no_path, __ATOMIC_RELAXED ),
               __atomic_load_n( &file_pages_profile.writable, __ATOMIC_RELAXED ),
               __atomic_load_n( &file_pages_profile.stack, __ATOMIC_RELAXED ),
+              __atomic_load_n( &file_pages_profile.block, __ATOMIC_RELAXED ),
+              __atomic_load_n( &file_pages_profile.adopted, __ATOMIC_RELAXED ),
               __atomic_load_n( &file_pages_profile.open_failed, __ATOMIC_RELAXED ),
               __atomic_load_n( &file_pages_profile.restore_failed, __ATOMIC_RELAXED ), st.verify_failed );
     return 1;

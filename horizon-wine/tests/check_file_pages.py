@@ -140,7 +140,7 @@ report = function(horizon, 'int horizon_file_pages_report(')
 assert report.index('if (!file_pages_active())') < report.index('"[FILEPAGE] on=0"') < report.index('fp_survey(')
 for field in ('[FILEPAGE] on=1', 'clean_mb=', 'dirty_mb=', 'zero_mb=', 'dropped_mb=', 'freed_mb=', 'refaults=',
               'refault_ms=', 'max_refault_ms=', 'hash_mb=', 'hash_ms=', 'reclaim_ms=', 'max_reclaim_ms=',
-              'busy=', 'raced=', 'mismatch=', 'thrash='):
+              'busy=', 'raced=', 'mismatch=', 'thrash=', 'stack=', 'block=', 'adopted='):
     assert field in report, field
 assert 'if (!pthread_mutex_trylock( &mapping_mutex ))' in report  # the survey never waits
 
@@ -414,6 +414,253 @@ for name, (old, new) in host_mutants.items():
     assert result.returncode != 0, f'mutant survived: {name}'
     print(f'mutant fails as it should: {name}')
 
+
+
+# A block of its own (a backing larger than an arena): Wine's heap puts a large
+# block's data 0x40 past its start, so a read never covers it from its first
+# page. Before, such a block went only whole, so never; now the pool takes
+# it in and its pages go in part, as an arena's do. Pages the kernel still
+# holds as an alias source stay, and the block goes back to the heap only once
+# none of its slices is in use.
+def maybe(text, head):
+    return function(text, head) if head in text else ''
+
+
+pool_h = (unix / 'horizon_pool.h').read_text()
+block_host = r"""
+#include <assert.h>
+#include <stdarg.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <malloc.h>
+""" + pool_h + r"""
+#include "horizon_file_pages.h"
+#define PROT_READ 1
+#define PROT_WRITE 2
+#define PROT_EXEC 4
+#define SECTION_NONE 0
+#define max( a, b ) ((a) > (b) ? (a) : (b))
+#define min( a, b ) ((a) < (b) ? (a) : (b))
+struct horizon_backing { void *heap_addr, *code_addr; size_t size; uint64_t *fp_holes; int fd, write_back; unsigned int refs; };
+struct horizon_mapping
+{
+    void *addr; size_t size; struct horizon_backing *backing; size_t source_offset;
+    void *reservation, *section; int section_state, fp_freed, prot, live;
+};
+static struct horizon_page_pool backing_pages;
+static struct { unsigned long long block, adopted; } file_pages_profile;
+static unsigned long long horizon_file_pages_freed_bytes;
+static int file_pages_index;
+static uintptr_t alias_lo, alias_hi;
+static struct horizon_mapping maps[64];
+
+static int swap_index_update( int *index, uintptr_t addr, size_t size, int set )
+{ (void)index; (void)addr; (void)size; (void)set; return 0; }
+static int alias_source_range_live( const void *addr, size_t size )
+{ return (uintptr_t)addr < alias_hi && (uintptr_t)addr + size > alias_lo; }
+static void horizon_trace( const char *fmt, ... ) { (void)fmt; }
+static struct horizon_mapping *find_overlap_mapping( void *addr, size_t size )
+{
+    struct horizon_mapping *found = NULL;
+    unsigned int i;
+    for (i = 0; i < 64; i++)
+        if (maps[i].live && (char *)maps[i].addr < (char *)addr + size &&
+            (char *)maps[i].addr + maps[i].size > (char *)addr && (!found || maps[i].addr < found->addr))
+            found = &maps[i];
+    return found;
+}
+static struct horizon_mapping *add_map( void *addr, size_t size, struct horizon_backing *backing, size_t offset,
+                                        int fp_freed )
+{
+    unsigned int i;
+    for (i = 0; maps[i].live; i++) {}
+    memset( &maps[i], 0, sizeof(maps[i]) );
+    maps[i].addr = addr; maps[i].size = size; maps[i].backing = backing; maps[i].source_offset = offset;
+    maps[i].prot = PROT_READ | PROT_WRITE; maps[i].fp_freed = fp_freed; maps[i].live = 1;
+    return &maps[i];
+}
+static struct horizon_mapping *split_backing_mapping_metadata( struct horizon_mapping *mapping, char *start, size_t size )
+{
+    char *map_start = mapping->addr, *map_end = map_start + mapping->size;
+    struct horizon_mapping copy = *mapping;
+    if (map_start == start && map_end == start + size) return mapping;
+    mapping->live = 0;
+    if (map_start < start)
+    {
+        add_map( map_start, start - map_start, copy.backing, copy.source_offset, copy.fp_freed );
+        copy.backing->refs++;
+    }
+    if (start + size < map_end)
+    {
+        add_map( start + size, map_end - start - size, copy.backing, copy.source_offset + (start + size - map_start),
+                 copy.fp_freed );
+        copy.backing->refs++;
+    }
+    return add_map( start, size, copy.backing, copy.source_offset + (start - map_start), copy.fp_freed );
+}
+static int test_detach( void *ctx, uintptr_t addr, size_t size, const void **source )
+{
+    struct horizon_mapping *mapping = find_overlap_mapping( (void *)addr, size );
+    (void)ctx;
+    *source = (char *)mapping->backing->heap_addr + mapping->source_offset + (addr - (uintptr_t)mapping->addr);
+    return 0;
+}
+static void test_attach( void *ctx, uintptr_t addr, size_t size, const void *source )
+{ (void)ctx; (void)addr; (void)size; (void)source; }
+static int test_expired( void *ctx ) { (void)ctx; return 0; }
+""" + function(horizon, 'static BOOL file_pages_in_arena(') + '\n' \
+    + maybe(horizon, 'static BOOL file_pages_block_parts(') + '\n' \
+    + function(horizon, 'static int file_pages_piece(') + '\n' \
+    + function(horizon, 'static int file_pages_release(') + '\n' \
+    + function(horizon, 'static void file_pages_free_kept(') + r"""
+static const struct fp_reclaim_ops ops =
+    { file_pages_piece, test_detach, test_attach, file_pages_release, NULL, NULL, test_expired };
+
+/* Whether page is in use, as the arena that holds it says; -1 when none does. */
+static int page_used( const void *page )
+{
+    size_t i;
+    for (i = 0; i < backing_pages.capacity; i++)
+    {
+        const struct horizon_page_arena *arena = &backing_pages.arenas[i];
+        if (arena->memory && (uintptr_t)page - (uintptr_t)arena->memory < HORIZON_POOL_ARENA)
+            return arena->used[((uintptr_t)page - (uintptr_t)arena->memory) / HORIZON_POOL_PAGE];
+    }
+    return -1;
+}
+
+/* A read of a file into the heap at data, of size bytes, at time 0. */
+static void note( struct fp_store *store, struct fp_source *source, unsigned char *data, size_t size )
+{
+    struct fp_note n;
+    size_t i;
+    for (i = 0; i < size; i++) data[i] = (unsigned char)(i * 131 + (i >> 12));
+    assert( !fp_note_prepare( &n, (uintptr_t)data, size, 0 ) );
+    assert( !fp_note_commit( store, &n, source, 0 ) );
+    fp_note_release( &n );
+}
+
+int main(void)
+{
+    const size_t size = 5 * HORIZON_POOL_ARENA / 2, pages = size / FP_PAGE;
+    const size_t shared_size = 2 * HORIZON_POOL_ARENA;
+    const uint64_t now = UINT64_C(10) * 1000000000;
+    struct horizon_backing backing = { 0 }, shared_backing = { 0 };
+    struct fp_store store;
+    struct fp_source *source;
+    unsigned char *block, *shared = NULL, *other, *held[16];
+    unsigned int i, count = 0;
+    size_t freed;
+
+    fp_store_init( &store );
+    source = fp_source_get( &store, "/game/data.pak" );
+
+    /* A 5 MB block of its own, the program's data from +0x40 to 0x20 short of
+     * its end: whole pages 1 to 1278 recorded, page 300 changed since. */
+    block = horizon_pages_alloc_dedicated( &backing_pages, size );
+    assert( block && !file_pages_in_arena( block ) && backing_pages.block_bytes );
+    backing.heap_addr = backing.code_addr = block;
+    backing.size = size;
+    backing.fd = -1;
+    backing.refs = 1;
+    add_map( block, size, &backing, 0, 0 );
+    note( &store, source, block + 0x40, size - 0x60 );
+    block[300 * FP_PAGE + 5] ^= 1;
+
+    freed = fp_reclaim( &store, SIZE_MAX, now, &ops, NULL );
+    printf( "block of its own: %zu of %zu pages given up\n", freed / FP_PAGE, pages );
+    assert( freed == (pages - 3) * FP_PAGE );
+    assert( file_pages_profile.adopted == 1 && !file_pages_profile.block );
+    assert( backing_pages.active_arenas == 3 && !backing_pages.block_bytes );
+    assert( backing.heap_addr == block && backing.fp_holes );
+    assert( page_used( block ) == 1 && page_used( block + 300 * FP_PAGE ) == 1 &&
+            page_used( block + (pages - 1) * FP_PAGE ) == 1 );
+    for (i = 1; i < pages - 1; i++)
+    {
+        assert( page_used( block + i * FP_PAGE ) == (i == 300) );
+        assert( fp_bit( backing.fp_holes, i ) == (i != 300) );
+        assert( find_overlap_mapping( block + i * FP_PAGE, 1 )->fp_freed == (i != 300) );
+    }
+    for (i = pages; i < 3 * HORIZON_POOL_PAGES; i++) assert( page_used( block + i * FP_PAGE ) == 0 );
+    assert( store.freed_pages == pages - 3 );
+
+    /* What was given up serves the next backing. */
+    other = horizon_pages_alloc( &backing_pages, 16 * FP_PAGE );
+    assert( other >= block + FP_PAGE && other < block + 3 * HORIZON_POOL_ARENA );
+    assert( backing_pages.active_arenas == 3 );
+
+    /* The backing goes (free_backing) while the kernel still holds page 300
+     * as an alias source: that page stays in use, and with it the block. */
+    alias_lo = (uintptr_t)block + 300 * FP_PAGE;
+    alias_hi = alias_lo + FP_PAGE;
+    file_pages_free_kept( &backing );
+    free( backing.fp_holes );
+    assert( page_used( block ) == 0 && page_used( block + (pages - 1) * FP_PAGE ) == 0 );
+    assert( page_used( block + 300 * FP_PAGE ) == 1 && page_used( other ) == 1 );
+    assert( !horizon_pages_trim( &backing_pages ) && backing_pages.active_arenas == 3 );
+    assert( horizon_pages_free( &backing_pages, other, 16 * FP_PAGE ) );
+    assert( !horizon_pages_trim( &backing_pages ) && backing_pages.active_arenas == 3 );
+    /* The alias gone, its page is free and the block goes back whole. */
+    assert( horizon_pages_free( &backing_pages, block + 300 * FP_PAGE, FP_PAGE ) );
+    assert( horizon_pages_trim( &backing_pages ) == 3 * HORIZON_POOL_ARENA );
+    assert( !backing_pages.active_arenas && !backing_pages.block_bytes );
+    alias_lo = alias_hi = 0;
+    memset( maps, 0, sizeof(maps) );
+
+    /* Pages that only share the heap's kernel block cannot be taken in: they
+     * still go whole or not at all, and the log counts what stayed. Sized like
+     * arenas, they would pass for a block of their own but for the alignment. */
+    while (count < 16 && (shared = aligned_alloc( FP_PAGE, shared_size )) && !((uintptr_t)shared % HORIZON_POOL_ARENA))
+        held[count++] = shared;
+    assert( shared && (uintptr_t)shared % HORIZON_POOL_ARENA );
+    shared_backing.heap_addr = shared_backing.code_addr = shared;
+    shared_backing.size = shared_size;
+    shared_backing.fd = -1;
+    shared_backing.refs = 1;
+    add_map( shared, shared_size, &shared_backing, 0, 0 );
+    note( &store, source, shared + 0x40, shared_size - 0x60 );
+    assert( !fp_reclaim( &store, SIZE_MAX, now, &ops, NULL ) );
+    assert( file_pages_profile.block && file_pages_profile.adopted == 1 && !backing_pages.active_arenas );
+    /* Read from its first page to its last, it goes whole. */
+    fp_forget( &store, (uintptr_t)shared, shared_size );
+    note( &store, source, shared, shared_size );
+    assert( fp_reclaim( &store, SIZE_MAX, now, &ops, NULL ) == shared_size );
+    assert( !shared_backing.heap_addr && !backing_pages.active_arenas );
+    while (count) free( held[--count] );
+    puts( "file pages: a block of its own goes in part, and back to the heap whole" );
+    return 0;
+}
+"""
+result = run_host('block', block_host)
+print(result.stdout, end='')
+assert result.returncode == 0, result.stdout + result.stderr
+block_mutants = {
+    'block whole only': ('    if (file_pages_in_arena( backing->heap_addr ) || file_pages_block_parts( backing ))',
+                         '    if (file_pages_in_arena( backing->heap_addr ))'),
+    'any block taken in': ('    return !((uintptr_t)backing->heap_addr % HORIZON_POOL_ARENA) &&\n           malloc',
+                           '    return malloc'),
+    'block freed with a slice in use': (
+        '        if (pool->arenas[i].memory && pool->arenas[i].block == block &&\n'
+        '            pool->arenas[i].free_pages != HORIZON_POOL_PAGES)\n            return 0;\n', ''),
+    'alias source freed': ('        if (alias_source_range_live( start, run * FP_PAGE ))', '        if (0)'),
+    'taken in as free': ('        memset( arena->used, 1, used );\n', ''),
+    'slices freed one by one': ('        if (arena->block)\n        {\n'
+                                '            freed += horizon_pages_drop_block( pool, arena->block );\n'
+                                '            continue;\n        }\n', ''),
+    'a run past its slice': ('            if (pages > HORIZON_POOL_PAGES - offset / HORIZON_POOL_PAGE)\n'
+                             '                pages = HORIZON_POOL_PAGES - offset / HORIZON_POOL_PAGE;\n', ''),
+}
+for name, (old, new) in block_mutants.items():
+    assert block_host.count(old) == 1, name
+    result = run_host('block-' + name.replace(' ', '-'), block_host.replace(old, new))
+    assert result.returncode != 0, f'mutant survived: {name}'
+    print(f'mutant fails as it should: {name}')
+# The pool takes a block in only here, and only a reclaim, armed, gets here.
+assert horizon.count('horizon_pages_adopt(') == 1
+assert 'horizon_pages_adopt(' in function(horizon, 'static int file_pages_release(')
+assert horizon.count('file_pages_release, file_pages_usable') == 2
 
 # The stack test (file_pages_in_stack), with the layout of an early Mewgenics run:
 # Wine's stack at 0x80020000-0x80120000, StackBase pointed at libnx's stack far
