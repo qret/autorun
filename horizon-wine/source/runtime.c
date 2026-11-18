@@ -719,6 +719,10 @@ static int runtime_thread_spread;
 /* lock-boost=0 in the game's settings: lock waits at the threads' own priority
  * (horizon_sync_lock.h, thread_profile.c). */
 static int runtime_lock_boost;
+/* targeted-wakes=0 in the game's settings, or no-targeted-wakes.txt in its
+ * folder: with Standard sync every change of an object wakes every waiting
+ * server thread again (horizon.c, horizon_sync_targeted_wakes). */
+static int runtime_targeted_wakes;
 /* NVK's command buffers and upload streams CPU-cached (nvk-cached-commands in
  * the program's settings, on unless turned off): mesa-switch reads
  * NVK_SWITCH_CPU_WRITE_MEM_UNCACHED each time a Vulkan device is made
@@ -6207,6 +6211,7 @@ int main( int argc, char **argv )
         runtime_four_cores = 1;
         runtime_thread_spread = 1;
         runtime_lock_boost = 1;
+        runtime_targeted_wakes = 1;
         runtime_nvk_cached = 1;
         runtime_locale_setting[0] = 0;
         horizon_fast_sync_enabled = 0;
@@ -6246,6 +6251,7 @@ int main( int argc, char **argv )
             runtime_four_cores = settings.four_cores;
             runtime_thread_spread = settings.thread_spread;
             runtime_lock_boost = settings.lock_boost;
+            runtime_targeted_wakes = settings.targeted_wakes;
             runtime_nvk_cached = settings.nvk_cached_commands;
             if (!launcher_kv_get( &kv, "locale", runtime_locale_setting, sizeof(runtime_locale_setting) ))
                 runtime_locale_setting[0] = 0;
@@ -6368,6 +6374,16 @@ int main( int argc, char **argv )
                                    (int)(slash + 1 - target), target ) : -1;
         wine_nx_file_pages_verify = length > 0 && (size_t)length < sizeof(marker) && !access( marker, F_OK );
     }
+    /* Targeted wakes left off for one game: no-targeted-wakes.txt in its folder. */
+    if (runtime_targeted_wakes)
+    {
+        char marker[520];
+        const char *slash = strrchr( target, '/' );
+        int length = slash ? snprintf( marker, sizeof(marker), "%.*sno-targeted-wakes.txt",
+                                       (int)(slash + 1 - target), target ) : -1;
+
+        if (length > 0 && (size_t)length < sizeof(marker) && !access( marker, F_OK )) runtime_targeted_wakes = 0;
+    }
 
     /* Before the game makes its Vulkan device; the launcher's, made before
      * this, kept the driver's own choice. */
@@ -6430,6 +6446,17 @@ int main( int argc, char **argv )
     wine_nx_thread_configure_cores( runtime_four_cores );
     wine_nx_thread_configure_spread( runtime_thread_spread );
     wine_nx_lock_boost_configure( runtime_lock_boost );
+    /* Only now, for the game: the launcher and anything run before it waited
+     * with every change waking every waiter, as they always did. */
+    horizon_sync_targeted_wakes = runtime_targeted_wakes;
+    log_line( "[SYNC] targeted wakes (targeted-wakes): %s",
+              horizon_fast_sync_enabled ? "Horizon sync queues every wait anyway" :
+              runtime_targeted_wakes ? "on: a change wakes only the server threads waiting for that object; a mutex, "
+                                       "semaphore or auto-reset event goes to one waiter, and PulseEvent now releases "
+                                       "the threads waiting at that moment, as on Windows (Standard sync lost it); "
+                                       "targeted-wakes=0 or no-targeted-wakes.txt turns it off"
+                                     : "off: every change wakes every waiting server thread "
+                                       "(targeted-wakes=0 or no-targeted-wakes.txt)" );
     log_line( "[SDCACHE] %s", sd_cache ? "sdmc reads cached: 128 KB chunks, 8 per file, 32 to 192 MB in all"
                                       : "no sdmc device; reads are not cached" );
     if (wine_nx_lazy_file_views)

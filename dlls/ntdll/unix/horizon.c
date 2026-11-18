@@ -3678,9 +3678,13 @@ static void horizon_sync_notify_object_locked( struct horizon_server_object *obj
 static void horizon_sync_notify_async_locked(void);
 static unsigned int horizon_server_find_io_object_locked( unsigned int handle, struct horizon_server_object **object );
 
+/* [SYNC] wakes (thread_profile.c): how the waits below slept and were woken. */
+struct nx_sync_wake_stats wine_nx_sync_wake_stats;
+
 static void horizon_sync_notify_legacy_locked(void)
 {
     if (!horizon_server_sleepers) return;
+    nx_sync_lock_add( &wine_nx_sync_wake_stats.broadcasts, 1 );
     pthread_cond_broadcast( &horizon_server_objects_cond );
 }
 
@@ -3688,6 +3692,7 @@ static void horizon_sync_notify_locked( struct horizon_sync_waiter *waiter )
 {
     if (waiter->notified) return;
     waiter->notified = 1;
+    nx_sync_lock_add( &wine_nx_sync_wake_stats.targeted, 1 );
     pthread_cond_signal( &waiter->cond );
 }
 
@@ -3740,10 +3745,12 @@ static void horizon_server_sleep_locked( long long timeout )
     if (horizon_server_pool_worker && !horizon_server_pool_blocked) horizon_server_pool_blocking_locked();
     if (timeout > HORIZON_SERVER_WAIT_SLICE) timeout = HORIZON_SERVER_WAIT_SLICE;
     horizon_server_sleepers++;
+    nx_sync_lock_add( &wine_nx_sync_wake_stats.shared, 1 );
     /* libnx's relative wait: newlib's pthread_cond_timedwait reads the realtime
      * clock, which fails until the time service has set the boot time. */
-    condvarWaitTimeout( &horizon_server_objects_cond.cond, &horizon_server_objects_mutex.normal,
-                        (u64)timeout * 100 );
+    if (!condvarWaitTimeout( &horizon_server_objects_cond.cond, &horizon_server_objects_mutex.normal,
+                             (u64)timeout * 100 ))
+        nx_sync_lock_add( &wine_nx_sync_wake_stats.broadcast_woken, 1 );
     horizon_server_sleepers--;
 }
 /* A thread parked at a quit safe point must not retain the object lock. */
@@ -3771,6 +3778,14 @@ static unsigned int horizon_server_running_threads;
 /* Each client connection is served by its own pthread. */
 static __thread struct horizon_server_connection *horizon_server_current;
 int horizon_fast_sync_enabled;
+/* Targeted wakes with Standard sync (targeted-wakes in a game's settings, set
+ * by runtime.c when the game starts; off until then): a connection thread
+ * waits for its client in the queue of waiters as Horizon sync's waits do,
+ * instead of on horizon_server_objects_cond, which every change broadcasts.
+ * Mafia II and Spider-Man waited in libnx 120,000-170,000 times a second with
+ * Standard sync, every server thread woken by each change taking the object
+ * lock in turn only to sleep again (3.5-10 s of waits for it in 10 s). */
+int horizon_sync_targeted_wakes;
 static struct horizon_zombie_list horizon_server_zombies = { PTHREAD_MUTEX_INITIALIZER, NULL, 0, 0 };
 struct horizon_lifecycle_counters horizon_lifecycle;
 static unsigned int horizon_process_winstation;
@@ -17987,7 +18002,9 @@ static void horizon_sync_sleep_locked( struct horizon_sync_waiter *waiter, long 
     }
     if (!timeout) return;
     waiter->notified = 0;
-    condvarWaitTimeout( &waiter->cond.cond, &horizon_server_objects_mutex.normal, (u64)timeout * 100 );
+    nx_sync_lock_add( &wine_nx_sync_wake_stats.queued, 1 );
+    if (!condvarWaitTimeout( &waiter->cond.cond, &horizon_server_objects_mutex.normal, (u64)timeout * 100 ))
+        nx_sync_lock_add( &wine_nx_sync_wake_stats.targeted_woken, 1 );
 }
 
 static int horizon_server_handle_polls_locked( unsigned int handle )
@@ -18447,7 +18464,15 @@ static int horizon_server_handle_select( struct horizon_server_connection *conne
                 timeout = request->timeout - now.QuadPart;
             }
         }
-        if (connection->direct_reply && queued < 0)
+        /* Queued: woken only by a change of its own objects, and a mutex,
+         * semaphore or auto-reset event handed to it there and then (a
+         * PulseEvent reaches it too, where the shared condition variable
+         * woke it to an event already reset). Horizon sync's waits on the
+         * calling thread, and with targeted wakes a connection thread's;
+         * one with no thread object yet sleeps as before, since the wake-up
+         * looks at its thread. */
+        if (queued < 0 && (connection->direct_reply ||
+                           (horizon_sync_targeted_wakes && !horizon_fast_sync_enabled && connection->thread)))
             queued = horizon_sync_queue_locked( &waiter );
         if (queued > 0) horizon_sync_sleep_locked( &waiter, timeout );
         else

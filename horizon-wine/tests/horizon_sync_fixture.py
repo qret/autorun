@@ -7,6 +7,8 @@ def legacy_sync_support(source):
     for name in ('horizon_sync_link', 'horizon_sync_waiter', 'horizon_select_signal_and_wait_op'):
         types.append(re.search(r'^struct ' + name + r'\n\{.*?\n\};', source, re.M | re.S).group())
     return '\n'.join(types) + r'''
+/* Standard sync without targeted wakes: the shared condition variable. */
+static int horizon_sync_targeted_wakes, horizon_fast_sync_enabled;
 static void horizon_server_sync_lock(const struct horizon_server_connection *c) {
     assert(!c->direct_reply); pthread_mutex_lock(&horizon_server_objects_mutex);
 }

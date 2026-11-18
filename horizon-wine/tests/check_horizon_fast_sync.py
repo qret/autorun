@@ -97,6 +97,10 @@ static int count_cond_signal(pthread_cond_t *cond) {
 }
 #define pthread_cond_signal count_cond_signal
 static int horizon_fast_sync_enabled = 1, pipe_replies;
+/* Standard sync's targeted wakes: check_sync_wakes.py runs them. */
+static int horizon_sync_targeted_wakes;
+#include "horizon_sync_lock.h"
+struct nx_sync_wake_stats wine_nx_sync_wake_stats;
 typedef uint64_t u64;
 volatile int wine_nx_quit_requested;
 static long long clock_ticks(void) {
