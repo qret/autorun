@@ -57,6 +57,16 @@ static BOOL file_pages_active(void) { return FALSE; }
 static void file_pages_free_kept(struct horizon_backing *b) { (void)b; abort(); }
 static void file_pages_pressure_locked(size_t size) { (void)size; abort(); }
 static size_t file_pages_reclaim_locked(size_t size, BOOL try_store) { (void)size; (void)try_store; abort(); }
+/* So is compressed memory (check_cmem.py): off here. */
+#define CMEM_SYNC_TRIES 4
+static BOOL cmem_active(void) { return FALSE; }
+static void cmem_pressure_locked(size_t size) { (void)size; abort(); }
+static size_t cmem_reclaim_locked(size_t size, BOOL may_probe) { (void)size; (void)may_probe; abort(); }
+static void *cmem_reserve_take_locked(size_t size) { (void)size; abort(); }
+static unsigned long long armGetSystemTick(void) { return 0; }
+/* Nothing is given up here: a range only ever goes from mapped to unmapped. */
+static void page_out_account(uintptr_t addr, size_t size, unsigned char from, unsigned char to)
+{ (void)addr; (void)size; assert(!from && !to); }
 extern void wine_nx_native_ballast_keep(int keep) __attribute__((weak));
 '''
 for name in ['horizon_backing', 'horizon_mapping']:
@@ -65,7 +75,8 @@ a = s.index('static struct horizon_backing backing_slots[')
 b = s.index('void horizon_memory_pool_stats(', a)
 fixture += s[a:b]
 fixture += re.search(r'^struct horizon_file_source\n\{.*?^\};', s, re.M | re.S).group(0) + '\n'
-for name in ['static void file_source_release(', 'static void free_mapping(']:
+fixture += re.search(r'^enum page_out_kind\n\{.*?^\};', s, re.M | re.S).group(0) + '\n'
+for name in ['static void file_source_release(', 'static void inherit_page_out(', 'static void free_mapping(']:
     fixture += function(name)
 fixture += function('static int compare_mapping(')
 fixture += re.search(r'^static struct rb_tree mappings = .*?;', s, re.M).group(0) + '\n'

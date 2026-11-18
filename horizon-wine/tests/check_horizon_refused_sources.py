@@ -91,6 +91,13 @@ static BOOL file_pages_active(void) { return FALSE; }
 static void file_pages_free_kept(struct horizon_backing *b) { (void)b; abort(); }
 static void file_pages_pressure_locked(size_t size) { (void)size; abort(); }
 static size_t file_pages_reclaim_locked(size_t size, BOOL try_store) { (void)size; (void)try_store; abort(); }
+/* So is compressed memory (check_cmem.py): off here. */
+#define CMEM_SYNC_TRIES 4
+static BOOL cmem_active(void) { return FALSE; }
+static void cmem_pressure_locked(size_t size) { (void)size; abort(); }
+static size_t cmem_reclaim_locked(size_t size, BOOL may_probe) { (void)size; (void)may_probe; abort(); }
+static void *cmem_reserve_take_locked(size_t size) { (void)size; abort(); }
+static unsigned long long armGetSystemTick(void) { return 0; }
 extern void wine_nx_native_ballast_keep(int keep) __attribute__((weak));
 
 /* The kernel: pages lent to the GPU are not plain heap. */

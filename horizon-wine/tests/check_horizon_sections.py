@@ -202,7 +202,7 @@ b = s.index('void horizon_memory_pool_stats(', a)
 fixture += s[a:b]
 fixture += block(r'^struct horizon_file_source\n\{.*?^\};')
 for name in ['static struct horizon_file_source *file_source_ref(', 'static void file_source_release(',
-             'static void inherit_file_source(', 'static void free_mapping(']:
+             'static void inherit_file_source(', 'static void inherit_page_out(', 'static void free_mapping(']:
     fixture += function(name)
 fixture += function('static int compare_mapping(')
 fixture += block(r'^static struct rb_tree mappings = .*?;')
@@ -210,6 +210,8 @@ fixture += r'''
 /* Backed memory and its protection are other tests' business. */
 /* So are file pages (check_file_pages.py): nothing is ever given up here. */
 static void file_pages_forget_locked( void *addr, size_t size ) { (void)addr; (void)size; }
+/* And compressed memory (check_cmem.py). */
+static void cmem_forget_locked( void *addr, size_t size ) { (void)addr; (void)size; }
 static int file_pages_resident_locked( const void *addr, size_t size ) { (void)addr; (void)size; abort(); }
 static int split_backing_mapping( struct horizon_mapping *m, char *start, size_t size )
 { (void)m; (void)start; (void)size; abort(); }

@@ -448,6 +448,7 @@ static void load_program_settings( struct launcher *l, struct program *p )
     p->settings.targeted_wakes = 1;  /* Standard sync wakes waiters one by one unless targeted-wakes=0 */
     p->settings.fork_dlls = 1;  /* the fork's modules and FEX unless fork-dlls=0 */
     p->settings.file_pages = 1;  /* file pages unless file-pages=0 */
+    p->settings.compress_memory = 1;  /* compression near a shortage unless compress-memory=0 */
     p->settings.registry_fill = 1;  /* a copied game's missing keys filled in unless registry-fill=0 */
     p->settings.dialog_ok = 1;  /* a hidden box with one button answered unless dialog-ok=0 */
     p->settings.game_config = 1;  /* the game's own settings file set unless game-config=0 */
@@ -1771,7 +1772,7 @@ enum program_row
     ROW_UPSCALING, ROW_UPSCALING_SHARPNESS,
     ROW_INPUT, ROW_INPUT_END = ROW_INPUT + INPUT_ROW_COUNT - 1, ROW_BOX64, ROW_FEX, ROW_SYNC, ROW_CPU, ROW_FOUR_CORES,
     ROW_THREAD_SPREAD, ROW_LOCK_BOOST, ROW_TARGETED_WAKES,
-    ROW_LAZY_FILE_VIEWS, ROW_FILE_PAGES, ROW_ADDRESS,
+    ROW_LAZY_FILE_VIEWS, ROW_FILE_PAGES, ROW_COMPRESS_MEMORY, ROW_ADDRESS,
     ROW_HIDE, ROW_LIBRARY, PROGRAM_ROWS
 };
 
@@ -2596,6 +2597,14 @@ static int program_menu_run( struct launcher *l, struct program *p, char *target
         row->on = p->settings.file_pages;
         snprintf( row->value, sizeof(row->value), "%s", p->settings.file_pages ? "Enabled" : "Disabled" );
 
+        ADD_ROW( ROW_COMPRESS_MEMORY, SECTION_EMULATION, "Compress cold memory",
+                 "When memory is about to run short, compresses memory the game has not touched for a while and "
+                 "unpacks it when the game needs it again. Nothing is written to the card, and nothing is done "
+                 "while memory is plentiful. Turn it off if the game stutters or stops with a memory error." );
+        row->kind = UI_ROW_SWITCH;
+        row->on = p->settings.compress_memory;
+        snprintf( row->value, sizeof(row->value), "%s", p->settings.compress_memory ? "Enabled" : "Disabled" );
+
         {
             struct launcher_program_header header;
             enum launcher_address_space needs = launcher_program_header_read( p->path, &header );
@@ -3059,6 +3068,11 @@ static int program_menu_run( struct launcher *l, struct program *p, char *target
 
         case ROW_FILE_PAGES:
             p->settings.file_pages = action == UI_ACTION_RESET ? 1 : !p->settings.file_pages;
+            save_program_settings( l, p );
+            break;
+
+        case ROW_COMPRESS_MEMORY:
+            p->settings.compress_memory = action == UI_ACTION_RESET ? 1 : !p->settings.compress_memory;
             save_program_settings( l, p );
             break;
 

@@ -65,6 +65,7 @@ static struct horizon_mapping *find_overlap_mapping(void *base, size_t size)
 { assert(base == (void *)0x400000 && size == 4096); return &mapping; }
 static int swap_pinned_locked(void *base, size_t size) { (void)base; (void)size; return pinned; }
 static int file_pages_resident_locked(const void *base, size_t size) { (void)base; (void)size; return 0; }
+static unsigned long long horizon_file_pages_freed_bytes;  /* nothing given up here */
 /* The alias window is check_low_window_routing.py's: no window here. */
 static void *window_address(const void *addr) { return (void *)addr; }
 static struct horizon_mapping *split_backing_mapping_metadata(struct horizon_mapping *m, void *b, size_t s)

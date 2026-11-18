@@ -1,0 +1,511 @@
+#!/usr/bin/env python3
+"""Compressed memory (dlls/ntdll/unix/horizon_cmem.h, horizon.c): memory the
+game has not touched for a while, compressed with zstd at level 1 when memory
+is about to run short and unpacked when touched.
+
+Three parts, each with mutants that must fail:
+ 1. horizon-wine/tests/horizon_cmem.c against the header, with the host's
+    libzstd: a chunk is checked as it unpacks, a touch during compression
+    wins, nothing works above the mark, and a random run against a shadow
+    copy of the program's memory reads back every byte it wrote.
+ 2. The wiring in horizon.c, virtual.c, the runtime and the launcher: nothing
+    before the game starts, the switch obeyed, only the program's own memory
+    taken (no stack, no TEB), nothing above the mark, and a range coming back
+    never compresses anything itself.
+ 3. The real split functions of horizon.c on the host: the mark that says
+    "the program allocated this" reaches every piece a reservation is
+    committed and split into -- the Wine heap's large blocks among them."""
+from pathlib import Path
+import os
+import subprocess
+import tempfile
+
+root = Path(__file__).resolve().parents[2]
+unix = root / 'dlls/ntdll/unix'
+header = (unix / 'horizon_cmem.h').read_text()
+fp_header = (unix / 'horizon_file_pages.h').read_text()
+test = (root / 'horizon-wine/tests/horizon_cmem.c').read_text()
+cc = os.environ.get('CC', 'clang')
+work = Path(tempfile.mkdtemp(prefix='cmem.', dir=os.environ.get('TMPDIR')))
+
+
+def run(name, text, steps):
+    tree = work / name
+    tree.mkdir()
+    (tree / 'horizon_cmem.h').write_text(text)
+    (tree / 'horizon_file_pages.h').write_text(fp_header)
+    (tree / 'test.c').write_text(test)
+    built = subprocess.run([cc, '-std=gnu11', '-O1', '-Wall', '-Wextra', '-Werror', '-fsanitize=address,undefined',
+                            '-fno-omit-frame-pointer', f'-I{tree}', f'-I{root / "include"}',
+                            str(tree / 'test.c'), '-lzstd', '-o', str(tree / 'test')], capture_output=True, text=True)
+    assert not built.returncode, f'{name} does not build:\n{built.stderr}'
+    try:
+        return subprocess.run([str(tree / 'test'), str(steps)], capture_output=True, text=True, timeout=600,
+                              env=dict(os.environ, ASAN_OPTIONS='detect_leaks=1'))
+    except subprocess.TimeoutExpired:  # a mutant that never ends fails too
+        return subprocess.CompletedProcess([], 1, '', 'timed out')
+
+
+result = run('original', header, 300000)
+print(result.stdout, end='')
+assert result.returncode == 0, result.stdout + result.stderr
+
+mutants = {
+    # what unpacks is handed on unchecked
+    'no check on unpack': ('    if (fp_xxh64( out, CM_CHUNK ) != chunk->check)', '    if (0)'),
+    # a chunk of one word comes back as zeros
+    'same chunk filled wrong': ('for (i = 0; i < size / sizeof(*word); i++) word[i] = chunk->check;',
+                                'for (i = 0; i < size / sizeof(*word); i++) word[i] = 0;'),
+    # a chunk that does not fit kept as if it did
+    'incompressible stored': ('    packed->kind = packed->length && packed->length <= CM_STORED_MAX ? CM_PACK_DATA : CM_PACK_RAW;',
+                              '    packed->kind = CM_PACK_DATA;'),
+    # a chunk compressed the moment it is probed
+    'young probes packed': ('        if (now - chunk->since_ns < min_age) return NULL;  /* the rest are younger */\n',
+                            '        if (now - chunk->since_ns < min_age && 0) return NULL;\n'),
+    # a touch while it is compressed does not count
+    'touch ignored': ('    if (chunk && (chunk->state == CM_PROBED || chunk->state == CM_PACKING)) cm_keep( store, chunk, now + CM_HOT_NS );\n',
+                      '    (void)chunk;\n'),
+    # the result of an attempt taken after the chunk changed
+    'stale result taken': ('    if (chunk && chunk->state == CM_PACKING && chunk->attempt == attempt) return chunk;',
+                           '    if (chunk && (attempt || 1)) return chunk;'),
+    # a decommitted range keeps its record
+    'forget keeps the record': ('    if (!size || end < addr || !store->records) return 0;', '    if (size) return 0;'),
+    # compaction copies, and the chunk still points at the old place
+    'compaction loses the handle': ('        chunk->offset = offset;\n', ''),
+    # a segment given back with chunks still in it
+    'segment freed while live': ('    if (!seg->live && (int)chunk->segment != store->open) cm_segment_release( store, chunk->segment );',
+                                 '    if ((int)chunk->segment != store->open) cm_segment_release( store, chunk->segment );'),
+    # a chunk taken with nowhere to put it
+    'no room held ahead': ('    return store->spare || (store->open >= 0 && store->segments[store->open].used + CM_STORED_MAX <= CM_SEGMENT);',
+                           '    return store || 1;'),
+    # pages brought back still counted out
+    'restored pages stay out': ('    chunk->out &= (uint16_t)~pages;\n    store->st.restores++;',
+                                '    chunk->out &= (uint16_t)~(pages & 0);\n    store->st.restores++;'),
+    # unpacking floods in and compression goes on
+    'no thrash pause': ('    return now < store->thrash_until_ns;', '    return now < store->thrash_until_ns && 0;'),
+    # the background at work above the mark
+    'works above the mark': ('    if (!policy->background && free < low)', '    if (!policy->background && free < low + CM_HYSTERESIS)'),
+    # on and off at the same mark
+    'no hysteresis': ('    else if (policy->background && free >= low + CM_HYSTERESIS && heap_free >= CM_ARENAS_KEEP)',
+                      '    else if (policy->background && free >= low && (heap_free || 1))'),
+    # the runtime's heap left without whole arenas
+    'heap not fed': ('    else if (policy->background && free >= low + CM_HYSTERESIS && heap_free >= CM_ARENAS_KEEP)',
+                     '    else if (policy->background && free >= low + CM_HYSTERESIS && (heap_free || 1))'),
+    # the mark not raised by fast growth
+    'growth ignored': ('    return growth > CM_LOW_MIN ? growth : CM_LOW_MIN;', '    return growth > CM_LOW_MIN && 0 ? growth : CM_LOW_MIN;'),
+}
+for name, (old, new) in mutants.items():
+    assert header.count(old) == 1, name
+    result = run(name.replace(' ', '-'), header.replace(old, new), 60000)
+    assert result.returncode != 0, f'mutant survived: {name}'
+    print(f'mutant fails as it should: {name}')
+
+
+# ---- the wiring ----
+
+horizon = (unix / 'horizon.c').read_text()
+virtual = (unix / 'virtual.c').read_text()
+heap_c = (root / 'dlls/ntdll/heap.c').read_text()
+source_dir = root / 'horizon-wine/source'
+runtime = (source_dir / 'runtime.c').read_text()
+settings_h = (source_dir / 'launcher_settings.h').read_text()
+launcher = (source_dir / 'launcher.c').read_text()
+native = (source_dir / 'file_pages_native.c').read_text()
+zstd_c = (source_dir / 'cmem_zstd.c').read_text()
+cmake = (root / 'horizon-wine/CMakeLists.txt').read_text()
+console = (root / 'horizon-wine/check-runtime-console.sh').read_text()
+
+
+def function(text, head):
+    """The definition of the function head names, prototypes skipped."""
+    start = text.index(head)
+    while ';' in text[start:text.index('{', start)]:
+        start = text.index(head, start + 1)
+    brace = text.index('{', start)
+    depth, end = 1, brace + 1
+    while depth:
+        depth += (text[end] == '{') - (text[end] == '}')
+        end += 1
+    return text[start:end]
+
+
+def first_statement(body):
+    body = body[body.index('{') + 1:].lstrip()
+    while body.startswith(('const ', 'char ', 'size_t ', 'u64 ', 'uint64_t ', 'struct ', 'BOOL ')):
+        body = body[body.index(';') + 1:].lstrip()
+    return body
+
+
+def wiring_error(t):
+    try:
+        return wiring_error_of(t)
+    except ValueError as error:  # a line the checks look for is gone
+        return f'missing: {error}'
+
+
+def wiring_error_of(t):
+    h, v, rt, st, la = t['horizon'], t['virtual'], t['runtime'], t['settings'], t['launcher']
+    # Before the game starts nothing runs: one word tested, first.
+    if not first_statement(function(h, 'static void cmem_mark(')).startswith(
+            'if (!__atomic_load_n( &cmem_on, __ATOMIC_RELAXED ) || !size) return;'):
+        return 'marks taken before the game starts'
+    if not first_statement(function(h, 'void horizon_cmem_exclude(')).startswith(
+            'if (!__atomic_load_n( &cmem_on, __ATOMIC_RELAXED ) || !size) return;'):
+        return 'exclusions made before the game starts'
+    if not first_statement(function(h, 'static void cmem_pressure_locked(')).startswith(
+            'if (!cmem_active() || page_out_refilling) return;'):
+        return 'the allocation path looks before the game starts'
+    if 'if (!cmem_active() || page_out_refilling || cm_paused( cmem, now )) return 0;' not in \
+            function(h, 'static size_t cmem_reclaim_locked('):
+        return 'compression without the switch'
+    conf = function(h, 'int horizon_cmem_configure(')
+    arm = '    if (on)\n    {\n        __atomic_store_n( &cmem_on, 1, __ATOMIC_RELEASE );\n' \
+          '        __atomic_store_n( &horizon_file_pages_armed, 1, __ATOMIC_RELEASE );'
+    if arm not in conf or conf.count('__atomic_store_n(') != 2 or 'if (why) on = 0;' not in conf or \
+            conf.index('if (why) on = 0;') > conf.index(arm):
+        return 'armed without the switch on'
+    if conf.index('if (on && !why)') > conf.index('threadCreate( &cmem_thread') or h.count('threadCreate(') != 1:
+        return 'the thread made without the switch on'
+    if 'calloc( 1, sizeof(*cmem) )' not in conf or conf.index('    if (on && (!wine_nx_cmem_init') > \
+            conf.index('calloc( 1, sizeof(*cmem) )'):
+        return 'the store made with the switch off'
+    create = function(h, 'static struct horizon_backing *create_backing_locked(')
+    branch = create[create.index('if (file_pages_active() || cmem_active())'):]
+    if 'cmem_pressure_locked( size );' not in branch or create.count('cmem_') != \
+            branch.count('cmem_'):
+        return 'compression outside its branch in create_backing_locked'
+    # The switch: the setting, the file, the launcher.
+    if 'runtime_compress_memory = horizon_cmem_configure( runtime_compress_memory, line, sizeof(line) );' not in rt:
+        return 'the runtime ignores its switch'
+    if 'runtime_compress_memory = settings.compress_memory;' not in rt or \
+            '"%.*sno-compress-memory.txt"' not in rt or \
+            '!access( marker, F_OK )) runtime_compress_memory = 0;' not in rt:
+        return 'the game\'s setting or file ignored'
+    if 'settings->compress_memory = launcher_setting_state( kv, "compress-memory" ) != 0;' not in st or \
+            'launcher_kv_set( kv, "compress-memory", settings->compress_memory ? NULL : "0" )' not in st:
+        return 'the setting not kept'
+    if 'p->settings.compress_memory = 1;' not in la or 'ADD_ROW( ROW_COMPRESS_MEMORY, SECTION_EMULATION, "Compress cold memory",' not in la \
+            or 'p->settings.compress_memory = action == UI_ACTION_RESET ? 1 : !p->settings.compress_memory;' not in la:
+        return 'no switch in the game\'s settings'
+    # Only the program's own memory: never a stack, a TEB, a guard page.
+    usable = function(h, 'static BOOL cmem_usable(')
+    for need in ('if ((mapping->page_out_flags & (PAGE_OUT_PROGRAM | PAGE_OUT_KEEP)) != PAGE_OUT_PROGRAM) return FALSE;',
+                 'mapping->reservation', 'mapping->section', 'mapping->fp_freed', '!(mapping->prot & PROT_READ)',
+                 '(mapping->prot & PROT_EXEC)', 'backing->fd != -1', 'backing->write_back'):
+        if need not in usable:
+            return 'compresses what is not the program\'s heap: ' + need
+    if 'horizon_cmem_track(' in function(v, 'NTSTATUS virtual_alloc_thread_stack(') or \
+            'horizon_cmem_exclude( view->base, view->size );' not in function(v, 'NTSTATUS virtual_alloc_thread_stack('):
+        return 'a thread\'s stack may be compressed'
+    if 'horizon_cmem_exclude( teb_block, 32 * teb_block_size );' not in function(v, 'NTSTATUS virtual_alloc_teb('):
+        return 'a TEB may be compressed'
+    if v.count('horizon_cmem_track( base, size );') != 1:
+        return 'memory marked as the program\'s elsewhere'
+    alloc = function(v, 'static NTSTATUS allocate_virtual_memory(')
+    track = alloc[alloc.index('#elif defined(__SWITCH__)'):alloc.index('horizon_cmem_track( base, size );')]
+    for need in ('(type & (MEM_RESERVE | MEM_COMMIT))', '!(type & MEM_WRITE_WATCH)', 'is_view_valloc( view )',
+                 'VPROT_GUARD', '(PAGE_GUARD | PAGE_NOCACHE | PAGE_WRITECOMBINE)', 'MEM_EXTENDED_PARAMETER_EC_CODE'):
+        if need not in track:
+            return 'tracked without ' + need
+    # Both a reservation and a commit reach the mark: the Wine heap reserves
+    # its regions and commits them in two calls (heap.c, allocate_region).
+    if alloc.index('/* commit the pages */') > alloc.index('horizon_cmem_track( base, size );'):
+        return 'the mark only on a reservation'
+    # Nothing above the mark: the worker sleeps until the policy says so.
+    pressure = function(h, 'static void cmem_pressure_locked(')
+    if 'if (cm_policy_sample( &cmem_policy, free, heap, now )) cmem_wake_worker();' not in pressure or \
+            pressure.count('cmem_wake_worker()') != 1:
+        return 'the background woken above the mark'
+    if pressure.index('if (free >= CM_DIRECT_BELOW + size || cm_paused( cmem, now )) return;') > \
+            pressure.index('cmem_reclaim_locked('):
+        return 'the allocating thread compresses above 256 MB'
+    worker = function(h, 'static void cmem_worker(')
+    if 'while (!cmem_wake) condvarWait( &cmem_wake_cv, &cmem_wake_lock );' not in worker:
+        return 'the background works without being woken'
+    rnd = function(h, 'static BOOL cmem_round(')
+    if rnd.index('if (background && !cm_paused( cmem, now ))') > rnd.index('cmem_probe_locked('):
+        return 'the background probes above the mark'
+    # A range coming back never compresses anything, and may have the reserve.
+    refill = function(h, 'static int page_out_refill_locked(')
+    if not (refill.index('page_out_refilling++;') < refill.index('create_backing_locked(') <
+            refill.index('page_out_refilling--;')):
+        return 'a range coming back compresses others'
+    if 'if (!cmem_active() || !page_out_refilling || size > CM_CHUNK || !cmem_reserve_count) return NULL;' not in \
+            function(h, 'static void *cmem_reserve_take_locked('):
+        return 'the reserve taken by anyone'
+    # The way back, by kind; and memory used without a fault comes back first.
+    back = function(h, 'static int page_out_restore_locked(')
+    if 'case PAGE_OUT_PROBE: return cmem_put_back_locked( mapping, start, size, TRUE );' not in back or \
+            'case PAGE_OUT_STORE: return cmem_restore_locked( mapping, start, size );' not in back:
+        return 'a compressed range has no way back'
+    if 'if (cmem_active() && horizon_file_pages_resident( buffer, size )) return;' not in \
+            function(h, 'void horizon_file_pages_prepare_read('):
+        return 'a read lands in a compressed range'
+    if 'return file_pages_active() || cmem_active();' not in function(h, 'int horizon_file_pages_enabled('):
+        return 'memory lent to a device not kept'
+    excl = function(h, 'int horizon_file_pages_exclude(')
+    if excl.index('horizon_cmem_exclude( addr, size );') > excl.index('horizon_file_pages_resident( addr, size )'):
+        return 'kept only after it came back'
+    if 'cmem_forget_locked( addr, size );' not in function(h, 'static int unmap_range_locked('):
+        return 'a decommitted range comes back compressed'
+    if 'cmem_reclaim_locked( min( size - trimmed + FILE_PAGES_CHUNK, FILE_PAGES_BATCH ), FALSE )' not in \
+            function(h, 'size_t horizon_file_pages_native_reclaim('):
+        return 'the runtime\'s heap probes while refused'
+    return None
+
+
+texts = {'horizon': horizon, 'virtual': virtual, 'runtime': runtime, 'settings': settings_h, 'launcher': launcher}
+assert wiring_error(texts) is None, wiring_error(texts)
+wiring_mutants = {
+    'compressed before the game starts': ('horizon', '    if (!cmem_active() || page_out_refilling) return;\n    if (cmem_last_sample',
+                                          '    if (page_out_refilling) return;\n    if (cmem_last_sample'),
+    'marked before the game starts': ('horizon', 'static void cmem_mark( const void *addr, size_t size, unsigned char flag )\n{\n'
+                                      '    char *cursor, *end;\n    struct horizon_mapping *mapping;\n\n'
+                                      '    if (!__atomic_load_n( &cmem_on, __ATOMIC_RELAXED ) || !size) return;',
+                                      'static void cmem_mark( const void *addr, size_t size, unsigned char flag )\n{\n'
+                                      '    char *cursor, *end;\n    struct horizon_mapping *mapping;\n\n'
+                                      '    if (!size) return;'),
+    'armed with the switch off': ('horizon', '    if (why) on = 0;\n', ''),
+    'switch ignored': ('runtime', 'runtime_compress_memory = horizon_cmem_configure( runtime_compress_memory, line, sizeof(line) );',
+                       'runtime_compress_memory = horizon_cmem_configure( 1, line, sizeof(line) );'),
+    'marker file ignored': ('runtime', '!access( marker, F_OK )) runtime_compress_memory = 0;', '!access( marker, F_OK )) {}'),
+    'setting not read': ('runtime', 'runtime_compress_memory = settings.compress_memory;', ''),
+    'stack compressed': ('horizon', '    if ((mapping->page_out_flags & (PAGE_OUT_PROGRAM | PAGE_OUT_KEEP)) != PAGE_OUT_PROGRAM) return FALSE;\n',
+                         '    if (mapping->page_out_flags & PAGE_OUT_KEEP) return FALSE;\n'),
+    'thread stack tracked': ('virtual', '#elif defined(__SWITCH__)\n    horizon_cmem_exclude( view->base, view->size );\n'
+                             '#endif\n#ifdef VALGRIND_STACK_REGISTER',
+                             '#elif defined(__SWITCH__)\n    horizon_cmem_track( view->base, view->size );\n'
+                             '#endif\n#ifdef VALGRIND_STACK_REGISTER'),
+    'guard pages tracked': ('virtual', "                           VPROT_PLACEHOLDER | VPROT_FREE_PLACEHOLDER | SEC_NOCACHE)) &&\n"
+                            "        !(protect & (PAGE_GUARD | PAGE_NOCACHE | PAGE_WRITECOMBINE)) &&\n"
+                            "        !(attributes & MEM_EXTENDED_PARAMETER_EC_CODE))\n        horizon_cmem_track",
+                            "                           VPROT_PLACEHOLDER | VPROT_FREE_PLACEHOLDER | SEC_NOCACHE)) &&\n"
+                            "        !(attributes & MEM_EXTENDED_PARAMETER_EC_CODE))\n        horizon_cmem_track"),
+    'works above the mark': ('horizon', '    if (cm_policy_sample( &cmem_policy, free, heap, now )) cmem_wake_worker();',
+                             '    cm_policy_sample( &cmem_policy, free, heap, now );\n    cmem_wake_worker();'),
+    'allocating thread above 256 MB': ('horizon', '    if (free >= CM_DIRECT_BELOW + size || cm_paused( cmem, now )) return;\n', ''),
+    'background probes above the mark': ('horizon', '    if (background && !cm_paused( cmem, now ))\n    {\n        cmem_refill_locked();',
+                                         '    if (!cm_paused( cmem, now ))\n    {\n        cmem_refill_locked();'),
+    'restore compresses': ('horizon', '    page_out_refilling++;\n    backing = create_backing_locked(',
+                           '    backing = create_backing_locked('),
+    'reserve for anyone': ('horizon', '    if (!cmem_active() || !page_out_refilling || size > CM_CHUNK || !cmem_reserve_count) return NULL;',
+                           '    if (!cmem_active() || size > CM_CHUNK || !cmem_reserve_count) return NULL;'),
+    'read into a compressed range': ('horizon', '    if (cmem_active() && horizon_file_pages_resident( buffer, size )) return;\n', ''),
+    'decommit keeps it': ('horizon', '    cmem_forget_locked( addr, size );\n', ''),
+}
+for name, (key, old, new) in wiring_mutants.items():
+    assert texts[key].count(old) == 1, name
+    mutated = dict(texts)
+    mutated[key] = texts[key].replace(old, new)
+    assert wiring_error(mutated) is not None, 'mutant survived: ' + name
+print('compressed memory wired: nothing before the game, the switch obeyed, only the heap, nothing above the mark '
+      '(%d mutants caught)' % len(wiring_mutants))
+
+# The Wine heap reserves a large block's region and commits it in two calls.
+region = function(heap_c, 'static void *allocate_region(')
+assert region.index('MEM_RESERVE') < region.index('MEM_COMMIT')
+assert 'allocate_region( heap, flags, &total_size, &total_size )' in function(heap_c, 'static NTSTATUS heap_allocate_large(')
+# The rest of the wiring: the log, the crash report, the build, the console script.
+assert 'if (horizon_cmem_report( pages, sizeof(pages) )) log_line( "%s", pages );' in runtime
+assert runtime.index('horizon_file_pages_report( pages') < runtime.index('horizon_cmem_report( pages')
+assert 'if (horizon_cmem_crash_line( pages, sizeof(pages) )) log_line( "%s", pages );' in runtime
+assert runtime.index('horizon_file_pages_configure( runtime_file_pages );') < runtime.index('horizon_cmem_configure( runtime_compress_memory')
+report = function(horizon, 'int horizon_cmem_report(')
+for field in ('[CMEM] on=1', 'active=', 'active_s=', 'first_active_s=', 'free_mb=', 'low_mb=', 'rate_mbs=',
+              'probed_mb=', 'out_mb=', 'stored_mb=', 'ratio=', 'comp_mb=', 'comp_ms=', 'bg_ms=', 'direct_ms=',
+              'max_direct_ms=', 'restores=', 'restore_ms=', 'max_restore_ms=', 'soft_faults=', 'thrash=',
+              'arenas_free_mb=', 'sysres_used_kb=', 'mismatch=', 'restore_failed='):
+    assert field in report, field
+assert report.index('if (!cmem_active())') < report.index('"[CMEM] on=0"')
+assert 'if (!pthread_mutex_trylock( &mapping_mutex ))' in report  # the log never waits
+init = function(horizon, 'int horizon_cmem_configure(')
+for field in ('algo=zstd-1', 'chunk=64K', 'bench_comp_mbs=', 'bench_decomp_mbs='):
+    assert field in init, field
+assert 'target_sources(wine-nx-runtime PRIVATE source/cmem_zstd.c)' in cmake
+assert 'ZSTD_initStaticCCtx' in zstd_c and 'ZSTD_initStaticDCtx' in zstd_c
+for head in ('size_t wine_nx_cmem_compress(', 'int wine_nx_cmem_decompress('):
+    assert 'alloc' not in function(zstd_c, head), head  # nothing allocated where a fault unpacks
+assert 'python3 "$root/horizon-wine/tests/check_cmem.py"' in console
+assert 'horizon_file_pages_enabled() && !wine_nx_file_pages_io' in native
+
+
+# ---- the mark of the program's memory, through the real split functions ----
+
+def maybe_remove_ifdef(text, name):
+    """Drops #ifdef name ... #endif blocks (the SD swap's fields)."""
+    out, skip = [], 0
+    for line in text.split('\n'):
+        if line.strip() == f'#ifdef {name}':
+            skip += 1
+            continue
+        if skip and line.strip() == '#endif':
+            skip -= 1
+            continue
+        if not skip:
+            out.append(line)
+    return '\n'.join(out)
+
+
+split_text = '\n'.join(maybe_remove_ifdef(function(horizon, head), 'WINE_NX_SWAP_POC') for head in (
+    'static void inherit_page_out(', 'static int replace_reservation_mapping(',
+    'static struct horizon_mapping *reservation_mapping_piece(',
+    'static int protect_reservation_mapping(', 'static struct horizon_mapping *split_backing_mapping_metadata('))
+flags_host = r'''
+#include <assert.h>
+#include <errno.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+typedef int BOOL;
+#define TRUE 1
+#define FALSE 0
+#define MAP_PRIVATE 2
+#define MAP_ANON 0x20
+#define PROT_NONE 0
+#define PROT_READ 1
+#define PROT_WRITE 2
+#define PAGE_OUT_PROGRAM 0x01
+#define PAGE_OUT_KEEP    0x02
+typedef struct { int unused; } VirtmemReservation;
+struct horizon_backing { unsigned int refs; };
+struct horizon_file_source { int fd; };
+struct horizon_mapping
+{
+    void *addr; size_t size; size_t source_offset; int prot;
+    struct horizon_backing *backing; VirtmemReservation *reservation; void *section;
+    struct horizon_file_source *file; long file_offset;
+    unsigned char fp_freed, page_out_flags, used, live;
+};
+static struct horizon_mapping maps[64];
+static VirtmemReservation reservation_token;
+static struct horizon_backing backings[64];
+static unsigned int backing_count;
+
+static struct horizon_mapping *find_overlap_mapping( void *addr, size_t size )
+{
+    struct horizon_mapping *found = NULL;
+    unsigned int i;
+    for (i = 0; i < 64; i++)
+        if (maps[i].live && (char *)maps[i].addr < (char *)addr + size &&
+            (char *)maps[i].addr + maps[i].size > (char *)addr && (!found || maps[i].addr < found->addr))
+            found = &maps[i];
+    return found;
+}
+static struct horizon_mapping *alloc_mapping( void *addr, size_t size, struct horizon_backing *backing,
+                                              size_t offset, VirtmemReservation *reservation, int prot )
+{
+    unsigned int i;
+    for (i = 0; maps[i].used; i++) assert( i < 63 );
+    memset( &maps[i], 0, sizeof(maps[i]) );
+    maps[i].used = 1;
+    maps[i].addr = addr; maps[i].size = size; maps[i].backing = backing; maps[i].source_offset = offset;
+    maps[i].reservation = reservation; maps[i].prot = prot;
+    if (backing) backing->refs++;
+    return &maps[i];
+}
+static void list_add_mapping( struct horizon_mapping *m ) { m->live = 1; }
+static void list_remove_mapping( struct horizon_mapping *m ) { m->live = 0; }
+static void free_mapping( struct horizon_mapping *m ) { if (m) m->used = m->live = 0; }
+static void release_backing( struct horizon_backing *b ) { if (b) b->refs--; }
+static VirtmemReservation *reserve_fixed_range( void *addr, size_t size ) { (void)addr; (void)size; return &reservation_token; }
+static void remove_reservation( VirtmemReservation *r ) { (void)r; }
+static void inherit_file_source( struct horizon_mapping *piece, const struct horizon_mapping *from ) { (void)piece; (void)from; }
+static int map_backing_at( void *addr, size_t size, int prot, int fd, long offset, int flags, int err )
+{ (void)addr; (void)size; (void)prot; (void)fd; (void)offset; (void)flags; (void)err; return -1; }
+/* A commit gives fresh mappings of 64 KB backings, as map_anonymous_backings does. */
+static int map_anonymous_backings( void *addr, size_t size, int prot, int flags, int err )
+{
+    size_t at;
+    (void)flags; (void)err;
+    for (at = 0; at < size; at += 0x10000)
+        list_add_mapping( alloc_mapping( (char *)addr + at, size - at < 0x10000 ? size - at : 0x10000,
+                                         &backings[backing_count++], 0, NULL, prot ) );
+    return 0;
+}
+''' + split_text + r'''
+static unsigned char flags_at( uintptr_t addr )
+{
+    struct horizon_mapping *m = find_overlap_mapping( (void *)addr, 1 );
+    assert( m );
+    return m->page_out_flags;
+}
+
+int main(void)
+{
+    struct horizon_mapping *region, *heap_block;
+    uintptr_t base = 0x40000000, at;
+
+    /* The heap's MEM_RESERVE: a reservation, marked by horizon_cmem_track. */
+    region = alloc_mapping( (void *)base, 0x400000, NULL, 0, &reservation_token, PROT_NONE );
+    list_add_mapping( region );
+    region->page_out_flags = PAGE_OUT_PROGRAM;
+    /* Its MEM_COMMIT of the middle: the pieces left, committed and right are
+     * all the program's, as each 64 KB mapping the commit made. */
+    assert( !replace_reservation_mapping( region, (char *)base + 0x100000, 0x200000, PROT_READ | PROT_WRITE, TRUE ) );
+    for (at = base; at < base + 0x400000; at += 0x10000) assert( flags_at( at ) == PAGE_OUT_PROGRAM );
+    assert( find_overlap_mapping( (void *)base, 1 )->reservation );
+    assert( find_overlap_mapping( (void *)(base + 0x100000), 1 )->backing );
+    /* A piece taken out of a committed mapping (a probe, a protection change). */
+    heap_block = find_overlap_mapping( (void *)(base + 0x120000), 1 );
+    assert( split_backing_mapping_metadata( heap_block, (char *)base + 0x124000, 0x4000 ) );
+    for (at = base + 0x120000; at < base + 0x130000; at += 0x1000) assert( flags_at( at ) == PAGE_OUT_PROGRAM );
+    /* A reservation's protection changed in part. */
+    assert( !protect_reservation_mapping( find_overlap_mapping( (void *)base, 1 ), (char *)base + 0x40000, 0x10000,
+                                          PROT_READ ) );
+    for (at = base; at < base + 0x100000; at += 0x10000) assert( flags_at( at ) == PAGE_OUT_PROGRAM );
+    /* Kept memory stays kept when committed (a TEB block). */
+    region = alloc_mapping( (void *)(base + 0x1000000), 0x100000, NULL, 0, &reservation_token, PROT_NONE );
+    list_add_mapping( region );
+    region->page_out_flags = PAGE_OUT_PROGRAM | PAGE_OUT_KEEP;
+    assert( !replace_reservation_mapping( region, (char *)base + 0x1000000, 0x20000, PROT_READ | PROT_WRITE, TRUE ) );
+    assert( flags_at( base + 0x1000000 ) == (PAGE_OUT_PROGRAM | PAGE_OUT_KEEP) );
+    assert( flags_at( base + 0x1080000 ) == (PAGE_OUT_PROGRAM | PAGE_OUT_KEEP) );
+    /* What nobody marked stays unmarked. */
+    region = alloc_mapping( (void *)(base + 0x2000000), 0x100000, NULL, 0, &reservation_token, PROT_NONE );
+    list_add_mapping( region );
+    assert( !replace_reservation_mapping( region, (char *)base + 0x2010000, 0x20000, PROT_READ | PROT_WRITE, TRUE ) );
+    for (at = base + 0x2000000; at < base + 0x2100000; at += 0x10000) assert( !flags_at( at ) );
+    puts( "the program's mark reaches every piece of a reservation committed and split" );
+    return 0;
+}
+'''
+
+
+def run_host(name, text):
+    tree = work / ('host-' + name)
+    tree.mkdir()
+    (tree / 'test.c').write_text(text)
+    built = subprocess.run([cc, '-std=gnu11', '-Wall', '-Wextra', '-Werror', '-Wno-unused-function',
+                            '-fsanitize=address,undefined', str(tree / 'test.c'), '-o', str(tree / 'test')],
+                           capture_output=True, text=True)
+    assert not built.returncode, f'{name} does not build:\n{built.stderr}'
+    try:
+        return subprocess.run([str(tree / 'test')], capture_output=True, text=True, timeout=60,
+                              env=dict(os.environ, ASAN_OPTIONS='detect_leaks=0'))
+    except subprocess.TimeoutExpired:
+        return subprocess.CompletedProcess([], 1, '', 'timed out')
+
+
+result = run_host('flags', flags_host)
+print(result.stdout, end='')
+assert result.returncode == 0, result.stdout + result.stderr
+flag_mutants = {
+    'left piece unmarked': ('        inherit_file_source( left, mapping );\n        inherit_page_out( left, mapping );\n',
+                            '        inherit_file_source( left, mapping );\n'),
+    'right piece unmarked': ('        inherit_file_source( right, mapping );\n        inherit_page_out( right, mapping );\n',
+                             '        inherit_file_source( right, mapping );\n'),
+    'committed pieces unmarked': ('            inherit_page_out( mapped, mapping );\n', ''),
+    'split pieces unmarked': ('    middle->fp_freed = mapping->fp_freed;\n    inherit_page_out( left, mapping );\n'
+                              '    inherit_page_out( right, mapping );\n    inherit_page_out( middle, mapping );\n',
+                              '    middle->fp_freed = mapping->fp_freed;\n'),
+    'protection pieces unmarked': ('    inherit_page_out( left, mapping );\n    inherit_page_out( middle, mapping );\n'
+                                   '    inherit_page_out( right, mapping );\n', ''),
+}
+for name, (old, new) in flag_mutants.items():
+    assert flags_host.count(old) == 1, name
+    result = run_host('flags-' + name.replace(' ', '-'), flags_host.replace(old, new))
+    assert result.returncode != 0, f'mutant survived: {name}'
+    print(f'mutant fails as it should: {name}')
+
+print(f'Compressed memory check passed; scratch in {work}')

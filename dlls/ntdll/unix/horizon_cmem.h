@@ -1,0 +1,747 @@
+/* Copyright 2026 Wine-NX contributors. LGPL-2.1-or-later. */
+/*
+ * Compressed memory: the program's own memory it has not touched for a while,
+ * kept compressed when memory runs short and unpacked when it is touched
+ * again. Nothing is written to the card.
+ *
+ * Windows, macOS, Android and Linux (zram, zswap) all do this. Horizon does
+ * not, and has no page cache either: a game that holds what it loaded as it
+ * was loaded, as Mewgenics holds 3.4 GB of uncompressed sprite sheets of
+ * which 1.5 % are touched in half a minute, simply runs out. Such memory
+ * compresses 4.5 to 10 times with zstd at level 1 in 64 KB pieces.
+ *
+ * Neither the processor nor the kernel can tell what was touched: the
+ * Cortex-A57 has no hardware access flag, and Mesosphere sets the flag on
+ * every entry it makes. So a chunk is first taken out of the address space
+ * with its pages kept (a probe, as VAX BSD did without reference bits and
+ * Windows trims a working set): touched, it is mapped back as it was, which
+ * costs one exception and no unpacking, and is hot for a while; untouched
+ * for CM_PROBE_AGE_NS, it is compressed. Chunks that repeat one word, zeros
+ * most of all, keep no data; a chunk that compresses worse than
+ * CM_STORED_MAX stays as it was and is not tried again for a while (zram's
+ * "huge" pages).
+ *
+ * Unlike file pages there is no second copy anywhere: what is lost here is
+ * the program's memory. Every chunk keeps its XXH64 and is checked as it is
+ * unpacked. Compressed bytes live in segments of CM_SEGMENT, appended in
+ * CM_SLOT steps and copied together when less than half of one is still in
+ * use (XNU's c_segments). A spare segment is always kept: a chunk is taken
+ * only if it has somewhere to go.
+ *
+ * The store records and decides; the caller (horizon.c) unmaps, frees and
+ * maps, and compresses through cm_pack's compressor, outside its locks when
+ * it can. It serialises every call with one lock.
+ */
+#ifndef HORIZON_CMEM_H
+#define HORIZON_CMEM_H
+
+#include <stdint.h>
+#include <stdlib.h>
+#include <string.h>
+#include "wine/list.h"
+#include "wine/rbtree.h"
+#include "horizon_file_pages.h"   /* fp_xxh64 */
+
+#define CM_CHUNK                ((size_t)64 * 1024)   /* the unit taken out and brought back: one exception */
+#define CM_PAGE                 ((size_t)4096)
+#define CM_CHUNK_PAGES          16
+#define CM_ALL_PAGES            0xffffu
+#define CM_STORED_MAX           ((size_t)48 * 1024)   /* compressed worse than this: kept as it is */
+#define CM_SEGMENT              ((size_t)2 * 1048576) /* one arena of the page pool */
+#define CM_SLOT                 64
+#define CM_MAX_SEGMENTS         2048                  /* 4 GB of compressed bytes */
+#define CM_SECOND_NS            UINT64_C(1000000000)
+#define CM_PROBE_AGE_NS         (UINT64_C(5) * CM_SECOND_NS)   /* untouched this long after a probe: cold */
+#define CM_DIRECT_AGE_NS        (UINT64_C(1) * CM_SECOND_NS)   /* below CM_DIRECT_BELOW, by age alone */
+#define CM_HOT_NS               (UINT64_C(60) * CM_SECOND_NS)  /* touched: left alone this long */
+#define CM_INCOMPRESSIBLE_NS    (UINT64_C(300) * CM_SECOND_NS)
+/* Soft faults this many in a window make a 2 MB region skipped, for a pause
+ * that doubles each time (DAMON adjusts its regions by what it sees). */
+#define CM_REGION_SHIFT         21
+#define CM_REGIONS              1024
+#define CM_REGION_FAULTS        8
+#define CM_REGION_WINDOW_NS     (UINT64_C(10) * CM_SECOND_NS)
+#define CM_REGION_PAUSE_NS      (UINT64_C(30) * CM_SECOND_NS)
+#define CM_REGION_PAUSE_MAX_NS  (UINT64_C(480) * CM_SECOND_NS)
+/* Unpacking faster than this for CM_THRASH_SECONDS seconds in a row stops
+ * compression and probes for CM_THRASH_PAUSE_NS: the game's working set does
+ * not fit, and it is better off running short as before than crawling. */
+#define CM_THRASH_BYTES         (UINT64_C(8) << 20)
+#define CM_THRASH_SECONDS       3
+#define CM_THRASH_PAUSE_NS      (UINT64_C(30) * CM_SECOND_NS)
+
+enum cm_state
+{
+    CM_PROBED = 1,   /* taken out to see whether it is used; its pages in its backing */
+    CM_PACKING,      /* being compressed, outside the caller's lock */
+    CM_STORED,       /* compressed into a segment; its pages given back */
+    CM_SAME,         /* one word repeated: no data at all */
+    CM_KEEP,         /* left alone until since_ns: touched, or incompressible */
+};
+
+/* One 64 KB chunk, by its address. out says which of its pages are still
+ * given up: a range brought back in part (a protection change split it) or
+ * freed in part leaves the rest. */
+struct cm_chunk
+{
+    struct rb_entry entry;
+    struct list link;           /* PROBED, PACKING: the probe line, oldest first; STORED: its segment's */
+    uintptr_t addr;
+    uint64_t check;             /* STORED: XXH64 of the chunk; SAME: the word */
+    uint64_t since_ns;          /* PROBED: when; KEEP: until when */
+    uint32_t offset, length;    /* STORED: where in its segment */
+    uint32_t attempt;           /* PACKING: which, so a result of an earlier one is not taken */
+    uint16_t segment;
+    uint16_t out;
+    uint8_t state;
+};
+
+struct cm_segment
+{
+    unsigned char *base;
+    uint32_t used, live;
+    struct list chunks;
+};
+
+/* The segments' memory: whole arenas of the page pool (horizon.c). */
+struct cm_segment_ops
+{
+    void *(*alloc)( void *ctx );
+    void (*free)( void *ctx, void *segment );
+};
+
+/* Compresses size bytes of src into at most capacity bytes of dst; returns the
+ * length, or 0 when it does not fit or fails. */
+typedef size_t (*cm_compress_fn)( void *ctx, void *dst, size_t capacity, const void *src, size_t size );
+/* Unpacks length bytes of src into exactly size bytes of dst; 0 on success. */
+typedef int (*cm_decompress_fn)( void *ctx, void *dst, size_t size, const void *src, size_t length );
+
+struct cm_stats
+{
+    unsigned long long probed, soft_faults, packed, packed_bytes, stored_bytes_total, same, incompressible;
+    unsigned long long raced, no_room, restores, restore_bytes, mismatch, thrash, compacted_bytes;
+    unsigned long long forgotten;
+};
+
+struct cm_region
+{
+    uintptr_t key;
+    uint64_t window_ns, until_ns, pause_ns;
+    unsigned int faults;
+};
+
+struct cm_store
+{
+    struct rb_tree chunks;
+    struct list probed;
+    struct list spare_records;
+    struct cm_segment segments[CM_MAX_SEGMENTS];
+    unsigned int segment_count;      /* slots used, some empty */
+    int open;                        /* the segment appended to, or -1 */
+    void *spare;                     /* the next segment, held ahead */
+    const struct cm_segment_ops *ops;
+    void *ctx;
+    uint32_t attempts;
+    struct cm_region regions[CM_REGIONS];
+    uint64_t thrash_second, thrash_bytes, thrash_until_ns;
+    unsigned int thrash_seconds;
+    size_t probed_bytes;             /* taken out by probes now */
+    size_t out_bytes;                /* compressed or same now, as the program sees them */
+    size_t stored_bytes;             /* compressed bytes in segments, live */
+    size_t segment_bytes;            /* segments held, spare included */
+    unsigned int records;
+    struct cm_stats st;
+};
+
+static int cm_chunk_compare( const void *key, const struct rb_entry *entry )
+{
+    uintptr_t addr = *(const uintptr_t *)key;
+    const struct cm_chunk *chunk = RB_ENTRY_VALUE( entry, const struct cm_chunk, entry );
+    return addr < chunk->addr ? -1 : addr > chunk->addr ? 1 : 0;
+}
+
+static inline void cm_store_init( struct cm_store *store, const struct cm_segment_ops *ops, void *ctx )
+{
+    memset( store, 0, sizeof(*store) );
+    rb_init( &store->chunks, cm_chunk_compare );
+    list_init( &store->probed );
+    list_init( &store->spare_records );
+    store->open = -1;
+    store->ops = ops;
+    store->ctx = ctx;
+}
+
+static inline uintptr_t cm_chunk_addr( uintptr_t addr ) { return addr & ~(uintptr_t)(CM_CHUNK - 1); }
+static inline uint32_t cm_slot( size_t length ) { return (uint32_t)((length + CM_SLOT - 1) & ~(size_t)(CM_SLOT - 1)); }
+
+/* The pages of [addr, addr + size) inside the chunk at chunk, as bits. */
+static inline uint16_t cm_pages( uintptr_t chunk, uintptr_t addr, size_t size )
+{
+    uintptr_t start = addr > chunk ? addr : chunk, end = addr + size;
+    unsigned int first, last;
+    uint16_t mask = 0;
+
+    if (end > chunk + CM_CHUNK) end = chunk + CM_CHUNK;
+    if (end <= start) return 0;
+    first = (unsigned int)((start - chunk) / CM_PAGE);
+    last = (unsigned int)((end - chunk + CM_PAGE - 1) / CM_PAGE);
+    while (first < last) mask |= (uint16_t)(1u << first++);
+    return mask;
+}
+
+static inline struct cm_chunk *cm_find( const struct cm_store *store, uintptr_t addr )
+{
+    struct rb_entry *entry;
+    uintptr_t key = cm_chunk_addr( addr );
+
+    entry = rb_get( &store->chunks, &key );
+    return entry ? RB_ENTRY_VALUE( entry, struct cm_chunk, entry ) : NULL;
+}
+
+static inline struct cm_chunk *cm_record( struct cm_store *store, uintptr_t addr )
+{
+    struct cm_chunk *chunk;
+
+    if (!list_empty( &store->spare_records ))
+    {
+        chunk = LIST_ENTRY( list_head( &store->spare_records ), struct cm_chunk, link );
+        list_remove( &chunk->link );
+    }
+    else if (!(chunk = malloc( sizeof(*chunk) ))) return NULL;
+    memset( chunk, 0, sizeof(*chunk) );
+    chunk->addr = addr;
+    list_init( &chunk->link );
+    rb_put( &store->chunks, &chunk->addr, &chunk->entry );
+    store->records++;
+    return chunk;
+}
+
+/* Records go to a list of their own, never back to malloc: the fault path
+ * frees them, and the faulting thread may hold the heap's lock. */
+static inline void cm_record_free( struct cm_store *store, struct cm_chunk *chunk )
+{
+    rb_remove( &store->chunks, &chunk->entry );
+    list_remove( &chunk->link );
+    list_add_head( &store->spare_records, &chunk->link );
+    store->records--;
+}
+
+static inline void cm_segment_release( struct cm_store *store, unsigned int index )
+{
+    struct cm_segment *seg = &store->segments[index];
+
+    if (!store->spare) store->spare = seg->base;
+    else
+    {
+        store->ops->free( store->ctx, seg->base );
+        store->segment_bytes -= CM_SEGMENT;
+    }
+    memset( seg, 0, sizeof(*seg) );
+    if ((int)index == store->open) store->open = -1;
+    while (store->segment_count && !store->segments[store->segment_count - 1].base) store->segment_count--;
+}
+
+/* The compressed bytes of a chunk go; its segment with them once nothing in
+ * it is live, unless it is the one being appended to. */
+static inline void cm_drop_data( struct cm_store *store, struct cm_chunk *chunk )
+{
+    struct cm_segment *seg;
+
+    if (chunk->state != CM_STORED) return;
+    seg = &store->segments[chunk->segment];
+    seg->live -= cm_slot( chunk->length );
+    store->stored_bytes -= chunk->length;
+    list_remove( &chunk->link );
+    list_init( &chunk->link );
+    if (!seg->live && (int)chunk->segment != store->open) cm_segment_release( store, chunk->segment );
+}
+
+/* Somewhere for length bytes: the open segment, or a new one -- the spare
+ * first. 0 and the place, or -1 when there is no room. */
+static inline int cm_place( struct cm_store *store, size_t length, uint16_t *segment, uint32_t *offset )
+{
+    uint32_t slot = cm_slot( length );
+    struct cm_segment *seg;
+    unsigned int i;
+
+    if (store->open >= 0 && store->segments[store->open].used + slot <= CM_SEGMENT) seg = &store->segments[store->open];
+    else
+    {
+        void *base = store->spare;
+
+        if (store->open >= 0 && !store->segments[store->open].live) cm_segment_release( store, store->open );
+        for (i = 0; i < CM_MAX_SEGMENTS && store->segments[i].base; i++) {}
+        if (i == CM_MAX_SEGMENTS) return -1;
+        if (base) store->spare = NULL;
+        else if ((base = store->ops->alloc( store->ctx ))) store->segment_bytes += CM_SEGMENT;
+        else return -1;
+        seg = &store->segments[i];
+        seg->base = base;
+        seg->used = seg->live = 0;
+        list_init( &seg->chunks );
+        store->open = (int)i;
+        if (i >= store->segment_count) store->segment_count = i + 1;
+    }
+    *segment = (uint16_t)(seg - store->segments);
+    *offset = seg->used;
+    seg->used += slot;
+    seg->live += slot;
+    return 0;
+}
+
+/* Whether a chunk can be taken now: room for its bytes is held already. */
+static inline int cm_can_accept( const struct cm_store *store )
+{
+    return store->spare || (store->open >= 0 && store->segments[store->open].used + CM_STORED_MAX <= CM_SEGMENT);
+}
+
+/* The spare taken, a new one is had outside the fault path. */
+static inline int cm_refill_spare( struct cm_store *store )
+{
+    if (store->spare) return 0;
+    if (!(store->spare = store->ops->alloc( store->ctx ))) return -1;
+    store->segment_bytes += CM_SEGMENT;
+    return 0;
+}
+
+/* ---- the program's side: probes, soft faults, thrash ---- */
+
+static inline struct cm_region *cm_region_of( struct cm_store *store, uintptr_t addr )
+{
+    uintptr_t key = (addr >> CM_REGION_SHIFT) + 1;
+    struct cm_region *region = &store->regions[(key * UINT64_C(0x9E3779B97F4A7C15)) >> 54 & (CM_REGIONS - 1)];
+
+    if (region->key != key) memset( region, 0, sizeof(*region) ), region->key = key;
+    return region;
+}
+
+static inline int cm_paused( const struct cm_store *store, uint64_t now )
+{
+    return now < store->thrash_until_ns;
+}
+
+/* Whether the chunk at addr may be taken out now: nothing recorded of it (a
+ * KEEP that ran out is forgotten here), and its region not skipped. */
+static inline int cm_candidate( struct cm_store *store, uintptr_t addr, uint64_t now )
+{
+    struct cm_chunk *chunk = cm_find( store, addr );
+    struct cm_region *region;
+
+    if (chunk)
+    {
+        if (chunk->state != CM_KEEP || now < chunk->since_ns) return 0;
+        cm_record_free( store, chunk );
+    }
+    region = cm_region_of( store, addr );
+    return now >= region->until_ns;
+}
+
+/* The caller took the chunk out (unmapped, pages kept). */
+static inline struct cm_chunk *cm_probe_note( struct cm_store *store, uintptr_t addr, uint64_t now )
+{
+    struct cm_chunk *chunk = cm_record( store, addr );
+
+    if (!chunk) return NULL;
+    chunk->state = CM_PROBED;
+    chunk->since_ns = now;
+    list_add_tail( &store->probed, &chunk->link );
+    store->probed_bytes += CM_CHUNK;
+    store->st.probed++;
+    return chunk;
+}
+
+static inline void cm_keep( struct cm_store *store, struct cm_chunk *chunk, uint64_t until )
+{
+    if (chunk->state == CM_PROBED || chunk->state == CM_PACKING) store->probed_bytes -= CM_CHUNK;
+    cm_drop_data( store, chunk );
+    list_remove( &chunk->link );
+    list_init( &chunk->link );
+    chunk->state = CM_KEEP;
+    chunk->since_ns = until;
+}
+
+/* A probed chunk was touched and mapped back as it was: hot for CM_HOT_NS,
+ * and a region touched often is skipped for longer each time. */
+static inline void cm_touched( struct cm_store *store, uintptr_t addr, uint64_t now )
+{
+    struct cm_chunk *chunk = cm_find( store, addr );
+    struct cm_region *region = cm_region_of( store, addr );
+
+    store->st.soft_faults++;
+    if (chunk && (chunk->state == CM_PROBED || chunk->state == CM_PACKING)) cm_keep( store, chunk, now + CM_HOT_NS );
+    if (now - region->window_ns >= CM_REGION_WINDOW_NS)
+    {
+        region->window_ns = now;
+        region->faults = 0;
+    }
+    if (++region->faults >= CM_REGION_FAULTS)
+    {
+        region->pause_ns = region->pause_ns ? region->pause_ns * 2 : CM_REGION_PAUSE_NS;
+        if (region->pause_ns > CM_REGION_PAUSE_MAX_NS) region->pause_ns = CM_REGION_PAUSE_MAX_NS;
+        region->until_ns = now + region->pause_ns;
+        region->faults = 0;
+    }
+}
+
+/* The oldest probed chunk untouched for min_age, now being compressed under
+ * a new attempt; NULL when there is none. */
+static inline struct cm_chunk *cm_pack_next( struct cm_store *store, uint64_t now, uint64_t min_age )
+{
+    struct cm_chunk *chunk;
+
+    LIST_FOR_EACH_ENTRY( chunk, &store->probed, struct cm_chunk, link )
+    {
+        if (now - chunk->since_ns < min_age) return NULL;  /* the rest are younger */
+        if (chunk->state != CM_PROBED) continue;
+        chunk->state = CM_PACKING;
+        chunk->attempt = ++store->attempts;
+        return chunk;
+    }
+    return NULL;
+}
+
+/* The chunk an attempt was made on, if nothing happened to it since. */
+static inline struct cm_chunk *cm_pack_find( struct cm_store *store, uintptr_t addr, uint32_t attempt )
+{
+    struct cm_chunk *chunk = cm_find( store, addr );
+
+    if (chunk && chunk->state == CM_PACKING && chunk->attempt == attempt) return chunk;
+    store->st.raced++;
+    return NULL;
+}
+
+/* What compressing a chunk gave. */
+enum cm_pack_kind { CM_PACK_DATA, CM_PACK_SAME, CM_PACK_RAW };
+struct cm_packed
+{
+    enum cm_pack_kind kind;
+    uint64_t check;
+    size_t length;
+};
+
+/* Compresses the chunk at src (CM_CHUNK bytes nobody can write now) into dst,
+ * CM_STORED_MAX bytes. A chunk of one word repeated is not compressed. */
+static inline void cm_pack( const void *src, void *dst, cm_compress_fn compress, void *ctx, struct cm_packed *packed )
+{
+    const uint64_t *word = src;
+    size_t i;
+
+    for (i = 1; i < CM_CHUNK / sizeof(*word) && word[i] == word[0]; i++) {}
+    if (i == CM_CHUNK / sizeof(*word))
+    {
+        packed->kind = CM_PACK_SAME;
+        packed->check = word[0];
+        packed->length = 0;
+        return;
+    }
+    packed->length = compress( ctx, dst, CM_STORED_MAX, src, CM_CHUNK );
+    packed->kind = packed->length && packed->length <= CM_STORED_MAX ? CM_PACK_DATA : CM_PACK_RAW;
+    packed->check = packed->kind == CM_PACK_DATA ? fp_xxh64( src, CM_CHUNK ) : 0;
+}
+
+/* Keeps what cm_pack gave for chunk (CM_PACKING or CM_PROBED). 0: the caller
+ * now gives its pages up (and calls cm_unstore if that fails); 1: the chunk
+ * stays as it is, kept for a while (incompressible), mapped back by the
+ * caller; -1: no room, it stays probed. */
+static inline int cm_store_packed( struct cm_store *store, struct cm_chunk *chunk, const struct cm_packed *packed,
+                                   const void *data, uint64_t now )
+{
+    if (packed->kind == CM_PACK_RAW)
+    {
+        store->st.incompressible++;
+        cm_keep( store, chunk, now + CM_INCOMPRESSIBLE_NS );
+        return 1;
+    }
+    if (packed->kind == CM_PACK_DATA)
+    {
+        struct cm_segment *seg;
+
+        if (cm_place( store, packed->length, &chunk->segment, &chunk->offset ))
+        {
+            store->st.no_room++;
+            if (chunk->state == CM_PACKING) chunk->state = CM_PROBED;
+            return -1;
+        }
+        seg = &store->segments[chunk->segment];
+        memcpy( seg->base + chunk->offset, data, packed->length );
+        chunk->length = (uint32_t)packed->length;
+        list_remove( &chunk->link );
+        list_add_tail( &seg->chunks, &chunk->link );
+        chunk->state = CM_STORED;
+        store->stored_bytes += packed->length;
+        store->st.packed_bytes += packed->length;
+    }
+    else
+    {
+        list_remove( &chunk->link );
+        list_init( &chunk->link );
+        chunk->state = CM_SAME;
+        chunk->length = 0;
+        store->st.same++;
+    }
+    chunk->check = packed->check;
+    chunk->out = CM_ALL_PAGES;
+    store->probed_bytes -= CM_CHUNK;
+    store->out_bytes += CM_CHUNK;
+    store->st.packed++;
+    store->st.stored_bytes_total += CM_CHUNK;
+    return 0;
+}
+
+/* The caller could not give the pages up after all: they are still in the
+ * backing, and the chunk is probed again. */
+static inline void cm_unstore( struct cm_store *store, struct cm_chunk *chunk, uint64_t now )
+{
+    cm_drop_data( store, chunk );
+    store->out_bytes -= CM_CHUNK;
+    chunk->state = CM_PROBED;
+    chunk->since_ns = now;
+    list_remove( &chunk->link );
+    list_add_tail( &store->probed, &chunk->link );
+    store->probed_bytes += CM_CHUNK;
+}
+
+/* A chunk taken out and kept, or never taken: a direct compression probes
+ * and packs it at once (cm_probe_note, then cm_pack_next is not needed). */
+
+enum cm_fill_result { CM_FILL_OK = 0, CM_FILL_NORECORD = 1, CM_FILL_FAILED = 2, CM_FILL_MISMATCH = 3 };
+
+/*
+ * Unpacks [addr, addr + size), all of one chunk and all still given up, into
+ * dst, the caller's page-aligned buffer, checking the chunk as a whole.
+ * scratch holds CM_CHUNK bytes for a part of a chunk. Nothing changes: the
+ * caller says cm_restored once the pages are mapped.
+ */
+static inline enum cm_fill_result cm_fill( struct cm_store *store, uintptr_t addr, size_t size, void *dst,
+                                           cm_decompress_fn decompress, void *ctx, void *scratch )
+{
+    struct cm_chunk *chunk = cm_find( store, addr );
+    uintptr_t base = cm_chunk_addr( addr );
+    uint16_t want = cm_pages( base, addr, size );
+    unsigned char *out;
+
+    if (!chunk || (chunk->state != CM_STORED && chunk->state != CM_SAME) || !want ||
+        (chunk->out & want) != want || ((addr | size) & (CM_PAGE - 1)) || addr + size > base + CM_CHUNK)
+        return CM_FILL_NORECORD;
+    if (chunk->state == CM_SAME)
+    {
+        uint64_t *word = dst;
+        size_t i;
+
+        for (i = 0; i < size / sizeof(*word); i++) word[i] = chunk->check;
+        return CM_FILL_OK;
+    }
+    out = addr == base && size == CM_CHUNK ? dst : scratch;
+    if (decompress( ctx, out, CM_CHUNK, store->segments[chunk->segment].base + chunk->offset, chunk->length ))
+        return CM_FILL_FAILED;
+    if (fp_xxh64( out, CM_CHUNK ) != chunk->check)
+    {
+        store->st.mismatch++;
+        return CM_FILL_MISMATCH;
+    }
+    if (out != dst) memcpy( dst, out + (addr - base), size );
+    return CM_FILL_OK;
+}
+
+/* Refaults faster than CM_THRASH_BYTES a second for CM_THRASH_SECONDS in a
+ * row pause compression (fp_refaulted's rule). */
+static inline void cm_note_unpacked( struct cm_store *store, size_t size, uint64_t now )
+{
+    uint64_t second = now / CM_SECOND_NS;
+
+    if (second != store->thrash_second)
+    {
+        if (second == store->thrash_second + 1 && store->thrash_bytes >= CM_THRASH_BYTES) store->thrash_seconds++;
+        else store->thrash_seconds = 0;
+        store->thrash_second = second;
+        store->thrash_bytes = 0;
+    }
+    store->thrash_bytes += size;
+    if (store->thrash_bytes >= CM_THRASH_BYTES && store->thrash_seconds + 1 >= CM_THRASH_SECONDS &&
+        now >= store->thrash_until_ns)
+    {
+        store->thrash_until_ns = now + CM_THRASH_PAUSE_NS;
+        store->thrash_seconds = 0;
+        store->st.thrash++;
+    }
+}
+
+/* [addr, addr + size) of a chunk is mapped again: those pages are no longer
+ * given up, and the chunk, plainly in use, is left alone for CM_HOT_NS once
+ * none of it is. */
+static inline void cm_restored( struct cm_store *store, uintptr_t addr, size_t size, uint64_t now )
+{
+    struct cm_chunk *chunk = cm_find( store, addr );
+    uint16_t pages;
+
+    if (!chunk || (chunk->state != CM_STORED && chunk->state != CM_SAME)) return;
+    pages = cm_pages( chunk->addr, addr, size ) & chunk->out;
+    chunk->out &= (uint16_t)~pages;
+    store->st.restores++;
+    store->st.restore_bytes += size;
+    cm_note_unpacked( store, size, now );
+    if (chunk->out) return;
+    store->out_bytes -= CM_CHUNK;
+    cm_keep( store, chunk, now + CM_HOT_NS );
+}
+
+/* [addr, addr + size) is unmapped or decommitted: what was recorded there
+ * goes, so memory committed there again is zeros. Returns how many pages
+ * given up were in it. */
+static inline unsigned int cm_forget( struct cm_store *store, uintptr_t addr, size_t size )
+{
+    uintptr_t at = cm_chunk_addr( addr ), end = addr + size;
+    unsigned int forgotten = 0;
+
+    if (!size || end < addr || !store->records) return 0;
+    for (; at < end; at += CM_CHUNK)
+    {
+        struct cm_chunk *chunk = cm_find( store, at );
+        uint16_t pages;
+
+        if (!chunk) continue;
+        if (chunk->state == CM_STORED || chunk->state == CM_SAME)
+        {
+            pages = cm_pages( at, addr, size ) & chunk->out;
+            forgotten += (unsigned int)__builtin_popcount( pages );
+            chunk->out &= (uint16_t)~pages;
+            if (chunk->out) continue;
+            store->out_bytes -= CM_CHUNK;
+            cm_drop_data( store, chunk );
+        }
+        else if (chunk->state == CM_PROBED || chunk->state == CM_PACKING) store->probed_bytes -= CM_CHUNK;
+        cm_record_free( store, chunk );
+        store->st.forgotten++;
+    }
+    return forgotten;
+}
+
+/* Copies what is live in the least used segment, if less than half of it is,
+ * into the open one, and gives it back. Returns the bytes copied. */
+static inline size_t cm_compact( struct cm_store *store )
+{
+    unsigned int i, best = CM_MAX_SEGMENTS;
+    struct cm_chunk *chunk, *next;
+    size_t copied = 0;
+
+    for (i = 0; i < store->segment_count; i++)
+    {
+        const struct cm_segment *seg = &store->segments[i];
+        if (!seg->base || (int)i == store->open || seg->live * 2 >= CM_SEGMENT) continue;
+        if (best == CM_MAX_SEGMENTS || seg->live < store->segments[best].live) best = i;
+    }
+    if (best == CM_MAX_SEGMENTS) return 0;
+    LIST_FOR_EACH_ENTRY_SAFE( chunk, next, &store->segments[best].chunks, struct cm_chunk, link )
+    {
+        uint16_t segment;
+        uint32_t offset;
+
+        /* Never into itself: it is not the open one, and has a base. */
+        if (cm_place( store, chunk->length, &segment, &offset )) break;
+        memcpy( store->segments[segment].base + offset, store->segments[best].base + chunk->offset, chunk->length );
+        store->segments[best].live -= cm_slot( chunk->length );
+        chunk->segment = segment;
+        chunk->offset = offset;
+        list_remove( &chunk->link );
+        list_add_tail( &store->segments[segment].chunks, &chunk->link );
+        copied += chunk->length;
+    }
+    if (store->segments[best].base && !store->segments[best].live && (int)best != store->open)
+        cm_segment_release( store, best );
+    store->st.compacted_bytes += copied;
+    return copied;
+}
+
+/* Forgets up to budget records left alone whose time ran out, from cursor on. */
+static inline void cm_expire( struct cm_store *store, uint64_t now, unsigned int budget, uintptr_t *cursor )
+{
+    struct rb_entry *entry = rb_head( store->chunks.root );
+    uintptr_t from = *cursor;
+
+    while (entry && RB_ENTRY_VALUE( entry, struct cm_chunk, entry )->addr < from) entry = rb_next( entry );
+    while (entry && budget--)
+    {
+        struct cm_chunk *chunk = RB_ENTRY_VALUE( entry, struct cm_chunk, entry );
+        entry = rb_next( entry );
+        *cursor = chunk->addr + CM_CHUNK;
+        if (chunk->state == CM_KEEP && now >= chunk->since_ns) cm_record_free( store, chunk );
+    }
+    if (!entry) *cursor = 0;
+}
+
+/* ---- when to work: only near a shortage ---- */
+
+#define CM_LOW_MIN              ((size_t)512 << 20)   /* background below this much free ... */
+#define CM_GROWTH_SECONDS       10                    /* ... or ten seconds of the last second's growth */
+#define CM_HYSTERESIS           ((size_t)128 << 20)   /* and on until this much above */
+#define CM_DIRECT_BELOW         ((size_t)256 << 20)   /* the allocating thread compresses too */
+#define CM_ARENAS_KEEP          ((size_t)64 << 20)    /* the runtime's heap kept this much, whole */
+#define CM_SAMPLES              16
+#define CM_SAMPLE_NS            (CM_SECOND_NS / 10)
+
+struct cm_policy
+{
+    uint64_t at_ns[CM_SAMPLES];
+    size_t free[CM_SAMPLES];
+    unsigned int next, count;
+    size_t rate;              /* bytes a second free memory fell, over the last second */
+    int background;
+    uint64_t active_ns, active_since_ns, first_active_ns;
+};
+
+static inline size_t cm_policy_low( const struct cm_policy *policy )
+{
+    size_t growth = policy->rate * CM_GROWTH_SECONDS;
+    return growth > CM_LOW_MIN ? growth : CM_LOW_MIN;
+}
+
+/* free: the runtime's heap and the page pool; heap_free: the heap alone, which
+ * only whole arenas feed. Returns whether the background works now. Above
+ * the mark nothing works at all. */
+static inline int cm_policy_sample( struct cm_policy *policy, size_t free, size_t heap_free, uint64_t now )
+{
+    unsigned int i, last = (policy->next + CM_SAMPLES - 1) % CM_SAMPLES;
+    size_t low;
+
+    if (policy->count && now - policy->at_ns[last] < CM_SAMPLE_NS) return policy->background;
+    policy->at_ns[policy->next] = now;
+    policy->free[policy->next] = free;
+    policy->next = (policy->next + 1) % CM_SAMPLES;
+    if (policy->count < CM_SAMPLES) policy->count++;
+    /* Against the oldest sample of the last second, or, when allocations
+     * came further apart, the one before this. */
+    policy->rate = 0;
+    {
+        unsigned int from = CM_SAMPLES;
+        uint64_t age = 0;
+
+        for (i = 0; i + 1 < policy->count; i++)
+        {
+            unsigned int k = (policy->next + CM_SAMPLES - policy->count + i) % CM_SAMPLES;
+
+            age = now - policy->at_ns[k];
+            if (age <= CM_SECOND_NS + CM_SAMPLE_NS / 2 || i + 2 == policy->count)
+            {
+                from = k;
+                break;
+            }
+        }
+        if (from != CM_SAMPLES && age <= CM_GROWTH_SECONDS * CM_SECOND_NS && policy->free[from] > free)
+            policy->rate = (size_t)((policy->free[from] - free) * (unsigned long long)CM_SECOND_NS / age);
+    }
+    low = cm_policy_low( policy );
+    if (!policy->background && free < low)
+    {
+        policy->background = 1;
+        policy->active_since_ns = now;
+        if (!policy->first_active_ns) policy->first_active_ns = now;
+    }
+    else if (policy->background && free >= low + CM_HYSTERESIS && heap_free >= CM_ARENAS_KEEP)
+    {
+        policy->background = 0;
+        policy->active_ns += now - policy->active_since_ns;
+    }
+    return policy->background;
+}
+
+#endif

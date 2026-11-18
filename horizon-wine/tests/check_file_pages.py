@@ -160,7 +160,8 @@ done = read[read.index('\ndone:'):]
 assert done.index('horizon_file_pages_note( buffer, total, unix_handle, file_pages_offset );') \
     < done.index('if (needs_close) close( unix_handle );')
 prepare = function(horizon, 'void horizon_file_pages_prepare_read(')
-assert prepare.index('fp_freed_in(') < prepare.index('fp_forget(') < prepare.index('horizon_file_pages_resident(')
+loop = prepare[prepare.index('for (tries = 0; tries < 4; tries++)'):]
+assert loop.index('fp_freed_in(') < loop.index('fp_forget(') < loop.index('horizon_file_pages_resident(')
 # The socket service writes received data without faulting.
 recv = function(socket_c, 'static NTSTATUS try_recv(')
 assert recv.index('horizon_touch_buffer( async->iov[i].iov_base, async->iov[i].iov_len );') \
@@ -212,11 +213,18 @@ fault = function(horizon, 'static BOOL horizon_commit_lazy_fault(')
 assert 'if (handled && mapping->fp_freed) handled = file_pages_refault_locked( mapping, address );' in fault
 assert 'wine_nx_window_address( (void *)(uintptr_t)address )' in fault
 refault = function(horizon, 'static BOOL file_pages_refault_locked(')
-assert refault.index('memcpy( ipc, armGetTls(), sizeof(ipc) );') < refault.index('file_pages_restore_locked(') \
+assert refault.index('memcpy( ipc, armGetTls(), sizeof(ipc) );') < refault.index('page_out_restore_locked(') \
     < refault.index('memcpy( armGetTls(), ipc, sizeof(ipc) );')
+# Back by kind; a file's pages through the shared refill, filled from the file.
+assert 'case PAGE_OUT_FILE: return file_pages_restore_locked( mapping, start, size );' in \
+    function(horizon, 'static int page_out_restore_locked(')
 restore = function(horizon, 'static int file_pages_restore_locked(')
-assert restore.index('fp_fill(') < restore.index('map_code_memory_range(')
-assert 'file_pages_fault_lost = 1;' in restore and '[FILEPAGE] refault %s' in restore
+assert 'page_out_refill_locked( mapping, start, size, file_pages_fill, NULL )' in restore
+refill = function(horizon, 'static int page_out_refill_locked(')
+assert refill.index('fill( ctx, start, size, backing->heap_addr )') < refill.index('map_code_memory_range(')
+assert 'file_pages_fault_lost = 1;' in refill
+fill = function(horizon, 'static int file_pages_fill(')
+assert 'fp_fill(' in fill and '[FILEPAGE] refault %s' in fill
 handler = function(horizon, 'void __libnx_exception_handler(')
 assert handler.index('horizon_commit_lazy_fault( ctx->far.x, ctx->esr )') <     handler.index('if (__atomic_load_n( &horizon_file_pages_armed, __ATOMIC_RELAXED ) && file_pages_fault_lost)')
 assert 'status = STATUS_IN_PAGE_ERROR;\n        goto unhandled_exception;' in handler
@@ -510,9 +518,13 @@ static int test_detach( void *ctx, uintptr_t addr, size_t size, const void **sou
 static void test_attach( void *ctx, uintptr_t addr, size_t size, const void *source )
 { (void)ctx; (void)addr; (void)size; (void)source; }
 static int test_expired( void *ctx ) { (void)ctx; return 0; }
-""" + function(horizon, 'static BOOL file_pages_in_arena(') + '\n' \
+static unsigned long long page_out_bytes[8];
+""" + horizon[horizon.index('enum page_out_kind\n'):horizon.index('};', horizon.index('enum page_out_kind\n')) + 2] \
+    + '\n' + function(horizon, 'static BOOL file_pages_in_arena(') + '\n' \
     + maybe(horizon, 'static BOOL file_pages_block_parts(') + '\n' \
     + function(horizon, 'static int file_pages_piece(') + '\n' \
+    + function(horizon, 'static void page_out_account(') + '\n' \
+    + function(horizon, 'static int page_out_release(') + '\n' \
     + function(horizon, 'static int file_pages_release(') + '\n' \
     + function(horizon, 'static void file_pages_free_kept(') + r"""
 static const struct fp_reclaim_ops ops =
@@ -659,7 +671,8 @@ for name, (old, new) in block_mutants.items():
     print(f'mutant fails as it should: {name}')
 # The pool takes a block in only here, and only a reclaim, armed, gets here.
 assert horizon.count('horizon_pages_adopt(') == 1
-assert 'horizon_pages_adopt(' in function(horizon, 'static int file_pages_release(')
+assert 'horizon_pages_adopt(' in function(horizon, 'static int page_out_release(')
+assert 'return page_out_release( addr, size, source, PAGE_OUT_FILE );' in function(horizon, 'static int file_pages_release(')
 assert horizon.count('file_pages_release, file_pages_usable') == 2
 
 # The stack test (file_pages_in_stack), with the layout of an early Mewgenics run:
