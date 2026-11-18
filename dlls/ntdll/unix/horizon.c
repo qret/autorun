@@ -20717,6 +20717,28 @@ static void write_fd_at( int fd, const void *buffer, size_t size, off_t offset )
  * The card is read on a session of the FS service of the runtime's own
  * (file_pages_io.c), never through newlib or the SD cache, whose locks the
  * faulting thread may hold.
+ *
+ * The order of locks, for file pages and compressed memory alike:
+ *
+ *   virtual_mutex (virtual.c) -> mapping_mutex -> virtmemLock (libnx)
+ *                                mapping_mutex -> file_pages_mutex
+ *                                mapping_mutex -> the heap's lock (newlib)
+ *
+ * - Under virtmemLock nothing waits for mapping_mutex. libnx's threadCreate
+ *   maps every new stack with svcMapMemory holding virtmemLock, and that
+ *   call's wrapper (file_pages_native.c) reaches cmem_mark and
+ *   horizon_file_pages_resident; a lazy commit or a backing being made holds
+ *   mapping_mutex and takes virtmemLock (an earlier build hung Mewgenics so). The wrappers
+ *   count virtmemLock (wine_nx_virtmem_held), and everything they reach takes
+ *   mapping_mutex through mapping_lock_from_wrapper: a mark it cannot have
+ *   waits in a ring (page_out_defer_mark) applied before any probe.
+ * - The heap's lock reaches mapping_mutex only with trylock
+ *   (horizon_file_pages_native_reclaim): its holder may be one an allocation
+ *   under mapping_mutex is waiting for.
+ * - file_pages_mutex is never held while virtmemLock or mapping_mutex is
+ *   taken, and its holders do not take virtmemLock.
+ * - The exception handler takes mapping_mutex: nothing holding it touches
+ *   memory that may be given up (the program's), or the fault waits for ever.
  */
 #define FILE_PAGES_CHUNK       ((size_t)64 * 1024)  /* read back at a time: one exception at a time per process */
 #define FILE_PAGES_OPEN_MAX    32                   /* files held open to read pages back from */
@@ -20758,6 +20780,97 @@ static void page_out_account( uintptr_t addr, size_t size, unsigned char from, u
 /* Set while a range given up is brought back: that never compresses other
  * memory to make room, and may take compression's reserve. */
 static __thread int page_out_refilling;
+
+/* libnx's virtmemLock held by this thread, counted by its wrappers
+ * (file_pages_native.c) once anything can be given up. A thread that holds
+ * it never waits for mapping_mutex (mapping_lock_from_wrapper). */
+__thread unsigned int wine_nx_virtmem_depth;
+
+void wine_nx_virtmem_held( int held )
+{
+    if (held) wine_nx_virtmem_depth++;
+    else if (wine_nx_virtmem_depth) wine_nx_virtmem_depth--;
+}
+
+/* mapping_mutex for a path a system call's wrapper takes: at once if it is
+ * free, and waited for only by a thread that does not hold virtmemLock. A
+ * holder of mapping_mutex may be waiting for virtmemLock (a lazy commit, a
+ * backing being made), and libnx's threadCreate maps every new stack through
+ * the wrapper of svcMapMemory with virtmemLock held: an early build hung so. FALSE:
+ * not had. */
+static BOOL mapping_lock_from_wrapper(void)
+{
+    if (!pthread_mutex_trylock( &mapping_mutex )) return TRUE;
+    if (wine_nx_virtmem_depth) return FALSE;
+    pthread_mutex_lock( &mapping_mutex );
+    return TRUE;
+}
+
+/* Marks of memory (cmem_mark) that could not have mapping_mutex: put off here,
+ * without a lock, and applied by the next holder of mapping_mutex before
+ * anything is probed (page_out_drain_marks_locked). With no room the mark is
+ * lost, and nothing is probed any more in this run. */
+#define PAGE_OUT_MARKS 64
+static struct page_out_mark
+{
+    const void *addr;
+    size_t size;
+    unsigned char flag;
+    int state;   /* 0 free, 1 being written, 2 to be applied */
+} page_out_marks[PAGE_OUT_MARKS];
+static unsigned long long page_out_marks_deferred, page_out_resident_skipped;
+static int page_out_marks_pending, page_out_marks_lost;
+
+static void page_out_defer_mark( const void *addr, size_t size, unsigned char flag )
+{
+    unsigned int i;
+
+    for (i = 0; i < PAGE_OUT_MARKS; i++)
+    {
+        int empty = 0;
+
+        if (!__atomic_compare_exchange_n( &page_out_marks[i].state, &empty, 1, 0, __ATOMIC_ACQUIRE,
+                                          __ATOMIC_RELAXED ))
+            continue;
+        page_out_marks[i].addr = addr;
+        page_out_marks[i].size = size;
+        page_out_marks[i].flag = flag;
+        __atomic_store_n( &page_out_marks[i].state, 2, __ATOMIC_RELEASE );
+        __atomic_add_fetch( &page_out_marks_pending, 1, __ATOMIC_RELEASE );
+        __atomic_add_fetch( &page_out_marks_deferred, 1, __ATOMIC_RELAXED );
+        return;
+    }
+    __atomic_store_n( &page_out_marks_lost, 1, __ATOMIC_RELEASE );
+}
+
+/* Marks every mapping [cursor, end) touches, whole. Under mapping_mutex. */
+static void cmem_mark_locked( char *cursor, char *end, unsigned char flag )
+{
+    struct horizon_mapping *mapping;
+
+    while (cursor < end && (mapping = find_overlap_mapping( cursor, end - cursor )))
+    {
+        mapping->page_out_flags |= flag;
+        cursor = (char *)mapping->addr + mapping->size;
+    }
+}
+
+/* Applies the marks put off. Under mapping_mutex, first thing before a probe. */
+static void page_out_drain_marks_locked(void)
+{
+    unsigned int i;
+
+    if (!__atomic_load_n( &page_out_marks_pending, __ATOMIC_ACQUIRE )) return;
+    for (i = 0; i < PAGE_OUT_MARKS; i++)
+    {
+        struct page_out_mark *mark = &page_out_marks[i];
+
+        if (__atomic_load_n( &mark->state, __ATOMIC_ACQUIRE ) != 2) continue;
+        cmem_mark_locked( (char *)mark->addr, (char *)mark->addr + mark->size, mark->flag );
+        __atomic_store_n( &mark->state, 0, __ATOMIC_RELEASE );
+        __atomic_sub_fetch( &page_out_marks_pending, 1, __ATOMIC_RELEASE );
+    }
+}
 #define CMEM_SYNC_TRIES 4   /* rounds of compression an allocation that failed waits for, 8 ms each */
 static BOOL cmem_active(void);
 static void cmem_pressure_locked( size_t size );
@@ -22863,7 +22976,14 @@ int horizon_file_pages_resident( const void *addr, size_t size )
     if (!size || !__atomic_load_n( &horizon_file_pages_freed_bytes, __ATOMIC_ACQUIRE )) return 0;
     addr = wine_nx_window_address( addr );
     if (!swap_index_contains( &file_pages_index, (uintptr_t)addr, size )) return 0;
-    pthread_mutex_lock( &mapping_mutex );
+    /* Under virtmemLock, given up memory cannot come back here: the system
+     * call goes on, and fails if it needed it. libnx takes virtmemLock only
+     * to map its own stacks and memory, never the program's. */
+    if (!mapping_lock_from_wrapper())
+    {
+        __atomic_add_fetch( &page_out_resident_skipped, 1, __ATOMIC_RELAXED );
+        return -1;
+    }
     ret = file_pages_resident_locked( addr, size );
     pthread_mutex_unlock( &mapping_mutex );
     return ret;
@@ -23313,6 +23433,8 @@ static size_t cmem_take_out_locked( struct horizon_mapping *mapping, char *start
     struct horizon_mapping *piece;
     size_t at;
 
+    page_out_drain_marks_locked();
+    if (page_out_marks_lost || (mapping->page_out_flags & PAGE_OUT_KEEP)) return 0;
     /* Its records too, and what giving its pages up will need: compressing
      * it may happen where the runtime's heap has just refused
      * (horizon_file_pages_native_reclaim), and allocates nothing then. */
@@ -23351,6 +23473,10 @@ static size_t cmem_probe_locked( size_t budget, uint64_t min_age, uint64_t now, 
     size_t probed = 0;
     BOOL wrapped = FALSE;
 
+    /* A mark put off (cmem_mark) is in place before anything is taken out;
+     * one lost stops the probes for good. */
+    page_out_drain_marks_locked();
+    if (page_out_marks_lost) return 0;
     while (probed < budget && armGetSystemTick() < deadline)
     {
         struct horizon_mapping *mapping = find_overlap_mapping( (void *)cmem_cursor, ~(uintptr_t)0 - cmem_cursor );
@@ -23808,18 +23934,18 @@ int horizon_cmem_configure( int on, char *line, size_t size )
  * compression may take. Coarse: the mappings it touches, whole. */
 static void cmem_mark( const void *addr, size_t size, unsigned char flag )
 {
-    char *cursor, *end;
-    struct horizon_mapping *mapping;
+    char *cursor;
 
     if (!__atomic_load_n( &cmem_on, __ATOMIC_RELAXED ) || !size) return;
     cursor = wine_nx_window_address( addr );
-    end = cursor + size;
-    pthread_mutex_lock( &mapping_mutex );
-    while (cursor < end && (mapping = find_overlap_mapping( cursor, end - cursor )))
+    /* A wrapper's path may hold virtmemLock: then the mark waits in the ring. */
+    if (!mapping_lock_from_wrapper())
     {
-        mapping->page_out_flags |= flag;
-        cursor = (char *)mapping->addr + mapping->size;
+        page_out_defer_mark( cursor, size, flag );
+        return;
     }
+    page_out_drain_marks_locked();
+    cmem_mark_locked( cursor, cursor + size, flag );
     pthread_mutex_unlock( &mapping_mutex );
 }
 
@@ -23884,7 +24010,8 @@ int horizon_cmem_report( char *line, size_t size )
               "restore_mb=%llu restore_ms=%llu max_restore_ms=%llu soft_faults=%llu raced=%llu no_room=%llu "
               "busy=%llu thrash=%llu paused=%d segments_mb=%llu compacted_mb=%llu reserve_kb=%u reserve_taken=%llu "
               "arenas_free_mb=%llu trim_mb=%llu sysres_used_kb=%llu sysres_total_kb=%llu sysres_stops=%llu "
-              "mismatch=%llu restore_failed=%llu remap_failed=%llu no_memory=%llu",
+              "mismatch=%llu restore_failed=%llu remap_failed=%llu no_memory=%llu marks_deferred=%llu marks_lost=%d "
+              "resident_skipped=%llu",
               background, (unsigned long long)(active_ns / CM_SECOND_NS),
               first_ns ? (unsigned long long)(first_ns / CM_SECOND_NS) : 0ull,
               (unsigned long long)cmem_profile.free >> 20, (unsigned long long)low >> 20,
@@ -23904,7 +24031,9 @@ int horizon_cmem_report( char *line, size_t size )
               cmem_profile.reserve_taken, (unsigned long long)arenas >> 20, cmem_profile.trimmed >> 20,
               cmem_profile.sysres_used >> 10, cmem_profile.sysres_total >> 10, cmem_profile.sysres_stops,
               st.mismatch, __atomic_load_n( &cmem_profile.restore_failed, __ATOMIC_RELAXED ), cmem_profile.remap_failed,
-              cmem_profile.no_memory );
+              cmem_profile.no_memory, __atomic_load_n( &page_out_marks_deferred, __ATOMIC_RELAXED ),
+              __atomic_load_n( &page_out_marks_lost, __ATOMIC_RELAXED ),
+              __atomic_load_n( &page_out_resident_skipped, __ATOMIC_RELAXED ) );
     return 1;
 }
 
