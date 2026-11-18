@@ -5469,6 +5469,8 @@ struct runtime_stale_forwarder
 static struct runtime_stale_forwarder *runtime_stale_forwarders;
 static int runtime_stale_forwarder_count;
 
+static int runtime_forwarder_skipped( unsigned long long id );
+
 /* 1 when the console has this forwarder and it is ours, built before. */
 static int runtime_forwarder_stale( unsigned long long id, NacpStruct *nacp )
 {
