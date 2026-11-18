@@ -88,6 +88,14 @@ static void *wine_nx_window_address( const void *addr ) { return (void *)addr; }
 static int swap_index_contains( struct horizon_swap_index *index, uintptr_t addr, size_t size )
 { (void)index; (void)addr; (void)size; return index_all; }
 static int file_pages_resident_locked( const void *addr, size_t size ) { (void)addr; (void)size; resident_calls++; return 0; }
+/* What did not compress there is tried again (horizon.c): under mapping_mutex, no lock of its own. */
+static uintptr_t unheld_from, unheld_to;
+static void cmem_unhold_locked( const void *addr, size_t size )
+{
+    assert( pthread_mutex_trylock( &mapping_mutex ) );   /* held, by this thread: never taken here */
+    unheld_from = (uintptr_t)addr;
+    unheld_to = (uintptr_t)addr + size;
+}
 /* The game's heap block, and the libnx heap a thread's stack comes from. */
 static unsigned char game_heap[0x40000];
 static struct horizon_mapping heap_map = { game_heap, sizeof(game_heap), 0, 0 };

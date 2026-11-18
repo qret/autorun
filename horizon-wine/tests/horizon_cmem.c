@@ -505,7 +505,7 @@ static void replay_run( struct replay *r )
         for (carry += in * 16; carry >= 1; carry -= 1, chunk++)
         {
             int raw = (chunk % 100) < (unsigned int)(r->incompressible * 100);
-            cm_pace_packed( &policy, raw ? 0 : (size_t)(CM_CHUNK * s_packed) );
+            cm_pace_packed( &policy, raw ? 0 : (size_t)(CM_CHUNK * s_packed), raw );
             if (!raw) saved += s_packed / 16;
         }
     }

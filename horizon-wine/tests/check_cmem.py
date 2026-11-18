@@ -105,7 +105,7 @@ mutants = {
     'no sample': ('        if (!compress( ctx, dst, CM_SAMPLE * 3 / 4, strip, CM_SAMPLE ))',
                   '        if (!compress( ctx, dst, CM_SAMPLE * 3 / 4, strip, CM_SAMPLE ) && 0)'),
     # a region of noise tried again and again
-    'noisy regions tried again': ('            region->until_ns = now + CM_INCOMPRESSIBLE_NS;\n', ''),
+    'noisy regions tried again': ('            region->raw_ns = now ? now : 1;\n', ''),
     # the background compressed the probe's own pages, which a touch
     # takes away: SIGSEGV in the compressor
     'the source compressed, not the copy': ('    cm_pack( copy, dst, compress, ctx, packed );',
