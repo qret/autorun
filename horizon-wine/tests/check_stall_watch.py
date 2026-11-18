@@ -47,7 +47,11 @@ assert 'still = stall_reads_step( &reads, running, 5, frames, runtime_io_count()
 assert ('"[STALL] frames are drawn but nothing has been read for %u s; where the threads are standing"'
         in watch.replace('\n                      ', ' ').replace('"\n', '"'))
 assert watch.count('stall_dump();') == 2
-assert 'if (++slices % 10 == 0) runtime_crash_watch( 1 );' in watch
+# The crash has a watch of its own (tests/check_crash_close.py); the stall
+# report waits after a crash, for what the stopped thread may hold.
+assert 'runtime_crash_watch' not in watch
+skip = 'if (__atomic_load_n( &runtime_crash_pending, __ATOMIC_ACQUIRE ) || wine_nx_quit_requested) continue;'
+assert watch.index(skip) < watch.index('stall_dump();')
 count = function(runtime, 'static unsigned int runtime_io_count( void )')
 for name in ('wine_nx_file_reads', 'wine_nx_sd_reads', 'wine_nx_sd_hits', 'wine_nx_sd_stats', 'wine_nx_sd_stat_hits',
              'wine_nx_usb_reads', 'wine_nx_usb_cache_hits'):
@@ -72,7 +76,8 @@ assert crash.index('__atomic_exchange_n( &crashed, 1') < crash.index('__atomic_s
 assert crash.index('if (!main_module || wine_nx_quit_requested)') < crash.index('__atomic_exchange_n( &crashed, 1')
 step = function(runtime, 'static void runtime_crash_watch( unsigned int step )', runtime.index('static struct stall_crash runtime_crash;'))
 ask = step[step.index('case STALL_CRASH_ASK_QUIT:'):step.index('case STALL_CRASH_CLOSE:')]
-assert 'write_line( LAUNCH_NOTE, runtime_crash_note )' in ask and 'wine_nx_request_quit(' in ask
+assert 'crash_note_write( LAUNCH_NOTE, runtime_crash_note )' in ask and 'wine_nx_request_quit(' in ask
+assert 'write_line' not in ask
 assert 'runtime_close_now();' in step[step.index('case STALL_CRASH_CLOSE:'):]
 close = function(runtime, 'static void runtime_close_now( void )')
 assert close.index('fflush( log_file )') < close.index('wine_nx_sd_cache_flush();') < close.index('svcExitProcess();')

@@ -173,6 +173,7 @@ extern int horizon_cmem_report( char *line, size_t size );
 extern int horizon_cmem_crash_line( char *line, size_t size );
 static int runtime_compress_memory = 1;
 extern void wine_nx_sd_cache_flush(void);
+extern int wine_nx_sd_cache_idle( unsigned int ms );
 #ifdef WINE_NX_USB_STORAGE
 extern int wine_nx_usb_list( struct wine_nx_launcher_usb_volume *volumes, int max );
 #endif
@@ -451,8 +452,11 @@ static void stop_stall_watch( void )
     else log_line( "[EXIT] the stall watch did not end; its stack stays lent out" );
 }
 
+static void stop_crash_watch( void );
+
 static void stop_log_flusher( void )
 {
+    stop_crash_watch();
     stop_stall_watch();
     if (!log_flusher_running) return;
     __atomic_store_n( &log_flusher_quit, 1, __ATOMIC_RELAXED );
@@ -602,13 +606,15 @@ static unsigned int runtime_io_count( void )
            (&wine_nx_usb_cache_hits ? __atomic_load_n( &wine_nx_usb_cache_hits, __ATOMIC_RELAXED ) : 0);
 }
 
-static void runtime_crash_watch( unsigned int step );
+/* Set by wine_nx_native_crash; the crash watch takes it from there. */
+static volatile int runtime_crash_pending;
+extern volatile int wine_nx_quit_requested;
 
 static void stall_watch( void *arg )
 {
     extern unsigned int wine_nx_gl_swaps __attribute__((weak));
     extern unsigned int wine_nx_vk_presents __attribute__((weak));
-    unsigned int quiet = 0, last_frames = ~0u, reported = 0, running = 0, slices = 0;
+    unsigned int quiet = 0, last_frames = ~0u, reported = 0, running = 0;
     struct stall_reads reads;
 
     (void)arg;
@@ -618,13 +624,9 @@ static void stall_watch( void *arg )
         unsigned int frames, still;
         int i;
 
-        /* Five seconds, in slices, so quitting does not wait for them; a
-         * crash is looked after every second (runtime_crash_watch). */
+        /* Five seconds, in slices, so quitting does not wait for them. */
         for (i = 0; i < 50 && !__atomic_load_n( (int *)&stall_watch_quit, __ATOMIC_RELAXED ); i++)
-        {
             svcSleepThread( 100000000LL );
-            if (++slices % 10 == 0) runtime_crash_watch( 1 );
-        }
         frames = __atomic_load_n( &wine_nx_fb_frames, __ATOMIC_RELAXED ) +
                  (&wine_nx_gl_swaps ? __atomic_load_n( &wine_nx_gl_swaps, __ATOMIC_RELAXED ) : 0) +
                  wine_nx_compositor_frames_fast() +
@@ -632,6 +634,11 @@ static void stall_watch( void *arg )
         if (frames != last_frames) { quiet = 0; reported = 0; }
         else quiet++;
         last_frames = frames;
+        /* No report once a thread has crashed or the program is closing: the
+         * crashed thread is stopped where it was, perhaps holding what the
+         * report takes (virtual_mutex, to name an address), and this thread
+         * would wait for it for good, its stack lent out (Mewgenics). */
+        if (__atomic_load_n( &runtime_crash_pending, __ATOMIC_ACQUIRE ) || wine_nx_quit_requested) continue;
         /* Ten seconds without a frame. A game loading a level does that too, so
          * this says its piece three times and then leaves the log alone. */
         if (quiet >= 2 && reported < 3)
@@ -4763,10 +4770,19 @@ void wine_nx_leave_process( const char *why )
  * fault nothing handles: returning would only take the fault again, and libnx
  * would then end the process before the log is written. Before it parks, it
  * calls wine_nx_native_crash, which says why in the log and, while a program
- * runs, leaves the launcher a note and has the stall watch end the run
+ * runs, has the crash watch leave the launcher a note and end the run
  * (stall_rules.h): the program goes back to the launcher, which shows the note,
  * or, if its threads will not all stop, the process is closed with the log
  * written out and the note shown at the next start.
+ *
+ * The crashed thread stops where it was, with whatever it held: Mewgenics's
+ * faulted in NtWriteVirtualMemory's copy, under virtual_mutex. Whatever
+ * waits for that waits for good, so nothing on the way out may: the watch has
+ * a thread of its own, which does nothing else -- it was the stall watch's,
+ * whose report waited for virtual_mutex, and the process stayed on a still
+ * screen -- the note goes to the card through the FS service, without newlib's
+ * heap or the SD cache, and the close leaves the card as it is when the SD
+ * cache's lock does not come free.
  */
 static volatile int runtime_crash_pending;
 static char runtime_crash_note[400];
@@ -4849,20 +4865,44 @@ void wine_nx_crash_park( const void *teb )
     wine_nx_quit_point();
 }
 
-/* Writes out what the log and the card still hold, and ends the process. */
+/* Writes out what the log and the card still hold, and ends the process. A
+ * write to the card waits for the SD cache's lock, which a stopped thread may
+ * hold for good: then nothing more is written. */
 static void runtime_close_now( void )
 {
-    if (log_lock_bounded())
+    if (wine_nx_sd_cache_idle( 50 ) && log_lock_bounded())
     {
         if (log_file) fflush( log_file );
         if (game_log_file) fflush( game_log_file );
         pthread_mutex_unlock( &log_mutex );
+        wine_nx_sd_cache_flush();
     }
-    wine_nx_sd_cache_flush();
     svcExitProcess();
 }
 
-/* From the stall watch, every `step` seconds. */
+/* The note, straight to the card: fopen allocates under newlib's heap lock and
+ * goes through the SD cache. At Mewgenics's crash the heap refused even small
+ * allocations and the note was not left. */
+static int crash_note_write( const char *path, const char *text )
+{
+    static char translated[FS_MAX_PATH], line[sizeof(runtime_crash_note) + 1];
+    FsFileSystem *device;
+    FsFile file;
+    size_t len;
+    Result rc;
+
+    len = (size_t)snprintf( line, sizeof(line), "%s\n", text );
+    if (len >= sizeof(line)) len = sizeof(line) - 1;
+    if (fsdevTranslatePath( path, &device, translated )) return 0;
+    fsFsDeleteFile( device, translated );
+    if (R_FAILED( fsFsCreateFile( device, translated, len, 0 ) )) return 0;
+    if (R_FAILED( fsFsOpenFile( device, translated, FsOpenMode_Write, &file ) )) return 0;
+    rc = fsFileWrite( &file, 0, line, len, FsWriteOption_Flush );
+    fsFileClose( &file );
+    return R_SUCCEEDED( rc );
+}
+
+/* From the crash watch, every `step` seconds. */
 static void runtime_crash_watch( unsigned int step )
 {
     switch (stall_crash_step( &runtime_crash, step, __atomic_load_n( &runtime_crash_pending, __ATOMIC_ACQUIRE ),
@@ -4872,7 +4912,8 @@ static void runtime_crash_watch( unsigned int step )
     case STALL_CRASH_WAIT:
         return;
     case STALL_CRASH_ASK_QUIT:
-        if (!write_line( LAUNCH_NOTE, runtime_crash_note )) log_line( "[FAIL] could not leave a note for the launcher" );
+        if (!crash_note_write( LAUNCH_NOTE, runtime_crash_note ))
+            log_line( "[FAIL] could not leave a note for the launcher" );
         wine_nx_request_quit( "a crash in native code" );
         return;
     case STALL_CRASH_CLOSE:
@@ -4881,6 +4922,48 @@ static void runtime_crash_watch( unsigned int step )
         runtime_close_now();
         return;
     }
+}
+
+/* The crash watch: a look every second, from the start of the runtime to its
+ * end, and nothing else. */
+static volatile int crash_watch_quit;
+static int crash_watch_running;
+static Thread crash_watch_thread;
+
+static void crash_watch( void *arg )
+{
+    extern __thread unsigned int wine_nx_file_pages_io;
+    unsigned int slices = 0;
+
+    (void)arg;
+    /* Its requests carry nothing of the program's: the IPC wrappers
+     * (file_pages_native.c) need not look at them under mapping_mutex. */
+    wine_nx_file_pages_io = 1;
+    while (!__atomic_load_n( &crash_watch_quit, __ATOMIC_RELAXED ))
+    {
+        svcSleepThread( 100000000LL );
+        if (++slices % 10 == 0) runtime_crash_watch( 1 );
+    }
+}
+
+static void start_crash_watch( void )
+{
+    /* With the stall watch: above the program's threads. */
+    if (R_FAILED( threadCreate( &crash_watch_thread, crash_watch, NULL, NULL, 0x8000, 0x38, -2 ) ))
+        log_line( "[FAIL] no crash watch: a crash would leave the program on a still screen" );
+    else if (R_FAILED( threadStart( &crash_watch_thread ) )) threadClose( &crash_watch_thread );
+    else crash_watch_running = 1;
+}
+
+/* Its stack is heap lent to it, as the stall watch's. */
+static void stop_crash_watch( void )
+{
+    if (!crash_watch_running) return;
+    crash_watch_running = 0;
+    __atomic_store_n( &crash_watch_quit, 1, __ATOMIC_RELAXED );
+    if (R_SUCCEEDED( waitSingle( waiterForThread( &crash_watch_thread ), 3000000000ULL ) ))
+        threadClose( &crash_watch_thread );
+    else log_line( "[EXIT] the crash watch did not end; its stack stays lent out" );
 }
 
 /* Every thread the program left has to end before the loader takes over. Waits
@@ -5941,6 +6024,7 @@ int main( int argc, char **argv )
             threadClose( &stall_watch_thread );
         else stall_watch_running = 1;
     }
+    start_crash_watch();
     /* First, before anything else: which build this is and which file it was
      * started from. Without it a log from an older NRO on the card reads just
      * like one from the new one. */
