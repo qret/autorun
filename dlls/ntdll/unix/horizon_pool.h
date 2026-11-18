@@ -59,6 +59,10 @@ static inline void horizon_object_free( struct horizon_object_pool *pool, void *
 struct horizon_page_arena
 {
     unsigned char *memory;
+    /* A slice of a block taken in whole (horizon_pages_adopt): the block as
+     * malloc gave it, and its size. NULL for an arena of the pool's own. */
+    unsigned char *block;
+    size_t block_size;
     unsigned short free_pages;
     unsigned char used[HORIZON_POOL_PAGES];
 };
@@ -158,21 +162,116 @@ static inline void *horizon_pages_alloc_any( struct horizon_page_pool *pool, siz
     return ptr;
 }
 
-/* Returns zero for a direct allocation, which the caller must free normally. */
-static inline int horizon_pages_free( struct horizon_page_pool *pool, void *ptr, size_t size )
+static inline struct horizon_page_arena *horizon_pages_arena( struct horizon_page_pool *pool, const void *ptr )
 {
     size_t i;
 
-    if (!ptr || !size || size % HORIZON_POOL_PAGE) return 0;
     for (i = 0; i < pool->capacity; i++)
     {
         struct horizon_page_arena *arena = &pool->arenas[i];
-        uintptr_t offset;
+        if (arena->memory && (uintptr_t)ptr - (uintptr_t)arena->memory < HORIZON_POOL_ARENA) return arena;
+    }
+    return NULL;
+}
 
-        if (!arena->memory) continue;
-        offset = (uintptr_t)ptr - (uintptr_t)arena->memory;
-        if (offset < HORIZON_POOL_ARENA && !(offset % HORIZON_POOL_PAGE) &&
-            size <= HORIZON_POOL_ARENA - offset)
+/* A block goes back to the heap in one piece, and only once no page of any of
+ * its slices is in use: the pages of a slice are not a block malloc knows. */
+static inline size_t horizon_pages_drop_block( struct horizon_page_pool *pool, unsigned char *block )
+{
+    size_t i, size = 0;
+
+    for (i = 0; i < pool->capacity; i++)
+        if (pool->arenas[i].memory && pool->arenas[i].block == block &&
+            pool->arenas[i].free_pages != HORIZON_POOL_PAGES)
+            return 0;
+    for (i = 0; i < pool->capacity; i++)
+    {
+        struct horizon_page_arena *arena = &pool->arenas[i];
+        if (!arena->memory || arena->block != block) continue;
+        size = arena->block_size;
+        memset( arena, 0, sizeof(*arena) );
+        pool->active_arenas--;
+        pool->reclaims++;
+    }
+    free( block );
+    return size;
+}
+
+/* Takes a block of horizon_pages_alloc_dedicated, of which size bytes are in
+ * use, into the pool as arenas, so that its pages can go back in part. The
+ * caller has seen that the block is aligned and sized like arenas. */
+static inline int horizon_pages_adopt( struct horizon_page_pool *pool, void *block, size_t size )
+{
+    size_t rounded = ((size + HORIZON_POOL_ARENA - 1) / HORIZON_POOL_ARENA) * HORIZON_POOL_ARENA;
+    size_t count = rounded / HORIZON_POOL_ARENA, empty = 0, i, n;
+    size_t held = malloc_usable_size( block );
+
+    if (!size || size % HORIZON_POOL_PAGE || (uintptr_t)block % HORIZON_POOL_ARENA || held < rounded) return 0;
+    for (i = 0; i < pool->capacity; i++) if (!pool->arenas[i].memory) empty++;
+    if (empty < count)
+    {
+        size_t capacity = pool->capacity ? pool->capacity : 32;
+        struct horizon_page_arena *arenas;
+
+        while (capacity - pool->capacity + empty < count) capacity *= 2;
+        if (capacity > SIZE_MAX / sizeof(*arenas)) return 0;
+        if (!(arenas = realloc( pool->arenas, capacity * sizeof(*arenas) ))) return 0;
+        memset( arenas + pool->capacity, 0, (capacity - pool->capacity) * sizeof(*arenas) );
+        pool->arenas = arenas;
+        pool->capacity = capacity;
+    }
+    for (i = n = 0; n < count; i++)
+    {
+        struct horizon_page_arena *arena = &pool->arenas[i];
+        size_t used = size > n * HORIZON_POOL_ARENA ? (size - n * HORIZON_POOL_ARENA) / HORIZON_POOL_PAGE : 0;
+
+        if (arena->memory) continue;
+        if (used > HORIZON_POOL_PAGES) used = HORIZON_POOL_PAGES;
+        arena->memory = (unsigned char *)block + n * HORIZON_POOL_ARENA;
+        arena->block = block;
+        arena->block_size = rounded;
+        arena->free_pages = (unsigned short)(HORIZON_POOL_PAGES - used);
+        memset( arena->used, 1, used );
+        n++;
+    }
+    pool->active_arenas += count;
+    if (pool->active_arenas > pool->peak_arenas) pool->peak_arenas = pool->active_arenas;
+    pool->block_bytes -= held < pool->block_bytes ? held : pool->block_bytes;
+    return 1;
+}
+
+/* Returns zero for a direct allocation, which the caller must free normally.
+ * Pages of a block taken in may run on into its next slices. */
+static inline int horizon_pages_free( struct horizon_page_pool *pool, void *ptr, size_t size )
+{
+    struct horizon_page_arena *arena;
+
+    if (!ptr || !size || size % HORIZON_POOL_PAGE) return 0;
+    if ((arena = horizon_pages_arena( pool, ptr )) && arena->block)
+    {
+        unsigned char *block = arena->block, *cursor = ptr, *end = cursor + size;
+
+        if ((uintptr_t)(cursor - block) % HORIZON_POOL_PAGE || end > block + arena->block_size) return 1;
+        while (cursor < end)
+        {
+            size_t offset = (size_t)(cursor - block) % HORIZON_POOL_ARENA;
+            size_t pages = (size_t)(end - cursor) / HORIZON_POOL_PAGE;
+
+            arena = horizon_pages_arena( pool, cursor );
+            if (pages > HORIZON_POOL_PAGES - offset / HORIZON_POOL_PAGE)
+                pages = HORIZON_POOL_PAGES - offset / HORIZON_POOL_PAGE;
+            memset( arena->used + offset / HORIZON_POOL_PAGE, 0, pages );
+            arena->free_pages += pages;
+            cursor += pages * HORIZON_POOL_PAGE;
+        }
+        if (pool->active_arenas > HORIZON_POOL_RETAIN_EMPTY) horizon_pages_drop_block( pool, block );
+        return 1;
+    }
+    if (arena)
+    {
+        uintptr_t offset = (uintptr_t)ptr - (uintptr_t)arena->memory;
+
+        if (!(offset % HORIZON_POOL_PAGE) && size <= HORIZON_POOL_ARENA - offset)
         {
             size_t pages = size / HORIZON_POOL_PAGE;
             memset( arena->used + offset / HORIZON_POOL_PAGE, 0, pages );
@@ -204,6 +303,11 @@ static inline size_t horizon_pages_trim( struct horizon_page_pool *pool )
     {
         struct horizon_page_arena *arena = &pool->arenas[i];
         if (!arena->memory || arena->free_pages != HORIZON_POOL_PAGES) continue;
+        if (arena->block)
+        {
+            freed += horizon_pages_drop_block( pool, arena->block );
+            continue;
+        }
         free( arena->memory );
         memset( arena, 0, sizeof(*arena) );
         pool->active_arenas--;
