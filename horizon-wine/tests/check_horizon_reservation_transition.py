@@ -49,7 +49,8 @@ typedef struct { u64 addr, size; u32 type, perm, attr; } MemoryInfo;
 typedef struct { uintptr_t start, end; int used; } VirtmemReservation;
 struct horizon_file_source { int fd; unsigned int refs; };
 struct horizon_mapping { void *addr; size_t size; int prot; void *backing; VirtmemReservation *reservation;
-                         struct horizon_file_source *file; off_t file_offset; unsigned char fp_freed; };
+                         struct horizon_file_source *file; off_t file_offset; unsigned char fp_freed;
+                         unsigned char page_out_flags; };
 static VirtmemReservation reservations[32];
 static struct horizon_mapping *maps[8];
 static int map_count, mapping_pool, allocations, fail_allocation, fail_reservation;
@@ -99,7 +100,7 @@ static struct horizon_mapping *alloc_mapping(void *p, size_t size, void *backing
     if (fail_allocation && !--fail_allocation) return NULL;
     struct horizon_mapping *m = malloc(sizeof(*m));
     assert(m); allocations++;
-    *m = (struct horizon_mapping){p,size,prot,backing,r,NULL,0,0};
+    *m = (struct horizon_mapping){p,size,prot,backing,r,NULL,0,0,0};
     return m;
 }
 static void horizon_object_free(void *pool, struct horizon_mapping *m)
@@ -112,7 +113,7 @@ static void list_remove_mapping(struct horizon_mapping *m)
 }
 '''
 for name in ['static struct horizon_file_source *file_source_ref(', 'static void file_source_release(',
-             'static void inherit_file_source(', 'static void free_mapping(']:
+             'static void inherit_file_source(', 'static void inherit_page_out(', 'static void free_mapping(']:
     fixture += function(name)
 fixture += 'static int map_backing_at(void *, size_t, int, int, off_t, int, int);\n'
 fixture += 'static int map_anonymous_backings(void *, size_t, int, int, int);\n'

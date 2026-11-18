@@ -3899,7 +3899,7 @@ struct horizon_backing
     off_t file_offset;
     BOOL write_back;
     uint64_t *fp_holes;  /* file pages given up out of it (file_pages_release), one bit a page */
-    u64 born;            /* when it was made, while memory compression is on (cmem_probe_locked) */
+    unsigned long long born;  /* armGetSystemTick when made, while memory compression is on (cmem_probe_locked) */
 #ifdef WINE_NX_SWAP_POC
     struct horizon_swap_entry swap;
     unsigned char swap_private, swap_managed, swap_excluded;
