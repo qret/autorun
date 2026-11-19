@@ -65,6 +65,7 @@ static unsigned int maps_made, protects;
 static char *last_map_addr;
 static size_t last_map_size;
 static int last_map_prot;
+static unsigned long long horizon_memory_refusals;  /* horizon.c, beside create_backing_locked */
 
 /* The lowest mapping that overlaps, as the real tree walk returns. */
 static struct horizon_mapping *find_overlap_mapping( void *addr, size_t size )

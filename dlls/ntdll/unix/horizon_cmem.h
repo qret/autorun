@@ -136,6 +136,7 @@ struct cm_stats
     unsigned long long probed, soft_faults, packed, packed_bytes, stored_bytes_total, same, incompressible;
     unsigned long long raced, no_room, restores, restore_bytes, mismatch, thrash, compacted_bytes;
     unsigned long long forgotten, sampled_out;
+    unsigned long long presampled;                 /* found not to compress before taking out, left mapped */
     unsigned long long unheld_new, unheld_freed;   /* raw chunks let go: allocated again, freed */
     unsigned long long unheld_regions;             /* regions let go so */
 };
@@ -540,6 +541,42 @@ struct cm_packed
     int sampled;   /* CM_PACK_RAW from the sample alone */
 };
 
+/* Whether the sample of the chunk at src says it does not compress: four
+ * strips of 1 KB, one from each quarter, staged in strip (CM_SAMPLE bytes)
+ * and packed into out, which must not fit in three quarters of them. */
+static inline int cm_sample_raw( const void *src, unsigned char *strip, void *out, cm_compress_fn compress, void *ctx )
+{
+    unsigned int k;
+
+    for (k = 0; k < 4; k++)
+        memcpy( strip + k * (CM_SAMPLE / 4), (const unsigned char *)src + k * (CM_CHUNK / 4) + CM_CHUNK / 8,
+                CM_SAMPLE / 4 );
+    return !compress( ctx, out, CM_SAMPLE * 3 / 4, strip, CM_SAMPLE );
+}
+
+/* A chunk the sample found not to compress before it was taken out: left
+ * mapped, and alone as one that did not compress after its probe. Taking it
+ * out and putting it back costs the kernel a table on both sides for nothing
+ * -- an early Mewgenics run did that to 1.1 GB. */
+static inline void cm_note_raw( struct cm_store *store, uintptr_t addr, uint64_t now )
+{
+    struct cm_region *region = cm_region_of( store, addr );
+    struct cm_chunk *chunk;
+
+    store->st.incompressible++;
+    store->st.presampled++;
+    if (++region->incompressible >= CM_REGION_INCOMPRESSIBLE)
+    {
+        region->raw_ns = now ? now : 1;
+        region->incompressible = 0;
+    }
+    if (cm_find( store, addr ) || !(chunk = cm_record( store, addr ))) return;
+    chunk->state = CM_KEEP;
+    chunk->raw = 1;
+    chunk->since_ns = now;
+    store->raw_chunks++;
+}
+
 /* Compresses the chunk at src (CM_CHUNK bytes nobody can change now: a copy,
  * or a probe's pages under the caller's lock) into dst, CM_STORED_MAX bytes.
  * A chunk of one word repeated is not compressed. */
@@ -559,13 +596,7 @@ static inline void cm_pack( const void *src, void *dst, cm_compress_fn compress,
     }
     /* The sample, staged at the end of dst and packed to its start. */
     {
-        unsigned char *strip = (unsigned char *)dst + CM_STORED_MAX - CM_SAMPLE;
-        unsigned int k;
-
-        for (k = 0; k < 4; k++)
-            memcpy( strip + k * (CM_SAMPLE / 4), (const unsigned char *)src + k * (CM_CHUNK / 4) + CM_CHUNK / 8,
-                    CM_SAMPLE / 4 );
-        if (!compress( ctx, dst, CM_SAMPLE * 3 / 4, strip, CM_SAMPLE ))
+        if (cm_sample_raw( src, (unsigned char *)dst + CM_STORED_MAX - CM_SAMPLE, dst, compress, ctx ))
         {
             packed->kind = CM_PACK_RAW;
             packed->check = 0;
