@@ -23367,6 +23367,7 @@ static struct
     unsigned long long sysres_used, sysres_total, sysres_stops, trimmed, no_memory;
     unsigned long long release_failed, backing_failed, helper_ticks;
     unsigned long long young_bytes;   /* usable memory the last probe passed over as too young */
+    unsigned long long skip_raw, skip_hot, skip_region;   /* chunks it passed over: raw, touched, in a region left alone */
     unsigned long long bench_comp_mbs, bench_decomp_mbs, bench_ratio10, context_bytes;
     size_t free, heap_free;
 } cmem_profile;
@@ -23557,6 +23558,7 @@ static size_t cmem_probe_locked( size_t budget, uint64_t min_age, uint64_t now, 
     page_out_drain_marks_locked();
     if (page_out_marks_lost) return 0;
     cmem_profile.young_bytes = 0;
+    cmem_profile.skip_raw = cmem_profile.skip_hot = cmem_profile.skip_region = 0;
     while (probed < budget && armGetSystemTick() < deadline)
     {
         struct horizon_mapping *mapping = find_overlap_mapping( (void *)cmem_cursor, ~(uintptr_t)0 - cmem_cursor );
@@ -23579,7 +23581,16 @@ static size_t cmem_probe_locked( size_t budget, uint64_t min_age, uint64_t now, 
             continue;
         }
         at = cm_chunk_addr( max( map_start, cmem_cursor ) + CM_CHUNK - 1 );
-        while (at + CM_CHUNK <= map_end && !cm_candidate( cmem, at, now )) at += CM_CHUNK;
+        while (at + CM_CHUNK <= map_end && !cm_candidate( cmem, at, now ))
+        {
+            /* Why, for the log: age could not be told from these. */
+            struct cm_chunk *kept = cm_find( cmem, at );
+
+            if (!kept) cmem_profile.skip_region++;
+            else if (kept->state == CM_KEEP && kept->raw) cmem_profile.skip_raw++;
+            else if (kept->state == CM_KEEP) cmem_profile.skip_hot++;
+            at += CM_CHUNK;
+        }
         limit = at + CM_CHUNK <= map_end ? cmem_window_end( mapping, at ) : at;
         for (run = at; run + CM_CHUNK <= map_end && run < limit && run - at < CMEM_PROBE_RUN &&
                        run - at < budget - probed && cm_candidate( cmem, run, now ); run += CM_CHUNK)
@@ -24267,8 +24278,8 @@ int horizon_cmem_report( char *line, size_t size )
               "restore_mb=%llu restore_ms=%llu max_restore_ms=%llu soft_faults=%llu raced=%llu no_room=%llu "
               "busy=%llu thrash=%llu paused=%d segments_mb=%llu compacted_mb=%llu reserve_kb=%u reserve_taken=%llu "
               "arenas_free_mb=%llu sysres_used_kb=%llu sysres_total_kb=%llu sysres_stops=%llu "
-              "mismatch=%llu restore_failed=%llu remap_failed=%llu no_memory=%llu marks_deferred=%llu marks_lost=%d "
-              "resident_skipped=%llu release_failed=%llu forgotten=%llu memory_refusals=%llu presampled=%llu young_mb=%llu",
+              "mismatch=%llu restore_failed=%llu remap_failed=%llu no_memory=%llu marks_lost=%d "
+              "resident_skipped=%llu release_failed=%llu forgotten=%llu memory_refusals=%llu presampled=%llu young_mb=%llu skip_mb=%llu/%llu/%llu",
               stale, pace.background, (unsigned long long)(active_ns / CM_SECOND_NS),
               pace.first_active_ns ? (unsigned long long)((pace.first_active_ns - pace.start_ns) / CM_SECOND_NS) : 0ull,
               (unsigned long long)cmem_profile.free >> 20,
@@ -24299,11 +24310,11 @@ int horizon_cmem_report( char *line, size_t size )
               cmem_profile.reserve_taken, (unsigned long long)arenas >> 20,
               cmem_profile.sysres_used >> 10, cmem_profile.sysres_total >> 10, cmem_profile.sysres_stops,
               st.mismatch, __atomic_load_n( &cmem_profile.restore_failed, __ATOMIC_RELAXED ), cmem_profile.remap_failed,
-              cmem_profile.no_memory, __atomic_load_n( &page_out_marks_deferred, __ATOMIC_RELAXED ),
-              __atomic_load_n( &page_out_marks_lost, __ATOMIC_RELAXED ),
+              cmem_profile.no_memory, __atomic_load_n( &page_out_marks_lost, __ATOMIC_RELAXED ),
               __atomic_load_n( &page_out_resident_skipped, __ATOMIC_RELAXED ), cmem_profile.release_failed,
               st.forgotten, __atomic_load_n( &horizon_memory_refusals, __ATOMIC_RELAXED ), st.presampled,
-              cmem_profile.young_bytes >> 20 );
+              cmem_profile.young_bytes >> 20, (cmem_profile.skip_raw * CM_CHUNK) >> 20,
+              (cmem_profile.skip_hot * CM_CHUNK) >> 20, (cmem_profile.skip_region * CM_CHUNK) >> 20 );
     return 1;
 }
 
