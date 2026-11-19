@@ -111,8 +111,11 @@ mutants = {
     # the background at work with no growth at all
     'works without pressure': ('    if (!policy->background && policy->u > 0)', '    if (!policy->background && policy->u >= 0)'),
     # noise compressed whole, every chunk of it
-    'no sample': ('        if (!compress( ctx, dst, CM_SAMPLE * 3 / 4, strip, CM_SAMPLE ))',
-                  '        if (!compress( ctx, dst, CM_SAMPLE * 3 / 4, strip, CM_SAMPLE ) && 0)'),
+    'no sample': ('    return !compress( ctx, out, CM_SAMPLE * 3 / 4, strip, CM_SAMPLE );',
+                  '    return !compress( ctx, out, CM_SAMPLE * 3 / 4, strip, CM_SAMPLE ) && 0;'),
+    # a raw chunk noted before its probe is tried again at once
+    'noted raw not kept': ('    chunk->raw = 1;\n    chunk->since_ns = now;\n    store->raw_chunks++;\n}',
+                           '    chunk->raw = 0;\n    chunk->since_ns = now;\n    store->raw_chunks++;\n}'),
     # a region of noise tried again and again
     'noisy regions tried again': ('            region->raw_ns = now ? now : 1;\n', ''),
     # the background compressed the probe's own pages, which a touch
@@ -225,8 +228,22 @@ def wiring_error_of(t):
     if 'if (!cmem_active() || page_out_refilling || cmem_paused( now )) return 0;' not in \
             function(h, 'static size_t cmem_reclaim_locked('):
         return 'compression without the switch'
+    # a chunk is sampled while mapped, before it is taken out, and
+    # a run stays inside one 2 MB window of its destination and its source.
+    probe = function(h, 'static size_t cmem_probe_locked(')
+    if 'if (!cmem_sample_raw_locked( run )) continue;' not in probe or \
+            'cm_note_raw( cmem, run, now );' not in probe or \
+            probe.index('cmem_sample_raw_locked( run )') > probe.index('cmem_take_out_locked('):
+        return 'taken out before the sample'
+    if 'limit = at + CM_CHUNK <= map_end ? cmem_window_end( mapping, at ) : at;' not in probe or \
+            'run < limit' not in probe:
+        return 'a run across 2 MB windows'
+    if 'cmem_cursor = raw ? at + CM_CHUNK : map_end;' not in probe:
+        return 'a first chunk raw skips its mapping'
+    if 'return cm_sample_raw( (const void *)addr,' not in function(h, 'static BOOL cmem_sample_raw_locked('):
+        return 'the sample read from the source'
     conf = function(h, 'int horizon_cmem_configure(')
-    arm = '    if (on)\n    {\n        __atomic_store_n( &cmem_on, 1, __ATOMIC_RELEASE );\n' \
+    arm ='    if (on)\n    {\n        __atomic_store_n( &cmem_on, 1, __ATOMIC_RELEASE );\n' \
           '        __atomic_store_n( &horizon_file_pages_armed, 1, __ATOMIC_RELEASE );'
     if arm not in conf or conf.count('__atomic_store_n(') != 2 or 'if (why) on = 0;' not in conf or \
             conf.index('if (why) on = 0;') > conf.index(arm):
@@ -354,6 +371,9 @@ def wiring_error_of(t):
 texts = {'horizon': horizon, 'virtual': virtual, 'runtime': runtime, 'settings': settings_h, 'launcher': launcher}
 assert wiring_error(texts) is None, wiring_error(texts)
 wiring_mutants = {
+    'taken out unsampled': ('horizon', '            if (!cmem_sample_raw_locked( run )) continue;\n', ''),
+    'runs across windows': ('horizon', 'run + CM_CHUNK <= map_end && run < limit &&', 'run + CM_CHUNK <= map_end &&'),
+    'a raw first chunk skips the mapping': ('horizon', 'cmem_cursor = raw ? at + CM_CHUNK : map_end;', 'cmem_cursor = map_end;'),
     'compressed before the game starts': ('horizon', '    if (!cmem_active() || page_out_refilling) return;\n    if (!cmem_last_sample',
                                           '    if (page_out_refilling) return;\n    if (!cmem_last_sample'),
     'marked before the game starts': ('horizon', 'static void cmem_mark( const void *addr, size_t size, unsigned char flag )\n{\n'
@@ -939,6 +959,41 @@ def run_report(name, text):
                           env=dict(os.environ, ASAN_OPTIONS='detect_leaks=0'))
 
 
+window_host = r'''
+#include <assert.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stddef.h>
+struct horizon_backing { void *heap_addr; };
+struct horizon_mapping { void *addr; size_t size, source_offset; struct horizon_backing *backing; };
+#define CMEM_WINDOW ((uintptr_t)2 << 20)
+''' + function(horizon, 'static uintptr_t cmem_window_end(') + r'''
+int main( void )
+{
+    struct horizon_backing backing = { (void *)(uintptr_t)0x40000000 };
+    struct horizon_mapping mapping = { (void *)(uintptr_t)0x10200000, 0x800000, 0, &backing };
+
+    /* Both aligned alike: the destination's window ends it. */
+    assert( cmem_window_end( &mapping, 0x10210000 ) == 0x10400000 );
+    /* The source half a window ahead: its window ends first. */
+    mapping.source_offset = 0x100000;
+    assert( cmem_window_end( &mapping, 0x10210000 ) == 0x10300000 );
+    /* The source behind: the destination's again. */
+    backing.heap_addr = (void *)(uintptr_t)0x3ff00000;
+    mapping.source_offset = 0x80000;
+    assert( cmem_window_end( &mapping, 0x10380000 ) == 0x10400000 );
+    puts( "windows: a run ends at the first 2 MB boundary of its destination or its source" );
+    return 0;
+}
+'''
+result = run_report('window', window_host)
+print(result.stdout, end='')
+assert result.returncode == 0, result.stdout + result.stderr
+result = run_report('window-mutant', window_host.replace('return dest_end < source_end ? dest_end : source_end;',
+                                                       'return dest_end;'))
+assert result.returncode != 0, 'mutant survived: the source window ignored'
+print('mutant fails as it should: the source window ignored')
+
 result = run_report('original', report_host)
 print(result.stdout, end='')
 assert result.returncode == 0, result.stdout + result.stderr
@@ -976,6 +1031,7 @@ typedef int BOOL;
 #define R_FAILED( rc ) ((rc) != 0)
 #define ENOMEM 12
 static int fail_malloc;
+static unsigned long long code_unmaps __attribute__((unused));  /* horizon.c: aliases taken away ([MEMPOOL]) */
 static void *test_malloc( size_t size ) { return fail_malloc ? NULL : malloc( size ); }
 #define malloc test_malloc
 #include "horizon_cmem.h"

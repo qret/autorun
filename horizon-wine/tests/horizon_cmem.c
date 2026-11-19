@@ -675,6 +675,38 @@ static void test_sample(void)
     }
 }
 
+/* ---- The sample before the probe ----
+ * An early build took out 1.1 GB of Mewgenics' noise and put it back 64 KB at a time:
+ * a page table on both sides each, for nothing. The sample on the chunk
+ * still mapped says what cm_pack's would; noise is left mapped, alone as raw. */
+static void test_presample(void)
+{
+    static unsigned char strip[CM_SAMPLE], out[CM_SAMPLE], out_buffer[CM_STORED_MAX];
+    struct cm_packed packed;
+    unsigned int c, region_before;
+
+    reset();
+    for (c = 120; c < 124; c++) fill_chunk( c, c & 1 ? 3 : 2 );
+    for (c = 120; c < 124; c++)
+    {
+        int raw = cm_sample_raw( guest + (size_t)c * CM_CHUNK, strip, out, compress, NULL );
+
+        cm_pack( guest + (size_t)c * CM_CHUNK, out_buffer, compress, NULL, &packed );
+        assert( raw == (c & 1) && raw == (packed.kind == CM_PACK_RAW && packed.sampled) );
+        if (!raw) continue;
+        region_before = cm_region_of( &store, chunk_addr( c ) )->incompressible;
+        assert( cm_candidate( &store, chunk_addr( c ), now ) );
+        cm_note_raw( &store, chunk_addr( c ), now );
+        assert( !cm_candidate( &store, chunk_addr( c ), now + CM_HOT_NS ) );
+        assert( cm_region_of( &store, chunk_addr( c ) )->incompressible == region_before + 1 );
+        assert( page_state[c * CM_CHUNK_PAGES] == MAPPED );
+    }
+    assert( store.st.presampled == 2 && store.st.incompressible == 2 && store.raw_chunks == 2 && !store.st.probed );
+    /* Let go like any raw chunk when the memory is allocated again. */
+    assert( cm_unhold( &store, chunk_addr( 121 ), CM_CHUNK ) == 1 && store.raw_chunks == 1 );
+    assert( cm_candidate( &store, chunk_addr( 121 ), now ) );
+}
+
 /* ---- What did not compress, and the memory taken again ----
  * An early build left a chunk that did not compress alone for 300 s, and its 2 MB region
  * after eight in a row, whatever became of the memory. Mewgenics' loading
@@ -955,6 +987,7 @@ int main( int argc, char **argv )
     test_pace();
     test_sample();
     test_hold();
+    test_presample();
     test_pace_256();
     test_random( steps );
     reset();

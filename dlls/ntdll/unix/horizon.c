@@ -4179,15 +4179,26 @@ static void alias_source_report( const void *addr, char *buffer, size_t size )
 
 extern unsigned int horizon_lazy_file_views, horizon_lazy_file_chunks;
 
+/* Aliases made and taken away (map_code_memory_range, unmap_code_memory_range,
+ * the probes of compression and file pages), and those made under 2 MB: what
+ * the kernel's resource goes on ([MEMPOOL]). Under mapping_mutex. */
+static unsigned long long code_maps, code_maps_small, code_unmaps;
+
 void horizon_memory_pool_stats( char *buffer, size_t size )
 {
+    u64 sysres_total = 0, sysres_used = 0;
+
+    if (R_FAILED( svcGetInfo( &sysres_total, InfoType_SystemResourceSizeTotal, CUR_PROCESS_HANDLE, 0 ) ) ||
+        R_FAILED( svcGetInfo( &sysres_used, InfoType_SystemResourceSizeUsed, CUR_PROCESS_HANDLE, 0 ) ))
+        sysres_total = sysres_used = 0;
     pthread_mutex_lock( &mapping_mutex );
     pthread_mutex_lock( &section_pages_mutex );
     snprintf( buffer, size, "[MEMPOOL] arena_mb=%u arena_peak_mb=%u arena_reclaims=%llu pooled_allocs=%llu"
               " block_allocs=%llu shared_allocs=%llu backing_slots=%zu backing_heap=%zu mapping_slots=%zu"
               " mapping_heap=%zu section_views=%llu"
               " anchors=%u anchor_mb=%llu section_failures=%u file_views_on_demand=%u file_chunks_read=%u"
-              " refused_sources=%llu refused_held=%u",
+              " refused_sources=%llu refused_held=%u code_maps=%llu code_maps_small=%llu code_unmaps=%llu"
+              " sysres_kb=%llu/%llu",
               (backing_pages.active_arenas + section_pages.active_arenas) * 2,
               (backing_pages.peak_arenas + section_pages.peak_arenas) * 2,
               backing_pages.reclaims + section_pages.reclaims,
@@ -4197,7 +4208,8 @@ void horizon_memory_pool_stats( char *buffer, size_t size )
               backing_pool.used, backing_pool.spilled, mapping_pool.used, mapping_pool.spilled,
               section_view_maps, section_anchors,
               section_anchor_bytes >> 20, section_failures, horizon_lazy_file_views, horizon_lazy_file_chunks,
-              refused_source_total, refused_source_count );
+              refused_source_total, refused_source_count, code_maps, code_maps_small, code_unmaps,
+              (unsigned long long)sysres_used >> 10, (unsigned long long)sysres_total >> 10 );
     pthread_mutex_unlock( &section_pages_mutex );
     pthread_mutex_unlock( &mapping_mutex );
 }
@@ -21137,6 +21149,8 @@ static int map_code_memory_range( void *addr, void *source, size_t size, int pro
         return -1;
     }
     note_alias_source( source, addr, size, TRUE );
+    code_maps++;
+    if (size < ((size_t)2 << 20)) code_maps_small++;
 
     if (set_code_memory_perm( addr, source, size, prot, FALSE ))
     {
@@ -21173,6 +21187,7 @@ static int unmap_code_memory_range( void *addr, void *source, size_t size )
         return -1;
     }
     note_alias_source( source, addr, size, FALSE );
+    code_unmaps++;
 
     return 0;
 }
@@ -23316,8 +23331,9 @@ extern size_t wine_nx_native_heap_free_estimate( size_t *lower_bound );
 #define CMEM_PROBE_NS         4000000ull            /* probing a round takes at most this */
 #define CMEM_PROBE_BYTES      ((size_t)64 << 20)    /* nor more than this */
 #define CMEM_PROBE_RUN        ((size_t)2 << 20)     /* taken out with one call at most */
+#define CMEM_WINDOW           ((uintptr_t)2 << 20)  /* a kernel page table's reach: runs stay inside one */
 #define CMEM_RESERVE_PIECES   32                    /* 2 MB a range coming back may have */
-#define CMEM_SYSRES_STOP_PCT  85                    /* of the kernel's resource for this process */
+#define CMEM_SYSRES_STOP_PCT  70                    /* of the kernel's resource: the rest is the program's */
 #define CMEM_SHORT_LEARN      ((unsigned long long)512 << 20)   /* a run that ran short: kept free next time, at least */
 #define CMEM_LEARN_MAX        ((unsigned long long)1536 << 20)
 #define CMEM_BENCH_CHUNKS     16
@@ -23487,15 +23503,44 @@ static size_t cmem_take_out_locked( struct horizon_mapping *mapping, char *start
         return 0;
     }
     note_alias_source( heap, start, size, FALSE );
+    code_unmaps++;
     piece->fp_freed = PAGE_OUT_PROBE;
     page_out_account( (uintptr_t)start, size, PAGE_OUT_NONE, PAGE_OUT_PROBE );
     for (at = 0; at < size; at += CM_CHUNK) cm_probe_note( cmem, (uintptr_t)start + at, now );
     return size;
 }
 
+/* The end of the 2 MB window at addr, of the mapping's destination and of
+ * its source alike: a run never crosses either. The kernel pays for every
+ * 2 MB window a mapping splits, on both sides -- a page table, kept for good
+ * (Mesosphere's slabs never give pages back) -- and earlier runs, aligned to
+ * 64 KB only, split a window more than they had to. */
+static uintptr_t cmem_window_end( const struct horizon_mapping *mapping, uintptr_t addr )
+{
+    uintptr_t source = (uintptr_t)mapping->backing->heap_addr + mapping->source_offset +
+                       (addr - (uintptr_t)mapping->addr);
+    uintptr_t dest_end = (addr | (CMEM_WINDOW - 1)) + 1;
+    uintptr_t source_end = addr + (((source | (CMEM_WINDOW - 1)) + 1) - source);
+
+    return dest_end < source_end ? dest_end : source_end;
+}
+
+/* Whether the chunk at addr, still mapped, does not compress (cm_sample_raw),
+ * read where the program sees it: its source is the kernel's while aliased.
+ * The direct context: this runs under mapping_mutex, as the direct path does. */
+static unsigned char cmem_sample_strip[CM_SAMPLE], cmem_sample_out[CM_SAMPLE];
+
+static BOOL cmem_sample_raw_locked( uintptr_t addr )
+{
+    return cm_sample_raw( (const void *)addr, cmem_sample_strip, cmem_sample_out, cmem_compress,
+                          (void *)(uintptr_t)CMEM_DIRECT );
+}
+
 /* Probes up to budget bytes of chunks whose backing is min_age old, in
- * address order from where the last probe stopped, in runs of up to 2 MB:
- * the chunks of one block go together, and so empty its arenas together. */
+ * address order from where the last probe stopped, in runs within one 2 MB
+ * window (cmem_window_end): the chunks of one block go together, and so
+ * empty its arenas together. A chunk the sample says will not compress ends
+ * the run and is left mapped (cm_note_raw). */
 static size_t cmem_probe_locked( size_t budget, uint64_t min_age, uint64_t now, u64 deadline )
 {
     u64 young = armNsToTicks( min_age ), tick = armGetSystemTick();
@@ -23509,7 +23554,8 @@ static size_t cmem_probe_locked( size_t budget, uint64_t min_age, uint64_t now, 
     while (probed < budget && armGetSystemTick() < deadline)
     {
         struct horizon_mapping *mapping = find_overlap_mapping( (void *)cmem_cursor, ~(uintptr_t)0 - cmem_cursor );
-        uintptr_t map_start, map_end, at, run;
+        uintptr_t map_start, map_end, at, run, limit;
+        BOOL raw = FALSE;
 
         if (!mapping)
         {
@@ -23527,11 +23573,19 @@ static size_t cmem_probe_locked( size_t budget, uint64_t min_age, uint64_t now, 
         }
         at = cm_chunk_addr( max( map_start, cmem_cursor ) + CM_CHUNK - 1 );
         while (at + CM_CHUNK <= map_end && !cm_candidate( cmem, at, now )) at += CM_CHUNK;
-        for (run = at; run + CM_CHUNK <= map_end && run - at < CMEM_PROBE_RUN && run - at < budget - probed &&
-                       cm_candidate( cmem, run, now ); run += CM_CHUNK) {}
+        limit = at + CM_CHUNK <= map_end ? cmem_window_end( mapping, at ) : at;
+        for (run = at; run + CM_CHUNK <= map_end && run < limit && run - at < CMEM_PROBE_RUN &&
+                       run - at < budget - probed && cm_candidate( cmem, run, now ); run += CM_CHUNK)
+        {
+            if (!cmem_sample_raw_locked( run )) continue;
+            cm_note_raw( cmem, run, now );
+            raw = TRUE;
+            break;
+        }
         if (run == at)
         {
-            cmem_cursor = map_end;
+            /* Its first chunk does not compress: on from the next. */
+            cmem_cursor = raw ? at + CM_CHUNK : map_end;
             continue;
         }
         probed += cmem_take_out_locked( mapping, (char *)at, run - at, now );
@@ -24124,7 +24178,7 @@ int horizon_cmem_report( char *line, size_t size )
               "busy=%llu thrash=%llu paused=%d segments_mb=%llu compacted_mb=%llu reserve_kb=%u reserve_taken=%llu "
               "arenas_free_mb=%llu trim_mb=%llu sysres_used_kb=%llu sysres_total_kb=%llu sysres_stops=%llu "
               "mismatch=%llu restore_failed=%llu remap_failed=%llu no_memory=%llu marks_deferred=%llu marks_lost=%d "
-              "resident_skipped=%llu release_failed=%llu forgotten=%llu memory_refusals=%llu",
+              "resident_skipped=%llu release_failed=%llu forgotten=%llu memory_refusals=%llu presampled=%llu",
               stale, pace.background, (unsigned long long)(active_ns / CM_SECOND_NS),
               pace.first_active_ns ? (unsigned long long)((pace.first_active_ns - pace.start_ns) / CM_SECOND_NS) : 0ull,
               (unsigned long long)cmem_profile.free >> 20,
@@ -24158,7 +24212,7 @@ int horizon_cmem_report( char *line, size_t size )
               cmem_profile.no_memory, __atomic_load_n( &page_out_marks_deferred, __ATOMIC_RELAXED ),
               __atomic_load_n( &page_out_marks_lost, __ATOMIC_RELAXED ),
               __atomic_load_n( &page_out_resident_skipped, __ATOMIC_RELAXED ), cmem_profile.release_failed,
-              st.forgotten, __atomic_load_n( &horizon_memory_refusals, __ATOMIC_RELAXED ) );
+              st.forgotten, __atomic_load_n( &horizon_memory_refusals, __ATOMIC_RELAXED ), st.presampled );
     return 1;
 }
 

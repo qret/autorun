@@ -144,6 +144,29 @@ int main(void)
     assert(horizon_pages_trim(&pool) == HORIZON_POOL_ARENA);
     assert(!horizon_pages_alloc_dedicated(&pool, SIZE_MAX & ~(size_t)(HORIZON_POOL_PAGE - 1)));
     {
+        /* A small request takes a begun arena before a whole one,
+         * which stays whole for 2 MB; with only whole ones it takes one. */
+        struct horizon_page_pool kept = {0};
+        void *a = horizon_pages_alloc(&kept, HORIZON_POOL_ARENA), *b = horizon_pages_alloc(&kept, HORIZON_POOL_ARENA);
+        void *c, *d, *e;
+
+        assert(a && b && kept.active_arenas == 2);
+        assert(horizon_pages_free(&kept, a, HORIZON_POOL_ARENA));    /* whole again */
+        assert(horizon_pages_free(&kept, (char *)b + HORIZON_POOL_PAGE, HORIZON_POOL_ARENA - HORIZON_POOL_PAGE));
+        c = horizon_pages_alloc(&kept, 16 * HORIZON_POOL_PAGE);
+        assert(c == (char *)b + HORIZON_POOL_PAGE);
+        d = horizon_pages_alloc(&kept, HORIZON_POOL_ARENA);
+        assert(d == a);
+        assert(horizon_pages_free(&kept, d, HORIZON_POOL_ARENA));
+        assert(horizon_pages_free(&kept, b, HORIZON_POOL_PAGE));
+        assert(horizon_pages_free(&kept, c, 16 * HORIZON_POOL_PAGE));
+        e = horizon_pages_alloc(&kept, HORIZON_POOL_PAGE);
+        assert(e == a || e == b);
+        assert(horizon_pages_free(&kept, e, HORIZON_POOL_PAGE));
+        horizon_pages_trim(&kept);
+        free(kept.arenas);
+    }
+    {
         /* [MEMUSE]: a block beside the arenas is counted while it lives. */
         struct horizon_page_pool blocks = {0};
         void *block = horizon_pages_alloc_dedicated(&blocks, HORIZON_POOL_ARENA * 2);

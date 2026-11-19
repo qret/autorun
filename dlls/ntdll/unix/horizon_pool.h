@@ -85,12 +85,20 @@ static inline void *horizon_pages_alloc( struct horizon_page_pool *pool, size_t 
     size_t pages = size / HORIZON_POOL_PAGE;
     size_t i;
     unsigned int j, run;
+    unsigned int pass;
     if (!size || size % HORIZON_POOL_PAGE || pages > HORIZON_POOL_PAGES) return NULL;
+    /* Arenas begun first, whole ones only then: a whole arena stays one, for
+     * a 2 MB request or to go back to the heap, and the pieces the kernel
+     * maps one by one pile up in the windows already split rather than
+     * splitting new ones (the kernel's page tables). */
+    for (pass = 0; pass < 2; pass++)
     for (i = 0; i < pool->capacity; i++)
     {
         struct horizon_page_arena *arena = &pool->arenas[i];
         if (!arena->memory) continue;
         if (arena->free_pages < pages) continue;
+        if (pages < HORIZON_POOL_PAGES && (arena->free_pages == HORIZON_POOL_PAGES) != pass) continue;
+        if (pages == HORIZON_POOL_PAGES && pass) break;
         for (j = run = 0; j < HORIZON_POOL_PAGES; j++)
         {
             run = arena->used[j] ? 0 : run + 1;
