@@ -23327,6 +23327,9 @@ extern size_t wine_nx_native_heap_free_estimate( size_t *lower_bound );
 
 #define CMEM_BACKGROUND       0                     /* the compressor's contexts (cmem_zstd.c) */
 #define CMEM_DIRECT           1
+#define CMEM_HELPER           2
+#define CMEM_HELPER_U         0.5                   /* the helper packs from this pressure on */
+#define CMEM_HELPER_CORE      2                     /* its threadCreate says 2 itself: a checker reads it */
 #define CMEM_IDLE_MAX_NS      2000000000ull         /* nothing cold: the background rests up to this */
 #define CMEM_PROBE_NS         4000000ull            /* probing a round takes at most this, without pressure ... */
 #define CMEM_PROBE_MAX_NS     20000000ull           /* ... and this at full pressure (cmem_probe_ns) */
@@ -23344,6 +23347,7 @@ static struct cm_store *cmem;
 static struct cm_policy cmem_policy;
 static unsigned char *cmem_scratch, *cmem_direct_out, *cmem_background_out;
 static unsigned char *cmem_direct_copy, *cmem_background_copy;  /* what is compressed (cm_job_take) */
+static unsigned char *cmem_helper_out, *cmem_helper_copy;
 static void *cmem_reserve[CMEM_RESERVE_PIECES];
 static unsigned int cmem_reserve_count;
 static uintptr_t cmem_cursor, cmem_expire_cursor;
@@ -23351,7 +23355,8 @@ static u64 cmem_last_sample, cmem_last_empty, cmem_idle_ns;
 /* From the run before (horizon_cmem_learn): the head start it asked for. */
 static double cmem_learned_t_hi_ns;
 static unsigned long long cmem_learned_need;
-static Thread cmem_thread;
+static Thread cmem_thread, cmem_helper_thread;
+static int cmem_helper_started;
 static Mutex cmem_wake_lock;
 static CondVar cmem_wake_cv;
 static int cmem_wake;
@@ -23360,7 +23365,7 @@ static struct
     unsigned long long comp_bytes, comp_ticks, background_ticks, direct_ticks, max_direct_ticks;
     unsigned long long restore_ticks, max_restore_ticks, restore_failed, remap_failed, busy, reserve_taken;
     unsigned long long sysres_used, sysres_total, sysres_stops, trimmed, no_memory;
-    unsigned long long release_failed, backing_failed;
+    unsigned long long release_failed, backing_failed, helper_ticks;
     unsigned long long bench_comp_mbs, bench_decomp_mbs, bench_ratio10, context_bytes;
     size_t free, heap_free;
 } cmem_profile;
@@ -23526,15 +23531,13 @@ static uintptr_t cmem_window_end( const struct horizon_mapping *mapping, uintptr
     return dest_end < source_end ? dest_end : source_end;
 }
 
-/* Whether the chunk at addr, still mapped, does not compress (cm_sample_raw),
- * read where the program sees it: its source is the kernel's while aliased.
- * The direct context: this runs under mapping_mutex, as the direct path does. */
-static unsigned char cmem_sample_strip[CM_SAMPLE], cmem_sample_out[CM_SAMPLE];
-
+/* Whether the chunk at addr, still mapped, does not compress, by its
+ * sample's entropy (cm_entropy_raw; earlier builds compressed the sample with zstd,
+ * and the probe looked at ~50 MB/s), read where the program sees it: its
+ * source is the kernel's while aliased. Under mapping_mutex. */
 static BOOL cmem_sample_raw_locked( uintptr_t addr )
 {
-    return cm_sample_raw( (const void *)addr, cmem_sample_strip, cmem_sample_out, cmem_compress,
-                          (void *)(uintptr_t)CMEM_DIRECT );
+    return cm_entropy_raw( (const void *)addr );
 }
 
 /* Probes up to budget bytes of chunks whose backing is min_age old, in
@@ -23842,6 +23845,17 @@ static u64 cmem_probe_ns(void)
     return CMEM_PROBE_NS + (u64)((CMEM_PROBE_MAX_NS - CMEM_PROBE_NS) * u);
 }
 
+/* How old a probed chunk is before it is compressed: the policy's wait, none
+ * in a rush (allocating threads helping). The wait tells a chunk the program
+ * still uses, which comes back untouched by a soft fault, from one it does
+ * not; under three seconds from running out, compressing what was just taken
+ * out costs an unpack at worst, and waiting a second cost Mewgenics the
+ * room it needed. Under mapping_mutex. */
+static uint64_t cmem_pack_age(void)
+{
+    return cmem_policy.assist ? 0 : cmem_policy.min_age_ns;
+}
+
 /* One round of the background, CM_SAMPLE_NS long: look, probe twice what is to
  * be compressed (some of it is touched), compress the round's budget
  * (cm_pace) of chunks probed long enough ago, outside the lock, copy segments
@@ -23889,7 +23903,7 @@ static BOOL cmem_round( u64 *sleep_ns )
         struct cm_job job;
         u64 tick;
 
-        if (!cm_job_take( cmem, now, min_age, cmem_job_begin, NULL, &job, cmem_background_copy ))
+        if (!cm_job_take( cmem, now, cmem_pack_age(), cmem_job_begin, NULL, &job, cmem_background_copy ))
         {
             starved = TRUE;
             break;
@@ -23941,6 +23955,52 @@ static void cmem_worker( void *arg )
         cmem_wake = 0;
         mutexUnlock( &cmem_wake_lock );
         while (cmem_round( &sleep_ns )) if (sleep_ns) svcSleepThread( sleep_ns );
+    }
+}
+
+/* A second compressor, on a core of its own, under pressure only: it packs
+ * what the background probed, outside every lock, with a context of its own.
+ * One compressor with a sample before every chunk examined ~50 MB/s in an early build,
+ * and Mewgenics' load grew 55 to 90 MB/s; cores 0 to 2 were 14 to
+ * 57 % busy. It probes nothing: the probe stays the background's. */
+static void cmem_helper( void *arg )
+{
+    (void)arg;
+    for (;;)
+    {
+        struct cm_packed packed;
+        struct cm_job job;
+        uint64_t now;
+        u64 tick;
+        BOOL got, busy;
+
+        pthread_mutex_lock( &mapping_mutex );
+        if (releasing_everything)
+        {
+            pthread_mutex_unlock( &mapping_mutex );
+            return;
+        }
+        now = file_pages_now();
+        busy = cmem_policy.background && cmem_policy.u >= CMEM_HELPER_U && !cmem_paused( now );
+        got = busy && cm_can_accept( cmem ) && cmem_reserve_count == CMEM_RESERVE_PIECES &&
+              cm_job_take( cmem, now, cmem_pack_age(), cmem_job_begin, NULL, &job, cmem_helper_copy );
+        pthread_mutex_unlock( &mapping_mutex );
+        if (!got)
+        {
+            /* Nothing to do: a look again soon under pressure, rarely without. */
+            svcSleepThread( busy ? CM_SAMPLE_NS / 4 : CM_SAMPLE_NS * 5 );
+            continue;
+        }
+        tick = armGetSystemTick();
+        cm_job_pack( &job, cmem_helper_copy, cmem_helper_out, cmem_compress, (void *)(uintptr_t)CMEM_HELPER, &packed );
+        tick = armGetSystemTick() - tick;
+        __atomic_add_fetch( &cmem_profile.comp_ticks, tick, __ATOMIC_RELAXED );
+        __atomic_add_fetch( &cmem_profile.helper_ticks, tick, __ATOMIC_RELAXED );
+        __atomic_add_fetch( &cmem_profile.comp_bytes, CM_CHUNK, __ATOMIC_RELAXED );
+        pthread_mutex_lock( &mapping_mutex );
+        if (releasing_everything) release_backing( job.owner );
+        else cmem_job_end_locked( &job, &packed, cmem_helper_out, file_pages_now() );
+        pthread_mutex_unlock( &mapping_mutex );
     }
 }
 
@@ -24029,7 +24089,10 @@ static void cmem_teardown(void)
     free( cmem_background_out );
     free( cmem_direct_copy );
     free( cmem_background_copy );
+    free( cmem_helper_out );
+    free( cmem_helper_copy );
     cmem_scratch = cmem_direct_out = cmem_background_out = cmem_direct_copy = cmem_background_copy = NULL;
+    cmem_helper_out = cmem_helper_copy = NULL;
     if (wine_nx_cmem_fini) wine_nx_cmem_fini();
 }
 
@@ -24054,7 +24117,9 @@ int horizon_cmem_configure( int on, char *line, size_t size )
                     !(cmem_direct_out = aligned_alloc( 64, CM_STORED_MAX )) ||
                     !(cmem_background_out = aligned_alloc( 64, CM_STORED_MAX )) ||
                     !(cmem_direct_copy = aligned_alloc( CM_PAGE, CM_CHUNK )) ||
-                    !(cmem_background_copy = aligned_alloc( CM_PAGE, CM_CHUNK ))))
+                    !(cmem_background_copy = aligned_alloc( CM_PAGE, CM_CHUNK )) ||
+                    !(cmem_helper_out = aligned_alloc( 64, CM_STORED_MAX )) ||
+                    !(cmem_helper_copy = aligned_alloc( CM_PAGE, CM_CHUNK ))))
         why = "no memory for it";
     else if (on && cmem_bench()) why = "the compressor failed its own check";
     if (on && !why)
@@ -24076,6 +24141,12 @@ int horizon_cmem_configure( int on, char *line, size_t size )
             snprintf( reason, sizeof(reason), "its thread could not be made (rc=%#x)", rc );
             why = reason;
         }
+        /* The helper on core 2, beside the background on the default core;
+         * without it compression works as before, one thread. */
+        else if (R_FAILED( threadCreate( &cmem_helper_thread, cmem_helper, NULL, NULL, 0x10000, 0x3b, 2 ) ) ||
+                 (R_FAILED( threadStart( &cmem_helper_thread ) ) && (threadClose( &cmem_helper_thread ), 1)))
+            cmem_helper_started = 0;
+        else cmem_helper_started = 1;
     }
     /* Whatever was made goes back: 4 to 5 MB a game otherwise. */
     if (why) cmem_teardown();
@@ -24087,14 +24158,15 @@ int horizon_cmem_configure( int on, char *line, size_t size )
         __atomic_store_n( &horizon_file_pages_armed, 1, __ATOMIC_RELEASE );
         snprintf( line, size, "[INIT] compressed memory (compress-memory): on=1 algo=zstd-1 chunk=64K "
                   "bench_comp_mbs=%llu bench_decomp_mbs=%llu bench_ratio=%llu.%llu contexts_kb=%llu reserve_mb=%u "
-                  "spare_mb=%u low_mb=%u direct_mb=%u t_hi_s=%llu learned_need_mb=%llu: only as memory is about to "
+                  "spare_mb=%u low_mb=%u direct_mb=%u t_hi_s=%llu learned_need_mb=%llu helper_core=%d: only as memory is about to "
                   "run short, memory the game has not touched for a while is compressed, as fast as it grows, and "
                   "unpacked when touched; nothing is written to the card",
                   cmem_profile.bench_comp_mbs, cmem_profile.bench_decomp_mbs, cmem_profile.bench_ratio10 / 10,
                   cmem_profile.bench_ratio10 % 10, (unsigned long long)context_bytes >> 10,
                   (unsigned int)((cmem_reserve_count * CM_CHUNK) >> 20), cmem->spare ? 2 : 0,
                   (unsigned int)(CM_LOW_MIN >> 20), (unsigned int)(CM_DIRECT_BELOW >> 20),
-                  (unsigned long long)(cmem_policy.t_hi_ns / CM_SECOND_NS), cmem_learned_need >> 20 );
+                  (unsigned long long)(cmem_policy.t_hi_ns / CM_SECOND_NS), cmem_learned_need >> 20,
+                  cmem_helper_started ? CMEM_HELPER_CORE : -1 );
     }
     else snprintf( line, size, "[INIT] compressed memory (compress-memory): off%s%s", why ? ": " : "", why ? why : "" );
     return on;
@@ -24188,7 +24260,7 @@ int horizon_cmem_report( char *line, size_t size )
               "s_est=%u.%02u raw_share=%u.%02u age_ms=%llu assist=%d hot=%u.%02u need_mb=%llu "
               "probed_mb=%llu out_mb=%llu stored_mb=%llu ratio=%llu.%llu same=%llu incompressible=%llu sampled_out=%llu "
               "hold_s=%llu held_mb=%llu unheld_new=%llu unheld_freed=%llu unheld_regions=%llu "
-              "packed=%llu comp_mb=%llu comp_ms=%llu bg_ms=%llu direct_ms=%llu max_direct_ms=%llu restores=%llu "
+              "packed=%llu comp_mb=%llu comp_ms=%llu bg_ms=%llu direct_ms=%llu helper_ms=%llu restores=%llu "
               "restore_mb=%llu restore_ms=%llu max_restore_ms=%llu soft_faults=%llu raced=%llu no_room=%llu "
               "busy=%llu thrash=%llu paused=%d segments_mb=%llu compacted_mb=%llu reserve_kb=%u reserve_taken=%llu "
               "arenas_free_mb=%llu trim_mb=%llu sysres_used_kb=%llu sysres_total_kb=%llu sysres_stops=%llu "
@@ -24215,7 +24287,7 @@ int horizon_cmem_report( char *line, size_t size )
               file_pages_ms( __atomic_load_n( &cmem_profile.comp_ticks, __ATOMIC_RELAXED ) ),
               file_pages_ms( __atomic_load_n( &cmem_profile.background_ticks, __ATOMIC_RELAXED ) ),
               file_pages_ms( __atomic_load_n( &cmem_profile.direct_ticks, __ATOMIC_RELAXED ) ),
-              file_pages_ms( __atomic_load_n( &cmem_profile.max_direct_ticks, __ATOMIC_RELAXED ) ),
+              file_pages_ms( __atomic_load_n( &cmem_profile.helper_ticks, __ATOMIC_RELAXED ) ),
               st.restores, st.restore_bytes >> 20,
               file_pages_ms( __atomic_load_n( &cmem_profile.restore_ticks, __ATOMIC_RELAXED ) ),
               file_pages_ms( __atomic_load_n( &cmem_profile.max_restore_ticks, __ATOMIC_RELAXED ) ),
