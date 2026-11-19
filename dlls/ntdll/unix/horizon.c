@@ -23328,7 +23328,8 @@ extern size_t wine_nx_native_heap_free_estimate( size_t *lower_bound );
 #define CMEM_BACKGROUND       0                     /* the compressor's contexts (cmem_zstd.c) */
 #define CMEM_DIRECT           1
 #define CMEM_IDLE_MAX_NS      2000000000ull         /* nothing cold: the background rests up to this */
-#define CMEM_PROBE_NS         4000000ull            /* probing a round takes at most this */
+#define CMEM_PROBE_NS         4000000ull            /* probing a round takes at most this, without pressure ... */
+#define CMEM_PROBE_MAX_NS     20000000ull           /* ... and this at full pressure (cmem_probe_ns) */
 #define CMEM_PROBE_BYTES      ((size_t)64 << 20)    /* nor more than this */
 #define CMEM_PROBE_RUN        ((size_t)2 << 20)     /* taken out with one call at most */
 #define CMEM_WINDOW           ((uintptr_t)2 << 20)  /* a kernel page table's reach: runs stay inside one */
@@ -23827,6 +23828,20 @@ static void cmem_pressure_locked( size_t size )
         cmem_last_empty = armGetSystemTick();
 }
 
+/* How long a round may probe: CMEM_PROBE_NS, up to CMEM_PROBE_MAX_NS with
+ * the pressure. The probe samples each chunk before taking it out,
+ * and in 4 ms it looked at ~28 MB/s: Mewgenics' background compressed
+ * 81 MB in ten seconds with a budget of 960 MB/s and the room to spare, ran
+ * idle 90 % of the time, and the game, growing ~100 MB/s, ran out.
+ * mapping_mutex is held as long: at most a fifth of the round, and only when
+ * memory is about to run short. */
+static u64 cmem_probe_ns(void)
+{
+    double u = cmem_policy.u < 0 ? 0 : cmem_policy.u > 1 ? 1 : cmem_policy.u;
+
+    return CMEM_PROBE_NS + (u64)((CMEM_PROBE_MAX_NS - CMEM_PROBE_NS) * u);
+}
+
 /* One round of the background, CM_SAMPLE_NS long: look, probe twice what is to
  * be compressed (some of it is touched), compress the round's budget
  * (cm_pace) of chunks probed long enough ago, outside the lock, copy segments
@@ -23864,7 +23879,7 @@ static BOOL cmem_round( u64 *sleep_ns )
         cmem_refill_locked();
         if (cm_can_accept( cmem ) && !cmem_sysres_high())
             probed = cmem_probe_locked( min( 2 * budget, CMEM_PROBE_BYTES ), min_age, now,
-                                        start + armNsToTicks( CMEM_PROBE_NS ) );
+                                        start + armNsToTicks( cmem_probe_ns() ) );
     }
     /* Only with room held ahead and the reserve whole (zswap's acceptance). */
     while (done < budget && armTicksToNs( armGetSystemTick() - start ) < CM_SAMPLE_NS && !releasing_everything &&

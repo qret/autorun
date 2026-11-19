@@ -242,6 +242,11 @@ def wiring_error_of(t):
         return 'a first chunk raw skips its mapping'
     if 'return cm_sample_raw( (const void *)addr,' not in function(h, 'static BOOL cmem_sample_raw_locked('):
         return 'the sample read from the source'
+    # the old probe had 4 ms a round whatever the pressure
+    if 'start + armNsToTicks( cmem_probe_ns() )' not in function(h, 'static BOOL cmem_round(') or \
+            'return CMEM_PROBE_NS + (u64)((CMEM_PROBE_MAX_NS - CMEM_PROBE_NS) * u);' not in \
+            function(h, 'static u64 cmem_probe_ns('):
+        return 'the probe as short under pressure'
     conf = function(h, 'int horizon_cmem_configure(')
     arm ='    if (on)\n    {\n        __atomic_store_n( &cmem_on, 1, __ATOMIC_RELEASE );\n' \
           '        __atomic_store_n( &horizon_file_pages_armed, 1, __ATOMIC_RELEASE );'
@@ -371,6 +376,10 @@ def wiring_error_of(t):
 texts = {'horizon': horizon, 'virtual': virtual, 'runtime': runtime, 'settings': settings_h, 'launcher': launcher}
 assert wiring_error(texts) is None, wiring_error(texts)
 wiring_mutants = {
+    '4 ms probes under pressure': ('horizon', 'start + armNsToTicks( cmem_probe_ns() )',
+                                        'start + armNsToTicks( CMEM_PROBE_NS )'),
+    'probe time not by pressure': ('horizon', 'return CMEM_PROBE_NS + (u64)((CMEM_PROBE_MAX_NS - CMEM_PROBE_NS) * u);',
+                                   'return CMEM_PROBE_NS;'),
     'taken out unsampled': ('horizon', '            if (!cmem_sample_raw_locked( run )) continue;\n', ''),
     'runs across windows': ('horizon', 'run + CM_CHUNK <= map_end && run < limit &&', 'run + CM_CHUNK <= map_end &&'),
     'a raw first chunk skips the mapping': ('horizon', 'cmem_cursor = raw ? at + CM_CHUNK : map_end;', 'cmem_cursor = map_end;'),
