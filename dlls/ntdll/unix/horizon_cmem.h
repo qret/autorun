@@ -1220,13 +1220,18 @@ static inline int cm_pace( struct cm_policy *policy, size_t free, size_t heap_fr
     if (policy->learned && age > CM_PROBE_AGE_LOW_NS) age = CM_PROBE_AGE_LOW_NS;
     /* Touched after the probe, the wait doubles (MGLRU's refaults); in a rush
      * twice at most: an earlier one went to 4 s on Mewgenics' second read of its load. */
-    policy->min_age_ns = (uint64_t)age << (policy->u >= CM_RUSH_U && policy->age_shift > 1 ? 1 : policy->age_shift);
+    policy->min_age_ns = (uint64_t)age << ((policy->u >= CM_RUSH_U || (policy->learned && policy->background)) &&
+                                           policy->age_shift > 1 ? 1 : policy->age_shift);
     if (policy->min_age_ns > CM_PROBE_AGE_MAX_NS) policy->min_age_ns = CM_PROBE_AGE_MAX_NS;
     policy->assist = policy->background && (time_left < CM_ASSIST_NS || free < CM_DIRECT_BELOW);
     /* Under pressure what did not compress is tried again soon: it may be
      * gone, and something else in its place. */
     policy->hold_ns = policy->u > 0 ? CM_INCOMPRESSIBLE_SHORT_NS : CM_INCOMPRESSIBLE_NS;
-    policy->rush = policy->u >= CM_RUSH_U;
+    /* A game that ran short before is in a rush whenever the background
+     * works: Mewgenics once stayed at a pressure of 0.44 through its first
+     * twenty seconds, under CM_RUSH_U, and left 380-430 MB of regions alone
+     * while it could still make room. */
+    policy->rush = policy->u >= CM_RUSH_U || (policy->learned && policy->background);
     return policy->background;
 }
 

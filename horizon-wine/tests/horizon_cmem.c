@@ -573,6 +573,8 @@ static void test_pace(void)
     assert( policy.background && policy.u > 0 && policy.budget );
     /* And it waits a second, not the 3.5 s of its pressure. */
     assert( policy.min_age_ns <= CM_PROBE_AGE_LOW_NS );
+    /* And it is in a rush at any pressure while the background works. */
+    assert( policy.u < CM_RUSH_U && policy.rush );
     cm_pace_init( &policy, t, 0 );
     for (i = 0; i < 50; i++, t += CM_SAMPLE_NS)
         assert( !cm_pace( &policy, (size_t)1200 << 20, (size_t)1200 << 20, 0, &feedback, t ) && !policy.budget );

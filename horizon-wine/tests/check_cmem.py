@@ -55,6 +55,9 @@ print(result.stdout, end='')
 assert result.returncode == 0, result.stdout + result.stderr
 
 mutants = {
+    # a game that ran short waits for the pressure to rush
+    'rush by pressure alone': ('    policy->rush = policy->u >= CM_RUSH_U || (policy->learned && policy->background);',
+                               '    policy->rush = policy->u >= CM_RUSH_U;'),
     # in a rush, touched chunks and regions still left alone for long
     'rush ignored for chunks': ('    if (store->rush && now + (CM_HOT_NS - CM_HOT_RUSH_NS) >= chunk->since_ns) return 1;\n', ''),
     'rush ignored for regions': ('    if (store->rush && region->pause_ns > CM_REGION_PAUSE_RUSH_NS && until)\n'
