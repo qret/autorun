@@ -724,6 +724,32 @@ static void test_presample(void)
     assert( cm_candidate( &store, chunk_addr( 121 ), now ) );
 }
 
+/* ---- In a rush, what was touched comes back in seconds ----
+ * Mewgenics reads what it just loaded once more a few seconds later; an earlier build
+ * left such chunks alone a minute and their regions 30 s and more. */
+static void test_rush(void)
+{
+    struct cm_chunk *chunk;
+    unsigned int i;
+
+    reset();
+    chunk = cm_record( &store, chunk_addr( 200 ) );
+    assert( chunk );
+    chunk->state = CM_PROBED;
+    list_add_tail( &store.probed, &chunk->link );
+    store.probed_bytes += CM_CHUNK;
+    for (i = 0; i < CM_REGION_FAULTS; i++) cm_touched( &store, chunk_addr( 200 ), now );
+    assert( cm_find( &store, chunk_addr( 200 ) )->state == CM_KEEP );
+    store.rush = 0;
+    assert( !cm_candidate( &store, chunk_addr( 200 ), now + CM_HOT_RUSH_NS ) );
+    assert( !cm_candidate( &store, chunk_addr( 201 ), now + CM_HOT_RUSH_NS ) );   /* its region too */
+    store.rush = 1;
+    assert( !cm_candidate( &store, chunk_addr( 201 ), now + CM_HOT_RUSH_NS - 1 ) );
+    assert( cm_candidate( &store, chunk_addr( 201 ), now + CM_HOT_RUSH_NS ) );
+    assert( cm_candidate( &store, chunk_addr( 200 ), now + CM_HOT_RUSH_NS ) );
+    store.rush = 0;
+}
+
 /* ---- What did not compress, and the memory taken again ----
  * An early build left a chunk that did not compress alone for 300 s, and its 2 MB region
  * after eight in a row, whatever became of the memory. Mewgenics' loading
@@ -1005,6 +1031,7 @@ int main( int argc, char **argv )
     test_sample();
     test_hold();
     test_presample();
+    test_rush();
     test_pace_256();
     test_random( steps );
     reset();
