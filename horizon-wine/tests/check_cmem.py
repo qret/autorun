@@ -55,6 +55,8 @@ print(result.stdout, end='')
 assert result.returncode == 0, result.stdout + result.stderr
 
 mutants = {
+    # a game that ran short waits as long as any
+    'learned wait ignored': ('    if (policy->learned && age > CM_PROBE_AGE_LOW_NS) age = CM_PROBE_AGE_LOW_NS;', ''),
     # an entropy threshold that calls everything raw, or nothing
     'entropy calls all raw': ('    return 12.0f - sum / (float)CM_SAMPLE >= CM_ENTROPY_RAW;', '    return sum >= 0;'),
     'entropy calls none raw': ('    return 12.0f - sum / (float)CM_SAMPLE >= CM_ENTROPY_RAW;', '    return sum < 0;'),

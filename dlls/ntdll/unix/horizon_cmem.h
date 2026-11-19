@@ -1194,6 +1194,12 @@ static inline int cm_pace( struct cm_policy *policy, size_t free, size_t heap_fr
     if (!policy->background || budget < 0) budget = 0;
     policy->budget = (unsigned long long)(budget * CM_SAMPLE_NS / CM_SECOND_NS);
     age = (double)CM_PROBE_AGE_NS * (1 - policy->u) + (double)CM_PROBE_AGE_LOW_NS * policy->u;
+    /* A game that ran short before loads faster than this ages: Mewgenics'
+     * pictures come in a burst, all young, and a 3.5 s wait before the probe
+     * and as long again before packing kept the compressor idle while ~700 MB
+     * went. On a PC, memory a second old changed in 1-4 % of chunks over
+     * the next two seconds: a second is enough. */
+    if (policy->learned && age > CM_PROBE_AGE_LOW_NS) age = CM_PROBE_AGE_LOW_NS;
     policy->min_age_ns = (uint64_t)age << policy->age_shift;
     if (policy->min_age_ns > CM_PROBE_AGE_MAX_NS) policy->min_age_ns = CM_PROBE_AGE_MAX_NS;
     policy->assist = policy->background && (time_left < CM_ASSIST_NS || free < CM_DIRECT_BELOW);
