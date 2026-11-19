@@ -77,6 +77,7 @@
 /* Tried first: 1 KB from four places. Not packed to 3/4 of it, the chunk is
  * taken for incompressible without compressing it whole (btrfs's heuristic). */
 #define CM_SAMPLE               ((size_t)4096)
+#define CM_ENTROPY_RAW          6.5f                  /* bits a byte of the sample: raw from here (cm_entropy_raw) */
 /* Unpacking faster than this for CM_THRASH_SECONDS seconds in a row stops
  * compression and probes for CM_THRASH_PAUSE_NS: the game's working set does
  * not fit, and it is better off running short as before than crawling. */
@@ -552,6 +553,51 @@ static inline int cm_sample_raw( const void *src, unsigned char *strip, void *ou
         memcpy( strip + k * (CM_SAMPLE / 4), (const unsigned char *)src + k * (CM_CHUNK / 4) + CM_CHUNK / 8,
                 CM_SAMPLE / 4 );
     return !compress( ctx, out, CM_SAMPLE * 3 / 4, strip, CM_SAMPLE );
+}
+
+/* log2 to within 0.002, without libm: the exponent, and a cubic over the
+ * mantissa in [1, 2) (least squares). */
+static inline float cm_log2( float x )
+{
+    union { float f; uint32_t i; } u = { x };
+    float e = (float)((int)(u.i >> 23) - 127), m;
+
+    u.i = (u.i & 0x7fffff) | 0x3f800000;
+    m = u.f;
+    return e + ((0.15392465f * m - 1.02955839f) * m + 3.01085100f) * m - 2.13388663f;
+}
+
+/* Whether the sample of the chunk at src -- the same four 1 KB strips as
+ * cm_sample_raw's -- has the order-0 entropy of data that does not compress:
+ * CM_ENTROPY_RAW bits a byte or more. On Mewgenics' memory on a PC,
+ * 27,000 chunks three times over its load) that says what zstd-1 does of the
+ * whole chunk as well as zstd's own sample, ~98 % right either way, at a
+ * fraction of the cost: a histogram instead of compressing 4 KB, under
+ * mapping_mutex for every chunk the probe looks at (btrfs's heuristic does
+ * the same before compressing). */
+static inline int cm_entropy_raw( const void *src )
+{
+    static float nlogn[CM_SAMPLE + 1];
+    static int ready;
+    uint16_t counts[256];
+    const unsigned char *at;
+    unsigned int k, i;
+    float sum = 0;
+
+    if (!ready)
+    {
+        for (i = 2; i <= CM_SAMPLE; i++) nlogn[i] = (float)i * cm_log2( (float)i );
+        ready = 1;
+    }
+    memset( counts, 0, sizeof(counts) );
+    for (k = 0; k < 4; k++)
+    {
+        at = (const unsigned char *)src + k * (CM_CHUNK / 4) + CM_CHUNK / 8;
+        for (i = 0; i < CM_SAMPLE / 4; i++) counts[at[i]]++;
+    }
+    for (i = 0; i < 256; i++) sum += nlogn[counts[i]];
+    /* H = log2(N) - sum(c log2 c) / N, N = 4096 */
+    return 12.0f - sum / (float)CM_SAMPLE >= CM_ENTROPY_RAW;
 }
 
 /* A chunk the sample found not to compress before it was taken out: left

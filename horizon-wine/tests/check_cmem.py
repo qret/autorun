@@ -55,6 +55,9 @@ print(result.stdout, end='')
 assert result.returncode == 0, result.stdout + result.stderr
 
 mutants = {
+    # an entropy threshold that calls everything raw, or nothing
+    'entropy calls all raw': ('    return 12.0f - sum / (float)CM_SAMPLE >= CM_ENTROPY_RAW;', '    return sum >= 0;'),
+    'entropy calls none raw': ('    return 12.0f - sum / (float)CM_SAMPLE >= CM_ENTROPY_RAW;', '    return sum < 0;'),
     # a clock behind the last look wraps dt to 2^64
     'time going back taken in': ('    if (now <= policy->last_ns) return policy->background;\n', ''),
     # stuck below the floor with no growth, the budget fell to nothing
@@ -240,8 +243,15 @@ def wiring_error_of(t):
         return 'a run across 2 MB windows'
     if 'cmem_cursor = raw ? at + CM_CHUNK : map_end;' not in probe:
         return 'a first chunk raw skips its mapping'
-    if 'return cm_sample_raw( (const void *)addr,' not in function(h, 'static BOOL cmem_sample_raw_locked('):
+    if 'return cm_entropy_raw( (const void *)addr );' not in function(h, 'static BOOL cmem_sample_raw_locked('):
         return 'the sample read from the source'
+    # a helper compresses under pressure only, with a context of its
+    # own, outside every lock; nothing waits after the probe in a rush
+    helper = function(h, 'static void cmem_helper(')
+    if 'busy = cmem_policy.background && cmem_policy.u >= CMEM_HELPER_U && !cmem_paused( now );' not in helper or             '(void *)(uintptr_t)CMEM_HELPER, &packed );' not in helper or             helper.index('pthread_mutex_unlock( &mapping_mutex );') > helper.index('cm_job_pack('):
+        return 'the helper out of its bounds'
+    if 'return cmem_policy.assist ? 0 : cmem_policy.min_age_ns;' not in function(h, 'static uint64_t cmem_pack_age(') or             'cm_job_take( cmem, now, cmem_pack_age(),' not in function(h, 'static BOOL cmem_round(') or 'cm_job_take( cmem, now, cmem_pack_age(), cmem_job_begin, NULL, &job, cmem_helper_copy )' not in helper or 'cm_job_pack( &job, cmem_helper_copy, ' not in helper:
+        return 'packed without the wait outside a rush'
     # the old probe had 4 ms a round whatever the pressure
     if 'start + armNsToTicks( cmem_probe_ns() )' not in function(h, 'static BOOL cmem_round(') or \
             'return CMEM_PROBE_NS + (u64)((CMEM_PROBE_MAX_NS - CMEM_PROBE_NS) * u);' not in \
@@ -253,7 +263,7 @@ def wiring_error_of(t):
     if arm not in conf or conf.count('__atomic_store_n(') != 2 or 'if (why) on = 0;' not in conf or \
             conf.index('if (why) on = 0;') > conf.index(arm):
         return 'armed without the switch on'
-    if conf.index('if (on && !why)') > conf.index('threadCreate( &cmem_thread') or h.count('threadCreate(') != 1:
+    if conf.index('if (on && !why)') > conf.index('threadCreate( &cmem_thread') or h.count('threadCreate(') != 2:
         return 'the thread made without the switch on'
     if 'calloc( 1, sizeof(*cmem) )' not in conf or conf.index('    if (on && (!wine_nx_cmem_init') > \
             conf.index('calloc( 1, sizeof(*cmem) )'):
@@ -316,7 +326,7 @@ def wiring_error_of(t):
             rnd.index('    if (budget)\n') > rnd.index('cmem_probe_locked(') or 'CMEM_ROUND_JOBS' in rnd:
         return 'the background probes above the mark, or by a fixed count'
     # What is compressed outside the lock is the copy made under it.
-    if 'cm_job_take( cmem, now, min_age, cmem_job_begin, NULL, &job, cmem_background_copy )' not in rnd or \
+    if 'cm_job_take( cmem, now, cmem_pack_age(), cmem_job_begin, NULL, &job, cmem_background_copy )' not in rnd or \
             'cm_job_pack( &job, cmem_background_copy, ' not in rnd or 'cm_pack(' in rnd or \
             rnd.index('cm_job_take(') > rnd.index('pthread_mutex_unlock( &mapping_mutex );\n        tick') or \
             rnd.index('pthread_mutex_unlock( &mapping_mutex );\n        tick') > rnd.index('cm_job_pack('):
@@ -376,6 +386,11 @@ def wiring_error_of(t):
 texts = {'horizon': horizon, 'virtual': virtual, 'runtime': runtime, 'settings': settings_h, 'launcher': launcher}
 assert wiring_error(texts) is None, wiring_error(texts)
 wiring_mutants = {
+    'the helper without pressure': ('horizon', 'busy = cmem_policy.background && cmem_policy.u >= CMEM_HELPER_U && !cmem_paused( now );',
+                                    'busy = 1;'),
+    'the helper on the background context': ('horizon', '(void *)(uintptr_t)CMEM_HELPER, &packed );',
+                                             '(void *)(uintptr_t)CMEM_BACKGROUND, &packed );'),
+    'no wait even without a rush': ('horizon', 'return cmem_policy.assist ? 0 : cmem_policy.min_age_ns;', 'return 0;'),
     '4 ms probes under pressure': ('horizon', 'start + armNsToTicks( cmem_probe_ns() )',
                                         'start + armNsToTicks( CMEM_PROBE_NS )'),
     'probe time not by pressure': ('horizon', 'return CMEM_PROBE_NS + (u64)((CMEM_PROBE_MAX_NS - CMEM_PROBE_NS) * u);',
@@ -447,7 +462,7 @@ assert runtime.index('horizon_file_pages_configure( runtime_file_pages );') < ru
 report = function(horizon, 'int horizon_cmem_report(')
 for field in ('[CMEM] on=1', 'active=', 'active_s=', 'first_active_s=', 'free_mb=', 'low_mb=', 'rate_mbs=',
               'probed_mb=', 'out_mb=', 'stored_mb=', 'ratio=', 'comp_mb=', 'comp_ms=', 'bg_ms=', 'direct_ms=',
-              'max_direct_ms=', 'restores=', 'restore_ms=', 'max_restore_ms=', 'soft_faults=', 'thrash=',
+              'helper_ms=', 'restores=', 'restore_ms=', 'max_restore_ms=', 'soft_faults=', 'thrash=',
               'arenas_free_mb=', 'sysres_used_kb=', 'mismatch=', 'restore_failed=',
               # the pace
               'stale=', 'g_fast_mbs=', 'g_slow_mbs=', 't_s=', 't_hi_s=', 'u=', 'budget_mbs=', 's_est=', 'age_ms=',
@@ -785,6 +800,7 @@ static Result threadCreate( Thread *t, void (*entry)( void * ), void *arg, void 
 static Result threadStart( Thread *t ) { (void)t; if (thread_fail == 2) return 0xfa01; started++; return 0; }
 static Result threadClose( Thread *t ) { (void)t; closed++; return 0; }
 static void cmem_worker( void *arg ) { (void)arg; }
+static void cmem_helper( void *arg ) { (void)arg; }
 long zstd_live;  /* the compressor's own allocations, cmem_zstd.c built to count them */
 void *test_aligned_alloc( size_t align, size_t size ) { void *p = aligned_alloc( align, size ); if (p) zstd_live++; return p; }
 void test_free( void *p ) { if (p) zstd_live--; free( p ); }
@@ -824,7 +840,8 @@ int main( void )
     thread_fail = 0;
     created = started = 0;
     assert( horizon_cmem_configure( 1, line, sizeof(line) ) == 1 );
-    assert( strstr( line, "on=1" ) && cmem && cmem_on && horizon_file_pages_armed && created == 1 && started == 1 );
+    assert( strstr( line, "on=1" ) && cmem && cmem_on && horizon_file_pages_armed && created == 2 && started == 2 );
+    assert( strstr( line, "helper_core=2" ) && last_core == 2 );  /* the helper last, on core 2 */
     assert( last_priority <= 0x3b );
     printf( "configuration: the thread at priority %#x on core %d; a refusal leaves nothing behind\n",
             last_priority, last_core );

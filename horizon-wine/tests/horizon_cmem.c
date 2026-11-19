@@ -10,6 +10,7 @@
  * here; a page given up is filled with a pattern, as an unmapped page reads
  * to nobody. */
 #include <assert.h>
+#include <math.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -702,6 +703,20 @@ static void test_presample(void)
         assert( page_state[c * CM_CHUNK_PAGES] == MAPPED );
     }
     assert( store.st.presampled == 2 && store.st.incompressible == 2 && store.raw_chunks == 2 && !store.st.probed );
+    /* The entropy of the same sample says the same, at a fraction
+     * of the cost; and the log2 behind it is close. */
+    for (c = 120; c < 124; c++)
+        assert( cm_entropy_raw( guest + (size_t)c * CM_CHUNK ) == (int)(c & 1) );
+    fill_chunk( 124, 0 );
+    assert( !cm_entropy_raw( guest + (size_t)124 * CM_CHUNK ) );
+    {
+        float x;
+        for (x = 1.5f; x < 5000; x *= 1.37f)
+        {
+            float d = cm_log2( x ) - (float)(log( x ) / log( 2 ));
+            assert( d < 0.01f && d > -0.01f );
+        }
+    }
     /* Let go like any raw chunk when the memory is allocated again. */
     assert( cm_unhold( &store, chunk_addr( 121 ), CM_CHUNK ) == 1 && store.raw_chunks == 1 );
     assert( cm_candidate( &store, chunk_addr( 121 ), now ) );
