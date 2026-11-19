@@ -1991,8 +1991,8 @@ static void runtime_report_memory( struct mallinfo *heap_out, unsigned long long
          * the size of the request the reserve last went to and how often
          * FEX's arenas were refused it (native_heap.c). */
         size_t fex_mapped = 0, reserve_request = 0;
-        unsigned int fex_arenas = 0, stack_threads = 0, reserve_kept = 0;
-        unsigned long long fex_code = 0, box64_code = 0, stacks, counted;
+        unsigned int fex_arenas = 0, stack_threads = 0, reserve_kept = 0, spill_slabs = 0;
+        unsigned long long fex_code = 0, box64_code = 0, stacks, counted, spill_allocs = 0;
 
         __atomic_store_n( &runtime_memuse_free_mb, (unsigned int)(heap_free >> 20), __ATOMIC_RELAXED );
         __atomic_store_n( &runtime_memuse_largest_mb, (unsigned int)(runtime_reserve.largest >> 20),
@@ -2011,17 +2011,18 @@ static void runtime_report_memory( struct mallinfo *heap_out, unsigned long long
         stacks = wine_nx_thread_stack_bytes( &stack_threads );
         counted = fex_code + box64_code + stacks;
         wine_nx_native_ballast_info( &reserve_request, &reserve_kept );
+        wine_nx_native_spill_stats( &spill_slabs, &spill_allocs );
         log_line( "[MEMUSE] used_mb=%llu program_mb=%llu vulkan_mb=%llu sdcache_mb=%llu rest_mb=%llu free_mb=%llu "
                   "largest_free_mb=%zu reserve=%s reserve_given=%u reserve_taken=%u "
                   "fex_code_mb=%llu fex_mapped_mb=%llu fex_arenas=%u box64_code_mb=%llu stacks_mb=%llu "
-                  "stack_threads=%u other_mb=%llu reserve_last_kb=%llu reserve_kept=%u "
+                  "stack_threads=%u other_mb=%llu reserve_last_kb=%llu reserve_kept=%u spill_slabs=%u spill_allocs=%llu "
                   "(rest: FEX and Box64 code, stacks, other: GPU driver, Wine, modules; reserve: 192 MB given "
                   "back when an allocation fails, for FEX code only at 16 MB)", used >> 20, program >> 20, vulkan >> 20,
                   cache >> 20, rest >> 20, heap_free >> 20,
                   runtime_reserve.largest >> 20, runtime_reserve.held ? "held" : "free", runtime_reserve.given,
                   runtime_reserve.taken, fex_code >> 20, (unsigned long long)fex_mapped >> 20, fex_arenas,
                   box64_code >> 20, stacks >> 20, stack_threads, rest > counted ? (rest - counted) >> 20 : 0,
-                  (unsigned long long)reserve_request >> 10, reserve_kept );
+                  (unsigned long long)reserve_request >> 10, reserve_kept, spill_slabs, spill_allocs );
         /* Beside it, what file pages hold and have given up. */
         {
             char pages[1400];
@@ -4937,9 +4938,9 @@ void wine_nx_native_crash( unsigned int status, unsigned long long pc, unsigned 
     log_line( "[CRASH] native code failed at %s (status %08x, address %#llx) on %s; that thread is stopped",
               where, status, address, thread );
     if (low == STALL_CRASH_MEMORY_OUT)
-        log_line( "[CRASH] memory had probably run out: %u allocations refused (the last of %zu KB), the 192 MB "
+        log_line( "[CRASH] memory had probably run out: %u allocations refused (the last of %zu bytes), the 192 MB "
                   "reserve given back %u times; at the last [MEMUSE] %u MB free, %u MB of it in one piece",
-                  refused, refused_size >> 10, given, free_mb, largest_mb );
+                  refused, refused_size, given, free_mb, largest_mb );
     else if (low == STALL_CRASH_MEMORY_LOW)
         log_line( "[CRASH] memory was low but not out: no allocation refused, the reserve not given back; at the "
                   "last [MEMUSE] %u MB free, %u MB of it in one piece (a library's own limit, as DXVK's "

@@ -55,6 +55,12 @@ print(result.stdout, end='')
 assert result.returncode == 0, result.stdout + result.stderr
 
 mutants = {
+    # a clock behind the last look wraps dt to 2^64
+    'time going back taken in': ('    if (now <= policy->last_ns) return policy->background;\n', ''),
+    # stuck below the floor with no growth, the budget fell to nothing
+    'no watermark budget': ('        if (gap > budget) budget = gap;', '        (void)gap;'),
+    # a run that ran short teaches nothing
+    'learned ignored': ('    if (free < CM_LOW_MIN + policy->learned)\n', '    if (free < CM_LOW_MIN)\n'),
     # what unpacks is handed on unchecked
     'no check on unpack': ('    if (fp_xxh64( out, CM_CHUNK ) != chunk->check)', '    if (0)'),
     # a chunk of one word comes back as zeros
@@ -216,7 +222,7 @@ def wiring_error_of(t):
     if not first_statement(function(h, 'static void cmem_pressure_locked(')).startswith(
             'if (!cmem_active() || page_out_refilling) return;'):
         return 'the allocation path looks before the game starts'
-    if 'if (!cmem_active() || page_out_refilling || cm_paused( cmem, now )) return 0;' not in \
+    if 'if (!cmem_active() || page_out_refilling || cmem_paused( now )) return 0;' not in \
             function(h, 'static size_t cmem_reclaim_locked('):
         return 'compression without the switch'
     conf = function(h, 'int horizon_cmem_configure(')
@@ -277,14 +283,14 @@ def wiring_error_of(t):
     if 'if (cmem_sample_locked( heap, now )) cmem_wake_worker();' not in pressure or \
             pressure.count('cmem_wake_worker()') != 1:
         return 'the background woken above the mark'
-    if pressure.index('if (!cmem_policy.assist || cm_paused( cmem, now )) return;') > \
+    if pressure.index('if (!cmem_policy.assist || cmem_paused( now )) return;') > \
             pressure.index('cmem_reclaim_locked('):
         return 'the allocating thread compresses without a rush'
     worker = function(h, 'static void cmem_worker(')
     if 'while (!cmem_wake) condvarWait( &cmem_wake_cv, &cmem_wake_lock );' not in worker:
         return 'the background works without being woken'
     rnd = function(h, 'static BOOL cmem_round(')
-    if 'budget = background && !cm_paused( cmem, now ) ? cmem_policy.budget : 0;' not in rnd or \
+    if 'budget = background && !cmem_paused( now ) ? cmem_policy.budget : 0;' not in rnd or \
             rnd.index('    if (budget)\n') > rnd.index('cmem_probe_locked(') or 'CMEM_ROUND_JOBS' in rnd:
         return 'the background probes above the mark, or by a fixed count'
     # What is compressed outside the lock is the copy made under it.
@@ -374,8 +380,8 @@ wiring_mutants = {
                             "        !(attributes & MEM_EXTENDED_PARAMETER_EC_CODE))\n        horizon_cmem_track"),
     'works above the mark': ('horizon', '        if (cmem_sample_locked( heap, now )) cmem_wake_worker();',
                              '        cmem_sample_locked( heap, now );\n        cmem_wake_worker();'),
-    'allocating thread without a rush': ('horizon', '    if (!cmem_policy.assist || cm_paused( cmem, now )) return;\n', ''),
-    'background probes above the mark': ('horizon', 'budget = background && !cm_paused( cmem, now ) ? cmem_policy.budget : 0;',
+    'allocating thread without a rush': ('horizon', '    if (!cmem_policy.assist || cmem_paused( now )) return;\n', ''),
+    'background probes above the mark': ('horizon', 'budget = background && !cmem_paused( now ) ? cmem_policy.budget : 0;',
                                          'budget = cmem_policy.budget;'),
     'restore compresses': ('horizon', '    page_out_refilling++;\n    backing = create_backing_locked(',
                            '    backing = create_backing_locked('),
@@ -882,6 +888,8 @@ static unsigned long long file_pages_ms( unsigned long long ticks ) { return tic
     + section(horizon, 'static int cmem_on;\n', '} cmem_profile;') + '\n' \
     + function(horizon, 'static BOOL cmem_active(') + '\n' \
     + 'static BOOL cmem_sysres_high( void ) { cmem_profile.sysres_total = 16384 << 10; return FALSE; }\n' \
+    + 'static BOOL cmem_sysres_read( u64 *used, u64 *total ) { *used = 0; *total = cmem_profile.sysres_total = 16384 << 10; return TRUE; }\n' \
+    + 'static unsigned long long horizon_memory_refusals = 99999999999ull;\n' \
     + function(horizon, 'int horizon_cmem_report(') + r'''
 int main( void )
 {

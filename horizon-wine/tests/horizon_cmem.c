@@ -546,6 +546,33 @@ static void test_pace(void)
     for (i = 0; i < 100; i++, t += CM_SAMPLE_NS)
         cm_pace( &policy, (size_t)(300 - i) << 20, (size_t)(300 - i) << 20, 0, &feedback, t );
     assert( policy.u >= 1 && policy.min_age_ns <= CM_DIRECT_AGE_NS && policy.assist && policy.budget );
+    /* A clock read before the lock, behind the last look. Nothing is
+     * learned from it -- no demand of 10^25 bytes a second. */
+    {
+        double g_fast = policy.g_fast, g_slow = policy.g_slow;
+
+        cm_pace( &policy, (size_t)150 << 20, (size_t)150 << 20, 0, &feedback, t - CM_SAMPLE_NS - CM_SAMPLE_NS / 4 );
+        assert( policy.g_fast == g_fast && policy.g_slow == g_slow );
+    }
+    /* Stuck below the floor, the program refused and asking for nothing: the
+     * budget does not fall to nothing with the growth (94 MB free). */
+    for (i = 0; i < 300; i++, t += CM_SAMPLE_NS)
+        cm_pace( &policy, (size_t)94 << 20, (size_t)94 << 20, 0, &feedback, t );
+    assert( policy.u >= 1 && policy.g_fast < 1048576 &&
+            policy.budget * (CM_SECOND_NS / CM_SAMPLE_NS) >= (unsigned long long)(CM_OFF_FREE - ((size_t)94 << 20)) );
+    /* A sample of demand is bounded: a jump in free memory teaches no rate past it. */
+    cm_pace( &policy, (size_t)3000 << 20, (size_t)3000 << 20, 0, &feedback, t += CM_SAMPLE_NS );
+    assert( policy.g_fast >= -CM_DEMAND_MAX && policy.g_slow >= -CM_DEMAND_MAX );
+    /* A run that ran short before keeps more free: pressure starts above the
+     * usual watermark, with no growth at all, and stops only above it too. */
+    cm_pace_init( &policy, t, 0 );
+    policy.learned = (size_t)1024 << 20;
+    for (i = 0; i < 50; i++, t += CM_SAMPLE_NS)
+        cm_pace( &policy, (size_t)1200 << 20, (size_t)1200 << 20, 0, &feedback, t );
+    assert( policy.background && policy.u > 0 && policy.budget );
+    cm_pace_init( &policy, t, 0 );
+    for (i = 0; i < 50; i++, t += CM_SAMPLE_NS)
+        assert( !cm_pace( &policy, (size_t)1200 << 20, (size_t)1200 << 20, 0, &feedback, t ) && !policy.budget );
 
     /* The old numbers on the same trace: out of memory before 64 s whatever the data. */
     memset( &r, 0, sizeof(r) );

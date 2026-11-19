@@ -21808,6 +21808,10 @@ static BOOL keep_refused_source_locked( struct horizon_backing *backing )
     return TRUE;
 }
 
+/* Memory the program asked for and did not get, here or committing a
+ * reservation: compression learns from it (horizon_cmem_memory). */
+static unsigned long long horizon_memory_refusals;
+
 static struct horizon_backing *create_backing_locked( size_t size, int prot, int fd, off_t offset, int flags )
 {
     struct horizon_backing *backing;
@@ -21857,6 +21861,7 @@ static struct horizon_backing *create_backing_locked( size_t size, int prot, int
     if (!backing->heap_addr)
     {
         horizon_object_free( &backing_pool, backing );
+        __atomic_add_fetch( &horizon_memory_refusals, 1, __ATOMIC_RELAXED );
         errno = ENOMEM;
         return NULL;
     }
@@ -23312,7 +23317,9 @@ extern size_t wine_nx_native_heap_free_estimate( size_t *lower_bound );
 #define CMEM_PROBE_BYTES      ((size_t)64 << 20)    /* nor more than this */
 #define CMEM_PROBE_RUN        ((size_t)2 << 20)     /* taken out with one call at most */
 #define CMEM_RESERVE_PIECES   32                    /* 2 MB a range coming back may have */
-#define CMEM_SYSRES_STOP_PCT  75                    /* of the kernel's resource for this process */
+#define CMEM_SYSRES_STOP_PCT  85                    /* of the kernel's resource for this process */
+#define CMEM_SHORT_LEARN      ((unsigned long long)512 << 20)   /* a run that ran short: kept free next time, at least */
+#define CMEM_LEARN_MAX        ((unsigned long long)1536 << 20)
 #define CMEM_BENCH_CHUNKS     16
 
 static int cmem_on;
@@ -23336,6 +23343,7 @@ static struct
     unsigned long long comp_bytes, comp_ticks, background_ticks, direct_ticks, max_direct_ticks;
     unsigned long long restore_ticks, max_restore_ticks, restore_failed, remap_failed, busy, reserve_taken;
     unsigned long long sysres_used, sysres_total, sysres_stops, trimmed, no_memory;
+    unsigned long long release_failed, backing_failed;
     unsigned long long bench_comp_mbs, bench_decomp_mbs, bench_ratio10, context_bytes;
     size_t free, heap_free;
 } cmem_profile;
@@ -23343,6 +23351,14 @@ static struct
 static BOOL cmem_active(void)
 {
     return __atomic_load_n( &cmem_on, __ATOMIC_ACQUIRE );
+}
+
+/* The thrash pause (cm_note_unpacked) holds compression back while there is
+ * room, never in a rush: an early build paused it for 30 s as Mewgenics, out of memory
+ * at 94 MB free, unpacked what it had just loaded, and the game ran out. */
+static BOOL cmem_paused( uint64_t now )
+{
+    return cm_paused( cmem, now ) && !cmem_policy.assist && cmem_profile.free >= CM_DIRECT_BELOW;
 }
 
 static void *cmem_segment_alloc( void *ctx )
@@ -23392,15 +23408,21 @@ static BOOL cmem_usable( const struct horizon_mapping *mapping )
 
 /* Every probe splits a block of the kernel's: it stops at 75 % of what the
  * kernel holds for this process (svcGetInfo 16 and 17). */
+static BOOL cmem_sysres_read( u64 *used, u64 *total )
+{
+    if (R_FAILED( svcGetInfo( total, InfoType_SystemResourceSizeTotal, CUR_PROCESS_HANDLE, 0 ) ) || !*total ||
+        R_FAILED( svcGetInfo( used, InfoType_SystemResourceSizeUsed, CUR_PROCESS_HANDLE, 0 ) ))
+        return FALSE;
+    cmem_profile.sysres_used = *used;
+    cmem_profile.sysres_total = *total;
+    return TRUE;
+}
+
 static BOOL cmem_sysres_high(void)
 {
     u64 total = 0, used = 0;
 
-    if (R_FAILED( svcGetInfo( &total, InfoType_SystemResourceSizeTotal, CUR_PROCESS_HANDLE, 0 ) ) || !total ||
-        R_FAILED( svcGetInfo( &used, InfoType_SystemResourceSizeUsed, CUR_PROCESS_HANDLE, 0 ) ))
-        return FALSE;
-    cmem_profile.sysres_used = used;
-    cmem_profile.sysres_total = total;
+    if (!cmem_sysres_read( &used, &total )) return FALSE;
     if (used * 100 < total * CMEM_SYSRES_STOP_PCT) return FALSE;
     cmem_profile.sysres_stops++;
     return TRUE;
@@ -23635,7 +23657,14 @@ static size_t cmem_job_end_locked( struct cm_job *job, const struct cm_packed *p
         else if (!ret)
         {
             cm_pace_packed( &cmem_policy, packed->kind == CM_PACK_DATA ? CM_CHUNK - packed->length : CM_CHUNK, 0 );
-            if (page_out_release( job->addr, CM_CHUNK, job->source, PAGE_OUT_STORE )) cm_unstore( cmem, chunk, now );
+            /* It fails for want of the runtime's memory -- a piece of the
+             * tree -- and the chunk is probed again: earlier builds compressed the same
+             * 17 MB over and over, unseen, after Mewgenics ran out. */
+            if (page_out_release( job->addr, CM_CHUNK, job->source, PAGE_OUT_STORE ))
+            {
+                cm_unstore( cmem, chunk, now );
+                cmem_profile.release_failed++;
+            }
             else freed = CM_CHUNK;
         }
     }
@@ -23672,7 +23701,7 @@ static size_t cmem_reclaim_locked( size_t size, BOOL may_probe )
     uint64_t now = armTicksToNs( start );
     size_t freed = 0, got;
 
-    if (!cmem_active() || page_out_refilling || cm_paused( cmem, now )) return 0;
+    if (!cmem_active() || page_out_refilling || cmem_paused( now )) return 0;
     while (freed < size && armGetSystemTick() < deadline)
     {
         if (cmem_pack_locked( CM_DIRECT_AGE_NS, now, &got ))
@@ -23737,7 +23766,7 @@ static void cmem_pressure_locked( size_t size )
         heap = wine_nx_native_heap_free_estimate( &lower );
         if (cmem_sample_locked( heap, now )) cmem_wake_worker();
     }
-    if (!cmem_policy.assist || cm_paused( cmem, now )) return;
+    if (!cmem_policy.assist || cmem_paused( now )) return;
     /* Nothing cold found a moment ago: not again at once. */
     if (cmem_last_empty && armTicksToNs( tick - cmem_last_empty ) < CM_SAMPLE_NS) return;
     if (!cmem_reclaim_locked( min( cm_assist_bytes( &cmem_policy, size ), FILE_PAGES_BATCH ), TRUE ))
@@ -23768,9 +23797,13 @@ static BOOL cmem_round( u64 *sleep_ns )
         pthread_mutex_unlock( &mapping_mutex );
         return FALSE;
     }
+    /* The time once the lock is had: an allocating thread may have looked at
+     * the pace while this one waited for it (cm_pace). */
+    start = armGetSystemTick();
+    now = armTicksToNs( start );
     cmem_last_sample = start;
     background = cmem_sample_locked( heap, now );
-    budget = background && !cm_paused( cmem, now ) ? cmem_policy.budget : 0;
+    budget = background && !cmem_paused( now ) ? cmem_policy.budget : 0;
     min_age = cmem_policy.min_age_ns;
     if (budget)
     {
@@ -23960,6 +23993,7 @@ int horizon_cmem_configure( int on, char *line, size_t size )
         pthread_mutex_lock( &mapping_mutex );
         cm_store_init( cmem, &cmem_segment_ops, NULL );
         cm_pace_init( &cmem_policy, file_pages_now(), cmem_learned_t_hi_ns );
+        cmem_policy.learned = cmem_learned_need > CMEM_LEARN_MAX ? CMEM_LEARN_MAX : cmem_learned_need;
         cmem_refill_locked();
         pthread_mutex_unlock( &mapping_mutex );
         mutexInit( &cmem_wake_lock );
@@ -24074,7 +24108,10 @@ int horizon_cmem_report( char *line, size_t size )
         pthread_mutex_unlock( &mapping_mutex );
         stale = 0;
     }
-    if (!cmem_profile.sysres_total) cmem_sysres_high();
+    {
+        u64 used, total;   /* fresh: the old one stood still for 30 s while nothing asked */
+        cmem_sysres_read( &used, &total );
+    }
     g = pace.g_fast > pace.g_slow ? pace.g_fast : pace.g_slow;
     active_ns = pace.active_ns + (pace.background ? now - pace.active_since_ns : 0);
     snprintf( line, size, "[CMEM] on=1 stale=%d active=%d active_s=%llu first_active_s=%llu free_mb=%llu low_mb=%llu "
@@ -24087,7 +24124,7 @@ int horizon_cmem_report( char *line, size_t size )
               "busy=%llu thrash=%llu paused=%d segments_mb=%llu compacted_mb=%llu reserve_kb=%u reserve_taken=%llu "
               "arenas_free_mb=%llu trim_mb=%llu sysres_used_kb=%llu sysres_total_kb=%llu sysres_stops=%llu "
               "mismatch=%llu restore_failed=%llu remap_failed=%llu no_memory=%llu marks_deferred=%llu marks_lost=%d "
-              "resident_skipped=%llu",
+              "resident_skipped=%llu release_failed=%llu forgotten=%llu memory_refusals=%llu",
               stale, pace.background, (unsigned long long)(active_ns / CM_SECOND_NS),
               pace.first_active_ns ? (unsigned long long)((pace.first_active_ns - pace.start_ns) / CM_SECOND_NS) : 0ull,
               (unsigned long long)cmem_profile.free >> 20,
@@ -24120,7 +24157,8 @@ int horizon_cmem_report( char *line, size_t size )
               st.mismatch, __atomic_load_n( &cmem_profile.restore_failed, __ATOMIC_RELAXED ), cmem_profile.remap_failed,
               cmem_profile.no_memory, __atomic_load_n( &page_out_marks_deferred, __ATOMIC_RELAXED ),
               __atomic_load_n( &page_out_marks_lost, __ATOMIC_RELAXED ),
-              __atomic_load_n( &page_out_resident_skipped, __ATOMIC_RELAXED ) );
+              __atomic_load_n( &page_out_resident_skipped, __ATOMIC_RELAXED ), cmem_profile.release_failed,
+              st.forgotten, __atomic_load_n( &horizon_memory_refusals, __ATOMIC_RELAXED ) );
     return 1;
 }
 
@@ -24135,10 +24173,30 @@ void horizon_cmem_learn( unsigned long long need_mb, unsigned int saved_pct )
 
 /* For the game's memory file: what this run needed so far, and what a byte
  * compressed saved. 0 when there is nothing to keep. */
+extern unsigned int wine_nx_native_heap_refusals( size_t *last ) __attribute__((weak));
+
 int horizon_cmem_memory( unsigned long long *need_mb, unsigned int *saved_pct )
 {
+    unsigned long long need;
+    size_t last;
+
     if (!cmem_active() || pthread_mutex_trylock( &mapping_mutex )) return 0;
-    *need_mb = cmem_policy.need >> 20;
+    need = cmem_policy.need;
+    /* A run that was refused memory needed more than it measured -- an earlier build's
+     * Mewgenics kept 120 MB and ran out by more than a gigabyte. The next
+     * run keeps free twice what this one learned, 512 MB at least, from the
+     * start (cm_pace's watermark), so what loads early is compressed before
+     * the burst that wants the room. */
+    if (__atomic_load_n( &horizon_memory_refusals, __ATOMIC_RELAXED ) ||
+        (wine_nx_native_heap_refusals && wine_nx_native_heap_refusals( &last )))
+    {
+        unsigned long long more = cmem_learned_need * 2;
+
+        if (more < CMEM_SHORT_LEARN) more = CMEM_SHORT_LEARN;
+        if (more > CMEM_LEARN_MAX) more = CMEM_LEARN_MAX;
+        if (need < more) need = more;
+    }
+    *need_mb = need >> 20;
     /* Per byte tried, as cm_learned_t_hi counts: what did not compress saved nothing. */
     *saved_pct = (unsigned int)(cmem_policy.s_est * (1 - cmem_policy.raw_share) * 100 + 0.5);
     pthread_mutex_unlock( &mapping_mutex );
@@ -25129,6 +25187,7 @@ static int protect_range_locked( void *addr, size_t size, int prot )
                      * refusals by it (set_vprot_failure_status, virtual.c). */
                     int error = errno;
 
+                    if (error == ENOMEM) __atomic_add_fetch( &horizon_memory_refusals, 1, __ATOMIC_RELAXED );
                     horizon_trace( "[HMAP] commit reservation failed range=%p/0x%lx prot=%#x errno=%d",
                                    start, (unsigned long)protect_size, prot, error );
                     errno = error;
