@@ -23366,6 +23366,7 @@ static struct
     unsigned long long restore_ticks, max_restore_ticks, restore_failed, remap_failed, busy, reserve_taken;
     unsigned long long sysres_used, sysres_total, sysres_stops, trimmed, no_memory;
     unsigned long long release_failed, backing_failed, helper_ticks;
+    unsigned long long young_bytes;   /* usable memory the last probe passed over as too young */
     unsigned long long bench_comp_mbs, bench_decomp_mbs, bench_ratio10, context_bytes;
     size_t free, heap_free;
 } cmem_profile;
@@ -23555,6 +23556,7 @@ static size_t cmem_probe_locked( size_t budget, uint64_t min_age, uint64_t now, 
      * one lost stops the probes for good. */
     page_out_drain_marks_locked();
     if (page_out_marks_lost) return 0;
+    cmem_profile.young_bytes = 0;
     while (probed < budget && armGetSystemTick() < deadline)
     {
         struct horizon_mapping *mapping = find_overlap_mapping( (void *)cmem_cursor, ~(uintptr_t)0 - cmem_cursor );
@@ -23572,6 +23574,7 @@ static size_t cmem_probe_locked( size_t budget, uint64_t min_age, uint64_t now, 
         map_end = map_start + mapping->size;
         if (!cmem_usable( mapping ) || (mapping->backing->born && tick - mapping->backing->born < young))
         {
+            if (cmem_usable( mapping )) cmem_profile.young_bytes += mapping->size;
             cmem_cursor = map_end;
             continue;
         }
@@ -24263,9 +24266,9 @@ int horizon_cmem_report( char *line, size_t size )
               "packed=%llu comp_mb=%llu comp_ms=%llu bg_ms=%llu direct_ms=%llu helper_ms=%llu restores=%llu "
               "restore_mb=%llu restore_ms=%llu max_restore_ms=%llu soft_faults=%llu raced=%llu no_room=%llu "
               "busy=%llu thrash=%llu paused=%d segments_mb=%llu compacted_mb=%llu reserve_kb=%u reserve_taken=%llu "
-              "arenas_free_mb=%llu trim_mb=%llu sysres_used_kb=%llu sysres_total_kb=%llu sysres_stops=%llu "
+              "arenas_free_mb=%llu sysres_used_kb=%llu sysres_total_kb=%llu sysres_stops=%llu "
               "mismatch=%llu restore_failed=%llu remap_failed=%llu no_memory=%llu marks_deferred=%llu marks_lost=%d "
-              "resident_skipped=%llu release_failed=%llu forgotten=%llu memory_refusals=%llu presampled=%llu",
+              "resident_skipped=%llu release_failed=%llu forgotten=%llu memory_refusals=%llu presampled=%llu young_mb=%llu",
               stale, pace.background, (unsigned long long)(active_ns / CM_SECOND_NS),
               pace.first_active_ns ? (unsigned long long)((pace.first_active_ns - pace.start_ns) / CM_SECOND_NS) : 0ull,
               (unsigned long long)cmem_profile.free >> 20,
@@ -24293,13 +24296,14 @@ int horizon_cmem_report( char *line, size_t size )
               file_pages_ms( __atomic_load_n( &cmem_profile.max_restore_ticks, __ATOMIC_RELAXED ) ),
               st.soft_faults, st.raced, st.no_room, cmem_profile.busy, st.thrash, now < paused_until,
               (unsigned long long)segments >> 20, st.compacted_bytes >> 20, (unsigned int)((reserve * CM_CHUNK) >> 10),
-              cmem_profile.reserve_taken, (unsigned long long)arenas >> 20, cmem_profile.trimmed >> 20,
+              cmem_profile.reserve_taken, (unsigned long long)arenas >> 20,
               cmem_profile.sysres_used >> 10, cmem_profile.sysres_total >> 10, cmem_profile.sysres_stops,
               st.mismatch, __atomic_load_n( &cmem_profile.restore_failed, __ATOMIC_RELAXED ), cmem_profile.remap_failed,
               cmem_profile.no_memory, __atomic_load_n( &page_out_marks_deferred, __ATOMIC_RELAXED ),
               __atomic_load_n( &page_out_marks_lost, __ATOMIC_RELAXED ),
               __atomic_load_n( &page_out_resident_skipped, __ATOMIC_RELAXED ), cmem_profile.release_failed,
-              st.forgotten, __atomic_load_n( &horizon_memory_refusals, __ATOMIC_RELAXED ), st.presampled );
+              st.forgotten, __atomic_load_n( &horizon_memory_refusals, __ATOMIC_RELAXED ), st.presampled,
+              cmem_profile.young_bytes >> 20 );
     return 1;
 }
 
