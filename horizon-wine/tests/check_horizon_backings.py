@@ -52,6 +52,8 @@ static int unmap_code_memory_range(void *addr, void *source, size_t size)
 #include "horizon_swap_index.h"
 static struct horizon_swap_index file_pages_index;
 static unsigned long long horizon_file_pages_freed_bytes;
+static unsigned long long horizon_memory_refusals;  /* horizon.c, beside create_backing_locked */
+static unsigned long long code_maps, code_maps_small, code_unmaps;
 struct horizon_backing;
 static BOOL file_pages_active(void) { return FALSE; }
 static void file_pages_free_kept(struct horizon_backing *b) { (void)b; abort(); }

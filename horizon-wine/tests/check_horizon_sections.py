@@ -70,6 +70,8 @@ typedef u32 Handle;
 
 static pthread_mutex_t mapping_mutex = PTHREAD_MUTEX_INITIALIZER;
 static int traces;
+static unsigned long long horizon_memory_refusals;  /* horizon.c, beside create_backing_locked */
+static unsigned long long code_maps, code_maps_small, code_unmaps;
 static void wine_nx_runtime_trace( const char *msg ) { (void)msg; traces++; }
 static void describe_memory( void *addr, char *buffer, size_t size )
 { snprintf( buffer, size, "%p", addr ); }

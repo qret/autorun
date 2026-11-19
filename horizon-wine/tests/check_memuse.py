@@ -102,6 +102,7 @@ size_t wine_nx_fex_code_bytes( size_t *mapped, unsigned int *arenas_held )
 { *mapped = 40ull << 20; *arenas_held = 3; return 112ull << 20; }
 size_t wine_nx_thread_stack_bytes( unsigned int *threads ) { *threads = 50; return stack_total; }
 void wine_nx_native_ballast_info( size_t *last_request, unsigned int *kept ) { *last_request = 4608ull << 10; *kept = 2; }
+void wine_nx_native_spill_stats( unsigned int *slabs, unsigned long long *allocations ) { *slabs = 12; *allocations = 4779; }
 uint64_t wine_nx_box64_arena_bytes = 16ull << 20;
 /* [FILEPAGE], written after [MEMUSE], is check_file_pages.py's. */
 static int horizon_file_pages_report( char *text, size_t size ) { (void)text; (void)size; return 0; }
@@ -124,7 +125,7 @@ int main(void)
     assert( strstr( line, "[MEMUSE] used_mb=2900 program_mb=1500 vulkan_mb=400 sdcache_mb=64 rest_mb=936 free_mb=300 "
                           "largest_free_mb=0 reserve=free reserve_given=0 reserve_taken=0 fex_code_mb=" ) == line );
     assert( strstr( line, " reserve_taken=0 fex_code_mb=112 fex_mapped_mb=40 fex_arenas=3 box64_code_mb=16 "
-                          "stacks_mb=50 stack_threads=50 other_mb=758 reserve_last_kb=4608 reserve_kept=2 (" ) );
+                          "stacks_mb=50 stack_threads=50 other_mb=758 reserve_last_kb=4608 reserve_kept=2 spill_slabs=12 spill_allocs=4779 (" ) );
     assert( strstr( line, "reserve: 192 MB given back when an allocation fails" ) );
     runtime_reserve.held = 192ull << 20;
     runtime_reserve.largest = 300ull << 20;
