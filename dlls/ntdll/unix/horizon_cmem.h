@@ -932,6 +932,7 @@ static inline void cm_expire( struct cm_store *store, uint64_t now, unsigned int
 #define CM_HOT_LOW              0.1
 #define CM_STALL_SHARE          0.01                  /* unpacking and helping over 1 % of the time: half the pace */
 #define CM_LEARN_SPEED          (70.0 * 1048576)      /* one compressor on a busy console, bytes a second */
+#define CM_DEMAND_MAX           (8.0 * 1073741824)    /* a sample of demand, bytes a second, at most */
 
 /* What the caller counts, since the game started, for the feedback. */
 struct cm_feedback
@@ -958,6 +959,7 @@ struct cm_policy
     struct cm_feedback window;
     double hot;                 /* soft faults per chunk probed, the last window */
     unsigned long long need;    /* most memory compression had to give, over the floor */
+    size_t learned;             /* from a run before that ran short: free memory kept above the watermarks */
     uint64_t active_ns, active_since_ns, first_active_ns;
 };
 
@@ -1032,11 +1034,18 @@ static inline int cm_pace( struct cm_policy *policy, size_t free, size_t heap_fr
         policy->window = *feedback;
         return policy->background;
     }
+    /* A caller's clock read before it had the lock may be behind the last
+     * look: the background took its time before waiting for mapping_mutex,
+     * an allocating thread looked meanwhile, and the difference wrapped to
+     * 2^64 -- demand of 10^25 bytes a second, in the log as budget_mbs=2^44. */
+    if (now <= policy->last_ns) return policy->background;
     dt = now - policy->last_ns;
     if (dt < CM_SAMPLE_NS / 2) return policy->background;
     /* Demand: memory taken, whether or not compression gave it back. */
     demand = ((double)policy->last_free - (double)free + (double)saved - (double)policy->last_saved) *
              CM_SECOND_NS / dt;
+    if (demand > CM_DEMAND_MAX) demand = CM_DEMAND_MAX;
+    else if (demand < -CM_DEMAND_MAX) demand = -CM_DEMAND_MAX;
     policy->g_fast = cm_ewma( policy->g_fast, demand, dt, CM_TAU_FAST_NS );
     policy->g_slow = cm_ewma( policy->g_slow, demand, dt, CM_TAU_SLOW_NS );
     policy->last_ns = now;
@@ -1050,10 +1059,12 @@ static inline int cm_pace( struct cm_policy *policy, size_t free, size_t heap_fr
     policy->u = (policy->t_hi_ns - time_left) / (policy->t_hi_ns - CM_T_LO_NS);
     if (policy->u < 0) policy->u = 0;
     if (policy->u > 1) policy->u = 1;
-    /* Slow growth near the end counts too, as a watermark of Linux's. */
-    if (free < CM_LOW_MIN)
+    /* Slow growth near the end counts too, as a watermark of Linux's; a run
+     * that ran short before raises it by what it learned. */
+    if (free < CM_LOW_MIN + policy->learned)
     {
-        double low = free <= CM_FLOOR ? 1 : (double)(CM_LOW_MIN - free) / (CM_LOW_MIN - CM_FLOOR);
+        double low = free <= CM_FLOOR ? 1 : (double)(CM_LOW_MIN + policy->learned - free) /
+                                            (double)(CM_LOW_MIN + policy->learned - CM_FLOOR);
         if (low > policy->u) policy->u = low;
     }
     {
@@ -1085,13 +1096,23 @@ static inline int cm_pace( struct cm_policy *policy, size_t free, size_t heap_fr
         policy->active_since_ns = now;
         if (!policy->first_active_ns) policy->first_active_ns = now;
     }
-    else if (policy->background && time_left > policy->t_hi_ns && free > CM_OFF_FREE && heap_free >= CM_ARENAS_KEEP)
+    else if (policy->background && time_left > policy->t_hi_ns && free > CM_OFF_FREE + policy->learned &&
+             heap_free >= CM_ARENAS_KEEP)
     {
         policy->background = 0;
         policy->active_ns += now - policy->active_since_ns;
     }
 
-    budget = CM_GAIN * policy->u * g / cm_saved_share( policy );   /* bytes a second to try */
+    budget = CM_GAIN * policy->u * (g > 0 ? g : 0) / cm_saved_share( policy );   /* bytes a second to try */
+    /* Below the watermark, whatever the growth: back above it within a second
+     * at full pressure. A program refused memory asks for none, and the earlier build's
+     * pace by growth alone would then have done nothing at all with
+     * Mewgenics stuck at 94 MB free (kswapd works up to its high mark). */
+    if (free < CM_OFF_FREE + policy->learned)
+    {
+        double gap = policy->u * (double)(CM_OFF_FREE + policy->learned - free) / cm_saved_share( policy );
+        if (gap > budget) budget = gap;
+    }
     if (policy->halved && policy->u < 1 && time_left >= CM_T_LO_NS) budget /= 2;
     if (!policy->background || budget < 0) budget = 0;
     policy->budget = (unsigned long long)(budget * CM_SAMPLE_NS / CM_SECOND_NS);
