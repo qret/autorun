@@ -55,6 +55,10 @@ print(result.stdout, end='')
 assert result.returncode == 0, result.stdout + result.stderr
 
 mutants = {
+    # in a rush, touched chunks and regions still left alone for long
+    'rush ignored for chunks': ('    if (store->rush && now + (CM_HOT_NS - CM_HOT_RUSH_NS) >= chunk->since_ns) return 1;\n', ''),
+    'rush ignored for regions': ('    if (store->rush && region->pause_ns > CM_REGION_PAUSE_RUSH_NS && until)\n'
+                                 '        until -= region->pause_ns - CM_REGION_PAUSE_RUSH_NS;\n', ''),
     # a game that ran short waits as long as any
     'learned wait ignored': ('    if (policy->learned && age > CM_PROBE_AGE_LOW_NS) age = CM_PROBE_AGE_LOW_NS;', ''),
     # an entropy threshold that calls everything raw, or nothing
@@ -137,8 +141,8 @@ mutants = {
     'a short hold without pressure': ('    policy->hold_ns = policy->u > 0 ? CM_INCOMPRESSIBLE_SHORT_NS : CM_INCOMPRESSIBLE_NS;',
                                       '    policy->hold_ns = CM_INCOMPRESSIBLE_SHORT_NS;'),
     # a hold set without pressure runs on as long when it comes
-    'the hold of when it was set': ('    return chunk->raw ? !cm_held( store, chunk->since_ns, now ) : now >= chunk->since_ns;',
-                                    '    return chunk->raw ? now >= chunk->since_ns + 0 * store->hold_ns + CM_INCOMPRESSIBLE_NS : now >= chunk->since_ns;'),
+    'the hold of when it was set': ('    if (chunk->raw) return !cm_held( store, chunk->since_ns, now );',
+                                    '    if (chunk->raw) return now >= chunk->since_ns + 0 * store->hold_ns + CM_INCOMPRESSIBLE_NS;'),
     # memory allocated again keeps the mark
     'the mark kept on allocation': ('    if (!size || addr + size < addr) return 0;\n    cm_unhold_regions( store, addr, size );',
                                     '    if (size) return 0;\n    cm_unhold_regions( store, addr, size );'),

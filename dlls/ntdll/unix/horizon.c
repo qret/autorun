@@ -23817,6 +23817,7 @@ static BOOL cmem_sample_locked( size_t heap, uint64_t now )
     background = cm_pace( &cmem_policy, cmem_profile.free, heap, cmem->out_bytes - cmem->stored_bytes, &feedback, now );
     /* What did not compress is tried again soon under pressure (cm_pace). */
     cmem->hold_ns = cmem_policy.hold_ns;
+    cmem->rush = cmem_policy.rush;
     return background;
 }
 

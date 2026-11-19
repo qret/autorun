@@ -57,7 +57,10 @@
 #define CM_SECOND_NS            UINT64_C(1000000000)
 #define CM_PROBE_AGE_NS         (UINT64_C(5) * CM_SECOND_NS)   /* untouched this long after a probe: cold */
 #define CM_DIRECT_AGE_NS        (UINT64_C(1) * CM_SECOND_NS)   /* below CM_DIRECT_BELOW, by age alone */
-#define CM_HOT_NS               (UINT64_C(60) * CM_SECOND_NS)  /* touched: left alone this long */
+#define CM_HOT_NS               (UINT64_C(60) * CM_SECOND_NS)  /* touched: left alone this long ... */
+#define CM_HOT_RUSH_NS          (UINT64_C(5) * CM_SECOND_NS)   /* ... this long in a rush */
+#define CM_REGION_PAUSE_RUSH_NS (UINT64_C(5) * CM_SECOND_NS)   /* a region touched often, in a rush */
+#define CM_RUSH_U               0.5                            /* the store is in a rush from this pressure */
 #define CM_INCOMPRESSIBLE_NS    (UINT64_C(300) * CM_SECOND_NS)   /* not compressed, without pressure */
 /* ... and with it (cm_pace's u above 0). On a loading screen what is read raw
  * is decoded and freed within seconds, and pictures take its place: an early build left
@@ -174,6 +177,7 @@ struct cm_store
     unsigned int spare_count;        /* records held ahead (cm_reserve_records) */
     unsigned int raw_chunks;         /* chunks left alone for not compressing */
     uint64_t hold_ns;                /* for how long, now: CM_INCOMPRESSIBLE_NS or the short one (cm_pace) */
+    int rush;                        /* memory about to run short (cm_pace): what was touched is left alone briefly */
     struct cm_stats st;
 };
 
@@ -371,17 +375,30 @@ static inline int cm_held( const struct cm_store *store, uint64_t since, uint64_
     return now < since + store->hold_ns;
 }
 
-/* Whether a chunk left alone may be tried again. */
+/* Whether a chunk left alone may be tried again. One touched is left alone
+ * until since_ns, CM_HOT_NS after the touch; in a rush only CM_HOT_RUSH_NS
+ * of that holds, those set before the rush as well. Mewgenics reads what it
+ * just loaded once more, a few seconds later, and is done with it; an early build left
+ * 50 to 320 MB of it alone for a minute, and regions of it for 30 s and more,
+ * while the game ran out. */
 static inline int cm_keep_over( const struct cm_store *store, const struct cm_chunk *chunk, uint64_t now )
 {
-    return chunk->raw ? !cm_held( store, chunk->since_ns, now ) : now >= chunk->since_ns;
+    if (chunk->raw) return !cm_held( store, chunk->since_ns, now );
+    if (store->rush && now + (CM_HOT_NS - CM_HOT_RUSH_NS) >= chunk->since_ns) return 1;
+    return now >= chunk->since_ns;
 }
 
-/* Whether a region is skipped: touched often, or it did not compress. */
+/* Whether a region is skipped: touched often, or it did not compress. In a
+ * rush a region touched often is left alone CM_REGION_PAUSE_RUSH_NS from its
+ * pause's start, however long the pause. */
 static inline int cm_region_skipped( const struct cm_store *store, struct cm_region *region, uint64_t now )
 {
+    uint64_t until = region->until_ns;
+
     if (region->raw_ns && !cm_held( store, region->raw_ns, now )) region->raw_ns = 0;
-    return now < region->until_ns || region->raw_ns;
+    if (store->rush && region->pause_ns > CM_REGION_PAUSE_RUSH_NS && until)
+        until -= region->pause_ns - CM_REGION_PAUSE_RUSH_NS;
+    return now < until || region->raw_ns;
 }
 
 static inline int cm_paused( const struct cm_store *store, uint64_t now )
@@ -1026,6 +1043,7 @@ struct cm_policy
     double s_est;               /* bytes saved per byte compressed, of chunks that did compress */
     double raw_share;           /* of the chunks tried, the share kept as they are */
     uint64_t hold_ns;           /* how long what did not compress is left alone (cm_store's hold_ns) */
+    int rush;                   /* cm_store's rush */
     double t_hi_ns;             /* CM_T_HI_NS, or more after a run that needed it */
     double time_left_ns, u;
     int background, assist, halved;
@@ -1200,12 +1218,15 @@ static inline int cm_pace( struct cm_policy *policy, size_t free, size_t heap_fr
      * went. On a PC, memory a second old changed in 1-4 % of chunks over
      * the next two seconds: a second is enough. */
     if (policy->learned && age > CM_PROBE_AGE_LOW_NS) age = CM_PROBE_AGE_LOW_NS;
-    policy->min_age_ns = (uint64_t)age << policy->age_shift;
+    /* Touched after the probe, the wait doubles (MGLRU's refaults); in a rush
+     * twice at most: an earlier one went to 4 s on Mewgenics' second read of its load. */
+    policy->min_age_ns = (uint64_t)age << (policy->u >= CM_RUSH_U && policy->age_shift > 1 ? 1 : policy->age_shift);
     if (policy->min_age_ns > CM_PROBE_AGE_MAX_NS) policy->min_age_ns = CM_PROBE_AGE_MAX_NS;
     policy->assist = policy->background && (time_left < CM_ASSIST_NS || free < CM_DIRECT_BELOW);
     /* Under pressure what did not compress is tried again soon: it may be
      * gone, and something else in its place. */
     policy->hold_ns = policy->u > 0 ? CM_INCOMPRESSIBLE_SHORT_NS : CM_INCOMPRESSIBLE_NS;
+    policy->rush = policy->u >= CM_RUSH_U;
     return policy->background;
 }
 
