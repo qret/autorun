@@ -29,5 +29,8 @@ unsigned int wine_nx_native_heap_refusals( size_t *last );
 unsigned int wine_nx_native_ballast_given( void );
 void wine_nx_native_ballast_keep( int keep );
 void wine_nx_native_ballast_info( size_t *last_request, unsigned int *kept );
+/* Requests newlib refused, served from slabs of the aligned storage instead:
+ * the slabs taken, and how many requests in all. */
+void wine_nx_native_spill_stats( unsigned int *slabs, unsigned long long *allocations );
 
 #endif

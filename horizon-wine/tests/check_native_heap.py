@@ -30,6 +30,9 @@ static unsigned long mallinfo_calls;
 static pthread_mutex_t mutex;
 static _Thread_local unsigned int locks;
 static _Thread_local unsigned int fail_allocations;
+/* The spill (native_heap.c) is off in the tests written before it, which see
+ * the reserve given back to a small request; its own test turns it on. */
+static int spill_off = 1;
 #define WINE_NX_BALLAST_SIZE (32 * (size_t)1048576)
 #define WINE_NX_BALLAST_MARGIN (16 * (size_t)1048576)
 struct horizon_heap_chunk *__malloc_av_[258];
@@ -324,6 +327,58 @@ int main(void)
         __wrap__free_r(_REENT, p);
         assert(!heap.used && !small_used);
     }
+    {
+        /* newlib out of room (Mewgenics, 53,765 refusals under 1 KB
+         * with 88 MB free among the aligned blocks): a small request comes
+         * from a slab of the aligned storage, sized and aligned to a power of
+         * two, freed for the next one; calloc zeroes, realloc moves it back
+         * to newlib, a large one is a block of its own; the reserve stays. */
+        unsigned int given, taken, slabs;
+        unsigned long long allocations;
+        size_t largest;
+        void *a, *b, *c, *d, *e;
+
+        spill_off = 0;
+        assert(wine_nx_native_ballast_tick(&given, &taken, &largest) && ballast);
+        fail_allocations = 1;
+        a = __wrap__malloc_r(_REENT, 24);
+        assert(a && owns_pointer(a) && ballast && !fail_allocations && !((uintptr_t)a % 32));
+        assert(__wrap__malloc_usable_size_r(_REENT, a) == 32);
+        memset(a, 0xab, 24);
+        fail_allocations = 1;
+        b = __wrap__malloc_r(_REENT, 24);
+        assert(b && b != a && owns_pointer(b) && (uintptr_t)b / 65536 == (uintptr_t)a / 65536);
+        wine_nx_native_spill_stats(&slabs, &allocations);
+        assert(slabs == 1 && allocations == 2);
+        __wrap__free_r(_REENT, b);
+        fail_allocations = 1;
+        c = __wrap__malloc_r(_REENT, 20);
+        assert(c == b);
+        fail_allocations = 1;
+        d = __wrap__malloc_r(_REENT, 3000);
+        assert(d && owns_pointer(d));
+        memset(d, 0xff, 4096);
+        __wrap__free_r(_REENT, d);
+        fail_allocations = 1;
+        e = __wrap__calloc_r(_REENT, 3, 1000);
+        assert(e == d && !((unsigned char *)d)[2999] && __wrap__malloc_usable_size_r(_REENT, d) == 4096);
+        fail_allocations = 1;
+        e = __wrap__memalign_r(_REENT, 256, 100);
+        assert(e && owns_pointer(e) && !((uintptr_t)e % 256));
+        a = __wrap__realloc_r(_REENT, a, 4000);
+        assert(a && !owns_pointer(a) && ((unsigned char *)a)[23] == (unsigned char)0xab);
+        __wrap__free_r(_REENT, a);
+        fail_allocations = 1;
+        a = __wrap__malloc_r(_REENT, 40000);
+        assert(a && owns_pointer(a) && __wrap__malloc_usable_size_r(_REENT, a) == 65536);
+        __wrap__free_r(_REENT, a);
+        __wrap__free_r(_REENT, c);
+        __wrap__free_r(_REENT, d);
+        __wrap__free_r(_REENT, e);
+        wine_nx_native_spill_stats(&slabs, &allocations);
+        assert(slabs == 3 && allocations == 7 && ballast && !locks);
+        spill_off = 1;
+    }
 #ifdef WINE_NX_SHADER_ALLOC_CACHE
     shader_alloc_cache_tests();
 #endif
@@ -338,6 +393,9 @@ if os.environ.get('SHADER_ALLOC_CACHE') == '1':
 #include "shader_alloc_cache.c"
 '''
     source += (root / 'tests/shader_alloc_cache.c').read_text()
+spill_switch = '    result = spill_alloc_locked( size, alignment );'
+assert source.count(spill_switch) == 1
+source = source.replace(spill_switch, '    result = spill_off ? NULL : spill_alloc_locked( size, alignment );')
 work = Path(tempfile.mkdtemp(prefix='autorun-native-heap-'))
 
 
@@ -359,6 +417,12 @@ mutants = {
     'one keep(0) too many wraps': ('    else if (ballast_keep_depth) ballast_keep_depth--;', '    else ballast_keep_depth--;'),
     'request the reserve went to not noted': ('    ballast_last_request = size;\n', ''),
     'refusals not counted': ('        ballast_kept++;\n', ''),
+    'malloc never spills': ('    if (!result && !allocation_depth && size && (result = spill_alloc( size, 16 ))) return result;\n', ''),
+    'a spilled block freed as a block': ('    if ((slab = spill_slab_locked( pointer ))) spill_free_locked',
+                                         '    if ((slab = spill_slab_locked( pointer )) && 0) spill_free_locked'),
+    'slab not marked': ('        spill_class[((uintptr_t)slab - heap.base) / BACKING_UNIT] = (unsigned char)(c + 1);\n', ''),
+    'calloc spill not zeroed': ('(result = spill_alloc( count * size, 16 )))\n    {\n        memset( result, 0, count * size );',
+                                '(result = spill_alloc( count * size, 16 )))\n    {\n'),
 }
 for name, (old, new) in mutants.items():
     assert source.count(old) == 1, name

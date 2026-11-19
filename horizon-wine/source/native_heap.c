@@ -31,6 +31,10 @@ static unsigned long long small_allocated, cached_allocated;
 static size_t small_used;
 static __thread unsigned int allocation_depth;
 static int ballast_give( struct _reent *reent, size_t size );
+static void *spill_alloc( size_t size, size_t alignment );
+static unsigned int spill_slab_locked( const void *pointer );
+static void spill_free_locked( void *pointer, unsigned int slab );
+static size_t spill_size( unsigned int slab );
 
 /* File pages (dlls/ntdll/unix/horizon.c): memory a game read from its files
  * and left as it was, given up -- the arenas that empties handed back to this
@@ -84,6 +88,7 @@ retry:
     if (!result && !allocation_depth && wine_nx_shader_alloc_trim()) goto retry;
 #endif
     if (!result && !allocation_depth && file_pages_give( size )) return wine_nx_native_malloc( reent, size );
+    if (!result && !allocation_depth && size && (result = spill_alloc( size, 16 ))) return result;
     if (!result && !allocation_depth && ballast_give( reent, size )) return wine_nx_native_malloc( reent, size );
     if (!allocation_depth && result)
         __atomic_fetch_add( &small_used, small_allocation_size( reent, result ), __ATOMIC_RELAXED );
@@ -111,6 +116,12 @@ retry:
 #endif
     if (!result && !allocation_depth && size && count <= SIZE_MAX / size && file_pages_give( count * size ))
         return wine_nx_native_calloc( reent, count, size );
+    if (!result && !allocation_depth && size && count && count <= SIZE_MAX / size &&
+        (result = spill_alloc( count * size, 16 )))
+    {
+        memset( result, 0, count * size );
+        return result;
+    }
     if (!result && !allocation_depth &&
         ballast_give( reent, size && count > SIZE_MAX / size ? SIZE_MAX : count * size ))
         return wine_nx_native_calloc( reent, count, size );
@@ -210,6 +221,114 @@ static int ballast_give( struct _reent *reent, size_t size )
     return given;
 }
 
+static void init_heap(void);
+
+/* Small allocations once newlib has no room left. newlib grows only by sbrk,
+ * up to the lowest block of the aligned storage, which grows down; a hole
+ * among those blocks -- a block freed, the reserve given back, an arena the
+ * page pool let go -- is out of its reach. Mewgenics ran out with 88 MB free
+ * in one such hole: 53,765 requests under 1 KB refused, the runtime's own
+ * records among them, while the memory the game was given in compressed
+ * pages went back to holes like it. A request newlib
+ * refuses is served from 64 KB slabs taken from the aligned storage, cut in
+ * objects of one size (16 bytes to 32 KB, a power of two, so aligned to their
+ * size); a larger one is a block of its own, freed as any. The slabs stay
+ * slabs: their objects are kept for the next refusal. Nothing here runs
+ * until newlib has refused. Under newlib's lock. */
+#define SPILL_MIN_SHIFT 4
+#define SPILL_CLASSES 12
+static void *spill_free[SPILL_CLASSES];
+static unsigned char spill_class[sizeof(blocks) / sizeof(blocks[0])];  /* class + 1 of a slab, by unit */
+static unsigned int spill_slabs;
+static unsigned long long spill_allocations;
+
+static int spill_class_of( size_t size, size_t alignment )
+{
+    size_t want = size > alignment ? size : alignment;
+    int c = 0;
+
+    if (want > ((size_t)1 << (SPILL_MIN_SHIFT + SPILL_CLASSES - 1))) return -1;
+    while (((size_t)1 << (SPILL_MIN_SHIFT + c)) < want) c++;
+    return c;
+}
+
+/* The class + 1 of the slab pointer is in, or 0. */
+static unsigned int spill_slab_locked( const void *pointer )
+{
+    uintptr_t address = (uintptr_t)pointer;
+
+    if (!heap.blocks || address < heap.base || address - heap.base >= (size_t)heap.count * BACKING_UNIT) return 0;
+    return spill_class[(address - heap.base) / BACKING_UNIT];
+}
+
+static void *spill_alloc_locked( size_t size, size_t alignment )
+{
+    uintptr_t floor;
+    void *result;
+    int c;
+
+    init_heap();
+    if (!heap.blocks || size > SIZE_MAX / 2) return NULL;
+    floor = (uintptr_t)__real__sbrk_r( _REENT, 0 );
+    if ((c = spill_class_of( size ? size : 1, alignment )) < 0)
+    {
+        result = backing_alloc( &heap, floor, alignment > BACKING_UNIT ? alignment : BACKING_UNIT, size );
+        if (!result) return NULL;
+        __atomic_store_n( &backing_start, heap.base + (size_t)heap.bottom * BACKING_UNIT, __ATOMIC_RELEASE );
+        spill_allocations++;
+        return result;
+    }
+    if (!spill_free[c])
+    {
+        size_t object = (size_t)1 << (SPILL_MIN_SHIFT + c), at;
+        unsigned char *slab = backing_alloc( &heap, floor, BACKING_UNIT, BACKING_UNIT );
+
+        if (!slab) return NULL;
+        __atomic_store_n( &backing_start, heap.base + (size_t)heap.bottom * BACKING_UNIT, __ATOMIC_RELEASE );
+        spill_class[((uintptr_t)slab - heap.base) / BACKING_UNIT] = (unsigned char)(c + 1);
+        spill_slabs++;
+        for (at = BACKING_UNIT; at >= object; at -= object)
+        {
+            void *item = slab + at - object;
+            memcpy( item, &spill_free[c], sizeof(void *) );
+            spill_free[c] = item;
+        }
+    }
+    result = spill_free[c];
+    memcpy( &spill_free[c], result, sizeof(void *) );
+    spill_allocations++;
+    return result;
+}
+
+static void *spill_alloc( size_t size, size_t alignment )
+{
+    void *result;
+
+    __malloc_lock( _REENT );
+    result = spill_alloc_locked( size, alignment );
+    __malloc_unlock( _REENT );
+    return result;
+}
+
+static void spill_free_locked( void *pointer, unsigned int slab )
+{
+    memcpy( pointer, &spill_free[slab - 1], sizeof(void *) );
+    spill_free[slab - 1] = pointer;
+}
+
+static size_t spill_size( unsigned int slab )
+{
+    return (size_t)1 << (SPILL_MIN_SHIFT + slab - 1);
+}
+
+void wine_nx_native_spill_stats( unsigned int *slabs, unsigned long long *allocations )
+{
+    __malloc_lock( _REENT );
+    *slabs = spill_slabs;
+    *allocations = spill_allocations;
+    __malloc_unlock( _REENT );
+}
+
 static void cache_small_free_locked( size_t available )
 {
     cached_small_free = available < SMALL_FREE_CACHE_LIMIT ? available : SMALL_FREE_CACHE_LIMIT;
@@ -271,6 +390,9 @@ retry:
 #endif
         if (!result && !allocation_depth && file_pages_give( size ))
             return wine_nx_native_memalign( reent, alignment, size );
+        if (!result && !allocation_depth && size && alignment && !(alignment & (alignment - 1)) &&
+            (result = spill_alloc( size, alignment )))
+            return result;
         if (!result && !allocation_depth && ballast_give( reent, size ))
             return wine_nx_native_memalign( reent, alignment, size );
         if (!allocation_depth && result)
@@ -308,6 +430,8 @@ void wine_nx_native_free_cached( void *const *pointers, unsigned int count, size
 
 void __wrap__free_r( struct _reent *reent, void *pointer )
 {
+    unsigned int slab;
+
     if (!owns_pointer( pointer ))
     {
         if (!allocation_depth && pointer)
@@ -322,17 +446,22 @@ void __wrap__free_r( struct _reent *reent, void *pointer )
         return;
     }
     __malloc_lock( reent );
-    backing_free( &heap, pointer );
-    __atomic_store_n( &backing_start, heap.base + (size_t)heap.bottom * BACKING_UNIT, __ATOMIC_RELEASE );
+    if ((slab = spill_slab_locked( pointer ))) spill_free_locked( pointer, slab );
+    else
+    {
+        backing_free( &heap, pointer );
+        __atomic_store_n( &backing_start, heap.base + (size_t)heap.bottom * BACKING_UNIT, __ATOMIC_RELEASE );
+    }
     __malloc_unlock( reent );
 }
 
 size_t __wrap__malloc_usable_size_r( struct _reent *reent, void *pointer )
 {
+    unsigned int slab;
     size_t size;
     if (!owns_pointer( pointer )) return __real__malloc_usable_size_r( reent, pointer );
     __malloc_lock( reent );
-    size = backing_size( &heap, pointer );
+    size = (slab = spill_slab_locked( pointer )) ? spill_size( slab ) : backing_size( &heap, pointer );
     __malloc_unlock( reent );
     return size;
 }
@@ -341,6 +470,7 @@ void *wine_nx_native_realloc( struct _reent *reent, void *pointer, size_t size )
 {
     void *result;
     size_t previous;
+    unsigned int slab;
     if (!owns_pointer( pointer ))
     {
         previous = allocation_depth ? 0 : small_allocation_size( reent, pointer );
@@ -377,6 +507,17 @@ retry:
     }
     if (!size) { __wrap__free_r( reent, pointer ); return NULL; }
     __malloc_lock( reent );
+    if ((slab = spill_slab_locked( pointer )))
+    {
+        /* Moved, as newlib would: to newlib if it has room again. */
+        previous = spill_size( slab );
+        __malloc_unlock( reent );
+        if (size <= previous && size > previous / 2) return pointer;
+        if (!(result = wine_nx_native_malloc( reent, size ))) return NULL;
+        memcpy( result, pointer, size < previous ? size : previous );
+        __wrap__free_r( reent, pointer );
+        return result;
+    }
     previous = backing_size( &heap, pointer );
     result = backing_resize( &heap, pointer, size ) ? pointer : NULL;
     __malloc_unlock( reent );
