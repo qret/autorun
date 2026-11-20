@@ -20043,7 +20043,7 @@ __thread int horizon_suspend_pending;
  * one for every unaligned access it has yet to patch, by the hundred, and
  * would hide the access violation among them. */
 int horizon_page_history( uintptr_t addr, char *line, size_t size );
-static struct horizon_mapping *find_overlap_mapping( void *addr, size_t size );
+static const char *horizon_fault_mapping_state( uintptr_t addr, unsigned long long *start, unsigned long long *end );
 
 /* An access violation away from the stacks (the guard pages every thread
  * probes, 0x7000000000 up, take hundreds) says what the x86 registers held --
@@ -20071,25 +20071,11 @@ static void horizon_trace_fault_registers( const ThreadExceptionDump *ctx, TEB *
      * mappings say -- nothing mapped, a reservation, given up, or mapped
      * (then the fault should not have reached the program). */
     {
-        const char *state = "lock busy";
-        struct horizon_mapping *mapping;
         unsigned long long map_start = 0, map_end = 0;
+        const char *state = horizon_fault_mapping_state( (uintptr_t)far, &map_start, &map_end );
         MemoryInfo info = { 0 };
         u32 page_info;
 
-        if (!pthread_mutex_trylock( &mapping_mutex ))
-        {
-            mapping = far ? find_overlap_mapping( (void *)(uintptr_t)far, 1 ) : NULL;
-            state = !mapping ? "nothing mapped there" : mapping->fp_freed ? "given up" :
-                    mapping->reservation ? (mapping->prot == PROT_NONE ? "reserved, not committed" : "lazy, not touched") :
-                    "mapped";
-            if (mapping)
-            {
-                map_start = (uintptr_t)mapping->addr;
-                map_end = map_start + mapping->size;
-            }
-            pthread_mutex_unlock( &mapping_mutex );
-        }
         if (!horizon_page_history( (uintptr_t)far, history, sizeof(history) ))
             snprintf( history, sizeof(history), "never compressed lately" );
         /* And the kernel's own view of it. */
@@ -20697,6 +20683,28 @@ static struct horizon_mapping *find_overlap_mapping( void *addr, size_t size )
         }
     }
     return found && (char *)found->addr < end ? found : NULL;
+}
+
+/* What the tree has at addr, for a fault the program gets
+ * (horizon_trace_fault_registers): nothing, a reservation, given up, mapped;
+ * and that mapping's bounds. Never waits for mapping_mutex. */
+static const char *horizon_fault_mapping_state( uintptr_t addr, unsigned long long *start, unsigned long long *end )
+{
+    struct horizon_mapping *mapping;
+    const char *state;
+
+    if (pthread_mutex_trylock( &mapping_mutex )) return "lock busy";
+    mapping = addr ? find_overlap_mapping( (void *)addr, 1 ) : NULL;
+    state = !mapping ? "nothing mapped there" : mapping->fp_freed ? "given up" :
+            mapping->reservation ? (mapping->prot == PROT_NONE ? "reserved, not committed" : "lazy, not touched") :
+            "mapped";
+    if (mapping)
+    {
+        *start = (uintptr_t)mapping->addr;
+        *end = *start + mapping->size;
+    }
+    pthread_mutex_unlock( &mapping_mutex );
+    return state;
 }
 
 static int read_fd_at( int fd, void *buffer, size_t size, off_t offset )
