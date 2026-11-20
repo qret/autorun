@@ -24355,7 +24355,9 @@ int horizon_memory_map_report( char *line, size_t size )
         }
         else if (mapping->section_state != SECTION_NONE || mapping->section) section += bytes;
         else if (!mapping->backing) continue;
-        else if (mapping->backing->code_addr || (mapping->prot & PROT_EXEC)) code += bytes;
+        /* Executable only: every backing is mapped as code memory (code_addr
+         * is set for all), so that says nothing -- an earlier build counted 2 GB as code. */
+        else if (mapping->prot & PROT_EXEC) code += bytes;
         else if (mapping->backing->fd != -1 || mapping->file) file += bytes;
         else if (mapping->page_out_flags & PAGE_OUT_KEEP) keep += bytes;
         else if (mapping->page_out_flags & PAGE_OUT_PROGRAM) prog += bytes;
