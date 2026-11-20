@@ -575,6 +575,25 @@ static void test_pace(void)
     assert( policy.min_age_ns <= CM_PROBE_AGE_LOW_NS );
     /* And it is in a rush at any pressure while the background works. */
     assert( policy.u < CM_RUSH_U && policy.rush );
+    /* Touched probes raise hotness, yet in a rush min_age_ns stays at 1 s;
+     * without a rush it doubles via age_shift. */
+    feedback.probed += 100;
+    feedback.soft_faults += 50;
+    for (i = 0; i < 110; i++, t += CM_SAMPLE_NS)
+        cm_pace( &policy, (size_t)1200 << 20, (size_t)1200 << 20, 0, &feedback, t );
+    assert( policy.age_shift >= 1 && policy.rush && policy.min_age_ns == CM_PROBE_AGE_LOW_NS );
+    cm_pace_init( &policy, t, 0 );
+    for (i = 0; i < 50; i++, t += CM_SAMPLE_NS)
+        cm_pace( &policy, (size_t)480 << 20, (size_t)480 << 20, 0, &feedback, t );
+    assert( !policy.rush && !policy.age_shift );
+    {
+        uint64_t base_age = policy.min_age_ns;
+        feedback.probed += 100;
+        feedback.soft_faults += 50;
+        for (i = 0; i < 110; i++, t += CM_SAMPLE_NS)
+            cm_pace( &policy, (size_t)480 << 20, (size_t)480 << 20, 0, &feedback, t );
+        assert( !policy.rush && policy.age_shift >= 1 && policy.min_age_ns >= base_age * 2 );
+    }
     cm_pace_init( &policy, t, 0 );
     for (i = 0; i < 50; i++, t += CM_SAMPLE_NS)
         assert( !cm_pace( &policy, (size_t)1200 << 20, (size_t)1200 << 20, 0, &feedback, t ) && !policy.budget );
@@ -688,7 +707,7 @@ static void test_presample(void)
 {
     static unsigned char strip[CM_SAMPLE], out[CM_SAMPLE], out_buffer[CM_STORED_MAX];
     struct cm_packed packed;
-    unsigned int c, region_before;
+    unsigned int c;
 
     reset();
     for (c = 120; c < 124; c++) fill_chunk( c, c & 1 ? 3 : 2 );
@@ -699,11 +718,9 @@ static void test_presample(void)
         cm_pack( guest + (size_t)c * CM_CHUNK, out_buffer, compress, NULL, &packed );
         assert( raw == (c & 1) && raw == (packed.kind == CM_PACK_RAW && packed.sampled) );
         if (!raw) continue;
-        region_before = cm_region_of( &store, chunk_addr( c ) )->incompressible;
         assert( cm_candidate( &store, chunk_addr( c ), now ) );
         cm_note_raw( &store, chunk_addr( c ), now );
         assert( !cm_candidate( &store, chunk_addr( c ), now + CM_HOT_NS ) );
-        assert( cm_region_of( &store, chunk_addr( c ) )->incompressible == region_before + 1 );
         assert( page_state[c * CM_CHUNK_PAGES] == MAPPED );
     }
     assert( store.st.presampled == 2 && store.st.incompressible == 2 && store.raw_chunks == 2 && !store.st.probed );
@@ -724,6 +741,17 @@ static void test_presample(void)
     /* Let go like any raw chunk when the memory is allocated again. */
     assert( cm_unhold( &store, chunk_addr( 121 ), CM_CHUNK ) == 1 && store.raw_chunks == 1 );
     assert( cm_candidate( &store, chunk_addr( 121 ), now ) );
+    /* Eight presampled raw chunks keep only themselves, never locking their 2 MB region. */
+    for (c = 128; c < 128 + CM_REGION_INCOMPRESSIBLE; c++)
+    {
+        fill_chunk( c, 3 );
+        assert( cm_candidate( &store, chunk_addr( c ), now ) );
+        cm_note_raw( &store, chunk_addr( c ), now );
+        assert( !cm_candidate( &store, chunk_addr( c ), now ) );
+    }
+    fill_chunk( 128 + CM_REGION_INCOMPRESSIBLE, 2 );
+    assert( !cm_region_of( &store, chunk_addr( 128 ) )->raw_ns );
+    assert( cm_candidate( &store, chunk_addr( 128 + CM_REGION_INCOMPRESSIBLE ), now ) );
 }
 
 /* ---- In a rush, what was touched comes back in seconds ----

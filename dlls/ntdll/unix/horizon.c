@@ -23330,14 +23330,15 @@ extern size_t wine_nx_native_heap_free_estimate( size_t *lower_bound );
 #define CMEM_HELPER           2
 #define CMEM_HELPER_U         0.5                   /* the helper packs from this pressure on */
 #define CMEM_HELPER_CORE      2                     /* its threadCreate says 2 itself: a checker reads it */
-#define CMEM_IDLE_MAX_NS      2000000000ull         /* nothing cold: the background rests up to this */
+#define CMEM_IDLE_MAX_NS      2000000000ull         /* nothing cold: the background rests up to this ... */
+#define CMEM_IDLE_RUSH_NS     500000000ull          /* ... and up to this in a rush */
 #define CMEM_PROBE_NS         4000000ull            /* probing a round takes at most this, without pressure ... */
 #define CMEM_PROBE_MAX_NS     20000000ull           /* ... and this at full pressure (cmem_probe_ns) */
 #define CMEM_PROBE_BYTES      ((size_t)64 << 20)    /* nor more than this */
 #define CMEM_PROBE_RUN        ((size_t)2 << 20)     /* taken out with one call at most */
 #define CMEM_WINDOW           ((uintptr_t)2 << 20)  /* a kernel page table's reach: runs stay inside one */
 #define CMEM_RESERVE_PIECES   32                    /* 2 MB a range coming back may have */
-#define CMEM_SYSRES_STOP_PCT  70                    /* of the kernel's resource: the rest is the program's */
+#define CMEM_SYSRES_STOP_PCT  80                    /* of the kernel's resource: the rest is the program's */
 #define CMEM_SHORT_LEARN      ((unsigned long long)512 << 20)   /* a run that ran short: kept free next time, at least */
 #define CMEM_LEARN_MAX        ((unsigned long long)1536 << 20)
 #define CMEM_BENCH_CHUNKS     16
@@ -23367,7 +23368,7 @@ static struct
     unsigned long long sysres_used, sysres_total, sysres_stops, trimmed, no_memory;
     unsigned long long release_failed, backing_failed, helper_ticks;
     unsigned long long young_bytes;   /* usable memory the last probe passed over as too young */
-    unsigned long long skip_raw, skip_hot, skip_region;   /* chunks it passed over: raw, touched, in a region left alone */
+    unsigned long long skip_raw, skip_hot, skip_reg_raw, skip_reg_hot;   /* chunks it passed over: raw, touched, in a region left alone */
     unsigned long long bench_comp_mbs, bench_decomp_mbs, bench_ratio10, context_bytes;
     size_t free, heap_free;
 } cmem_profile;
@@ -23430,7 +23431,7 @@ static BOOL cmem_usable( const struct horizon_mapping *mapping )
     return file_pages_in_arena( backing->heap_addr ) || file_pages_block_parts( backing );
 }
 
-/* Every probe splits a block of the kernel's: it stops at 75 % of what the
+/* Every probe splits a block of the kernel's: it stops at 80 % of what the
  * kernel holds for this process (svcGetInfo 16 and 17). */
 static BOOL cmem_sysres_read( u64 *used, u64 *total )
 {
@@ -23558,7 +23559,7 @@ static size_t cmem_probe_locked( size_t budget, uint64_t min_age, uint64_t now, 
     page_out_drain_marks_locked();
     if (page_out_marks_lost) return 0;
     cmem_profile.young_bytes = 0;
-    cmem_profile.skip_raw = cmem_profile.skip_hot = cmem_profile.skip_region = 0;
+    cmem_profile.skip_raw = cmem_profile.skip_hot = cmem_profile.skip_reg_raw = cmem_profile.skip_reg_hot = 0;
     while (probed < budget && armGetSystemTick() < deadline)
     {
         struct horizon_mapping *mapping = find_overlap_mapping( (void *)cmem_cursor, ~(uintptr_t)0 - cmem_cursor );
@@ -23586,7 +23587,11 @@ static size_t cmem_probe_locked( size_t budget, uint64_t min_age, uint64_t now, 
             /* Why, for the log: age could not be told from these. */
             struct cm_chunk *kept = cm_find( cmem, at );
 
-            if (!kept) cmem_profile.skip_region++;
+            if (!kept)
+            {
+                if (cm_region_of( cmem, at )->raw_ns) cmem_profile.skip_reg_raw++;
+                else cmem_profile.skip_reg_hot++;
+            }
             else if (kept->state == CM_KEEP && kept->raw) cmem_profile.skip_raw++;
             else if (kept->state == CM_KEEP) cmem_profile.skip_hot++;
             at += CM_CHUNK;
@@ -23597,6 +23602,7 @@ static size_t cmem_probe_locked( size_t budget, uint64_t min_age, uint64_t now, 
         {
             if (!cmem_sample_raw_locked( run )) continue;
             cm_note_raw( cmem, run, now );
+            cm_pace_packed( &cmem_policy, 0, TRUE );
             raw = TRUE;
             break;
         }
@@ -23868,7 +23874,7 @@ static u64 cmem_probe_ns(void)
  * room it needed. Under mapping_mutex. */
 static uint64_t cmem_pack_age(void)
 {
-    return cmem_policy.assist ? 0 : cmem_policy.min_age_ns;
+    return cmem_policy.assist ? 0 : cmem_policy.rush ? CM_PACK_RUSH_NS : cmem_policy.min_age_ns;
 }
 
 /* One round of the background, CM_SAMPLE_NS long: look, probe twice what is to
@@ -23881,11 +23887,11 @@ static uint64_t cmem_pack_age(void)
  * FALSE when the background stops until it is woken. */
 static BOOL cmem_round( u64 *sleep_ns )
 {
-    u64 start = armGetSystemTick(), elapsed;
+    u64 start = armGetSystemTick(), elapsed, idle_max;
     uint64_t now = armTicksToNs( start ), min_age;
     size_t lower, heap = wine_nx_native_heap_free_estimate( &lower ), freed = 0, probed = 0;
     unsigned long long budget, done = 0;
-    BOOL background, starved = FALSE;
+    BOOL background, starved = FALSE, waiting;
 
     pthread_mutex_lock( &mapping_mutex );
     /* The process is being taken apart (horizon_release_code_mappings):
@@ -23940,17 +23946,19 @@ static BOOL cmem_round( u64 *sleep_ns )
      * HORIZON_LAZY_MAPPING_CHUNK need them so. */
     if (freed) cmem_profile.trimmed += horizon_pages_trim( &backing_pages );
     cmem_refill_locked();
+    waiting = cmem->probed_bytes != 0;
+    idle_max = cmem_policy.rush ? CMEM_IDLE_RUSH_NS : CMEM_IDLE_MAX_NS;
     pthread_mutex_unlock( &mapping_mutex );
     elapsed = armTicksToNs( armGetSystemTick() - start );
     __atomic_add_fetch( &cmem_profile.background_ticks, armGetSystemTick() - start, __ATOMIC_RELAXED );
     if (!background) return FALSE;
-    if (done || probed) cmem_idle_ns = 0;
-    if (!budget || (done && done >= budget) || (starved && probed))
+    if (done || probed || waiting) cmem_idle_ns = 0;
+    if (!budget || (done && done >= budget) || ((starved || !done) && (probed || waiting)))
         *sleep_ns = elapsed < CM_SAMPLE_NS ? CM_SAMPLE_NS - elapsed : 0;   /* the rest of the round */
     else if (starved || !done)
     {
-        /* Nothing cold: rest twice as long each time, up to 2 s. */
-        cmem_idle_ns = cmem_idle_ns ? min( 2 * cmem_idle_ns, CMEM_IDLE_MAX_NS ) : CM_SAMPLE_NS;
+        /* Nothing cold: rest twice as long each time, up to idle_max. */
+        cmem_idle_ns = cmem_idle_ns ? min( 2 * cmem_idle_ns, idle_max ) : CM_SAMPLE_NS;
         *sleep_ns = cmem_idle_ns;
     }
     else *sleep_ns = 0;                                                   /* budget left: on at once */
@@ -24280,7 +24288,8 @@ int horizon_cmem_report( char *line, size_t size )
               "busy=%llu thrash=%llu paused=%d segments_mb=%llu compacted_mb=%llu reserve_kb=%u reserve_taken=%llu "
               "arenas_free_mb=%llu sysres_used_kb=%llu sysres_total_kb=%llu sysres_stops=%llu "
               "mismatch=%llu restore_failed=%llu remap_failed=%llu no_memory=%llu marks_lost=%d "
-              "resident_skipped=%llu release_failed=%llu forgotten=%llu memory_refusals=%llu presampled=%llu young_mb=%llu skip_mb=%llu/%llu/%llu",
+              /* resident_skipped dropped to keep the line <= 1022 bytes with split skip_mb */
+              "release_failed=%llu forgotten=%llu memory_refusals=%llu presampled=%llu young_mb=%llu skip_mb=%llu/%llu/%llu/%llu",
               stale, pace.background, (unsigned long long)(active_ns / CM_SECOND_NS),
               pace.first_active_ns ? (unsigned long long)((pace.first_active_ns - pace.start_ns) / CM_SECOND_NS) : 0ull,
               (unsigned long long)cmem_profile.free >> 20,
@@ -24312,10 +24321,11 @@ int horizon_cmem_report( char *line, size_t size )
               cmem_profile.sysres_used >> 10, cmem_profile.sysres_total >> 10, cmem_profile.sysres_stops,
               st.mismatch, __atomic_load_n( &cmem_profile.restore_failed, __ATOMIC_RELAXED ), cmem_profile.remap_failed,
               cmem_profile.no_memory, __atomic_load_n( &page_out_marks_lost, __ATOMIC_RELAXED ),
-              __atomic_load_n( &page_out_resident_skipped, __ATOMIC_RELAXED ), cmem_profile.release_failed,
+              cmem_profile.release_failed,
               st.forgotten, __atomic_load_n( &horizon_memory_refusals, __ATOMIC_RELAXED ), st.presampled,
               cmem_profile.young_bytes >> 20, (cmem_profile.skip_raw * CM_CHUNK) >> 20,
-              (cmem_profile.skip_hot * CM_CHUNK) >> 20, (cmem_profile.skip_region * CM_CHUNK) >> 20 );
+              (cmem_profile.skip_hot * CM_CHUNK) >> 20, (cmem_profile.skip_reg_raw * CM_CHUNK) >> 20,
+              (cmem_profile.skip_reg_hot * CM_CHUNK) >> 20 );
     return 1;
 }
 

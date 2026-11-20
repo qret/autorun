@@ -58,6 +58,11 @@ mutants = {
     # a game that ran short waits for the pressure to rush
     'rush by pressure alone': ('    policy->rush = policy->u >= CM_RUSH_U || (policy->learned && policy->background);',
                                '    policy->rush = policy->u >= CM_RUSH_U;'),
+    # age doubled in a rush despite rush keeping min_age_ns at 1 s
+    'age doubled in a rush': ('? 0 : policy->age_shift);', '? policy->age_shift : policy->age_shift);'),
+    # presampled raw locks the whole 2 MB region
+    'presampled raw locks the region': ('    store->st.presampled++;\n',
+                                        '    store->st.presampled++;\n    cm_region_of( store, addr )->raw_ns = now ? now : 1;\n'),
     # in a rush, touched chunks and regions still left alone for long
     'rush ignored for chunks': ('    if (store->rush && now + (CM_HOT_NS - CM_HOT_RUSH_NS) >= chunk->since_ns) return 1;\n', ''),
     'rush ignored for regions': ('    if (store->rush && region->pause_ns > CM_REGION_PAUSE_RUSH_NS && until)\n'
@@ -245,8 +250,13 @@ def wiring_error_of(t):
     probe = function(h, 'static size_t cmem_probe_locked(')
     if 'if (!cmem_sample_raw_locked( run )) continue;' not in probe or \
             'cm_note_raw( cmem, run, now );' not in probe or \
+            'cm_pace_packed( &cmem_policy, 0, TRUE );' not in probe or \
+            'if (cm_region_of( cmem, at )->raw_ns) cmem_profile.skip_reg_raw++;' not in probe or \
+            'else cmem_profile.skip_reg_hot++;' not in probe or \
             probe.index('cmem_sample_raw_locked( run )') > probe.index('cmem_take_out_locked('):
         return 'taken out before the sample'
+    if '#define CMEM_SYSRES_STOP_PCT  80' not in h:
+        return 'sysres stop threshold wrong'
     if 'limit = at + CM_CHUNK <= map_end ? cmem_window_end( mapping, at ) : at;' not in probe or \
             'run < limit' not in probe:
         return 'a run across 2 MB windows'
@@ -257,9 +267,15 @@ def wiring_error_of(t):
     # a helper compresses under pressure only, with a context of its
     # own, outside every lock; nothing waits after the probe in a rush
     helper = function(h, 'static void cmem_helper(')
-    if 'busy = cmem_policy.background && cmem_policy.u >= CMEM_HELPER_U && !cmem_paused( now );' not in helper or             '(void *)(uintptr_t)CMEM_HELPER, &packed );' not in helper or             helper.index('pthread_mutex_unlock( &mapping_mutex );') > helper.index('cm_job_pack('):
+    if 'busy = cmem_policy.background && cmem_policy.u >= CMEM_HELPER_U && !cmem_paused( now );' not in helper or \
+            '(void *)(uintptr_t)CMEM_HELPER, &packed );' not in helper or \
+            helper.index('pthread_mutex_unlock( &mapping_mutex );') > helper.index('cm_job_pack('):
         return 'the helper out of its bounds'
-    if 'return cmem_policy.assist ? 0 : cmem_policy.min_age_ns;' not in function(h, 'static uint64_t cmem_pack_age(') or             'cm_job_take( cmem, now, cmem_pack_age(),' not in function(h, 'static BOOL cmem_round(') or 'cm_job_take( cmem, now, cmem_pack_age(), cmem_job_begin, NULL, &job, cmem_helper_copy )' not in helper or 'cm_job_pack( &job, cmem_helper_copy, ' not in helper:
+    if 'return cmem_policy.assist ? 0 : cmem_policy.rush ? CM_PACK_RUSH_NS : cmem_policy.min_age_ns;' not in \
+            function(h, 'static uint64_t cmem_pack_age(') or \
+            'cm_job_take( cmem, now, cmem_pack_age(),' not in function(h, 'static BOOL cmem_round(') or \
+            'cm_job_take( cmem, now, cmem_pack_age(), cmem_job_begin, NULL, &job, cmem_helper_copy )' not in helper or \
+            'cm_job_pack( &job, cmem_helper_copy, ' not in helper:
         return 'packed without the wait outside a rush'
     # the old probe had 4 ms a round whatever the pressure
     if 'start + armNsToTicks( cmem_probe_ns() )' not in function(h, 'static BOOL cmem_round(') or \
@@ -330,10 +346,17 @@ def wiring_error_of(t):
     worker = function(h, 'static void cmem_worker(')
     if 'while (!cmem_wake) condvarWait( &cmem_wake_cv, &cmem_wake_lock );' not in worker:
         return 'the background works without being woken'
+    if '#define CMEM_IDLE_RUSH_NS     500000000ull' not in h:
+        return 'rush idle cap constant wrong'
     rnd = function(h, 'static BOOL cmem_round(')
     if 'budget = background && !cmem_paused( now ) ? cmem_policy.budget : 0;' not in rnd or \
-            rnd.index('    if (budget)\n') > rnd.index('cmem_probe_locked(') or 'CMEM_ROUND_JOBS' in rnd:
-        return 'the background probes above the mark, or by a fixed count'
+            rnd.index('    if (budget)\n') > rnd.index('cmem_probe_locked(') or 'CMEM_ROUND_JOBS' in rnd or \
+            'waiting = cmem->probed_bytes != 0;' not in rnd or \
+            'idle_max = cmem_policy.rush ? CMEM_IDLE_RUSH_NS : CMEM_IDLE_MAX_NS;' not in rnd or \
+            'if (done || probed || waiting) cmem_idle_ns = 0;' not in rnd or \
+            '((starved || !done) && (probed || waiting))' not in rnd or \
+            'min( 2 * cmem_idle_ns, idle_max )' not in rnd:
+        return 'cmem_round must keep a short sleep while probed chunks age and cap idle sleep at 500 ms in a rush'
     # What is compressed outside the lock is the copy made under it.
     if 'cm_job_take( cmem, now, cmem_pack_age(), cmem_job_begin, NULL, &job, cmem_background_copy )' not in rnd or \
             'cm_job_pack( &job, cmem_background_copy, ' not in rnd or 'cm_pack(' in rnd or \
@@ -399,7 +422,14 @@ wiring_mutants = {
                                     'busy = 1;'),
     'the helper on the background context': ('horizon', '(void *)(uintptr_t)CMEM_HELPER, &packed );',
                                              '(void *)(uintptr_t)CMEM_BACKGROUND, &packed );'),
-    'no wait even without a rush': ('horizon', 'return cmem_policy.assist ? 0 : cmem_policy.min_age_ns;', 'return 0;'),
+    'no wait even without a rush': ('horizon', 'return cmem_policy.assist ? 0 : cmem_policy.rush ? CM_PACK_RUSH_NS : cmem_policy.min_age_ns;', 'return 0;'),
+    'full wait in a rush': ('horizon', 'cmem_policy.rush ? CM_PACK_RUSH_NS : cmem_policy.min_age_ns', 'cmem_policy.min_age_ns'),
+    'presampled raw not in the pace': ('horizon', 'cm_pace_packed( &cmem_policy, 0, TRUE );', 'cm_pace_packed( &cmem_policy, 0, FALSE );'),
+    'skipped regions not split': ('horizon', 'if (cm_region_of( cmem, at )->raw_ns) cmem_profile.skip_reg_raw++;', 'if (0) cmem_profile.skip_reg_raw++;'),
+    'probed chunks left waiting for 2 s': ('horizon', 'waiting = cmem->probed_bytes != 0;', 'waiting = 0;'),
+    'background sleeps 2 s in a rush': ('horizon', 'idle_max = cmem_policy.rush ? CMEM_IDLE_RUSH_NS : CMEM_IDLE_MAX_NS;',
+                                        'idle_max = CMEM_IDLE_MAX_NS;'),
+    'sysres stop below 80 %': ('horizon', '#define CMEM_SYSRES_STOP_PCT  80', '#define CMEM_SYSRES_STOP_PCT  70'),
     '4 ms probes under pressure': ('horizon', 'start + armNsToTicks( cmem_probe_ns() )',
                                         'start + armNsToTicks( CMEM_PROBE_NS )'),
     'probe time not by pressure': ('horizon', 'return CMEM_PROBE_NS + (u64)((CMEM_PROBE_MAX_NS - CMEM_PROBE_NS) * u);',
@@ -963,10 +993,15 @@ int main( void )
     cmem->st.unheld_new = 41;
     cmem->st.unheld_freed = 42;
     cmem->st.unheld_regions = 43;
+    cmem_profile.skip_raw = 16;
+    cmem_profile.skip_hot = 32;
+    cmem_profile.skip_reg_raw = 48;
+    cmem_profile.skip_reg_hot = 64;
     assert( horizon_cmem_report( line, sizeof(line) ) );
     puts( line );
     assert( strstr( line, " s_est=1.00 " ) && strstr( line, " raw_share=0.65 " ) && strstr( line, " hot=1.50 " ) );
     assert( strstr( line, " hold_s=10 held_mb=234 unheld_new=41 unheld_freed=42 unheld_regions=43 " ) );
+    assert( strstr( line, " skip_mb=1/2/3/4" ) && strlen( strstr( line, " skip_mb=1/2/3/4" ) ) == 16 );
     /* Every counter large: the line still fits log_line's 1024 bytes (runtime.c), newline and all. */
     for (counter = (unsigned long long *)&cmem->st; counter < (unsigned long long *)(&cmem->st + 1); counter++)
         *counter = 99999999999ull;
@@ -1039,6 +1074,9 @@ report_mutants = {
     'held_mb without its number': ('((unsigned long long)raw_chunks * CM_CHUNK) >> 20,\n', ''),
     # the hold of the policy, not the store's
     'the hold not read': ('        hold_ns = cmem->hold_ns;\n', ''),
+    # reg_raw and reg_hot swapped in skip_mb
+    'reg_raw and reg_hot swapped': ('(cmem_profile.skip_reg_raw * CM_CHUNK) >> 20,\n              (cmem_profile.skip_reg_hot * CM_CHUNK) >> 20',
+                                    '(cmem_profile.skip_reg_hot * CM_CHUNK) >> 20,\n              (cmem_profile.skip_reg_raw * CM_CHUNK) >> 20'),
 }
 for name, (old, new) in report_mutants.items():
     assert report_host.count(old) == 1, name
