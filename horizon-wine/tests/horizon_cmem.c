@@ -6,7 +6,9 @@
  * during compression wins, a shortage policy that does nothing above its
  * mark, and the pace on the trace of a loading screen. Then a random run against
  * a shadow copy of the program's memory: whatever happens, every byte the
- * program reads back is the byte it wrote. The "guest" is ordinary memory
+ * program reads back is the byte it wrote; and again with three compressions
+ * in flight at once at level 1 and -3, one held off long, while the program
+ * reads back what was just taken out. The "guest" is ordinary memory
  * here; a page given up is filled with a pattern, as an unmapped page reads
  * to nobody. */
 #include <assert.h>
@@ -1039,6 +1041,177 @@ static void test_random( unsigned int steps )
     assert( store.st.packed > 100 && store.st.restores > 100 && store.st.soft_faults > 100 && store.st.raced );
 }
 
+
+/* ---- Stress: three compressions in flight at once, as an early build runs them (the
+ * background, the allocating thread and the helper), each at level 1 or the
+ * fast level -3, while the program keeps touching what was just taken out
+ * ("thrash" with no pause). Interleaved step by step: a job is taken under
+ * the lock, any number of other steps happen, then it is finished. */
+struct slot { int active, level; unsigned int c; struct cm_job job; unsigned char copy[CM_CHUNK], out[CM_STORED_MAX]; };
+static struct slot slots[3];
+static unsigned long long st_retaken, st_finished, st_stale, st_stored, st_raw, st_fast;
+
+static size_t compress_at( void *ctx, void *dst, size_t capacity, const void *src, size_t size )
+{
+    size_t length = ZSTD_compressCCtx( cctx, dst, capacity, src, size, *(int *)ctx );
+    return ZSTD_isError( length ) ? 0 : length;
+}
+
+static void slot_take( struct slot *s, uint64_t min_age )
+{
+    if (s->active) return;
+    if (!cm_job_take( &store, now, min_age, job_begin, NULL, &s->job, s->copy )) return;
+    s->c = (unsigned int)((s->job.addr - (uintptr_t)guest) / CM_CHUNK);
+    { unsigned int k; for (k = 0; k < 3; k++) if (&slots[k] != s && slots[k].active && slots[k].c == s->c) st_retaken++; }
+    s->level = rnd() % 2 ? -3 : 1;
+    s->active = 1;
+}
+
+static void slot_finish( struct slot *s )
+{
+    struct cm_chunk *chunk;
+    struct cm_packed packed;
+    unsigned int p, c = s->c;
+    int ret;
+
+    if (!s->active) return;
+    s->active = 0;
+    st_finished++;
+    if (s->level < 0) st_fast++;
+    cm_job_pack( &s->job, s->copy, s->out, compress_at, &s->level, &packed );
+    if (!(chunk = cm_pack_find( &store, s->job.addr, s->job.attempt ))) { st_stale++; return; }
+    ret = cm_store_packed( &store, chunk, &packed, s->out, now );
+    if (ret == 1)
+    {
+        st_raw++;
+        for (p = 0; p < CM_CHUNK_PAGES; p++)
+        {
+            unsigned int q = c * CM_CHUNK_PAGES + p;
+            if (page_state[q] != PROBED) continue;
+            memcpy( page_ptr( q ), backing[c] + p * CM_PAGE, CM_PAGE );
+            page_state[q] = MAPPED;
+        }
+        free_backing_if_unused( c );
+    }
+    else if (!ret)
+    {
+        st_stored++;
+        for (p = 0; p < CM_CHUNK_PAGES; p++) page_state[c * CM_CHUNK_PAGES + p] = OUT;
+        backing_free( c );
+    }
+}
+
+/* A page of a chunk now out or being compressed, if any: the program reads
+ * back what was just taken, as Mewgenics did earlier. */
+static unsigned int hot_page(void)
+{
+    unsigned int i, page = (unsigned int)(rnd() % PAGES);
+    for (i = 0; i < 8; i++)
+    {
+        unsigned int q = (unsigned int)(rnd() % PAGES);
+        if (page_state[q] != MAPPED) return q;
+    }
+    if (rnd() % 2)
+    {
+        struct slot *s = &slots[rnd() % 3];
+        if (s->active) return s->c * CM_CHUNK_PAGES + (unsigned int)(rnd() % CM_CHUNK_PAGES);
+    }
+    return page;
+}
+
+
+/* The helper held off past the hold: the chunk it took was touched, written,
+ * probed and taken again by another thread. Its old copy must be thrown away
+ * whichever finishes first, or the program reads what it wrote before. */
+static void test_retake( int helper_last )
+{
+    struct slot *a = &slots[2], *b = &slots[0];
+    size_t at;
+
+    reset();
+    memset( slots, 0, sizeof(slots) );
+    fill_chunk( 30, 2 );
+    assert( probe( 30 ) );
+    now += CM_PROBE_AGE_NS;
+    slot_take( a, CM_PROBE_AGE_NS );
+    assert( a->active && a->c == 30 );
+    at = (size_t)30 * CM_CHUNK + 100;
+    fault( 30 * CM_CHUNK_PAGES );
+    guest[at] = shadow[at] = (unsigned char)(guest[at] + 1);
+    now += CM_HOT_NS + CM_REGION_PAUSE_MAX_NS + CM_PROBE_AGE_NS;
+    assert( probe( 30 ) );
+    now += CM_PROBE_AGE_NS;
+    slot_take( b, CM_PROBE_AGE_NS );
+    assert( b->active && b->c == 30 );
+    if (helper_last) { slot_finish( b ); slot_finish( a ); }
+    else { slot_finish( a ); slot_finish( b ); }
+    check_all();
+}
+
+static void test_concurrent( unsigned int steps )
+{
+    unsigned int i, c;
+
+    test_retake( 0 );
+    test_retake( 1 );
+    printf( "retake: an old copy is thrown away, the helper finishing first or last\n" );
+
+    reset();
+    memset( slots, 0, sizeof(slots) );
+    for (c = 0; c < CHUNKS; c++) fill_chunk( c, (unsigned int)(rnd() % 7 < 2 ? rnd() % 2 : rnd() % 7 < 5 ? 2 : 3) );
+    for (i = 0; i < steps; i++)
+    {
+        unsigned int op = (unsigned int)(rnd() % 100), page = hot_page();
+
+        if (op < 25)
+        {
+            size_t at = (size_t)page * CM_PAGE + rnd() % CM_PAGE;
+            fault( page );
+            guest[at] = shadow[at] = (unsigned char)rnd();
+        }
+        else if (op < 40)
+        {
+            fault( page );
+            assert( !memcmp( page_ptr( page ), shadow + (size_t)page * CM_PAGE, CM_PAGE ) );
+        }
+        else if (op < 60) probe( (unsigned int)(rnd() % CHUNKS) );
+        else if (op < 75) slot_take( &slots[rnd() % 3], rnd() % 2 ? 0 : CM_DIRECT_AGE_NS );
+        else if (op < 90)
+        {
+            /* the helper (slot 2) is often held off long, as the system
+             * preempts a thread at 63 on core 3 */
+            unsigned int k = (unsigned int)(rnd() % 3);
+            if (k != 2 || rnd() % 40 == 0) slot_finish( &slots[k] );
+        }
+        else if (op < 92)
+        {
+            unsigned int count = 1 + (unsigned int)(rnd() % 24), p, q = (unsigned int)(rnd() % PAGES);
+            if (q + count > PAGES) count = PAGES - q;
+            cm_forget( &store, (uintptr_t)page_ptr( q ), (size_t)count * CM_PAGE );
+            for (p = q; p < q + count; p++)
+            {
+                page_state[p] = MAPPED;
+                memset( page_ptr( p ), 0, CM_PAGE );
+                memset( shadow + (size_t)p * CM_PAGE, 0, CM_PAGE );
+            }
+            for (p = q / CM_CHUNK_PAGES; p <= (q + count - 1) / CM_CHUNK_PAGES; p++)
+                if (backing[p]) free_backing_if_unused( p );
+        }
+        else if (op < 94) cm_compact( &store );
+        else if (op < 95) cm_refill_spare( &store );
+        else if (op < 96) { uintptr_t cursor = 0; cm_expire( &store, now, 64, &cursor ); }
+        else if (op < 99) now += CM_SECOND_NS / 2;
+        else now += CM_SECOND_NS * (1 + rnd() % 3);
+        if (i % 20000 == 0) check_all();
+    }
+    for (c = 0; c < 3; c++) slot_finish( &slots[c] );
+    check_all();
+    printf( "concurrent run: %u steps, %llu taken again in flight, %llu jobs finished (%llu at -3), %llu stale, %llu stored, %llu raw; "
+            "store: %llu packed, %llu restores, %llu raced\n", steps, st_retaken, st_finished, st_fast, st_stale, st_stored, st_raw,
+            store.st.packed, store.st.restores, store.st.raced );
+    assert( st_stored > 1000 && st_stale > 100 && store.st.restores > 1000 && st_retaken > 5 );
+}
+
 int main( int argc, char **argv )
 {
     unsigned int steps = argc > 1 ? (unsigned int)atoi( argv[1] ) : 300000;
@@ -1052,6 +1225,7 @@ int main( int argc, char **argv )
     cctx = ZSTD_createCCtx();
     dctx = ZSTD_createDCtx();
     cm_store_init( &store, &seg_ops, NULL );
+    if (argc > 2) { test_concurrent( steps * 4 ); printf( "concurrent only: ok\n" ); return 0; }
     test_kinds();
     test_mismatch_and_parts();
     test_touch_wins();
@@ -1064,6 +1238,7 @@ int main( int argc, char **argv )
     test_rush();
     test_pace_256();
     test_random( steps );
+    test_concurrent( steps * 4 );
     reset();
     while (!list_empty( &store.spare_records ))
     {
