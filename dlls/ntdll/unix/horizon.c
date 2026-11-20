@@ -20042,6 +20042,47 @@ __thread int horizon_suspend_pending;
  * every time their number doubles. Misalignments are counted apart: FEX takes
  * one for every unaligned access it has yet to patch, by the hundred, and
  * would hide the access violation among them. */
+int horizon_page_history( uintptr_t addr, char *line, size_t size );
+
+/* An access violation away from the stacks (the guard pages every thread
+ * probes, 0x7000000000 up, take hundreds) says what the x86 registers held --
+ * under ARM64EC these registers (rax x8, rcx x0, rdx x1, rbx x27, rbp fp, rsi
+ * x25, rdi x26, r8-r11 x2-x5, r12-r15 x19-x22) -- and what compression did
+ * lately to the page each that points into memory lies in. Mewgenics failed
+ * on pointers its own code had filled reading zero and in Wine's heap
+ * NtRaiseException sees only some of them. The ring only,
+ * no memory read here. The first HORIZON_FAULT_DUMPS of them. */
+#define HORIZON_FAULT_DUMPS 6
+static void horizon_trace_fault_registers( const ThreadExceptionDump *ctx, TEB *teb )
+{
+    static const char *const names[] = { "rax", "rcx", "rdx", "rbx", "rbp", "rsi", "rdi", "r8", "r9", "r10",
+                                         "r11", "r12", "r13", "r14", "r15" };
+    static const int index[] = { 8, 0, 1, 27, -1, 25, 26, 2, 3, 4, 5, 19, 20, 21, 22 };
+    static unsigned int dumped;
+    unsigned long long far = ctx->far.x, value;
+    unsigned int tid = (unsigned)HandleToULong( teb->ClientId.UniqueThread ), i;
+    char buf[320], history[200];
+    size_t len;
+
+    if (far >= 0x7000000000ull && far < 0x8000000000ull) return;
+    if (__atomic_add_fetch( &dumped, 1, __ATOMIC_RELAXED ) > HORIZON_FAULT_DUMPS) return;
+    len = snprintf( buf, sizeof(buf), "[EXC] tid=%04x x86", tid );
+    for (i = 0; i < ARRAY_SIZE(names) && len < sizeof(buf); i++)
+    {
+        value = index[i] < 0 ? ctx->fp.x : ctx->cpu_gprs[index[i]].x;
+        len += snprintf( buf + len, sizeof(buf) - len, " %s=%llx", names[i], value );
+    }
+    wine_nx_runtime_trace( buf );
+    for (i = 0; i < ARRAY_SIZE(names); i++)
+    {
+        value = index[i] < 0 ? ctx->fp.x : ctx->cpu_gprs[index[i]].x;
+        if (value < 0x10000 || value >= (1ull << 39)) continue;
+        if (!horizon_page_history( (uintptr_t)value, history, sizeof(history) )) continue;
+        snprintf( buf, sizeof(buf), "[EXC] tid=%04x %s=%llx %s", tid, names[i], value, history );
+        wine_nx_runtime_trace( buf );
+    }
+}
+
 static void horizon_trace_program_fault( const ThreadExceptionDump *ctx, const EXCEPTION_RECORD *rec, TEB *teb )
 {
     static unsigned long long last_ms[2];
@@ -20063,6 +20104,7 @@ static void horizon_trace_program_fault( const ThreadExceptionDump *ctx, const E
               (unsigned long long)ctx->far.x, (unsigned long long)ctx->pc.x, (unsigned long long)ctx->sp.x,
               (unsigned long long)ctx->lr.x, (unsigned long long)ctx->fp.x );
     wine_nx_runtime_trace( buf );
+    if (!kind) horizon_trace_fault_registers( ctx, teb );
 }
 #endif
 
