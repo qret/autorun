@@ -15,6 +15,7 @@
 
 #define CMEM_CHUNK  (64 * 1024)
 #define CMEM_LEVEL  1
+#define CMEM_FAST_LEVEL (-3)     /* which | 0x100 (horizon.c's CMEM_FAST): same context, zstd's fast mode */
 
 #define CMEM_COMPRESSORS 3
 static ZSTD_CCtx *contexts[CMEM_COMPRESSORS];
@@ -68,11 +69,13 @@ done:
 }
 
 /* which: 0 for the background thread, 1 for the allocating one, 2 for the
- * helper. Returns the length, or 0 when the result would not fit in capacity. */
+ * helper, with 0x100 for the fast level (a level 1 context takes it as it is:
+ * the fast levels need no more memory). Returns the length, or 0 when the
+ * result would not fit in capacity. */
 size_t wine_nx_cmem_compress( int which, void *dst, size_t capacity, const void *src, size_t size )
 {
-    size_t length = ZSTD_compressCCtx( contexts[(unsigned int)which % CMEM_COMPRESSORS], dst, capacity, src, size,
-                                       CMEM_LEVEL );
+    size_t length = ZSTD_compressCCtx( contexts[(unsigned int)(which & 0xff) % CMEM_COMPRESSORS], dst, capacity, src,
+                                       size, which & 0x100 ? CMEM_FAST_LEVEL : CMEM_LEVEL );
     return ZSTD_isError( length ) ? 0 : length;
 }
 

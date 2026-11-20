@@ -23328,8 +23328,10 @@ extern size_t wine_nx_native_heap_free_estimate( size_t *lower_bound );
 #define CMEM_BACKGROUND       0                     /* the compressor's contexts (cmem_zstd.c) */
 #define CMEM_DIRECT           1
 #define CMEM_HELPER           2
+#define CMEM_FAST             0x100                 /* with a context's number: zstd's fast level (cmem_zstd.c) */
+#define CMEM_REPORT_TRIES     25                    /* [CMEM] waits for mapping_mutex this many times ... */
+#define CMEM_REPORT_WAIT_NS   1000000ull            /* ... this long each, before it says stale=1 */
 #define CMEM_HELPER_U         0.5                   /* the helper packs from this pressure on */
-#define CMEM_HELPER_CORE      2                     /* its threadCreate says 2 itself: a checker reads it */
 #define CMEM_IDLE_MAX_NS      2000000000ull         /* nothing cold: the background rests up to this ... */
 #define CMEM_IDLE_RUSH_NS     500000000ull          /* ... and up to this in a rush */
 #define CMEM_PROBE_NS         4000000ull            /* probing a round takes at most this, without pressure ... */
@@ -23357,7 +23359,7 @@ static u64 cmem_last_sample, cmem_last_empty, cmem_idle_ns;
 static double cmem_learned_t_hi_ns;
 static unsigned long long cmem_learned_need;
 static Thread cmem_thread, cmem_helper_thread;
-static int cmem_helper_started;
+static int cmem_helper_core = -1;   /* where the helper runs, -1 without one */
 static Mutex cmem_wake_lock;
 static CondVar cmem_wake_cv;
 static int cmem_wake;
@@ -23379,11 +23381,13 @@ static BOOL cmem_active(void)
 }
 
 /* The thrash pause (cm_note_unpacked) holds compression back while there is
- * room, never in a rush: an early build paused it for 30 s as Mewgenics, out of memory
+ * room, never in a rush -- the store's rush included: an early build paused 30 s at
+ * 1171 MB free as Mewgenics read 87 MB of what it had loaded, in 186 ms of
+ * unpacking, and ran out: an early build paused it for 30 s as Mewgenics, out of memory
  * at 94 MB free, unpacked what it had just loaded, and the game ran out. */
 static BOOL cmem_paused( uint64_t now )
 {
-    return cm_paused( cmem, now ) && !cmem_policy.assist && cmem_profile.free >= CM_DIRECT_BELOW;
+    return cm_paused( cmem, now ) && !cmem_policy.assist && !cmem_policy.rush && cmem_profile.free >= CM_DIRECT_BELOW;
 }
 
 static void *cmem_segment_alloc( void *ctx )
@@ -23762,7 +23766,8 @@ static int cmem_pack_locked( uint64_t min_age, uint64_t now, size_t *freed )
     if (!cm_can_accept( cmem ) || !cm_job_take( cmem, now, min_age, cmem_job_begin, NULL, &job, cmem_direct_copy ))
         return 0;
     tick = armGetSystemTick();
-    cm_job_pack( &job, cmem_direct_copy, cmem_direct_out, cmem_compress, (void *)(uintptr_t)CMEM_DIRECT, &packed );
+    cm_job_pack( &job, cmem_direct_copy, cmem_direct_out, cmem_compress,
+                 (void *)(uintptr_t)(CMEM_DIRECT | cmem_fast_locked()), &packed );
     __atomic_add_fetch( &cmem_profile.comp_ticks, armGetSystemTick() - tick, __ATOMIC_RELAXED );
     __atomic_add_fetch( &cmem_profile.comp_bytes, CM_CHUNK, __ATOMIC_RELAXED );
     *freed = cmem_job_end_locked( &job, &packed, cmem_direct_out, now );
@@ -23872,6 +23877,18 @@ static u64 cmem_probe_ns(void)
  * not; under three seconds from running out, compressing what was just taken
  * out costs an unpack at worst, and waiting a second cost Mewgenics the
  * room it needed. Under mapping_mutex. */
+/* zstd's fast level for what is compressed now, in a rush or with the
+ * allocating threads helping: on Mewgenics' pictures -3 compresses 28-55 %
+ * faster and saves 80 % against 84 %, and a console at 612 MHz compressed
+ * ~80 MB/s with level 1 against a load growing 72-85 MB/s. Under
+ * mapping_mutex. */
+static int cmem_fast_ok;   /* the fast level passed cmem_bench's check */
+
+static int cmem_fast_locked(void)
+{
+    return cmem_fast_ok && (cmem_policy.rush || cmem_policy.assist) ? CMEM_FAST : 0;
+}
+
 static uint64_t cmem_pack_age(void)
 {
     return cmem_policy.assist ? 0 : cmem_policy.rush ? CM_PACK_RUSH_NS : cmem_policy.min_age_ns;
@@ -23923,16 +23940,18 @@ static BOOL cmem_round( u64 *sleep_ns )
         struct cm_packed packed;
         struct cm_job job;
         u64 tick;
+        int fast;
 
         if (!cm_job_take( cmem, now, cmem_pack_age(), cmem_job_begin, NULL, &job, cmem_background_copy ))
         {
             starved = TRUE;
             break;
         }
+        fast = cmem_fast_locked();
         pthread_mutex_unlock( &mapping_mutex );
         tick = armGetSystemTick();
         cm_job_pack( &job, cmem_background_copy, cmem_background_out, cmem_compress,
-                     (void *)(uintptr_t)CMEM_BACKGROUND, &packed );
+                     (void *)(uintptr_t)(CMEM_BACKGROUND | fast), &packed );
         __atomic_add_fetch( &cmem_profile.comp_ticks, armGetSystemTick() - tick, __ATOMIC_RELAXED );
         __atomic_add_fetch( &cmem_profile.comp_bytes, CM_CHUNK, __ATOMIC_RELAXED );
         pthread_mutex_lock( &mapping_mutex );
@@ -23996,6 +24015,7 @@ static void cmem_helper( void *arg )
         uint64_t now;
         u64 tick;
         BOOL got, busy;
+        int fast;
 
         pthread_mutex_lock( &mapping_mutex );
         if (releasing_everything)
@@ -24004,9 +24024,10 @@ static void cmem_helper( void *arg )
             return;
         }
         now = file_pages_now();
-        busy = cmem_policy.background && cmem_policy.u >= CMEM_HELPER_U && !cmem_paused( now );
+        busy = cmem_policy.background && (cmem_policy.rush || cmem_policy.u >= CMEM_HELPER_U) && !cmem_paused( now );
         got = busy && cm_can_accept( cmem ) && cmem_reserve_count == CMEM_RESERVE_PIECES &&
               cm_job_take( cmem, now, cmem_pack_age(), cmem_job_begin, NULL, &job, cmem_helper_copy );
+        fast = cmem_fast_locked();
         pthread_mutex_unlock( &mapping_mutex );
         if (!got)
         {
@@ -24015,7 +24036,8 @@ static void cmem_helper( void *arg )
             continue;
         }
         tick = armGetSystemTick();
-        cm_job_pack( &job, cmem_helper_copy, cmem_helper_out, cmem_compress, (void *)(uintptr_t)CMEM_HELPER, &packed );
+        cm_job_pack( &job, cmem_helper_copy, cmem_helper_out, cmem_compress,
+                     (void *)(uintptr_t)(CMEM_HELPER | fast), &packed );
         tick = armGetSystemTick() - tick;
         __atomic_add_fetch( &cmem_profile.comp_ticks, tick, __ATOMIC_RELAXED );
         __atomic_add_fetch( &cmem_profile.helper_ticks, tick, __ATOMIC_RELAXED );
@@ -24071,6 +24093,14 @@ static int cmem_bench(void)
         if (wine_nx_cmem_decompress( back, CM_CHUNK, packed + i * CM_STORED_MAX, lengths[i] )) goto done;
         decomp += armGetSystemTick() - tick;
         if (memcmp( back, data + i * CM_CHUNK, CM_CHUNK )) goto done;
+    }
+    /* The fast level too, on one chunk: a zstd that refused it would leave
+     * every chunk of a rush raw. Off without it, never a failure. */
+    {
+        size_t fast = wine_nx_cmem_compress( CMEM_DIRECT | CMEM_FAST, packed, CM_STORED_MAX, data, CM_CHUNK );
+
+        cmem_fast_ok = fast && !wine_nx_cmem_decompress( back, CM_CHUNK, packed, fast ) &&
+                       !memcmp( back, data, CM_CHUNK );
     }
     if (armTicksToNs( comp )) cmem_profile.bench_comp_mbs = size * 1000000000ull / armTicksToNs( comp ) >> 20;
     if (armTicksToNs( decomp )) cmem_profile.bench_decomp_mbs = size * 1000000000ull / armTicksToNs( decomp ) >> 20;
@@ -24164,12 +24194,19 @@ int horizon_cmem_configure( int on, char *line, size_t size )
             snprintf( reason, sizeof(reason), "its thread could not be made (rc=%#x)", rc );
             why = reason;
         }
-        /* The helper on core 2, beside the background on the default core;
-         * without it compression works as before, one thread. */
-        else if (R_FAILED( threadCreate( &cmem_helper_thread, cmem_helper, NULL, NULL, 0x10000, 0x3b, 2 ) ) ||
-                 (R_FAILED( threadStart( &cmem_helper_thread ) ) && (threadClose( &cmem_helper_thread ), 1)))
-            cmem_helper_started = 0;
-        else cmem_helper_started = 1;
+        /* The helper on core 3 at 63, where it takes only what the system
+         * leaves idle -- 61-65 % of core 3 during Mewgenics' load, with cores
+         * 0 to 2 at 85-90 % -- and nothing from the game; a
+         * forwarder without core 3 refuses it, and it goes to core 2 at 59.
+         * The background stays on 0 to 2: its probe holds mapping_mutex, and
+         * on core 3 the system would preempt it holding the lock. Without a
+         * helper compression works as before, one thread. */
+        else if (R_SUCCEEDED( threadCreate( &cmem_helper_thread, cmem_helper, NULL, NULL, 0x10000, 0x3f, 3 ) ) &&
+                 (R_SUCCEEDED( threadStart( &cmem_helper_thread ) ) || (threadClose( &cmem_helper_thread ), 0)))
+            cmem_helper_core = 3;
+        else if (R_SUCCEEDED( threadCreate( &cmem_helper_thread, cmem_helper, NULL, NULL, 0x10000, 0x3b, 2 ) ) &&
+                 (R_SUCCEEDED( threadStart( &cmem_helper_thread ) ) || (threadClose( &cmem_helper_thread ), 0)))
+            cmem_helper_core = 2;
     }
     /* Whatever was made goes back: 4 to 5 MB a game otherwise. */
     if (why) cmem_teardown();
@@ -24181,7 +24218,7 @@ int horizon_cmem_configure( int on, char *line, size_t size )
         __atomic_store_n( &horizon_file_pages_armed, 1, __ATOMIC_RELEASE );
         snprintf( line, size, "[INIT] compressed memory (compress-memory): on=1 algo=zstd-1 chunk=64K "
                   "bench_comp_mbs=%llu bench_decomp_mbs=%llu bench_ratio=%llu.%llu contexts_kb=%llu reserve_mb=%u "
-                  "spare_mb=%u low_mb=%u direct_mb=%u t_hi_s=%llu learned_need_mb=%llu helper_core=%d: only as memory is about to "
+                  "spare_mb=%u low_mb=%u direct_mb=%u t_hi_s=%llu learned_need_mb=%llu helper_core=%d fast_level=%s: only as memory is about to "
                   "run short, memory the game has not touched for a while is compressed, as fast as it grows, and "
                   "unpacked when touched; nothing is written to the card",
                   cmem_profile.bench_comp_mbs, cmem_profile.bench_decomp_mbs, cmem_profile.bench_ratio10 / 10,
@@ -24189,7 +24226,7 @@ int horizon_cmem_configure( int on, char *line, size_t size )
                   (unsigned int)((cmem_reserve_count * CM_CHUNK) >> 20), cmem->spare ? 2 : 0,
                   (unsigned int)(CM_LOW_MIN >> 20), (unsigned int)(CM_DIRECT_BELOW >> 20),
                   (unsigned long long)(cmem_policy.t_hi_ns / CM_SECOND_NS), cmem_learned_need >> 20,
-                  cmem_helper_started ? CMEM_HELPER_CORE : -1 );
+                  cmem_helper_core, cmem_fast_ok ? "-3" : "off" );
     }
     else snprintf( line, size, "[INIT] compressed memory (compress-memory): off%s%s", why ? ": " : "", why ? why : "" );
     return on;
@@ -24231,6 +24268,18 @@ void horizon_cmem_exclude( const void *addr, size_t size )
 
 /* The [CMEM] line, every 10 s beside [FILEPAGE] (runtime.c); counts since the
  * game started. With the switch off it says only on=0. */
+static BOOL cmem_report_lock(void)
+{
+    unsigned int tries;
+
+    for (tries = 0; tries < CMEM_REPORT_TRIES; tries++)
+    {
+        if (!pthread_mutex_trylock( &mapping_mutex )) return TRUE;
+        svcSleepThread( CMEM_REPORT_WAIT_NS );
+    }
+    return FALSE;
+}
+
 int horizon_cmem_report( char *line, size_t size )
 {
     static struct cm_stats st;
@@ -24250,9 +24299,12 @@ int horizon_cmem_report( char *line, size_t size )
         return 1;
     }
     heap = wine_nx_native_heap_free_estimate( &lower );
-    /* Never waits: with mapping_mutex taken, the line says stale=1 and the
+    /* Waits a little, never long: the probe holds mapping_mutex 20 ms at most
+     * and packing lets it go every chunk, so a few milliseconds find it free
+     * -- every [CMEM] of Mewgenics' load said stale=1 while it waited not at
+     * all. Still taken after that, the line says stale=1 and the
      * numbers of the last time it was had (earlier builds printed them as new). */
-    if (!pthread_mutex_trylock( &mapping_mutex ))
+    if (cmem_report_lock())
     {
         size_t i;
 

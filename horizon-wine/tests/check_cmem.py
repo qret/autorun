@@ -267,10 +267,17 @@ def wiring_error_of(t):
     # a helper compresses under pressure only, with a context of its
     # own, outside every lock; nothing waits after the probe in a rush
     helper = function(h, 'static void cmem_helper(')
-    if 'busy = cmem_policy.background && cmem_policy.u >= CMEM_HELPER_U && !cmem_paused( now );' not in helper or \
-            '(void *)(uintptr_t)CMEM_HELPER, &packed );' not in helper or \
+    if 'busy = cmem_policy.background && (cmem_policy.rush || cmem_policy.u >= CMEM_HELPER_U) && !cmem_paused( now );' not in helper or \
+            '(void *)(uintptr_t)(CMEM_HELPER | fast), &packed );' not in helper or \
             helper.index('pthread_mutex_unlock( &mapping_mutex );') > helper.index('cm_job_pack('):
         return 'the helper out of its bounds'
+    if '&& !cmem_policy.assist && !cmem_policy.rush && cmem_profile.free' not in function(h, 'static BOOL cmem_paused('):
+        return 'the thrash pause in a rush'
+    if 'return cmem_fast_ok && (cmem_policy.rush || cmem_policy.assist) ? CMEM_FAST : 0;' not in function(h, 'static int cmem_fast_locked(') or 'cmem_fast_ok = fast && !wine_nx_cmem_decompress(' not in function(h, 'static int cmem_bench(') or             'fast = cmem_fast_locked();' not in helper or 'fast = cmem_fast_locked();' not in function(h, 'static BOOL cmem_round('):
+        return 'the fast level not where it is wanted'
+    conf_helper = function(h, 'int horizon_cmem_configure(')
+    if 'cmem_helper, NULL, NULL, 0x10000, 0x3f, 3 ) )' not in conf_helper or             conf_helper.index('0x3f, 3 ) )') > conf_helper.index('cmem_helper, NULL, NULL, 0x10000, 0x3b, 2 ) )'):
+        return 'the helper not on core 3, or no way back to core 2'
     if 'return cmem_policy.assist ? 0 : cmem_policy.rush ? CM_PACK_RUSH_NS : cmem_policy.min_age_ns;' not in \
             function(h, 'static uint64_t cmem_pack_age(') or \
             'cm_job_take( cmem, now, cmem_pack_age(),' not in function(h, 'static BOOL cmem_round(') or \
@@ -288,7 +295,7 @@ def wiring_error_of(t):
     if arm not in conf or conf.count('__atomic_store_n(') != 2 or 'if (why) on = 0;' not in conf or \
             conf.index('if (why) on = 0;') > conf.index(arm):
         return 'armed without the switch on'
-    if conf.index('if (on && !why)') > conf.index('threadCreate( &cmem_thread') or h.count('threadCreate(') != 2:
+    if conf.index('if (on && !why)') > conf.index('threadCreate( &cmem_thread') or h.count('threadCreate(') != 3:
         return 'the thread made without the switch on'
     if 'calloc( 1, sizeof(*cmem) )' not in conf or conf.index('    if (on && (!wine_nx_cmem_init') > \
             conf.index('calloc( 1, sizeof(*cmem) )'):
@@ -418,10 +425,17 @@ def wiring_error_of(t):
 texts = {'horizon': horizon, 'virtual': virtual, 'runtime': runtime, 'settings': settings_h, 'launcher': launcher}
 assert wiring_error(texts) is None, wiring_error(texts)
 wiring_mutants = {
-    'the helper without pressure': ('horizon', 'busy = cmem_policy.background && cmem_policy.u >= CMEM_HELPER_U && !cmem_paused( now );',
+    'the helper without pressure': ('horizon', 'busy = cmem_policy.background && (cmem_policy.rush || cmem_policy.u >= CMEM_HELPER_U) && !cmem_paused( now );',
                                     'busy = 1;'),
-    'the helper on the background context': ('horizon', '(void *)(uintptr_t)CMEM_HELPER, &packed );',
-                                             '(void *)(uintptr_t)CMEM_BACKGROUND, &packed );'),
+    'the helper on the background context': ('horizon', '(void *)(uintptr_t)(CMEM_HELPER | fast), &packed );',
+                                             '(void *)(uintptr_t)(CMEM_BACKGROUND | fast), &packed );'),
+    # the thrash pause in a rush, the fast level never, the helper off core 3
+    'thrash pause in a rush': ('horizon', '&& !cmem_policy.assist && !cmem_policy.rush && cmem_profile.free',
+                               '&& !cmem_policy.assist && cmem_profile.free'),
+    'never the fast level': ('horizon', '    return cmem_fast_ok && (cmem_policy.rush || cmem_policy.assist) ? CMEM_FAST : 0;', '    return 0;'),
+    'fast level unchecked': ('horizon', '        cmem_fast_ok = fast && !wine_nx_cmem_decompress(', '        cmem_fast_ok = 1 || !wine_nx_cmem_decompress('),
+    'no way back to core 2': ('horizon', 'cmem_helper, NULL, NULL, 0x10000, 0x3b, 2 ) )', 'cmem_helper, NULL, NULL, 0x10000, 0x3b, 9 ) )'),
+    'helper not on core 3': ('horizon', 'cmem_helper, NULL, NULL, 0x10000, 0x3f, 3 ) )', 'cmem_helper, NULL, NULL, 0x10000, 0x3b, 2 ) )'),
     'no wait even without a rush': ('horizon', 'return cmem_policy.assist ? 0 : cmem_policy.rush ? CM_PACK_RUSH_NS : cmem_policy.min_age_ns;', 'return 0;'),
     'full wait in a rush': ('horizon', 'cmem_policy.rush ? CM_PACK_RUSH_NS : cmem_policy.min_age_ns', 'cmem_policy.min_age_ns'),
     'presampled raw not in the pace': ('horizon', 'cm_pace_packed( &cmem_policy, 0, TRUE );', 'cm_pace_packed( &cmem_policy, 0, FALSE );'),
@@ -512,8 +526,10 @@ for field in ('[CMEM] on=1', 'active=', 'active_s=', 'first_active_s=', 'free_mb
 # first_active_s from the game's start, not the console's (an early build printed ticks since boot)
 assert '(pace.first_active_ns - pace.start_ns) / CM_SECOND_NS' in report
 # stale=1 unless the numbers were had just now
-assert report.index('int stale = 1;') < report.index('if (!pthread_mutex_trylock( &mapping_mutex ))') < \
-    report.index('        stale = 0;')
+assert report.index('int stale = 1;') < report.index('if (cmem_report_lock())') < report.index('        stale = 0;')
+# The report waits a little for the lock, bounded, never for good
+report_lock = function(horizon, 'static BOOL cmem_report_lock(')
+assert 'for (tries = 0; tries < CMEM_REPORT_TRIES; tries++)' in report_lock and 'pthread_mutex_lock(' not in report_lock
 # The game's memory: read before compression is configured, kept beside [CMEM].
 configure_site = runtime[runtime.index('runtime_cmem_memory_path_for( target );'):]
 assert configure_site.index('runtime_cmem_memory_load();') < \
@@ -523,7 +539,7 @@ assert '"%.*s.wine-nx-memory.txt"' in function(runtime, 'static void runtime_cme
 assert 'need < runtime_cmem_need_kept + 32' in function(runtime, 'static void runtime_cmem_memory_keep(')
 assert 'cm_pace_init( &cmem_policy, file_pages_now(), cmem_learned_t_hi_ns );' in function(horizon, 'int horizon_cmem_configure(')
 assert report.index('if (!cmem_active())') < report.index('"[CMEM] on=0"')
-assert 'if (!pthread_mutex_trylock( &mapping_mutex ))' in report  # the log never waits
+assert 'if (cmem_report_lock())' in report  # the log waits 25 ms at most, never for good
 init = function(horizon, 'int horizon_cmem_configure(')
 for field in ('algo=zstd-1', 'chunk=64K', 'bench_comp_mbs=', 'bench_decomp_mbs='):
     assert field in init, field
@@ -724,7 +740,7 @@ bench = function(horizon, 'static int cmem_bench(')
 constants = '\n'.join(line for line in header.split('\n') if line.startswith((
     '#define CM_CHUNK ', '#define CM_PAGE ', '#define CM_STORED_MAX ')))
 bench_defines = '\n'.join(line for line in horizon.split('\n') if line.startswith((
-    '#define CMEM_BENCH_CHUNKS', '#define CMEM_DIRECT ')))
+    '#define CMEM_BENCH_CHUNKS', '#define CMEM_DIRECT ', '#define CMEM_FAST ')))
 bench_host = r'''
 #include <stdint.h>
 #include <stdio.h>
@@ -733,6 +749,7 @@ bench_host = r'''
 typedef uint64_t u64;
 ''' + constants + '\n' + bench_defines + r'''
 static struct { unsigned long long bench_comp_mbs, bench_decomp_mbs, bench_ratio10; } cmem_profile;
+static int cmem_fast_ok;
 static u64 ticks;
 static u64 armGetSystemTick( void ) { return ticks += 1000; }
 static u64 armTicksToNs( u64 t ) { return t * 52; }
@@ -744,6 +761,7 @@ int main( void )
 {
     if (wine_nx_cmem_init( NULL )) { printf( "FAIL contexts\n" ); return 1; }
     if (cmem_bench()) { printf( "FAIL the compressor's own check\n" ); return 1; }
+    if (!cmem_fast_ok) { printf( "FAIL the fast level did not pass with the real zstd\n" ); return 1; }
     if (cmem_profile.bench_ratio10 < 20) { printf( "FAIL ratio x%llu/10\n", cmem_profile.bench_ratio10 ); return 1; }
     printf( "compressor check: passes with the real zstd, ratio x%llu.%llu\n",
             cmem_profile.bench_ratio10 / 10, cmem_profile.bench_ratio10 % 10 );
@@ -812,6 +830,7 @@ typedef int BOOL;
 #define TRUE 1
 #define FALSE 0
 #define R_FAILED( rc ) ((rc) != 0)
+#define R_SUCCEEDED( rc ) ((rc) == 0)
 typedef struct { int unused; } Thread, Mutex, CondVar;
 #include "horizon_pool.h"
 #include "horizon_cmem.h"
@@ -840,6 +859,7 @@ static Result threadStart( Thread *t ) { (void)t; if (thread_fail == 2) return 0
 static Result threadClose( Thread *t ) { (void)t; closed++; return 0; }
 static void cmem_worker( void *arg ) { (void)arg; }
 static void cmem_helper( void *arg ) { (void)arg; }
+static int cmem_fast_ok;
 long zstd_live;  /* the compressor's own allocations, cmem_zstd.c built to count them */
 void *test_aligned_alloc( size_t align, size_t size ) { void *p = aligned_alloc( align, size ); if (p) zstd_live++; return p; }
 void test_free( void *p ) { if (p) zstd_live--; free( p ); }
@@ -880,8 +900,8 @@ int main( void )
     created = started = 0;
     assert( horizon_cmem_configure( 1, line, sizeof(line) ) == 1 );
     assert( strstr( line, "on=1" ) && cmem && cmem_on && horizon_file_pages_armed && created == 2 && started == 2 );
-    assert( strstr( line, "helper_core=2" ) && last_core == 2 );  /* the helper last, on core 2 */
-    assert( last_priority <= 0x3b );
+    assert( strstr( line, "helper_core=3" ) && last_core == 3 && last_priority == 0x3f );  /* core 3 at 63 */
+    assert( last_priority <= 0x3b || last_core == 3 );  /* 63 only on core 3 (Horizon) */
     printf( "configuration: the thread at priority %#x on core %d; a refusal leaves nothing behind\n",
             last_priority, last_core );
     return 0;
@@ -975,6 +995,8 @@ static unsigned long long file_pages_ms( unsigned long long ticks ) { return tic
     + 'static BOOL cmem_sysres_high( void ) { cmem_profile.sysres_total = 16384 << 10; return FALSE; }\n' \
     + 'static BOOL cmem_sysres_read( u64 *used, u64 *total ) { *used = 0; *total = cmem_profile.sysres_total = 16384 << 10; return TRUE; }\n' \
     + 'static unsigned long long horizon_memory_refusals = 99999999999ull;\n' \
+    + 'static void svcSleepThread( long long ns ) { (void)ns; }\n' \
+    + function(horizon, 'static BOOL cmem_report_lock(') + '\n' \
     + function(horizon, 'int horizon_cmem_report(') + r'''
 int main( void )
 {
@@ -1102,6 +1124,7 @@ typedef int BOOL;
 #define TRUE 1
 #define FALSE 0
 #define R_FAILED( rc ) ((rc) != 0)
+#define R_SUCCEEDED( rc ) ((rc) == 0)
 #define ENOMEM 12
 static int fail_malloc;
 static unsigned long long code_unmaps __attribute__((unused));  /* horizon.c: aliases taken away ([MEMPOOL]) */
