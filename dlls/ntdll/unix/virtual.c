@@ -291,8 +291,19 @@ static struct list teb_list = LIST_INIT( teb_list );
 #endif
 
 #ifdef _WIN64  /* on 64-bit the page protection bytes use a 2-level table */
+/* A block of the table is one byte a page for 1 << pages_vprot_shift pages,
+ * made the first time anything is mapped in its range. Upstream's 20 makes
+ * each 1 MB and covering 4 GB; on Horizon a program's ranges lie scattered
+ * over the 39-bit space, and Mewgenics had ~100 of them, ~100 MB the program
+ * never sees nor compression can take. 16: 64 KB covering 256 MB,
+ * and 2048 pointers for the 39-bit space. */
+#ifdef __SWITCH__
+static const size_t pages_vprot_shift = 16;
+static const size_t pages_vprot_mask = (1 << 16) - 1;
+#else
 static const size_t pages_vprot_shift = 20;
 static const size_t pages_vprot_mask = (1 << 20) - 1;
+#endif
 static size_t pages_vprot_size;
 static BYTE **pages_vprot;
 #else  /* on 32-bit we use a simple array with one byte per page */

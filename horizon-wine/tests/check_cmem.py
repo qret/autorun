@@ -241,7 +241,7 @@ def wiring_error_of(t):
             end.index('cmem_written_behind_locked( job, packed )') > end.index('cm_store_packed('):
         return 'a chunk written behind compression packed anyway'
     behind = function(h, 'static BOOL cmem_written_behind_locked(')
-    if 'changed = fp_xxh64( job->source, CM_CHUNK ) != packed->check;' not in behind:
+    if 'changed = fp_xxh64( job->source, CM_CHUNK ) != packed->check;' not in behind or             'if (++cmem_behind_turn % CMEM_BEHIND_EVERY) return FALSE;' not in behind:
         return 'the written-behind check reads the copy, not the pages'
     # compaction short of memory -- in the reclaim path first, and in
     # the round under pressure, several segments up to three quarters full
@@ -264,7 +264,7 @@ def wiring_error_of(t):
         return 'the allocation path looks before the game starts'
     # The switch first; a thrash pause stops packing after the compaction.
     if not first_statement(function(h, 'static size_t cmem_reclaim_locked(')).startswith(
-            'if (!cmem_active() || page_out_refilling) return 0;') or \
+            'if (!cmem_active()) return 0;') or             'if (page_out_refilling) return freed;' not in function(h, 'static size_t cmem_reclaim_locked(') or \
             'if (freed >= size || cmem_paused( now ))' not in function(h, 'static size_t cmem_reclaim_locked('):
         return 'compression without the switch'
     # a chunk is sampled while mapped, before it is taken out, and
@@ -447,6 +447,12 @@ def wiring_error_of(t):
 texts = {'horizon': horizon, 'virtual': virtual, 'runtime': runtime, 'settings': settings_h, 'launcher': launcher}
 assert wiring_error(texts) is None, wiring_error(texts)
 wiring_mutants = {
+    # compaction runs while a range comes back; no packing then
+    'nothing while a range comes back': ('horizon', '    if (!cmem_active()) return 0;\n    /* Copying segments together',
+                                         '    if (!cmem_active() || page_out_refilling) return 0;\n    /* Copying segments together'),
+    'packing while a range comes back': ('horizon', '    if (page_out_refilling) return freed;\n', ''),
+    # the trap looks at one chunk in sixteen
+    'trap on every chunk': ('horizon', '    if (++cmem_behind_turn % CMEM_BEHIND_EVERY) return FALSE;\n', ''),
     #
     'written behind ignored': ('horizon', '        else if (cmem_written_behind_locked( job, packed ))' + chr(10) +
                                '            cmem_put_back_locked( mapping, (char *)job->addr, CM_CHUNK, TRUE );' + chr(10), ''),

@@ -20895,6 +20895,7 @@ static size_t cmem_reclaim_locked( size_t size, BOOL may_probe );
 static void *cmem_reserve_take_locked( size_t size );
 static void cmem_forget_locked( void *addr, size_t size );
 static int cmem_put_back_locked( struct horizon_mapping *mapping, char *start, size_t size, BOOL touched );
+static void cmem_note_restore_failed(void);
 static int cmem_restore_locked( struct horizon_mapping *mapping, char *start, size_t size );
 static void file_pages_free_kept( struct horizon_backing *backing );
 static void file_pages_pressure_locked( size_t size );
@@ -22889,7 +22890,10 @@ static int page_out_refill_locked( struct horizon_mapping *mapping, char *start,
     page_out_refilling--;
     if (!backing)
     {
-        __atomic_add_fetch( &file_pages_profile.restore_failed, 1, __ATOMIC_RELAXED );
+        /* Counted where the range came from: a compressed chunk's in [CMEM]
+         * (they went to [FILEPAGE]). */
+        if (kind == PAGE_OUT_STORE) cmem_note_restore_failed();
+        else __atomic_add_fetch( &file_pages_profile.restore_failed, 1, __ATOMIC_RELAXED );
         return -1;
     }
     if (fill( ctx, start, size, backing->heap_addr ))
@@ -23759,6 +23763,8 @@ static int cmem_job_begin( void *ctx, struct cm_job *job )
  * that check compares the store with itself. Such a chunk is mapped back and
  * left alone. Under mapping_mutex. */
 static unsigned long long cmem_behind, cmem_behind_last;
+static unsigned int cmem_behind_turn;
+#define CMEM_BEHIND_EVERY 16   /* one chunk in this many is looked at: a hash of 64 KB under the lock each */
 
 static BOOL cmem_written_behind_locked( const struct cm_job *job, const struct cm_packed *packed )
 {
@@ -23766,6 +23772,10 @@ static BOOL cmem_written_behind_locked( const struct cm_job *job, const struct c
     BOOL changed;
     size_t i;
 
+    /* A device or a service writing behind compression does so again and
+     * again; one chunk in sixteen finds it at a sixteenth of the cost
+     * (all of them cost ~1.5-2 s of mapping_mutex a run). */
+    if (++cmem_behind_turn % CMEM_BEHIND_EVERY) return FALSE;
     if (packed->kind == CM_PACK_DATA) changed = fp_xxh64( job->source, CM_CHUNK ) != packed->check;
     else if (packed->kind == CM_PACK_SAME)
     {
@@ -23862,6 +23872,11 @@ static int cmem_pack_locked( uint64_t min_age, uint64_t now, size_t *freed )
  * holding 272-277 MB: segments over half full were never copied,
  * and a round copied one at most. Copying a chunk is a memcpy, far cheaper
  * than compressing one. Under mapping_mutex. */
+static void cmem_note_restore_failed(void)
+{
+    __atomic_add_fetch( &cmem_profile.restore_failed, 1, __ATOMIC_RELAXED );
+}
+
 static size_t cmem_compact_locked( size_t want, BOOL short_of_memory )
 {
     size_t max_live = short_of_memory ? CM_COMPACT_LIVE_SHORT : CM_SEGMENT / 2;
@@ -23885,10 +23900,13 @@ static size_t cmem_reclaim_locked( size_t size, BOOL may_probe )
     uint64_t now = armTicksToNs( start );
     size_t freed = 0, got;
 
-    if (!cmem_active() || page_out_refilling) return 0;
+    if (!cmem_active()) return 0;
     /* Copying segments together frees memory without unpacking anything, so
-     * it goes first and even in a thrash pause. */
+     * it goes first, even in a thrash pause, and even while a range comes
+     * back (page_out_refilling): it gives no pages up, and a chunk unpacked
+     * for a touch found no room without it. */
     freed = cmem_compact_locked( size, TRUE );
+    if (page_out_refilling) return freed;
     if (freed >= size || cmem_paused( now ))
     {
         elapsed = armGetSystemTick() - start;
@@ -24402,15 +24420,16 @@ int horizon_memory_map_report( char *line, size_t size )
 
     /* Every 30 s, not every 10: the walk held the lock up to 55 ms in an earlier build. */
     if (last && armTicksToNs( start - last ) < 29000000000ull) return 0;
-    last = start;
 
     /* As [CMEM] waits (cmem_report_lock): a little, never long, and never
-     * for a lock its caller might hold; not had, no line. */
+     * for a lock its caller might hold; not had, no line, and the next look
+     * tries again. */
     for (tries = 0; pthread_mutex_trylock( &mapping_mutex ); tries++)
     {
         if (tries >= 25) return 0;
         svcSleepThread( 1000000 );
     }
+    last = start;
     for (entry = rb_head( mappings.root ); entry; entry = rb_next( entry ))
     {
         const struct horizon_mapping *mapping = RB_ENTRY_VALUE( entry, const struct horizon_mapping, entry );
