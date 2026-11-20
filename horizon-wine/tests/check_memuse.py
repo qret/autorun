@@ -106,6 +106,8 @@ void wine_nx_native_spill_stats( unsigned int *slabs, unsigned long long *alloca
 uint64_t wine_nx_box64_arena_bytes = 16ull << 20;
 /* [FILEPAGE], written after [MEMUSE], is check_file_pages.py's. */
 static int horizon_file_pages_report( char *text, size_t size ) { (void)text; (void)size; return 0; }
+/* [KMAP], the kernel's map, needs the kernel: none here. */
+static int runtime_kernel_map( char *line, size_t size ) { (void)line; (void)size; return 0; }
 static int horizon_cmem_report( char *text, size_t size ) { (void)text; (void)size; return 0; }
 static void runtime_cmem_memory_keep( void ) {}
 static char line[1024];
