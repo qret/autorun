@@ -41,10 +41,6 @@ typedef int BOOL;
 #define horizon_trace(...) ((void)0)
 #define HORIZON_POOL_PAGE 4096
 #define HORIZON_POOL_ARENA ((size_t)2 * 1048576)
-/* First-touch commits from 4 MB are check_cmem.py's: none here. */
-static unsigned long long lazy_commits __attribute__((unused)), lazy_commit_bytes __attribute__((unused)), lazy_chunks_mapped __attribute__((unused));
-static int lazy_mark(const void *p, size_t size, int set) { (void)p; (void)size; (void)set; return 0; }
-static BOOL lazy_commit_wanted(const void *p, size_t size, int prot) { (void)p; (void)prot; return size >= ((size_t)256 << 20); }
 
 enum horizon_section_state { SECTION_NONE, SECTION_ALIASED, SECTION_HOLE, SECTION_ANCHOR, SECTION_NATIVE };
 struct horizon_backing { struct { int detached; } swap; int swap_excluded; };

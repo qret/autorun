@@ -79,10 +79,8 @@ static pthread_mutex_t mapping_mutex = PTHREAD_MUTEX_INITIALIZER;
 static pthread_mutex_t file_pages_mutex = PTHREAD_MUTEX_INITIALIZER;
 static struct fp_store file_pages;
 static struct horizon_swap_index file_pages_index;
-static struct horizon_swap_index lazy_index;   /* memory committed on first touch: none here */
 static int cmem_on = 1, index_all;
 unsigned long long horizon_file_pages_freed_bytes;
-unsigned long long horizon_lazy_anon_live;
 static unsigned int resident_calls;
 static BOOL file_pages_active( void ) { return FALSE; }
 static BOOL cmem_active( void ) { return cmem_on; }

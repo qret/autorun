@@ -44,10 +44,6 @@ typedef struct { u64 addr, size; u32 type, perm, attr; } MemoryInfo;
 #define MAP_PRIVATE 2
 #define MAP_ANON 0x20
 #define HORIZON_POOL_ARENA (2 * 1024 * 1024ul)
-/* First-touch commits from 4 MB are check_cmem.py's: none here. */
-static unsigned long long lazy_commits __attribute__((unused)), lazy_commit_bytes __attribute__((unused)), lazy_chunks_mapped __attribute__((unused));
-static int lazy_mark(const void *p, size_t size, int set) { (void)p; (void)size; (void)set; return 0; }
-static BOOL lazy_commit_wanted(const void *p, size_t size, int prot) { (void)p; (void)prot; return size >= ((size_t)256 << 20); }
 #define MemType_Unmapped 0
 #define R_SUCCEEDED(result) ((result) == 0)
 typedef struct { uintptr_t start, end; int used; } VirtmemReservation;

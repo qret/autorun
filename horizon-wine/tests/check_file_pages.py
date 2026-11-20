@@ -253,10 +253,7 @@ for symbol in ours:
     assert f'__wrap_{symbol}(' in native, symbol
 assert cmake.index('if(WINE_NX_SWAP_POC)') < cmake.index('source/file_pages_native.c') < \
     cmake.index('target_sources(wine-nx-runtime PRIVATE source/file_pages_io.c)')
-# Given up pages, or memory committed on first touch: the calls
-# file pages make themselves are left alone either way.
-assert ('return (__atomic_load_n( &horizon_file_pages_freed_bytes, __ATOMIC_ACQUIRE ) ||\n'
-        '            __atomic_load_n( &horizon_lazy_anon_live, __ATOMIC_ACQUIRE )) && !wine_nx_file_pages_io;') in native
+assert 'return __atomic_load_n( &horizon_file_pages_freed_bytes, __ATOMIC_ACQUIRE ) && !wine_nx_file_pages_io;' in native
 
 
 # Armed: until a game starts with file pages on, nothing of them runs.

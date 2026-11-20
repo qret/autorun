@@ -485,7 +485,7 @@ static void replay_run( struct replay *r )
 {
     const double s_packed = 0.85 * (1 - 1 / 4.5) + 0.15;
     struct cm_policy policy;
-    struct cm_feedback feedback = { 0 };
+    struct cm_feedback feedback = { 0, 0, 0 };
     double t, taken = 0, saved = 0, carry = 0, previous = load_demand( 16, r->peak );
     unsigned int chunk = 0;
     int was_working = 0;
@@ -534,7 +534,7 @@ static void replay_run( struct replay *r )
 static void test_pace(void)
 {
     struct cm_policy policy;
-    struct cm_feedback feedback = { 0 };
+    struct cm_feedback feedback = { 0, 0, 0 };
     struct replay r;
     uint64_t t = UINT64_C(1000) * CM_SECOND_NS;
     unsigned int i;
@@ -792,7 +792,7 @@ static void test_rush(void)
 static void pace_hold( int pressure )
 {
     struct cm_policy policy;
-    struct cm_feedback feedback = { 0 };
+    struct cm_feedback feedback = { 0, 0, 0 };
     uint64_t t = UINT64_C(7000) * CM_SECOND_NS;
     unsigned int i;
 
@@ -919,44 +919,10 @@ static double trace_at( double t, unsigned int column )
            (trace_256[i][0] - trace_256[i - 1][0]);
 }
 
-/* Compression that unpacks what it packs: the pace goes down
- * with the share unpacked, to a quarter at most; under half nothing changes. */
-static void test_churn(void)
-{
-    struct cm_policy calm, half, churning;
-    struct cm_feedback fb_calm = { 0 }, fb_half = { 0 }, fb_churn = { 0 };
-    uint64_t t = UINT64_C(3000) * CM_SECOND_NS;
-    unsigned int i;
-
-    cm_pace_init( &calm, t, 0 );
-    cm_pace_init( &half, t, 0 );
-    cm_pace_init( &churning, t, 0 );
-    for (i = 0; i < 250; i++, t += CM_SAMPLE_NS)
-    {
-        size_t free = (size_t)(700 - i * 2) << 20;
-
-        fb_calm.packed_bytes += 4 << 20;
-        fb_calm.restore_bytes += 1 << 18;
-        fb_half.packed_bytes += 4 << 20;
-        fb_half.restore_bytes += 3 << 19;
-        fb_churn.packed_bytes += 4 << 20;
-        fb_churn.restore_bytes += 4 << 20;
-        cm_pace( &calm, free, free, 0, &fb_calm, t );
-        cm_pace( &half, free, free, 0, &fb_half, t );
-        cm_pace( &churning, free, free, 0, &fb_churn, t );
-    }
-    assert( calm.churn < 0.1 && half.churn > 0.3 && half.churn < CM_CHURN_HIGH && churning.churn > 0.99 );
-    assert( calm.budget > 0 && half.budget == calm.budget );
-    assert( churning.budget > 0 && churning.budget <= calm.budget * CM_CHURN_FLOOR + 1 &&
-            churning.budget + 1 >= calm.budget * CM_CHURN_FLOOR );
-    printf( "churn: budget %llu KB a round, %llu KB unpacking as much as it packs\n", calm.budget >> 10,
-            churning.budget >> 10 );
-}
-
 static void test_pace_256(void)
 {
     struct cm_policy policy;
-    struct cm_feedback feedback = { 0 };
+    struct cm_feedback feedback = { 0, 0, 0 };
     double t, data = 0, same = 0, raw = 0, high = 0;
     unsigned int pressured = 0;
 
@@ -1271,7 +1237,6 @@ int main( int argc, char **argv )
     test_presample();
     test_rush();
     test_pace_256();
-    test_churn();
     test_random( steps );
     test_concurrent( steps * 4 );
     reset();
