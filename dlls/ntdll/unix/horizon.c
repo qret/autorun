@@ -23332,6 +23332,7 @@ extern size_t wine_nx_native_heap_free_estimate( size_t *lower_bound );
 #define CMEM_REPORT_TRIES     25                    /* [CMEM] waits for mapping_mutex this many times ... */
 #define CMEM_REPORT_WAIT_NS   1000000ull            /* ... this long each, before it says stale=1 */
 #define CMEM_HELPER_U         0.5                   /* the helper packs from this pressure on */
+#define CMEM_COMPACT_SEGMENTS 4                     /* short of memory, segments copied together a round at most */
 #define CMEM_IDLE_MAX_NS      2000000000ull         /* nothing cold: the background rests up to this ... */
 #define CMEM_IDLE_RUSH_NS     500000000ull          /* ... and up to this in a rush */
 #define CMEM_PROBE_NS         4000000ull            /* probing a round takes at most this, without pressure ... */
@@ -23785,13 +23786,47 @@ static int cmem_pack_locked( uint64_t min_age, uint64_t now, size_t *freed )
  * a second old first, then chunks of backings a second old, by age alone
  * (Linux's direct reclaim). may_probe is FALSE where nothing may be allocated
  * (the runtime's heap refused). Never while a range comes back. */
+/* Segments of compressed bytes copied together, the arenas freed going back
+ * to the pool the backings come from: at most want bytes of them (0, a
+ * round's worth). Short of memory -- a rush by pressure, the allocating
+ * threads helping, an allocation refused -- segments up to three quarters
+ * full go too, several at a time. Two earlier builds ended with 420-450 MB of segments
+ * holding 272-277 MB: segments over half full were never copied,
+ * and a round copied one at most. Copying a chunk is a memcpy, far cheaper
+ * than compressing one. Under mapping_mutex. */
+static size_t cmem_compact_locked( size_t want, BOOL short_of_memory )
+{
+    size_t max_live = short_of_memory ? CM_COMPACT_LIVE_SHORT : CM_SEGMENT / 2;
+    unsigned int segments = short_of_memory ? CMEM_COMPACT_SEGMENTS : 1, i;
+    size_t freed = 0;
+
+    for (i = 0; i < segments && (!want || freed < want); i++)
+    {
+        int released;
+
+        cm_compact_below( cmem, max_live, &released );
+        if (!released) break;
+        freed += CM_SEGMENT;
+    }
+    return freed;
+}
+
 static size_t cmem_reclaim_locked( size_t size, BOOL may_probe )
 {
     u64 start = armGetSystemTick(), deadline = start + armNsToTicks( FILE_PAGES_BUDGET_NS ), elapsed;
     uint64_t now = armTicksToNs( start );
     size_t freed = 0, got;
 
-    if (!cmem_active() || page_out_refilling || cmem_paused( now )) return 0;
+    if (!cmem_active() || page_out_refilling) return 0;
+    /* Copying segments together frees memory without unpacking anything, so
+     * it goes first and even in a thrash pause. */
+    freed = cmem_compact_locked( size, TRUE );
+    if (freed >= size || cmem_paused( now ))
+    {
+        elapsed = armGetSystemTick() - start;
+        __atomic_add_fetch( &cmem_profile.direct_ticks, elapsed, __ATOMIC_RELAXED );
+        return freed;
+    }
     while (freed < size && armGetSystemTick() < deadline)
     {
         if (cmem_pack_locked( CM_DIRECT_AGE_NS, now, &got ))
@@ -23966,7 +24001,8 @@ static BOOL cmem_round( u64 *sleep_ns )
         else freed += cmem_job_end_locked( &job, &packed, cmem_background_out, file_pages_now() );
         done += CM_CHUNK;
     }
-    if (background && !releasing_everything) cm_compact( cmem );
+    if (background && !releasing_everything)
+        freed += cmem_compact_locked( 0, cmem_policy.u >= CM_RUSH_U || cmem_policy.assist );
     cm_expire( cmem, now, 256, &cmem_expire_cursor );
     /* Arenas emptied go back to the heap, whole: the runtime's heap and
      * HORIZON_LAZY_MAPPING_CHUNK need them so. */

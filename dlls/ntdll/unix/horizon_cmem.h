@@ -54,6 +54,7 @@
 #define CM_SEGMENT              ((size_t)2 * 1048576) /* one arena of the page pool */
 #define CM_SLOT                 64
 #define CM_MAX_SEGMENTS         2048                  /* 4 GB of compressed bytes */
+#define CM_COMPACT_LIVE_SHORT   (CM_SEGMENT * 3 / 4)  /* short of memory, segments this full are copied together too */
 #define CM_SECOND_NS            UINT64_C(1000000000)
 #define CM_PROBE_AGE_NS         (UINT64_C(5) * CM_SECOND_NS)   /* untouched this long after a probe: cold */
 #define CM_DIRECT_AGE_NS        (UINT64_C(1) * CM_SECOND_NS)   /* below CM_DIRECT_BELOW, by age alone */
@@ -929,18 +930,20 @@ static inline unsigned int cm_forget( struct cm_store *store, uintptr_t addr, si
     return forgotten;
 }
 
-/* Copies what is live in the least used segment, if less than half of it is,
- * into the open one, and gives it back. Returns the bytes copied. */
-static inline size_t cm_compact( struct cm_store *store )
+/* Copies what is live in the least used segment, if less than max_live of it
+ * is, into the open one, and gives it back (*released). Returns the bytes
+ * copied. */
+static inline size_t cm_compact_below( struct cm_store *store, size_t max_live, int *released )
 {
     unsigned int i, best = CM_MAX_SEGMENTS;
     struct cm_chunk *chunk, *next;
     size_t copied = 0;
 
+    *released = 0;
     for (i = 0; i < store->segment_count; i++)
     {
         const struct cm_segment *seg = &store->segments[i];
-        if (!seg->base || (int)i == store->open || seg->live * 2 >= CM_SEGMENT) continue;
+        if (!seg->base || (int)i == store->open || seg->live >= max_live) continue;
         if (best == CM_MAX_SEGMENTS || seg->live < store->segments[best].live) best = i;
     }
     if (best == CM_MAX_SEGMENTS) return 0;
@@ -960,9 +963,20 @@ static inline size_t cm_compact( struct cm_store *store )
         copied += chunk->length;
     }
     if (store->segments[best].base && !store->segments[best].live && (int)best != store->open)
+    {
         cm_segment_release( store, best );
+        *released = 1;
+    }
     store->st.compacted_bytes += copied;
     return copied;
+}
+
+/* Segments less than half full are copied together as the background goes. */
+static inline size_t cm_compact( struct cm_store *store )
+{
+    int released;
+
+    return cm_compact_below( store, CM_SEGMENT / 2, &released );
 }
 
 /* Forgets up to budget records left alone whose time ran out, from cursor on. */

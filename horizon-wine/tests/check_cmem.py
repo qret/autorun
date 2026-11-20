@@ -55,6 +55,9 @@ print(result.stdout, end='')
 assert result.returncode == 0, result.stdout + result.stderr
 
 mutants = {
+    # short of memory, segments up to three quarters full are copied together
+    'no compaction past half': ('#define CM_COMPACT_LIVE_SHORT   (CM_SEGMENT * 3 / 4)',
+                                '#define CM_COMPACT_LIVE_SHORT   (CM_SEGMENT / 2)'),
     # a game that ran short waits for the pressure to rush
     'rush by pressure alone': ('    policy->rush = policy->u >= CM_RUSH_U || (policy->learned && policy->background);',
                                '    policy->rush = policy->u >= CM_RUSH_U;'),
@@ -232,6 +235,15 @@ def wiring_error(t):
 
 def wiring_error_of(t):
     h, v, rt, st, la = t['horizon'], t['virtual'], t['runtime'], t['settings'], t['launcher']
+    # compaction short of memory -- in the reclaim path first, and in
+    # the round under pressure, several segments up to three quarters full
+    reclaim = function(h, 'static size_t cmem_reclaim_locked(')
+    if 'freed = cmem_compact_locked( size, TRUE );' not in reclaim or \
+            reclaim.index('freed = cmem_compact_locked( size, TRUE );') > reclaim.index('cmem_pack_locked('):
+        return 'no compaction before an allocation is refused'
+    if 'freed += cmem_compact_locked( 0, cmem_policy.u >= CM_RUSH_U || cmem_policy.assist );' not in function(h, 'static BOOL cmem_round(') or \
+            'size_t max_live = short_of_memory ? CM_COMPACT_LIVE_SHORT : CM_SEGMENT / 2;' not in function(h, 'static size_t cmem_compact_locked('):
+        return 'compaction not stepped up short of memory'
     # Before the game starts nothing runs: one word tested, first.
     if not first_statement(function(h, 'static void cmem_mark(')).startswith(
             'if (!__atomic_load_n( &cmem_on, __ATOMIC_RELAXED ) || !size) return;'):
@@ -242,8 +254,10 @@ def wiring_error_of(t):
     if not first_statement(function(h, 'static void cmem_pressure_locked(')).startswith(
             'if (!cmem_active() || page_out_refilling) return;'):
         return 'the allocation path looks before the game starts'
-    if 'if (!cmem_active() || page_out_refilling || cmem_paused( now )) return 0;' not in \
-            function(h, 'static size_t cmem_reclaim_locked('):
+    # The switch first; a thrash pause stops packing after the compaction.
+    if not first_statement(function(h, 'static size_t cmem_reclaim_locked(')).startswith(
+            'if (!cmem_active() || page_out_refilling) return 0;') or \
+            'if (freed >= size || cmem_paused( now ))' not in function(h, 'static size_t cmem_reclaim_locked('):
         return 'compression without the switch'
     # a chunk is sampled while mapped, before it is taken out, and
     # a run stays inside one 2 MB window of its destination and its source.
@@ -425,6 +439,10 @@ def wiring_error_of(t):
 texts = {'horizon': horizon, 'virtual': virtual, 'runtime': runtime, 'settings': settings_h, 'launcher': launcher}
 assert wiring_error(texts) is None, wiring_error(texts)
 wiring_mutants = {
+    #
+    'no compaction in the reclaim path': ('horizon', '    freed = cmem_compact_locked( size, TRUE );\n', '    freed = 0;\n'),
+    'compaction in the round never short': ('horizon', 'freed += cmem_compact_locked( 0, cmem_policy.u >= CM_RUSH_U || cmem_policy.assist );',
+                                            'freed += cmem_compact_locked( 0, FALSE );'),
     'the helper without pressure': ('horizon', 'busy = cmem_policy.background && (cmem_policy.rush || cmem_policy.u >= CMEM_HELPER_U) && !cmem_paused( now );',
                                     'busy = 1;'),
     'the helper on the background context': ('horizon', '(void *)(uintptr_t)(CMEM_HELPER | fast), &packed );',

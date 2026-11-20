@@ -434,6 +434,44 @@ static void test_room_and_compaction(void)
     printf( "compaction: %llu bytes copied, %u segments allocated\n", store.st.compacted_bytes, segment_allocs );
 }
 
+/* Short of memory, segments up to three quarters full are copied together too
+ * (early builds ended with 420-450 MB of segments for 272-277 MB):
+ * two thirds live, the rule of half leaves them, this one frees some. */
+static void test_compact_short(void)
+{
+    unsigned int c, stored = 0, rounds = 0;
+    size_t half, after;
+    int released;
+
+    reset();
+    for (c = 32; c < CHUNKS; c++)
+    {
+        size_t i;
+        unsigned char *at = guest + (size_t)c * CM_CHUNK;
+        for (i = 0; i < CM_CHUNK; i++) at[i] = (unsigned char)(i % 1024 < 600 ? rnd() : (i / 512) ^ c);
+        memcpy( shadow + (size_t)c * CM_CHUNK, at, CM_CHUNK );
+        assert( probe( c ) );
+    }
+    now += CM_PROBE_AGE_NS;
+    while (pack_one( CM_PROBE_AGE_NS, 0 )) stored++;
+    assert( stored == CHUNKS - 32 && store.segment_count >= 3 );
+    for (c = 32; c < CHUNKS; c++)
+    {
+        unsigned int p;
+
+        if (c % 5 >= 2) continue;   /* two of five back: segments three fifths live */
+        for (p = 0; p < CM_CHUNK_PAGES; p++) fault( c * CM_CHUNK_PAGES + p );   /* all of it back */
+    }
+    while (cm_compact( &store )) {}
+    half = store.segment_bytes;
+    do cm_compact_below( &store, CM_COMPACT_LIVE_SHORT, &released ); while (released && ++rounds < 64);
+    after = store.segment_bytes;
+    assert( rounds >= 1 && after < half );
+    check_all();
+    printf( "compaction short of memory: %zu KB of segments after the rule of half, %zu KB after, %u segments freed\n",
+            half >> 10, after >> 10, rounds );
+}
+
 static void test_thrash(void)
 {
     unsigned int i;
@@ -1230,6 +1268,7 @@ int main( int argc, char **argv )
     test_mismatch_and_parts();
     test_touch_wins();
     test_room_and_compaction();
+    test_compact_short();
     test_thrash();
     test_pace();
     test_sample();
