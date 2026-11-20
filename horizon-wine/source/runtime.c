@@ -1916,7 +1916,7 @@ static void runtime_report_interpreter(void)
         {
             extern void wine_nx_thread_report( void );
             extern void horizon_memory_pool_stats( char *buffer, size_t size );
-            char pool_stats[512];  /* ~380 characters with large counts */
+            char pool_stats[640];  /* ~450 characters with large counts */
             horizon_memory_pool_stats( pool_stats, sizeof(pool_stats) );
             log_line( "%s", pool_stats );
             wine_nx_thread_report();

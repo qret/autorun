@@ -50,6 +50,10 @@ fixture = r'''
 typedef int BOOL;
 #define TRUE 1
 #define FALSE 0
+/* First-touch commits from 4 MB are check_cmem.py's: none here. */
+static unsigned long long lazy_commits __attribute__((unused)), lazy_commit_bytes __attribute__((unused)), lazy_chunks_mapped __attribute__((unused));
+static int lazy_mark(const void *p, size_t size, int set) { (void)p; (void)size; (void)set; return 0; }
+static BOOL lazy_commit_wanted(const void *p, size_t size, int prot) { (void)p; (void)prot; return size >= ((size_t)256 << 20); }
 typedef unsigned long ULONG_PTR;
 typedef unsigned int u32;
 typedef unsigned long long u64;

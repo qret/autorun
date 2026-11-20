@@ -1022,6 +1022,8 @@ static inline void cm_expire( struct cm_store *store, uint64_t now, unsigned int
 #define CM_HOT_HIGH             0.3                   /* soft faults per chunk probed: the probe waits twice as long */
 #define CM_HOT_LOW              0.1
 #define CM_STALL_SHARE          0.01                  /* unpacking and helping over 1 % of the time: half the pace */
+#define CM_CHURN_HIGH           0.5                   /* unpacked per byte packed: compressing what is in use ... */
+#define CM_CHURN_FLOOR          0.25                  /* ... slows the pace down to this share of it */
 #define CM_LEARN_SPEED          (70.0 * 1048576)      /* one compressor on a busy console, bytes a second */
 #define CM_DEMAND_MAX           (8.0 * 1073741824)    /* a sample of demand, bytes a second, at most */
 
@@ -1029,6 +1031,7 @@ static inline void cm_expire( struct cm_store *store, uint64_t now, unsigned int
 struct cm_feedback
 {
     unsigned long long soft_faults, probed, stall_ns;
+    unsigned long long packed_bytes, restore_bytes;   /* compressed, unpacked */
 };
 
 struct cm_policy
@@ -1050,6 +1053,7 @@ struct cm_policy
     uint64_t window_ns;
     struct cm_feedback window;
     double hot;                 /* soft faults per chunk probed, the last window */
+    double churn;               /* bytes unpacked per byte compressed, the last window */
     unsigned long long need;    /* most memory compression had to give, over the floor */
     size_t learned;             /* from a run before that ran short: free memory kept above the watermarks */
     uint64_t active_ns, active_since_ns, first_active_ns;
@@ -1173,8 +1177,11 @@ static inline int cm_pace( struct cm_policy *policy, size_t free, size_t heap_fr
         unsigned long long probed = feedback->probed - policy->window.probed;
         unsigned long long soft = feedback->soft_faults - policy->window.soft_faults;
         unsigned long long stall = feedback->stall_ns - policy->window.stall_ns;
+        unsigned long long packed = feedback->packed_bytes - policy->window.packed_bytes;
+        unsigned long long unpacked = feedback->restore_bytes - policy->window.restore_bytes;
 
         policy->hot = probed ? (double)soft / probed : 0;
+        policy->churn = packed ? (double)unpacked / packed : 0;
         if (policy->hot > CM_HOT_HIGH && policy->age_shift < 4) policy->age_shift++;
         else if (policy->hot < CM_HOT_LOW) policy->age_shift = 0;
         policy->halved = (double)stall > CM_STALL_SHARE * (double)(now - policy->window_ns);
@@ -1206,6 +1213,18 @@ static inline int cm_pace( struct cm_policy *policy, size_t free, size_t heap_fr
         if (gap > budget) budget = gap;
     }
     if (policy->halved && policy->u < 1 && time_left >= CM_T_LO_NS) budget /= 2;
+    /* Most of what is compressed comes straight back: what is cold is out,
+     * and going on takes what the program uses. Mewgenics on a console at
+     * 612 MHz kept 1.4 GB out from 86 s on while compression
+     * packed 3 GB and unpacked 1.5 GB of it -- processor time the load
+     * needed. The pace goes down as the share unpacked goes up; the
+     * allocating threads still help (cm_assist_bytes), since a refusal is
+     * worse than an unpack. */
+    if (policy->churn > CM_CHURN_HIGH)
+    {
+        double keep = 1 - policy->churn;
+        budget *= keep > CM_CHURN_FLOOR ? keep : CM_CHURN_FLOOR;
+    }
     if (!policy->background || budget < 0) budget = 0;
     policy->budget = (unsigned long long)(budget * CM_SAMPLE_NS / CM_SECOND_NS);
     age = (double)CM_PROBE_AGE_NS * (1 - policy->u) + (double)CM_PROBE_AGE_LOW_NS * policy->u;

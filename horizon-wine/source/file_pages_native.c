@@ -29,6 +29,7 @@
 #include "swap_ipc.h"
 
 extern unsigned long long horizon_file_pages_freed_bytes;
+extern unsigned long long horizon_lazy_anon_live;
 extern int horizon_file_pages_enabled(void);
 extern int horizon_file_pages_resident( const void *addr, size_t size );
 extern int horizon_file_pages_exclude( const void *addr, size_t size );
@@ -38,9 +39,12 @@ extern int horizon_file_pages_armed;
 #define ARMED() __builtin_expect( __atomic_load_n( &horizon_file_pages_armed, __ATOMIC_RELAXED ), 0 )
 #define SLOW __attribute__((noinline, cold))
 
+/* Pages given up, or memory committed on first touch and maybe not touched
+ * yet (horizon.c, lazy_commit_wanted): either fails a call that is handed it. */
 static int any_given_up(void)
 {
-    return __atomic_load_n( &horizon_file_pages_freed_bytes, __ATOMIC_ACQUIRE ) && !wine_nx_file_pages_io;
+    return (__atomic_load_n( &horizon_file_pages_freed_bytes, __ATOMIC_ACQUIRE ) ||
+            __atomic_load_n( &horizon_lazy_anon_live, __ATOMIC_ACQUIRE )) && !wine_nx_file_pages_io;
 }
 
 static int resident_buffer( void *context, const void *addr, size_t size )

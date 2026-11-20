@@ -8,7 +8,7 @@ import tempfile
 root = Path(__file__).resolve().parents[2]
 source = (root / 'dlls/ntdll/unix/horizon.c').read_text()
 start = source.index('static int add_reservation_mapping_locked(')
-end = source.index('\n#define HORIZON_LAZY_MAPPING_MIN', start)
+end = source.index('\nstatic int add_lazy_mapping_locked(', start)
 fixture = r'''
 #include <assert.h>
 #include <errno.h>

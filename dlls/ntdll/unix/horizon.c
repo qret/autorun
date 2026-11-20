@@ -4183,6 +4183,9 @@ extern unsigned int horizon_lazy_file_views, horizon_lazy_file_chunks;
  * the probes of compression and file pages), and those made under 2 MB: what
  * the kernel's resource goes on ([MEMPOOL]). Under mapping_mutex. */
 static unsigned long long code_maps, code_maps_small, code_unmaps;
+/* Memory committed on first touch (lazy_commit_wanted): ranges and bytes so
+ * committed, chunks mapped as they were touched. Under mapping_mutex. */
+static unsigned long long lazy_commits, lazy_commit_bytes, lazy_chunks_mapped;
 
 void horizon_memory_pool_stats( char *buffer, size_t size )
 {
@@ -4198,7 +4201,7 @@ void horizon_memory_pool_stats( char *buffer, size_t size )
               " mapping_heap=%zu section_views=%llu"
               " anchors=%u anchor_mb=%llu section_failures=%u file_views_on_demand=%u file_chunks_read=%u"
               " refused_sources=%llu refused_held=%u code_maps=%llu code_maps_small=%llu code_unmaps=%llu"
-              " sysres_kb=%llu/%llu",
+              " sysres_kb=%llu/%llu lazy_commits=%llu lazy_commit_mb=%llu lazy_chunks=%llu",
               (backing_pages.active_arenas + section_pages.active_arenas) * 2,
               (backing_pages.peak_arenas + section_pages.peak_arenas) * 2,
               backing_pages.reclaims + section_pages.reclaims,
@@ -4209,7 +4212,8 @@ void horizon_memory_pool_stats( char *buffer, size_t size )
               section_view_maps, section_anchors,
               section_anchor_bytes >> 20, section_failures, horizon_lazy_file_views, horizon_lazy_file_chunks,
               refused_source_total, refused_source_count, code_maps, code_maps_small, code_unmaps,
-              (unsigned long long)sysres_used >> 10, (unsigned long long)sysres_total >> 10 );
+              (unsigned long long)sysres_used >> 10, (unsigned long long)sysres_total >> 10,
+              lazy_commits, lazy_commit_bytes >> 20, lazy_chunks_mapped );
     pthread_mutex_unlock( &section_pages_mutex );
     pthread_mutex_unlock( &mapping_mutex );
 }
@@ -20770,6 +20774,44 @@ static int file_pages_on;
 static pthread_mutex_t file_pages_mutex = PTHREAD_MUTEX_INITIALIZER;
 static struct fp_store file_pages;
 static struct horizon_swap_index file_pages_index;   /* the pages given up, for checks without a lock */
+/* Memory committed on first touch (add_lazy_mapping_locked): a reservation
+ * the program may use, mapped a chunk at a time as it is touched. What a
+ * system call or a device is handed there is mapped first, as given up pages
+ * are (horizon_file_pages_resident): a service writes without faulting. The
+ * index holds every such range, a few more at worst, never fewer; the word
+ * says there ever was one, for the wrappers' one load (file_pages_native.c). */
+static struct horizon_swap_index lazy_index;
+unsigned long long horizon_lazy_anon_live;
+
+/* Marked before the range can be touched; -1 when the index could not take
+ * it, and the caller commits as before. Under mapping_mutex. */
+static int lazy_mark( const void *addr, size_t size, int set )
+{
+    if (set) __atomic_store_n( &horizon_lazy_anon_live, 1, __ATOMIC_RELEASE );
+    else if (!__atomic_load_n( &horizon_lazy_anon_live, __ATOMIC_RELAXED )) return 0;
+    return swap_index_update( &lazy_index, (uintptr_t)addr, size, set );
+}
+
+/* Anonymous memory from this size on is committed on first touch, a chunk
+ * at a time. From 256 MB it always was; with compression on (which arms the
+ * wrappers that map a range before a system call uses it), from 4 MB too:
+ * Mewgenics commits 4.1 GB on a PC and never touches 0.5-0.7 GB of it --
+ * pools of 32 to 88 MB left empty -- where every byte committed
+ * was taken and zeroed at once here. Below 4 GB stays as it was: the 32-bit
+ * window aliases its memory (wine_nx_window_address), which a reservation
+ * has none of; and nothing executable, which code memory maps otherwise. */
+#define HORIZON_LAZY_MAPPING_MIN   ((size_t)256 * 1024 * 1024)
+#define HORIZON_LAZY_SMALL_MIN     ((size_t)4 * 1024 * 1024)
+#define HORIZON_LAZY_MAPPING_CHUNK HORIZON_POOL_ARENA
+
+static BOOL cmem_active(void);
+
+static BOOL lazy_commit_wanted( const void *start, size_t size, int prot )
+{
+    if (size >= HORIZON_LAZY_MAPPING_MIN) return TRUE;
+    return size >= HORIZON_LAZY_SMALL_MIN && (uintptr_t)start >= ((uintptr_t)1 << 32) &&
+           prot != PROT_NONE && !(prot & PROT_EXEC) && cmem_active();
+}
 static unsigned int file_pages_open_count;
 static struct
 {
@@ -22062,6 +22104,7 @@ static int replace_reservation_mapping( struct horizon_mapping *mapping, char *s
         list_add_mapping( mapping );
         goto failed;
     }
+    if (map_range && !mapping->file) lazy_mark( start, size, 0 );
     /* What the program allocated stays its memory once committed. */
     if (map_range && mapping->page_out_flags)
     {
@@ -22986,6 +23029,20 @@ static int file_pages_resident_locked( const void *addr, size_t size )
             cursor = stop;
             continue;
         }
+        /* Committed on first touch and not touched yet: mapped now, as the
+         * fault would map it (lazy_commit_wanted). */
+        if (mapping->reservation && !mapping->file && !mapping->section && mapping->prot != PROT_NONE)
+        {
+            char *from = max( cursor, (char *)mapping->addr );
+            char *chunk = (char *)((uintptr_t)from & ~(uintptr_t)(HORIZON_LAZY_MAPPING_CHUNK - 1));
+            char *stop = min( map_end, chunk + HORIZON_LAZY_MAPPING_CHUNK );
+
+            chunk = max( chunk, (char *)mapping->addr );
+            if (replace_reservation_mapping( mapping, chunk, stop - chunk, mapping->prot, TRUE )) return -1;
+            lazy_chunks_mapped++;
+            cursor = stop;
+            continue;
+        }
         cursor = map_end;
     }
     return 0;
@@ -22998,9 +23055,13 @@ int horizon_file_pages_resident( const void *addr, size_t size )
 {
     int ret;
 
-    if (!size || !__atomic_load_n( &horizon_file_pages_freed_bytes, __ATOMIC_ACQUIRE )) return 0;
+    if (!size) return 0;
     addr = wine_nx_window_address( addr );
-    if (!swap_index_contains( &file_pages_index, (uintptr_t)addr, size )) return 0;
+    if (!(__atomic_load_n( &horizon_file_pages_freed_bytes, __ATOMIC_ACQUIRE ) &&
+          swap_index_contains( &file_pages_index, (uintptr_t)addr, size )) &&
+        !(__atomic_load_n( &horizon_lazy_anon_live, __ATOMIC_ACQUIRE ) &&
+          swap_index_contains( &lazy_index, (uintptr_t)addr, size )))
+        return 0;
     /* Under virtmemLock, given up memory cannot come back here: the system
      * call goes on, and fails if it needed it. libnx takes virtmemLock only
      * to map its own stacks and memory, never the program's. */
@@ -23830,6 +23891,8 @@ static BOOL cmem_sample_locked( size_t heap, uint64_t now )
     cmem_profile.heap_free = heap;
     feedback.soft_faults = cmem->st.soft_faults;
     feedback.probed = cmem->st.probed;
+    feedback.packed_bytes = cmem->st.packed * CM_CHUNK;   /* what went in, not what came out */
+    feedback.restore_bytes = cmem->st.restore_bytes;
     feedback.stall_ns = armTicksToNs( __atomic_load_n( &cmem_profile.restore_ticks, __ATOMIC_RELAXED ) +
                                       __atomic_load_n( &cmem_profile.direct_ticks, __ATOMIC_RELAXED ) );
     background = cm_pace( &cmem_policy, cmem_profile.free, heap, cmem->out_bytes - cmem->stored_bytes, &feedback, now );
@@ -24031,7 +24094,8 @@ static void cmem_helper( void *arg )
             return;
         }
         now = file_pages_now();
-        busy = cmem_policy.background && (cmem_policy.rush || cmem_policy.u >= CMEM_HELPER_U) && !cmem_paused( now );
+        busy = cmem_policy.background && (cmem_policy.rush || cmem_policy.u >= CMEM_HELPER_U) && !cmem_paused( now ) &&
+               cmem_policy.churn <= CM_CHURN_HIGH;
         got = busy && cm_can_accept( cmem ) && cmem_reserve_count == CMEM_RESERVE_PIECES &&
               cm_job_take( cmem, now, cmem_pack_age(), cmem_job_begin, NULL, &job, cmem_helper_copy );
         fast = cmem_fast_locked();
@@ -25283,6 +25347,7 @@ static int unmap_range_locked( void *addr, size_t size )
     /* Nothing read there is the file's any more: committed again it is zeros. */
     file_pages_forget_locked( addr, size );
     cmem_forget_locked( addr, size );
+    lazy_mark( addr, size, 0 );
 
     return 0;
 }
@@ -25372,6 +25437,27 @@ static int protect_range_locked( void *addr, size_t size, int prot )
                 if (mapping->prot != prot &&
                     protect_reservation_mapping( mapping, start, protect_size, prot ))
                     return -1;
+                /* Taken back (MEM_DECOMMIT keeps the reservation): nothing
+                 * there is committed on first touch any more. */
+                if (prot == PROT_NONE) lazy_mark( start, protect_size, 0 );
+            }
+            else if (prot != PROT_NONE && lazy_commit_wanted( start, protect_size, prot ) &&
+                     !lazy_mark( start, protect_size, 1 ))
+            {
+                /* Committed on first touch, a chunk at a time (the fault
+                 * handler, horizon_file_pages_resident), as a large mapping
+                 * is: Wine commits most of a program's memory this way, in
+                 * a range it reserved before. */
+                if (protect_reservation_mapping( mapping, start, protect_size, prot ))
+                {
+                    int saved_errno = errno;
+
+                    lazy_mark( start, protect_size, 0 );
+                    errno = saved_errno;
+                    return -1;
+                }
+                lazy_commits++;
+                lazy_commit_bytes += protect_size;
             }
             else if (prot != PROT_NONE)
             {
@@ -25519,16 +25605,28 @@ static int add_reservation_mapping_locked( void *start, size_t size )
     return 0;
 }
 
-#define HORIZON_LAZY_MAPPING_MIN   ((size_t)256 * 1024 * 1024)
-#define HORIZON_LAZY_MAPPING_CHUNK HORIZON_POOL_ARENA
-
 static int add_lazy_mapping_locked( void *start, size_t size, int prot )
 {
     struct horizon_mapping *mapping;
 
-    if (add_reservation_mapping_locked( start, size )) return -1;
+    if (lazy_mark( start, size, 1 ))
+    {
+        lazy_mark( start, size, 0 );
+        errno = ENOMEM;
+        return -1;
+    }
+    if (add_reservation_mapping_locked( start, size ))
+    {
+        int saved_errno = errno;
+
+        lazy_mark( start, size, 0 );
+        errno = saved_errno;
+        return -1;
+    }
     mapping = find_overlap_mapping( start, size );
     mapping->prot = prot;
+    lazy_commits++;
+    lazy_commit_bytes += size;
     return 0;
 }
 
@@ -25790,6 +25888,7 @@ static BOOL horizon_commit_lazy_fault( unsigned long long address, unsigned int 
     {
         handled = TRUE;
         if (from_file) horizon_lazy_file_chunks++;
+        else lazy_chunks_mapped++;
     }
     else
     {
@@ -25998,7 +26097,7 @@ static void *horizon_mmap_fixed( void *start, size_t size, int prot, int flags, 
         virtmemUnlock();
         if (ret) start = MAP_FAILED;
     }
-    else if (anonymous && size >= HORIZON_LAZY_MAPPING_MIN)
+    else if (anonymous && lazy_commit_wanted( start, size, prot ))
     {
         int ret;
 
@@ -26108,7 +26207,7 @@ static void *horizon_mmap_tryfixed( void *start, size_t size, int prot, int flag
         if (add_reservation_mapping_locked( start, size )) ret = MAP_FAILED;
         virtmemUnlock();
     }
-    else if (anonymous && size >= HORIZON_LAZY_MAPPING_MIN)
+    else if (anonymous && lazy_commit_wanted( start, size, prot ))
     {
         virtmemLock();
         if (add_lazy_mapping_locked( start, size, prot )) ret = MAP_FAILED;
@@ -26155,7 +26254,7 @@ static void *horizon_mmap_alloc( size_t size, int prot, int flags, int fd, off_t
     {
         ret = add_reservation_mapping_locked( addr, size );
     }
-    else if (anonymous && size >= HORIZON_LAZY_MAPPING_MIN)
+    else if (anonymous && lazy_commit_wanted( addr, size, prot ))
     {
         ret = add_lazy_mapping_locked( addr, size, prot );
     }

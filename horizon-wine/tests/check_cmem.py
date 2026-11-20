@@ -55,6 +55,11 @@ print(result.stdout, end='')
 assert result.returncode == 0, result.stdout + result.stderr
 
 mutants = {
+    # compression that unpacks what it packs slows down
+    'churn ignored': ('        budget *= keep > CM_CHURN_FLOOR ? keep : CM_CHURN_FLOOR;',
+                      '        (void)keep;'),
+    'churn never measured': ('        policy->churn = packed ? (double)unpacked / packed : 0;',
+                             '        policy->churn = 0 * (double)unpacked * packed;'),
     # a game that ran short waits for the pressure to rush
     'rush by pressure alone': ('    policy->rush = policy->u >= CM_RUSH_U || (policy->learned && policy->background);',
                                '    policy->rush = policy->u >= CM_RUSH_U;'),
@@ -198,6 +203,7 @@ runtime = (source_dir / 'runtime.c').read_text()
 settings_h = (source_dir / 'launcher_settings.h').read_text()
 launcher = (source_dir / 'launcher.c').read_text()
 native = (source_dir / 'file_pages_native.c').read_text()
+native = (source_dir / 'file_pages_native.c').read_text()
 zstd_c = (source_dir / 'cmem_zstd.c').read_text()
 cmake = (root / 'horizon-wine/CMakeLists.txt').read_text()
 console = (root / 'horizon-wine/check-runtime-console.sh').read_text()
@@ -232,6 +238,26 @@ def wiring_error(t):
 
 def wiring_error_of(t):
     h, v, rt, st, la = t['horizon'], t['virtual'], t['runtime'], t['settings'], t['launcher']
+    nat = t['native']
+    # memory committed on first touch from 4 MB, only
+    # with compression on (its wrappers armed), above 4 GB, nothing executable;
+    # marked in the index before it can be touched; mapped before a system
+    # call or a device is handed it; the wrappers look at it.
+    wanted = function(h, 'static BOOL lazy_commit_wanted(')
+    if 'size >= HORIZON_LAZY_SMALL_MIN && (uintptr_t)start >= ((uintptr_t)1 << 32) &&' not in wanted or             'prot != PROT_NONE && !(prot & PROT_EXEC) && cmem_active();' not in wanted or             '#define HORIZON_LAZY_SMALL_MIN     ((size_t)4 * 1024 * 1024)' not in h:
+        return 'memory committed on first touch where nothing maps it before a call'
+    lazy_add = function(h, 'static int add_lazy_mapping_locked(')
+    if lazy_add.index('lazy_mark( start, size, 1 )') > lazy_add.index('add_reservation_mapping_locked( start, size )'):
+        return 'a lazy range touchable before it is marked'
+    walker = function(h, 'static int file_pages_resident_locked(')
+    if 'if (mapping->reservation && !mapping->file && !mapping->section && mapping->prot != PROT_NONE)' not in walker or             'replace_reservation_mapping( mapping, chunk, stop - chunk, mapping->prot, TRUE )' not in walker:
+        return 'a lazy range handed to a system call unmapped'
+    if 'swap_index_contains( &lazy_index, (uintptr_t)addr, size )' not in function(h, 'int horizon_file_pages_resident('):
+        return 'the residency check blind to lazy ranges'
+    if '__atomic_load_n( &horizon_lazy_anon_live, __ATOMIC_ACQUIRE )' not in function(nat, 'static int any_given_up('):
+        return 'the wrappers blind to lazy ranges'
+    if 'else if (prot != PROT_NONE && lazy_commit_wanted( start, protect_size, prot ) &&' not in function(h, 'static int protect_range_locked(') or             'lazy_mark( addr, size, 0 );' not in function(h, 'static int unmap_range_locked('):
+        return 'commits in a reservation not lazy, or unmapped ranges left marked'
     # Before the game starts nothing runs: one word tested, first.
     if not first_statement(function(h, 'static void cmem_mark(')).startswith(
             'if (!__atomic_load_n( &cmem_on, __ATOMIC_RELAXED ) || !size) return;'):
@@ -267,7 +293,7 @@ def wiring_error_of(t):
     # a helper compresses under pressure only, with a context of its
     # own, outside every lock; nothing waits after the probe in a rush
     helper = function(h, 'static void cmem_helper(')
-    if 'busy = cmem_policy.background && (cmem_policy.rush || cmem_policy.u >= CMEM_HELPER_U) && !cmem_paused( now );' not in helper or \
+    if 'busy = cmem_policy.background && (cmem_policy.rush || cmem_policy.u >= CMEM_HELPER_U) && !cmem_paused( now ) &&\n               cmem_policy.churn <= CM_CHURN_HIGH;' not in helper or \
             '(void *)(uintptr_t)(CMEM_HELPER | fast), &packed );' not in helper or \
             helper.index('pthread_mutex_unlock( &mapping_mutex );') > helper.index('cm_job_pack('):
         return 'the helper out of its bounds'
@@ -422,11 +448,28 @@ def wiring_error_of(t):
     return None
 
 
-texts = {'horizon': horizon, 'virtual': virtual, 'runtime': runtime, 'settings': settings_h, 'launcher': launcher}
+texts = {'horizon': horizon, 'virtual': virtual, 'runtime': runtime, 'settings': settings_h, 'launcher': launcher,
+         'native': native}
 assert wiring_error(texts) is None, wiring_error(texts)
 wiring_mutants = {
-    'the helper without pressure': ('horizon', 'busy = cmem_policy.background && (cmem_policy.rush || cmem_policy.u >= CMEM_HELPER_U) && !cmem_paused( now );',
+    # memory committed on first touch
+    'lazy without compression': ('horizon', 'prot != PROT_NONE && !(prot & PROT_EXEC) && cmem_active();',
+                                 'prot != PROT_NONE && !(prot & PROT_EXEC);'),
+    'lazy below 4 GB': ('horizon', 'size >= HORIZON_LAZY_SMALL_MIN && (uintptr_t)start >= ((uintptr_t)1 << 32) &&',
+                        'size >= HORIZON_LAZY_SMALL_MIN &&'),
+    'lazy range marked late': ('horizon', '    if (lazy_mark( start, size, 1 ))\n    {\n        lazy_mark( start, size, 0 );\n        errno = ENOMEM;\n        return -1;\n    }\n    if (add_reservation_mapping_locked( start, size ))',
+                               '    if (add_reservation_mapping_locked( start, size ))'),
+    'lazy range not mapped for a call': ('horizon', 'if (mapping->reservation && !mapping->file && !mapping->section && mapping->prot != PROT_NONE)',
+                                         'if (0)'),
+    'residency blind to lazy': ('horizon', 'swap_index_contains( &lazy_index, (uintptr_t)addr, size )', '0'),
+    'wrappers blind to lazy': ('native', '__atomic_load_n( &horizon_lazy_anon_live, __ATOMIC_ACQUIRE )', '0'),
+    'unmapped range left marked': ('horizon', '    cmem_forget_locked( addr, size );\n    lazy_mark( addr, size, 0 );',
+                                   '    cmem_forget_locked( addr, size );'),
+    'the helper without pressure': ('horizon', 'busy = cmem_policy.background && (cmem_policy.rush || cmem_policy.u >= CMEM_HELPER_U) && !cmem_paused( now ) &&\n               cmem_policy.churn <= CM_CHURN_HIGH;',
                                     'busy = 1;'),
+    # the helper idles while compression unpacks what it packs
+    'the helper through churn': ('horizon', ' && !cmem_paused( now ) &&\n               cmem_policy.churn <= CM_CHURN_HIGH;',
+                                 ' && !cmem_paused( now );'),
     'the helper on the background context': ('horizon', '(void *)(uintptr_t)(CMEM_HELPER | fast), &packed );',
                                              '(void *)(uintptr_t)(CMEM_BACKGROUND | fast), &packed );'),
     # the thrash pause under pressure, the fast level never, the helper off core 3
@@ -636,6 +679,7 @@ static void release_backing( struct horizon_backing *b ) { if (b) b->refs--; }
 static VirtmemReservation *reserve_fixed_range( void *addr, size_t size ) { (void)addr; (void)size; return &reservation_token; }
 static void remove_reservation( VirtmemReservation *r ) { (void)r; }
 static void inherit_file_source( struct horizon_mapping *piece, const struct horizon_mapping *from ) { (void)piece; (void)from; }
+static int lazy_mark( const void *addr, size_t size, int set ) { (void)addr; (void)size; (void)set; return 0; }
 static int map_backing_at( void *addr, size_t size, int prot, int fd, long offset, int flags, int err )
 { (void)addr; (void)size; (void)prot; (void)fd; (void)offset; (void)flags; (void)err; return -1; }
 /* A commit gives fresh mappings of 64 KB backings, as map_anonymous_backings does. */
