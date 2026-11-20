@@ -20073,6 +20073,9 @@ static void horizon_trace_fault_registers( const ThreadExceptionDump *ctx, TEB *
     {
         const char *state = "lock busy";
         struct horizon_mapping *mapping;
+        unsigned long long map_start = 0, map_end = 0;
+        MemoryInfo info = { 0 };
+        u32 page_info;
 
         if (!pthread_mutex_trylock( &mapping_mutex ))
         {
@@ -20080,12 +20083,30 @@ static void horizon_trace_fault_registers( const ThreadExceptionDump *ctx, TEB *
             state = !mapping ? "nothing mapped there" : mapping->fp_freed ? "given up" :
                     mapping->reservation ? (mapping->prot == PROT_NONE ? "reserved, not committed" : "lazy, not touched") :
                     "mapped";
+            if (mapping)
+            {
+                map_start = (uintptr_t)mapping->addr;
+                map_end = map_start + mapping->size;
+            }
             pthread_mutex_unlock( &mapping_mutex );
         }
         if (!horizon_page_history( (uintptr_t)far, history, sizeof(history) ))
             snprintf( history, sizeof(history), "never compressed lately" );
-        snprintf( buf, sizeof(buf), "[EXC] tid=%04x fault at %llx: %s; %s", tid, far, state, history );
+        /* And the kernel's own view of it. */
+        if (far < (1ull << 39) && R_FAILED( svcQueryMemory( &info, &page_info, far ) )) info.type = 0xff;
+        snprintf( buf, sizeof(buf), "[EXC] tid=%04x fault at %llx: %s [%llx-%llx]; kernel type=%u attr=%u perm=%u "
+                  "[%llx+%llx]; %s", tid, far, state, map_start, map_end, (unsigned)(info.type & 0xff),
+                  (unsigned)info.attr, (unsigned)info.perm, (unsigned long long)info.addr,
+                  (unsigned long long)info.size, history );
         wine_nx_runtime_trace( buf );
+        /* The chunk before: an earlier build read the first byte past one restored 205 ms
+         * earlier. */
+        if (far >= 0x10000 && far < (1ull << 39) &&
+            horizon_page_history( (uintptr_t)far - 0x10000, history, sizeof(history) ))
+        {
+            snprintf( buf, sizeof(buf), "[EXC] tid=%04x the chunk before: %s", tid, history );
+            wine_nx_runtime_trace( buf );
+        }
     }
     len = snprintf( buf, sizeof(buf), "[EXC] tid=%04x x86", tid );
     for (i = 0; i < ARRAY_SIZE(names) && len < sizeof(buf); i++)
@@ -20093,6 +20114,17 @@ static void horizon_trace_fault_registers( const ThreadExceptionDump *ctx, TEB *
         value = index[i] < 0 ? ctx->fp.x : ctx->cpu_gprs[index[i]].x;
         len += snprintf( buf + len, sizeof(buf) - len, " %s=%llx", names[i], value );
     }
+    wine_nx_runtime_trace( buf );
+    /* And as they are, for native code (Wine's heap, ntdll+0x9B88C, holds
+     * its subheap in x9). */
+    len = snprintf( buf, sizeof(buf), "[EXC] tid=%04x pc=%llx lr=%llx sp=%llx", tid, (unsigned long long)ctx->pc.x,
+                    (unsigned long long)ctx->lr.x, (unsigned long long)ctx->sp.x );
+    for (i = 0; i < 14 && len < sizeof(buf); i++)
+        len += snprintf( buf + len, sizeof(buf) - len, " x%u=%llx", i, (unsigned long long)ctx->cpu_gprs[i].x );
+    wine_nx_runtime_trace( buf );
+    len = snprintf( buf, sizeof(buf), "[EXC] tid=%04x", tid );
+    for (i = 14; i < 29 && len < sizeof(buf); i++)
+        len += snprintf( buf + len, sizeof(buf) - len, " x%u=%llx", i, (unsigned long long)ctx->cpu_gprs[i].x );
     wine_nx_runtime_trace( buf );
     for (i = 0; i < ARRAY_SIZE(names); i++)
     {
@@ -22940,6 +22972,21 @@ typedef int (*page_out_fill_fn)( void *ctx, char *start, size_t size, void *dst 
  * own, filled by fill, and maps it. Under mapping_mutex. A fill that fails
  * leaves the range given up, and the fault that wanted it ends the run
  * (file_pages_fault_lost). */
+/* Every way a range fails to come back is counted where it came from
+ * (a split, a reservation or a mapping that failed went
+ * uncounted). */
+static void cmem_note_remap_failed(void);
+static void page_out_note_refill_failed( unsigned char kind, BOOL remap )
+{
+    if (kind == PAGE_OUT_STORE || kind == PAGE_OUT_PROBE)
+    {
+        if (remap) cmem_note_remap_failed();
+        else cmem_note_restore_failed();
+    }
+    else if (remap) __atomic_add_fetch( &file_pages_profile.remap_failed, 1, __ATOMIC_RELAXED );
+    else __atomic_add_fetch( &file_pages_profile.restore_failed, 1, __ATOMIC_RELAXED );
+}
+
 static int page_out_refill_locked( struct horizon_mapping *mapping, char *start, size_t size,
                                    page_out_fill_fn fill, void *ctx )
 {
@@ -22948,7 +22995,11 @@ static int page_out_refill_locked( struct horizon_mapping *mapping, char *start,
     VirtmemReservation *reservation;
     unsigned char kind = mapping->fp_freed;
 
-    if (!(piece = split_backing_mapping_metadata( mapping, start, size ))) return -1;
+    if (!(piece = split_backing_mapping_metadata( mapping, start, size )))
+    {
+        page_out_note_refill_failed( kind, FALSE );
+        return -1;
+    }
     /* This may give other pages up first; never this range, which is given up. */
     page_out_refilling++;
     backing = create_backing_locked( size, piece->prot, -1, 0, MAP_PRIVATE );
@@ -22975,6 +23026,7 @@ static int page_out_refill_locked( struct horizon_mapping *mapping, char *start,
     if (!reservation)
     {
         destroy_backing( backing );
+        page_out_note_refill_failed( kind, FALSE );
         return -1;
     }
     backing->code_addr = start;
@@ -22984,6 +23036,7 @@ static int page_out_refill_locked( struct horizon_mapping *mapping, char *start,
         backing->code_reservation = NULL;
         remove_reservation( reservation );
         destroy_backing( backing );
+        page_out_note_refill_failed( kind, TRUE );
         return -1;
     }
     old = piece->backing;
@@ -23842,8 +23895,11 @@ static int cmem_restore_locked( struct horizon_mapping *mapping, char *start, si
 static void cmem_forget_locked( void *addr, size_t size )
 {
     if (!cmem) return;
-    cm_forget( cmem, (uintptr_t)addr, size );
-    cmem_history_note( (uintptr_t)addr, size < CM_CHUNK ? size : CM_CHUNK, CMEM_EV_FORGOTTEN );
+    /* Only where the store had something: an earlier build noted every unmap, and the
+     * ring held the last seconds of a run, not what compression did
+     * */
+    if (cm_forget( cmem, (uintptr_t)addr, size ))
+        cmem_history_note( (uintptr_t)addr, size < CM_CHUNK ? size : CM_CHUNK, CMEM_EV_FORGOTTEN );
 }
 
 /* A range the program allocated again (cmem_mark_locked, from
@@ -24005,6 +24061,11 @@ static int cmem_pack_locked( uint64_t min_age, uint64_t now, size_t *freed )
 static void cmem_note_restore_failed(void)
 {
     __atomic_add_fetch( &cmem_profile.restore_failed, 1, __ATOMIC_RELAXED );
+}
+
+static void cmem_note_remap_failed(void)
+{
+    __atomic_add_fetch( &cmem_profile.remap_failed, 1, __ATOMIC_RELAXED );
 }
 
 static size_t cmem_compact_locked( size_t want, BOOL short_of_memory )
@@ -24279,18 +24340,28 @@ static BOOL cmem_repack_one(void)
     size_t length;
     BOOL taken;
 
+    u64 tick;
+
     if (!wine_nx_cmem_decompress_helper) return FALSE;
     pthread_mutex_lock( &mapping_mutex );
-    taken = !releasing_everything && cmem && cmem_policy.background &&
+    /* Room held for what the probes bring, and the reserve whole: packing
+     * again must not take the place a chunk coming in needs
+     * a review). */
+    taken = !releasing_everything && cmem && cmem_policy.background && cm_can_accept( cmem ) &&
+            cmem_reserve_count == CMEM_RESERVE_PIECES &&
             cm_repack_take( cmem, &cmem_repack_cursor, 512, cmem_repack_in, &job );
     pthread_mutex_unlock( &mapping_mutex );
     if (!taken) return FALSE;
+    tick = armGetSystemTick();
     /* Its own context: wine_nx_cmem_decompress's is for unpacks under the
      * lock, and an earlier build corrupted it from here. */
     if (wine_nx_cmem_decompress_helper( cmem_helper_copy, CM_CHUNK, cmem_repack_in, job.length ) ||
         fp_xxh64( cmem_helper_copy, CM_CHUNK ) != job.check)
         return TRUE;   /* left as it is; the next one */
     length = wine_nx_cmem_compress( CMEM_HELPER, cmem_helper_out, CM_STORED_MAX, cmem_helper_copy, CM_CHUNK );
+    tick = armGetSystemTick() - tick;
+    __atomic_add_fetch( &cmem_profile.comp_ticks, tick, __ATOMIC_RELAXED );
+    __atomic_add_fetch( &cmem_profile.helper_ticks, tick, __ATOMIC_RELAXED );
     pthread_mutex_lock( &mapping_mutex );
     if (!releasing_everything && cm_repack_put( cmem, &job, cmem_helper_out, length ))
         cmem_history_note( job.addr, CM_CHUNK, CMEM_EV_REPACKED );
@@ -24583,20 +24654,27 @@ int horizon_page_history( uintptr_t addr, char *line, size_t size )
 {
     static const char *const names[] = { "", "probed", "stored", "same", "put_back", "restored", "forgotten",
                                          "behind", "repacked" };
-    unsigned int counts[9] = { 0 }, i, last = 0, last_ms = 0, seen = 0;
+    unsigned int counts[9] = { 0 }, i, k, last = 0, last_ms = 0, seen = 0;
+    unsigned int start = __atomic_load_n( &cmem_history_next, __ATOMIC_ACQUIRE );
     uintptr_t chunk = addr & ~(uintptr_t)(CM_CHUNK - 1);
     uint32_t now_ms = (uint32_t)(file_pages_now() / 1000000);
     size_t len;
 
-    for (i = 0; i < CMEM_HISTORY; i++)
+    /* Oldest to newest, in the ring's own order: the last one seen is the
+     * last that happened, whatever the milliseconds say. */
+    for (k = 0; k < CMEM_HISTORY; k++)
     {
-        uint64_t what = __atomic_load_n( &cmem_history[i].what, __ATOMIC_ACQUIRE );
-        unsigned int event = (unsigned int)(what & 0xf);
+        uint64_t what;
+        unsigned int event;
 
+        i = (start + k) % CMEM_HISTORY;
+        what = __atomic_load_n( &cmem_history[i].what, __ATOMIC_ACQUIRE );
+        event = (unsigned int)(what & 0xf);
         if ((what & ~(uint64_t)(CM_CHUNK - 1)) != chunk || !event || event > 8) continue;
         counts[event]++;
         seen++;
-        if (cmem_history[i].ms >= last_ms) { last_ms = cmem_history[i].ms; last = event; }
+        last_ms = cmem_history[i].ms;
+        last = event;
     }
     if (!seen) return 0;
     len = snprintf( line, size, "chunk %#llx:", (unsigned long long)chunk );
@@ -24613,6 +24691,8 @@ int horizon_memory_map_report( char *line, size_t size )
     static u64 last;
     unsigned long long prog = 0, keep = 0, untracked = 0, untracked_ro = 0, code = 0, section = 0, file = 0;
     unsigned long long probed = 0, out = 0, lazy = 0, segments = 0, pool_free;
+    unsigned long long behind, behind_last, raw_tested, raw_fit, raw_saved, repacked = 0, repack_saved = 0,
+                       repack_raced = 0;
     unsigned int count = 0;
     struct rb_entry *entry;
     u64 start = armGetSystemTick();
@@ -24661,6 +24741,18 @@ int horizon_memory_map_report( char *line, size_t size )
     }
     if (cmem) segments = cmem->segment_bytes;
     pool_free = file_pages_pool_free();
+    /* The counters too, while the lock is held. */
+    behind = cmem_behind;
+    behind_last = cmem_behind_last;
+    raw_tested = cmem_raw_tested;
+    raw_fit = cmem_raw_fit;
+    raw_saved = cmem_raw_saved;
+    if (cmem)
+    {
+        repacked = cmem->st.repacked;
+        repack_saved = cmem->st.repack_saved;
+        repack_raced = cmem->st.repack_raced;
+    }
     pthread_mutex_unlock( &mapping_mutex );
     snprintf( line, size, "[MEMMAP] program_mb=%llu prog_mb=%llu keep_mb=%llu untracked_mb=%llu untracked_ro_mb=%llu "
               "code_mb=%llu section_mb=%llu file_mb=%llu probed_mb=%llu out_mb=%llu lazy_mb=%llu cmem_segments_mb=%llu "
@@ -24668,9 +24760,8 @@ int horizon_memory_map_report( char *line, size_t size )
               "raw_tested=%llu raw_fit=%llu raw_saved_kb=%llu repacked=%llu repack_saved_kb=%llu repack_raced=%llu",
               horizon_memory_program_bytes() >> 20, prog >> 20, keep >> 20, untracked >> 20, untracked_ro >> 20,
               code >> 20, section >> 20, file >> 20, probed >> 20, out >> 20, lazy >> 20, segments >> 20,
-              pool_free >> 20, count, armTicksToNs( armGetSystemTick() - start ) / 1000000, cmem_behind,
-              cmem_behind_last, cmem_raw_tested, cmem_raw_fit, cmem_raw_saved >> 10,
-              cmem ? cmem->st.repacked : 0, cmem ? cmem->st.repack_saved >> 10 : 0, cmem ? cmem->st.repack_raced : 0 );
+              pool_free >> 20, count, armTicksToNs( armGetSystemTick() - start ) / 1000000, behind,
+              behind_last, raw_tested, raw_fit, raw_saved >> 10, repacked, repack_saved >> 10, repack_raced );
     return 1;
 }
 

@@ -1004,9 +1004,12 @@ struct cm_repack
 static inline int cm_repack_take( struct cm_store *store, uintptr_t *cursor, unsigned int budget, void *dst,
                                   struct cm_repack *job )
 {
-    struct rb_entry *entry = rb_head( store->chunks.root );
+    /* From the cursor down the tree, not along it from the first record: an earlier build
+     * walked every record before the cursor under the lock, each time
+     * */
+    struct cm_chunk *first = cm_first_from( store, *cursor );
+    struct rb_entry *entry = first ? &first->entry : NULL;
 
-    while (entry && RB_ENTRY_VALUE( entry, struct cm_chunk, entry )->addr < *cursor) entry = rb_next( entry );
     while (entry && budget--)
     {
         const struct cm_chunk *chunk = RB_ENTRY_VALUE( entry, const struct cm_chunk, entry );
