@@ -235,6 +235,14 @@ def wiring_error(t):
 
 def wiring_error_of(t):
     h, v, rt, st, la = t['horizon'], t['virtual'], t['runtime'], t['settings'], t['launcher']
+    # a chunk written without a fault after its copy is not packed
+    end = function(h, 'static size_t cmem_job_end_locked(')
+    if 'else if (cmem_written_behind_locked( job, packed ))' not in end or \
+            end.index('cmem_written_behind_locked( job, packed )') > end.index('cm_store_packed('):
+        return 'a chunk written behind compression packed anyway'
+    behind = function(h, 'static BOOL cmem_written_behind_locked(')
+    if 'changed = fp_xxh64( job->source, CM_CHUNK ) != packed->check;' not in behind:
+        return 'the written-behind check reads the copy, not the pages'
     # compaction short of memory -- in the reclaim path first, and in
     # the round under pressure, several segments up to three quarters full
     reclaim = function(h, 'static size_t cmem_reclaim_locked(')
@@ -439,6 +447,11 @@ def wiring_error_of(t):
 texts = {'horizon': horizon, 'virtual': virtual, 'runtime': runtime, 'settings': settings_h, 'launcher': launcher}
 assert wiring_error(texts) is None, wiring_error(texts)
 wiring_mutants = {
+    #
+    'written behind ignored': ('horizon', '        else if (cmem_written_behind_locked( job, packed ))' + chr(10) +
+                               '            cmem_put_back_locked( mapping, (char *)job->addr, CM_CHUNK, TRUE );' + chr(10), ''),
+    'written behind against the copy': ('horizon', 'changed = fp_xxh64( job->source, CM_CHUNK ) != packed->check;',
+                                        'changed = 0 * fp_xxh64( job->source, CM_CHUNK ) != packed->check;'),
     #
     'no compaction in the reclaim path': ('horizon', '    freed = cmem_compact_locked( size, TRUE );\n', '    freed = 0;\n'),
     'compaction in the round never short': ('horizon', 'freed += cmem_compact_locked( 0, cmem_policy.u >= CM_RUSH_U || cmem_policy.assist );',

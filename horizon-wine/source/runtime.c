@@ -1953,6 +1953,55 @@ static void runtime_report_interpreter(void)
     last_tick = now;
 }
 
+/* [KMAP], every 30 s beside [MEMUSE]: the process's memory as the kernel has
+ * it, by memory type (svcQueryMemory, MemoryInfo.type & 0xff: 5 Heap, 4/3
+ * code, 9 ModuleCodeMutable, 11 MappedMemory, 12 ThreadLocal, 14 TransferMem,
+ * 6 SharedMem, 1 Io, 10/17/18 IPC buffers, 21 CodeWritable ...), and what of
+ * it a device has mapped (MemAttr_IsDeviceMapped: the GPU) or IPC has.
+ * Mewgenics ran out with ~400 MB outside the program's pages and nothing
+ * saying whose -- the GPU driver's, Wine's, the modules'; the
+ * Vulkan counter of win32u never moved there. Read only, no lock of ours;
+ * tens of thousands of regions take some milliseconds. */
+static int runtime_kernel_map( char *line, size_t size )
+{
+    static u64 last;
+    unsigned long long by_type[32] = { 0 }, device = 0, ipc = 0, borrowed = 0, uncached = 0;
+    u64 start = armGetSystemTick(), addr = 0;
+    unsigned int regions = 0, i;
+    size_t len;
+
+    if (last && armTicksToNs( start - last ) < 29000000000ull) return 0;
+    last = start;
+    while (regions < 400000)
+    {
+        MemoryInfo info;
+        u32 page_info;
+        u64 end;
+
+        if (R_FAILED( svcQueryMemory( &info, &page_info, addr ) ) || !info.size) break;
+        regions++;
+        if ((info.type & 0xff) != MemType_Unmapped && (info.type & 0xff) != MemType_Reserved)
+        {
+            by_type[(info.type & 0xff) & 31] += info.size;
+            if (info.attr & MemAttr_IsDeviceMapped) device += info.size;
+            if (info.attr & MemAttr_IsIpcMapped) ipc += info.size;
+            if (info.attr & MemAttr_IsBorrowed) borrowed += info.size;
+            if (info.attr & MemAttr_IsUncached) uncached += info.size;
+        }
+        end = info.addr + info.size;
+        if (end <= addr) break;   /* the top of the address space */
+        addr = end;
+    }
+    len = snprintf( line, size, "[KMAP] mb by type:" );
+    for (i = 0; i < 32 && len < size; i++)
+        if (by_type[i] >> 20) len += snprintf( line + len, size - len, " t%u=%llu", i, by_type[i] >> 20 );
+    if (len < size)
+        snprintf( line + len, size - len, "; device_mb=%llu ipc_mb=%llu borrowed_mb=%llu uncached_mb=%llu "
+                  "regions=%u walk_ms=%llu", device >> 20, ipc >> 20, borrowed >> 20, uncached >> 20, regions,
+                  armTicksToNs( armGetSystemTick() - start ) / 1000000 );
+    return 1;
+}
+
 /* [MEMUSE], with [FILEPAGE] and [CMEM] beside it: who holds the memory. Every
  * 10 s with [PROGRESS], and at once when memory is refused
  * (runtime_memory_report_due). heap_out and free_out, if given, get what the
@@ -2029,7 +2078,7 @@ static void runtime_report_memory( struct mallinfo *heap_out, unsigned long long
             extern int horizon_memory_map_report( char *line, size_t size ) __attribute__((weak));
             extern unsigned long long wine_nx_vulkan_total_bytes( unsigned long long *in_program )
                 __attribute__((weak));
-            char map[512];
+            char map[640];
             unsigned long long vk_in_program = 0, vk_total;
 
             if (horizon_memory_map_report && horizon_memory_map_report( map, sizeof(map) ))
@@ -2037,6 +2086,7 @@ static void runtime_report_memory( struct mallinfo *heap_out, unsigned long long
                 vk_total = wine_nx_vulkan_total_bytes ? wine_nx_vulkan_total_bytes( &vk_in_program ) : 0;
                 log_line( "%s vk_live_mb=%llu vk_in_program_mb=%llu", map, vk_total >> 20, vk_in_program >> 20 );
             }
+            if (runtime_kernel_map( map, sizeof(map) )) log_line( "%s", map );
         }
         /* Beside it, what file pages hold and have given up. */
         {

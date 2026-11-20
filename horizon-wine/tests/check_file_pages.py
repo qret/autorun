@@ -120,7 +120,16 @@ def function(text, head):
 
 # The switch: nothing recorded while it is off, and the runtime says which.
 note = function(horizon, 'void horizon_file_pages_note(')
-assert note.index('if (!file_pages_active() || !size || offset < 0) return;') < note.index('fp_note_prepare(')
+assert note.index('if (!file_pages_active() || !size || offset < 0 || file_pages_notes_idle()) return;') < \
+    note.index('fp_note_prepare(')
+# A game whose reads record nothing stops paying for them, and only that game:
+# the count stops once a page is recorded, and the switch is one load after it trips.
+idle = function(horizon, 'static BOOL file_pages_notes_idle(')
+assert 'if (__atomic_load_n( &file_pages_notes_off, __ATOMIC_RELAXED )) return TRUE;' in idle
+assert '__atomic_load_n( &file_pages_ever_recorded, __ATOMIC_RELAXED ) ||' in idle
+assert '< FILE_PAGES_IDLE_NOTES)' in idle
+assert 'if (file_pages.pages) __atomic_store_n( &file_pages_ever_recorded, 1, __ATOMIC_RELAXED );' in note
+assert note.index('fp_note_commit(') < note.index('file_pages_ever_recorded')
 # Fingerprints are taken before the store's lock, the record made under it,
 # and a read never takes mapping_mutex.
 assert note.index('fp_note_prepare(') < note.index('pthread_mutex_lock( &file_pages_mutex );') \

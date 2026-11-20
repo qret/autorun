@@ -22438,6 +22438,33 @@ static BOOL file_pages_on_stack( const void *buffer, size_t size )
     return FALSE;
 }
 
+/* A game whose reads record nothing stops paying for them: Mewgenics read its
+ * archive 254 000 times, small pieces and into stacks, unpacked what it read,
+ * and recorded no page in a whole run, for 2.7 s of hashing on a console at
+ * 612 MHz plus a path looked up each time. A game the pages work
+ * for records within its first reads. */
+#define FILE_PAGES_IDLE_NOTES 20000
+static unsigned int file_pages_notes_seen;
+static int file_pages_notes_off, file_pages_ever_recorded;
+
+static BOOL file_pages_notes_idle(void)
+{
+    char message[200];
+
+    if (__atomic_load_n( &file_pages_notes_off, __ATOMIC_RELAXED )) return TRUE;
+    if (__atomic_load_n( &file_pages_ever_recorded, __ATOMIC_RELAXED ) ||
+        __atomic_add_fetch( &file_pages_notes_seen, 1, __ATOMIC_RELAXED ) < FILE_PAGES_IDLE_NOTES)
+        return FALSE;
+    if (__atomic_exchange_n( &file_pages_notes_off, 1, __ATOMIC_RELAXED )) return TRUE;
+    snprintf( message, sizeof(message), "[FILEPAGE] %u reads of files recorded no page (stacks, pieces, or "
+              "unpacked at once): reads are not recorded any more in this game, after %llu ms of it",
+              FILE_PAGES_IDLE_NOTES,
+              (unsigned long long)armTicksToNs( __atomic_load_n( &file_pages_profile.note_ticks, __ATOMIC_RELAXED ) ) /
+                  1000000 );
+    wine_nx_runtime_trace( message );
+    return TRUE;
+}
+
 /* After a read of a file on the card into buffer: what it read is recorded
  * (file.c, NtReadFile). Files open for writing are not. */
 void horizon_file_pages_note( const void *buffer, size_t size, int fd, long long offset )
@@ -22449,7 +22476,7 @@ void horizon_file_pages_note( const void *buffer, size_t size, int fd, long long
     int writable = 0;
     u64 tick;
 
-    if (!file_pages_active() || !size || offset < 0) return;
+    if (!file_pages_active() || !size || offset < 0 || file_pages_notes_idle()) return;
     if (!(handle = __get_handle( fd )) ||
         wine_nx_sd_cache_key_path( handle->fileStruct, raw, sizeof(raw), &writable ) ||
         file_pages_path( raw, path, sizeof(path) ))
@@ -22478,6 +22505,7 @@ void horizon_file_pages_note( const void *buffer, size_t size, int fd, long long
     pthread_mutex_lock( &file_pages_mutex );
     source = fp_source_get( &file_pages, path );
     fp_note_commit( &file_pages, &note, source, file_pages_now() );
+    if (file_pages.pages) __atomic_store_n( &file_pages_ever_recorded, 1, __ATOMIC_RELAXED );
     pthread_mutex_unlock( &file_pages_mutex );
     fp_note_release( &note );
 }
@@ -23722,6 +23750,44 @@ static int cmem_job_begin( void *ctx, struct cm_job *job )
 /* What compressing the chunk gave, kept if nothing happened to it meanwhile:
  * its pages go to the pool, or, incompressible, it is mapped back. Returns
  * the bytes given up. */
+/* Whether the chunk changed after it was copied and its pages unmapped, which
+ * only a write that does not fault can do: a device, a service or our own
+ * code writing through the pages themselves. Packed anyway, that write would
+ * be lost when the pages go, and a device still writing would write into
+ * pages given to someone else. Mewgenics failed twice on garbage read with
+ * 0.8-1.5 GB free and every check of the store clean, and
+ * that check compares the store with itself. Such a chunk is mapped back and
+ * left alone. Under mapping_mutex. */
+static unsigned long long cmem_behind, cmem_behind_last;
+
+static BOOL cmem_written_behind_locked( const struct cm_job *job, const struct cm_packed *packed )
+{
+    const uint64_t *word = (const uint64_t *)job->source;
+    BOOL changed;
+    size_t i;
+
+    if (packed->kind == CM_PACK_DATA) changed = fp_xxh64( job->source, CM_CHUNK ) != packed->check;
+    else if (packed->kind == CM_PACK_SAME)
+    {
+        for (i = 0; i < CM_CHUNK / sizeof(*word) && word[i] == packed->check; i++) {}
+        changed = i != CM_CHUNK / sizeof(*word);
+    }
+    else return FALSE;   /* kept as it is: its pages go back mapped */
+    if (!changed) return FALSE;
+    cmem_behind++;
+    cmem_behind_last = job->addr;
+    if (cmem_behind <= 8 || !(cmem_behind & (cmem_behind - 1)))
+    {
+        char message[200];
+
+        snprintf( message, sizeof(message), "[CMEM] chunk %#llx changed after it was unmapped and copied: written "
+                  "without a fault (a device, a service), mapped back, not packed (%llu so far)",
+                  (unsigned long long)job->addr, cmem_behind );
+        wine_nx_runtime_trace( message );
+    }
+    return TRUE;
+}
+
 static size_t cmem_job_end_locked( struct cm_job *job, const struct cm_packed *packed, const void *data,
                                    uint64_t now )
 {
@@ -23739,6 +23805,8 @@ static size_t cmem_job_end_locked( struct cm_job *job, const struct cm_packed *p
             (const unsigned char *)mapping->backing->heap_addr + mapping->source_offset +
             (job->addr - (uintptr_t)mapping->addr) != job->source)
             cm_keep( cmem, chunk, now + CM_HOT_NS );
+        else if (cmem_written_behind_locked( job, packed ))
+            cmem_put_back_locked( mapping, (char *)job->addr, CM_CHUNK, TRUE );
         else if ((ret = cm_store_packed( cmem, chunk, packed, data, now )) == 1)
         {
             cm_pace_packed( &cmem_policy, 0, 1 );
@@ -24324,12 +24392,17 @@ void horizon_cmem_exclude( const void *addr, size_t size )
  * the walk, a few milliseconds with tens of thousands of mappings. */
 int horizon_memory_map_report( char *line, size_t size )
 {
-    unsigned long long prog = 0, keep = 0, untracked = 0, code = 0, section = 0, file = 0;
+    static u64 last;
+    unsigned long long prog = 0, keep = 0, untracked = 0, untracked_ro = 0, code = 0, section = 0, file = 0;
     unsigned long long probed = 0, out = 0, lazy = 0, segments = 0, pool_free;
     unsigned int count = 0;
     struct rb_entry *entry;
     u64 start = armGetSystemTick();
     unsigned int tries;
+
+    /* Every 30 s, not every 10: the walk held the lock up to 55 ms in an earlier build. */
+    if (last && armTicksToNs( start - last ) < 29000000000ull) return 0;
+    last = start;
 
     /* As [CMEM] waits (cmem_report_lock): a little, never long, and never
      * for a lock its caller might hold; not had, no line. */
@@ -24361,17 +24434,22 @@ int horizon_memory_map_report( char *line, size_t size )
         else if (mapping->backing->fd != -1 || mapping->file) file += bytes;
         else if (mapping->page_out_flags & PAGE_OUT_KEEP) keep += bytes;
         else if (mapping->page_out_flags & PAGE_OUT_PROGRAM) prog += bytes;
-        else untracked += bytes;
+        else
+        {
+            untracked += bytes;
+            if (!(mapping->prot & PROT_WRITE)) untracked_ro += bytes;
+        }
     }
     if (cmem) segments = cmem->segment_bytes;
     pool_free = file_pages_pool_free();
     pthread_mutex_unlock( &mapping_mutex );
-    snprintf( line, size, "[MEMMAP] program_mb=%llu prog_mb=%llu keep_mb=%llu untracked_mb=%llu code_mb=%llu "
-              "section_mb=%llu file_mb=%llu probed_mb=%llu out_mb=%llu lazy_mb=%llu cmem_segments_mb=%llu "
-              "pool_free_mb=%llu mappings=%u walk_ms=%llu",
-              horizon_memory_program_bytes() >> 20, prog >> 20, keep >> 20, untracked >> 20, code >> 20,
-              section >> 20, file >> 20, probed >> 20, out >> 20, lazy >> 20, segments >> 20, pool_free >> 20,
-              count, armTicksToNs( armGetSystemTick() - start ) / 1000000 );
+    snprintf( line, size, "[MEMMAP] program_mb=%llu prog_mb=%llu keep_mb=%llu untracked_mb=%llu untracked_ro_mb=%llu "
+              "code_mb=%llu section_mb=%llu file_mb=%llu probed_mb=%llu out_mb=%llu lazy_mb=%llu cmem_segments_mb=%llu "
+              "pool_free_mb=%llu mappings=%u walk_ms=%llu written_behind=%llu last_behind=%#llx",
+              horizon_memory_program_bytes() >> 20, prog >> 20, keep >> 20, untracked >> 20, untracked_ro >> 20,
+              code >> 20, section >> 20, file >> 20, probed >> 20, out >> 20, lazy >> 20, segments >> 20,
+              pool_free >> 20, count, armTicksToNs( armGetSystemTick() - start ) / 1000000, cmem_behind,
+              cmem_behind_last );
     return 1;
 }
 
