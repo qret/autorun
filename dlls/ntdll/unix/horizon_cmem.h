@@ -115,6 +115,7 @@ struct cm_chunk
     uint16_t out;
     uint8_t state;
     uint8_t raw;                /* KEEP: for not compressing, left alone for the store's hold_ns */
+    uint8_t fast;               /* STORED: packed at the fast level, to pack again when idle (cm_repack_take) */
 };
 
 struct cm_segment
@@ -145,6 +146,7 @@ struct cm_stats
     unsigned long long presampled;                 /* found not to compress before taking out, left mapped */
     unsigned long long unheld_new, unheld_freed;   /* raw chunks let go: allocated again, freed */
     unsigned long long unheld_regions;             /* regions let go so */
+    unsigned long long repacked, repack_saved, repack_raced;   /* packed again at the full level (cm_repack_put) */
 };
 
 struct cm_region
@@ -559,6 +561,7 @@ struct cm_packed
     uint64_t check;
     size_t length;
     int sampled;   /* CM_PACK_RAW from the sample alone */
+    int fast;      /* the caller's: packed at the fast level */
 };
 
 /* Whether the sample of the chunk at src says it does not compress: four
@@ -646,6 +649,7 @@ static inline void cm_pack( const void *src, void *dst, cm_compress_fn compress,
     const uint64_t *word = src;
     size_t i;
 
+    packed->fast = 0;
     for (i = 1; i < CM_CHUNK / sizeof(*word) && word[i] == word[0]; i++) {}
     if (i == CM_CHUNK / sizeof(*word))
     {
@@ -709,6 +713,7 @@ static inline int cm_store_packed( struct cm_store *store, struct cm_chunk *chun
         seg = &store->segments[chunk->segment];
         memcpy( seg->base + chunk->offset, data, packed->length );
         chunk->length = (uint32_t)packed->length;
+        chunk->fast = packed->fast ? 1 : 0;
         list_remove( &chunk->link );
         list_add_tail( &seg->chunks, &chunk->link );
         chunk->state = CM_STORED;
@@ -977,6 +982,88 @@ static inline size_t cm_compact( struct cm_store *store )
     int released;
 
     return cm_compact_below( store, CM_SEGMENT / 2, &released );
+}
+
+/* ---- packing again at the full level what a rush packed at the fast one ----
+ * A rush packs at zstd's -3 (80 % saved on Mewgenics' pictures against 84 %
+ * at level 1); once the probes stop -- by the kernel's resource at
+ * the end of a load -- the helper is idle, and packs such chunks
+ * again from their own bytes. Taken under the lock (a copy of the bytes),
+ * packed outside it, put back under it only if the chunk is still the same:
+ * compaction, an unpack or a forget in between leave it as it was. */
+struct cm_repack
+{
+    uintptr_t addr;
+    uint64_t check;
+    uint32_t length, offset;
+    uint16_t segment;
+};
+
+/* The next chunk packed at the fast level from *cursor on, looking at budget
+ * records at most; its bytes copied to dst (CM_STORED_MAX). 1 with one. */
+static inline int cm_repack_take( struct cm_store *store, uintptr_t *cursor, unsigned int budget, void *dst,
+                                  struct cm_repack *job )
+{
+    struct rb_entry *entry = rb_head( store->chunks.root );
+
+    while (entry && RB_ENTRY_VALUE( entry, struct cm_chunk, entry )->addr < *cursor) entry = rb_next( entry );
+    while (entry && budget--)
+    {
+        const struct cm_chunk *chunk = RB_ENTRY_VALUE( entry, const struct cm_chunk, entry );
+
+        entry = rb_next( entry );
+        *cursor = chunk->addr + CM_CHUNK;
+        if (chunk->state != CM_STORED || !chunk->fast || !chunk->length) continue;
+        memcpy( dst, store->segments[chunk->segment].base + chunk->offset, chunk->length );
+        job->addr = chunk->addr;
+        job->check = chunk->check;
+        job->length = chunk->length;
+        job->offset = chunk->offset;
+        job->segment = chunk->segment;
+        return 1;
+    }
+    if (!entry) *cursor = 0;
+    return 0;
+}
+
+/* Puts length bytes in place of the job's chunk, if it is still the one
+ * taken and they take fewer slot bytes; a chunk that gains nothing is not
+ * tried again. 1 when replaced. */
+static inline int cm_repack_put( struct cm_store *store, const struct cm_repack *job, const void *data, size_t length )
+{
+    struct cm_chunk *chunk = cm_find( store, job->addr );
+    uint32_t old_length, offset;
+    uint16_t old_segment, segment;
+
+    if (!chunk || chunk->state != CM_STORED || chunk->check != job->check || chunk->length != job->length ||
+        chunk->segment != job->segment || chunk->offset != job->offset)
+    {
+        store->st.repack_raced++;
+        return 0;
+    }
+    if (!length || length > CM_STORED_MAX || cm_slot( length ) >= cm_slot( chunk->length ))
+    {
+        chunk->fast = 0;
+        return 0;
+    }
+    if (cm_place( store, length, &segment, &offset )) return 0;
+    memcpy( store->segments[segment].base + offset, data, length );
+    old_length = chunk->length;
+    old_segment = chunk->segment;
+    store->segments[old_segment].live -= cm_slot( old_length );
+    store->stored_bytes -= old_length;
+    store->stored_bytes += length;
+    list_remove( &chunk->link );
+    list_add_tail( &store->segments[segment].chunks, &chunk->link );
+    chunk->segment = segment;
+    chunk->offset = offset;
+    chunk->length = (uint32_t)length;
+    chunk->fast = 0;
+    store->st.repacked++;
+    store->st.repack_saved += old_length - length;
+    if (!store->segments[old_segment].live && (int)old_segment != store->open)
+        cm_segment_release( store, old_segment );
+    return 1;
 }
 
 /* Forgets up to budget records left alone whose time ran out, from cursor on. */

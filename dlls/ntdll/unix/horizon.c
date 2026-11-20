@@ -23380,6 +23380,32 @@ extern size_t wine_nx_native_heap_free_estimate( size_t *lower_bound );
 
 static int cmem_on;
 static struct cm_store *cmem;
+
+/* What compression did to each chunk lately, for a crash to say whether the
+ * page a pointer lies in went through it (horizon_page_history, from
+ * NtRaiseException). Mewgenics failed five times on a pointer its own code
+ * had filled reading zero, with 0.6-1.5 GB free and every check of the store
+ * clean. A ring of the last CMEM_HISTORY events, written under
+ * mapping_mutex, read without it at a crash. */
+enum cmem_event { CMEM_EV_PROBED = 1, CMEM_EV_STORED, CMEM_EV_SAME, CMEM_EV_PUT_BACK, CMEM_EV_RESTORED,
+                  CMEM_EV_FORGOTTEN, CMEM_EV_BEHIND, CMEM_EV_REPACKED };
+#define CMEM_HISTORY 16384
+static struct { uint64_t what; uint32_t ms; } cmem_history[CMEM_HISTORY];
+static unsigned int cmem_history_next;
+
+static void cmem_history_note( uintptr_t addr, size_t size, enum cmem_event event )
+{
+    uint32_t ms = (uint32_t)(file_pages_now() / 1000000);
+    uintptr_t at;
+
+    for (at = addr & ~(uintptr_t)(CM_CHUNK - 1); at < addr + size; at += CM_CHUNK)
+    {
+        unsigned int i = __atomic_fetch_add( &cmem_history_next, 1, __ATOMIC_RELAXED ) % CMEM_HISTORY;
+
+        cmem_history[i].ms = ms;
+        __atomic_store_n( &cmem_history[i].what, (uint64_t)at | event, __ATOMIC_RELEASE );
+    }
+}
 static struct cm_policy cmem_policy;
 static unsigned char *cmem_scratch, *cmem_direct_out, *cmem_background_out;
 static unsigned char *cmem_direct_copy, *cmem_background_copy;  /* what is compressed (cm_job_take) */
@@ -23558,6 +23584,7 @@ static size_t cmem_take_out_locked( struct horizon_mapping *mapping, char *start
     note_alias_source( heap, start, size, FALSE );
     code_unmaps++;
     piece->fp_freed = PAGE_OUT_PROBE;
+    cmem_history_note( (uintptr_t)start, size, CMEM_EV_PROBED );
     page_out_account( (uintptr_t)start, size, PAGE_OUT_NONE, PAGE_OUT_PROBE );
     for (at = 0; at < size; at += CM_CHUNK) cm_probe_note( cmem, (uintptr_t)start + at, now );
     return size;
@@ -23585,6 +23612,28 @@ static uintptr_t cmem_window_end( const struct horizon_mapping *mapping, uintptr
 static BOOL cmem_sample_raw_locked( uintptr_t addr )
 {
     return cm_entropy_raw( (const void *)addr );
+}
+
+/* Whether what the sample calls incompressible is: one chunk in
+ * CMEM_RAW_VERIFY_EVERY is packed whole at level 1, and how many would have
+ * fit (CM_STORED_MAX) and what they would have saved is counted for
+ * [MEMMAP]. Mewgenics ended its loads with 0.95-1.09 GB held so, where a PC
+ * found 175 MB of its memory incompressible.
+ * Counts only. Under mapping_mutex, the chunk still mapped. */
+#define CMEM_RAW_VERIFY_EVERY 128
+static unsigned long long cmem_raw_tested, cmem_raw_fit, cmem_raw_saved;
+static unsigned int cmem_raw_turn;
+
+static void cmem_raw_verify_locked( uintptr_t addr )
+{
+    size_t length;
+
+    if (++cmem_raw_turn % CMEM_RAW_VERIFY_EVERY) return;
+    length = wine_nx_cmem_compress( CMEM_DIRECT, cmem_direct_out, CM_STORED_MAX, (const void *)addr, CM_CHUNK );
+    cmem_raw_tested++;
+    if (!length || length > CM_STORED_MAX) return;
+    cmem_raw_fit++;
+    cmem_raw_saved += CM_CHUNK - length;
 }
 
 /* Probes up to budget bytes of chunks whose backing is min_age old, in
@@ -23645,6 +23694,7 @@ static size_t cmem_probe_locked( size_t budget, uint64_t min_age, uint64_t now, 
                        run - at < budget - probed && cm_candidate( cmem, run, now ); run += CM_CHUNK)
         {
             if (!cmem_sample_raw_locked( run )) continue;
+            cmem_raw_verify_locked( run );
             cm_note_raw( cmem, run, now );
             cm_pace_packed( &cmem_policy, 0, TRUE );
             raw = TRUE;
@@ -23679,6 +23729,7 @@ static int cmem_put_back_locked( struct horizon_mapping *mapping, char *start, s
     }
     piece->fp_freed = PAGE_OUT_NONE;
     page_out_account( (uintptr_t)start, size, PAGE_OUT_PROBE, PAGE_OUT_NONE );
+    cmem_history_note( (uintptr_t)start, size, CMEM_EV_PUT_BACK );
     if (touched && cmem)
         for (at = cm_chunk_addr( (uintptr_t)start ); at < (uintptr_t)start + size; at += CM_CHUNK)
             cm_touched( cmem, at, file_pages_now() );
@@ -23711,6 +23762,7 @@ static int cmem_restore_locked( struct horizon_mapping *mapping, char *start, si
 
     if (page_out_refill_locked( mapping, start, size, cmem_fill, NULL )) return -1;
     cm_restored( cmem, (uintptr_t)start, size, file_pages_now() );
+    cmem_history_note( (uintptr_t)start, size, CMEM_EV_RESTORED );
     elapsed = armGetSystemTick() - tick;
     __atomic_add_fetch( &cmem_profile.restore_ticks, elapsed, __ATOMIC_RELAXED );
     file_pages_max( &cmem_profile.max_restore_ticks, elapsed );
@@ -23721,7 +23773,9 @@ static int cmem_restore_locked( struct horizon_mapping *mapping, char *start, si
  * there goes. Under mapping_mutex. */
 static void cmem_forget_locked( void *addr, size_t size )
 {
-    if (cmem) cm_forget( cmem, (uintptr_t)addr, size );
+    if (!cmem) return;
+    cm_forget( cmem, (uintptr_t)addr, size );
+    cmem_history_note( (uintptr_t)addr, size < CM_CHUNK ? size : CM_CHUNK, CMEM_EV_FORGOTTEN );
 }
 
 /* A range the program allocated again (cmem_mark_locked, from
@@ -23786,6 +23840,7 @@ static BOOL cmem_written_behind_locked( const struct cm_job *job, const struct c
     if (!changed) return FALSE;
     cmem_behind++;
     cmem_behind_last = job->addr;
+    cmem_history_note( job->addr, CM_CHUNK, CMEM_EV_BEHIND );
     if (cmem_behind <= 8 || !(cmem_behind & (cmem_behind - 1)))
     {
         char message[200];
@@ -23833,7 +23888,11 @@ static size_t cmem_job_end_locked( struct cm_job *job, const struct cm_packed *p
                 cm_unstore( cmem, chunk, now );
                 cmem_profile.release_failed++;
             }
-            else freed = CM_CHUNK;
+            else
+            {
+                freed = CM_CHUNK;
+                cmem_history_note( job->addr, CM_CHUNK, packed->kind == CM_PACK_SAME ? CMEM_EV_SAME : CMEM_EV_STORED );
+            }
         }
     }
     release_backing( backing );
@@ -23847,13 +23906,16 @@ static int cmem_pack_locked( uint64_t min_age, uint64_t now, size_t *freed )
     struct cm_packed packed;
     struct cm_job job;
     u64 tick;
+    int fast;
 
     *freed = 0;
     if (!cm_can_accept( cmem ) || !cm_job_take( cmem, now, min_age, cmem_job_begin, NULL, &job, cmem_direct_copy ))
         return 0;
     tick = armGetSystemTick();
+    fast = cmem_fast_locked();
     cm_job_pack( &job, cmem_direct_copy, cmem_direct_out, cmem_compress,
-                 (void *)(uintptr_t)(CMEM_DIRECT | cmem_fast_locked()), &packed );
+                 (void *)(uintptr_t)(CMEM_DIRECT | fast), &packed );
+    packed.fast = fast != 0;
     __atomic_add_fetch( &cmem_profile.comp_ticks, armGetSystemTick() - tick, __ATOMIC_RELAXED );
     __atomic_add_fetch( &cmem_profile.comp_bytes, CM_CHUNK, __ATOMIC_RELAXED );
     *freed = cmem_job_end_locked( &job, &packed, cmem_direct_out, now );
@@ -24080,6 +24142,7 @@ static BOOL cmem_round( u64 *sleep_ns )
         tick = armGetSystemTick();
         cm_job_pack( &job, cmem_background_copy, cmem_background_out, cmem_compress,
                      (void *)(uintptr_t)(CMEM_BACKGROUND | fast), &packed );
+        packed.fast = fast != 0;
         __atomic_add_fetch( &cmem_profile.comp_ticks, armGetSystemTick() - tick, __ATOMIC_RELAXED );
         __atomic_add_fetch( &cmem_profile.comp_bytes, CM_CHUNK, __ATOMIC_RELAXED );
         pthread_mutex_lock( &mapping_mutex );
@@ -24134,6 +24197,36 @@ static void cmem_worker( void *arg )
  * One compressor with a sample before every chunk examined ~50 MB/s in an early build,
  * and Mewgenics' load grew 55 to 90 MB/s; cores 0 to 2 were 14 to
  * 57 % busy. It probes nothing: the probe stays the background's. */
+/* The helper with nothing to probe packs again what a rush packed at the fast
+ * level (cm_repack_take): the bytes copied under the lock,
+ * unpacked, checked and packed at level 1 outside it, put back under it if
+ * the chunk is still the same and the result smaller. Only while
+ * compression works: a game without pressure has nothing to gain. */
+static unsigned char cmem_repack_in[CM_STORED_MAX];
+static uintptr_t cmem_repack_cursor;
+
+static BOOL cmem_repack_one(void)
+{
+    struct cm_repack job;
+    size_t length;
+    BOOL taken;
+
+    pthread_mutex_lock( &mapping_mutex );
+    taken = !releasing_everything && cmem && cmem_policy.background &&
+            cm_repack_take( cmem, &cmem_repack_cursor, 512, cmem_repack_in, &job );
+    pthread_mutex_unlock( &mapping_mutex );
+    if (!taken) return FALSE;
+    if (wine_nx_cmem_decompress( cmem_helper_copy, CM_CHUNK, cmem_repack_in, job.length ) ||
+        fp_xxh64( cmem_helper_copy, CM_CHUNK ) != job.check)
+        return TRUE;   /* left as it is; the next one */
+    length = wine_nx_cmem_compress( CMEM_HELPER, cmem_helper_out, CM_STORED_MAX, cmem_helper_copy, CM_CHUNK );
+    pthread_mutex_lock( &mapping_mutex );
+    if (!releasing_everything && cm_repack_put( cmem, &job, cmem_helper_out, length ))
+        cmem_history_note( job.addr, CM_CHUNK, CMEM_EV_REPACKED );
+    pthread_mutex_unlock( &mapping_mutex );
+    return TRUE;
+}
+
 static void cmem_helper( void *arg )
 {
     (void)arg;
@@ -24160,6 +24253,8 @@ static void cmem_helper( void *arg )
         pthread_mutex_unlock( &mapping_mutex );
         if (!got)
         {
+            /* Nothing to probe: what a rush packed fast is packed again. */
+            if (cmem_repack_one()) continue;
             /* Nothing to do: a look again soon under pressure, rarely without. */
             svcSleepThread( busy ? CM_SAMPLE_NS / 4 : CM_SAMPLE_NS * 5 );
             continue;
@@ -24167,6 +24262,7 @@ static void cmem_helper( void *arg )
         tick = armGetSystemTick();
         cm_job_pack( &job, cmem_helper_copy, cmem_helper_out, cmem_compress,
                      (void *)(uintptr_t)(CMEM_HELPER | fast), &packed );
+        packed.fast = fast != 0;
         tick = armGetSystemTick() - tick;
         __atomic_add_fetch( &cmem_profile.comp_ticks, tick, __ATOMIC_RELAXED );
         __atomic_add_fetch( &cmem_profile.helper_ticks, tick, __ATOMIC_RELAXED );
@@ -24408,6 +24504,39 @@ void horizon_cmem_exclude( const void *addr, size_t size )
  * store's segments and the pool's free pages. Ranges sharing pages (aliases)
  * count once each, so the sum may pass program_mb. Under mapping_mutex for
  * the walk, a few milliseconds with tens of thousands of mappings. */
+/* For a crash (NtRaiseException, thread.c): what compression did to the
+ * chunk at addr among its last CMEM_HISTORY events -- how many of each and
+ * the last one, how long ago -- and whether it is given up now. Read without
+ * the lock: a crash may come with it held. 0 when it never went through. */
+int horizon_page_history( uintptr_t addr, char *line, size_t size )
+{
+    static const char *const names[] = { "", "probed", "stored", "same", "put_back", "restored", "forgotten",
+                                         "behind", "repacked" };
+    unsigned int counts[9] = { 0 }, i, last = 0, last_ms = 0, seen = 0;
+    uintptr_t chunk = addr & ~(uintptr_t)(CM_CHUNK - 1);
+    uint32_t now_ms = (uint32_t)(file_pages_now() / 1000000);
+    size_t len;
+
+    for (i = 0; i < CMEM_HISTORY; i++)
+    {
+        uint64_t what = __atomic_load_n( &cmem_history[i].what, __ATOMIC_ACQUIRE );
+        unsigned int event = (unsigned int)(what & 0xf);
+
+        if ((what & ~(uint64_t)(CM_CHUNK - 1)) != chunk || !event || event > 8) continue;
+        counts[event]++;
+        seen++;
+        if (cmem_history[i].ms >= last_ms) { last_ms = cmem_history[i].ms; last = event; }
+    }
+    if (!seen) return 0;
+    len = snprintf( line, size, "chunk %#llx:", (unsigned long long)chunk );
+    for (i = 1; i < 9 && len < size; i++)
+        if (counts[i]) len += snprintf( line + len, size - len, " %s=%u", names[i], counts[i] );
+    if (len < size)
+        snprintf( line + len, size - len, "; last %s %u ms ago; given up now: %d", names[last], now_ms - last_ms,
+                  (int)swap_index_contains( &file_pages_index, chunk, CM_CHUNK ) );
+    return 1;
+}
+
 int horizon_memory_map_report( char *line, size_t size )
 {
     static u64 last;
@@ -24464,11 +24593,13 @@ int horizon_memory_map_report( char *line, size_t size )
     pthread_mutex_unlock( &mapping_mutex );
     snprintf( line, size, "[MEMMAP] program_mb=%llu prog_mb=%llu keep_mb=%llu untracked_mb=%llu untracked_ro_mb=%llu "
               "code_mb=%llu section_mb=%llu file_mb=%llu probed_mb=%llu out_mb=%llu lazy_mb=%llu cmem_segments_mb=%llu "
-              "pool_free_mb=%llu mappings=%u walk_ms=%llu written_behind=%llu last_behind=%#llx",
+              "pool_free_mb=%llu mappings=%u walk_ms=%llu written_behind=%llu last_behind=%#llx "
+              "raw_tested=%llu raw_fit=%llu raw_saved_kb=%llu repacked=%llu repack_saved_kb=%llu repack_raced=%llu",
               horizon_memory_program_bytes() >> 20, prog >> 20, keep >> 20, untracked >> 20, untracked_ro >> 20,
               code >> 20, section >> 20, file >> 20, probed >> 20, out >> 20, lazy >> 20, segments >> 20,
               pool_free >> 20, count, armTicksToNs( armGetSystemTick() - start ) / 1000000, cmem_behind,
-              cmem_behind_last );
+              cmem_behind_last, cmem_raw_tested, cmem_raw_fit, cmem_raw_saved >> 10,
+              cmem ? cmem->st.repacked : 0, cmem ? cmem->st.repack_saved >> 10 : 0, cmem ? cmem->st.repack_raced : 0 );
     return 1;
 }
 

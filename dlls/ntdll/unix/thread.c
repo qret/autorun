@@ -1881,7 +1881,7 @@ static const char *nx_cxx_type_name( const EXCEPTION_RECORD *rec )
  * shows the one that started it and not only the last: Megabonk's end was a
  * C++ throw after a failed Windows Runtime call. Debug prints and thread
  * names are left out. */
-static void nx_trace_raised_exception( const EXCEPTION_RECORD *rec )
+static void nx_trace_raised_exception( const EXCEPTION_RECORD *rec, const CONTEXT *context )
 {
     extern void wine_nx_runtime_trace( const char *msg ) __attribute__((weak));
     extern size_t wine_nx_guest_x86_here( const void *teb, char *buf, size_t size ) __attribute__((weak));
@@ -1898,6 +1898,56 @@ static void nx_trace_raised_exception( const EXCEPTION_RECORD *rec )
               (unsigned long)rec->ExceptionInformation[0], (unsigned long)rec->ExceptionInformation[1],
               (unsigned long)rec->ExceptionInformation[2], nx_cxx_type_name( rec ) );
     wine_nx_runtime_trace( buffer );
+    /* An access violation says what the x86 registers held -- under ARM64EC
+     * they are these registers of the context (rax x8, rcx x0, rdx x1, rbx
+     * x27, rbp fp, rsi x25, rdi x26, r8-r11 x2-x5, r12-r15 x19-x22) -- and,
+     * for each that points into memory, what compression did to its page
+     * and what lies there now. Mewgenics failed five times on a pointer its
+     * own code had filled reading zero: whether that page went
+     * through compression decides whose bug it is. */
+    if (rec->ExceptionCode == STATUS_ACCESS_VIOLATION && context)
+    {
+        extern int horizon_page_history( ULONG_PTR addr, char *line, size_t size ) __attribute__((weak));
+        static const char *const names[] = { "rax", "rcx", "rdx", "rbx", "rbp", "rsi", "rdi", "r8", "r9", "r10",
+                                             "r11", "r12", "r13", "r14", "r15" };
+        const DWORD64 regs[] = { context->X[8], context->X[0], context->X[1], context->X[27], context->Fp,
+                                 context->X[25], context->X[26], context->X[2], context->X[3], context->X[4],
+                                 context->X[5], context->X[19], context->X[20], context->X[21], context->X[22] };
+        static unsigned int dumped;
+        unsigned int i;
+
+        if (__atomic_add_fetch( &dumped, 1, __ATOMIC_RELAXED ) <= 4)
+        {
+            snprintf( buffer, sizeof(buffer), "[SEH] tid=%04x regs rax=%llx rcx=%llx rdx=%llx rbx=%llx rsp=%llx "
+                      "rbp=%llx rsi=%llx rdi=%llx pc=%llx", (unsigned int)GetCurrentThreadId(),
+                      (unsigned long long)regs[0], (unsigned long long)regs[1], (unsigned long long)regs[2],
+                      (unsigned long long)regs[3], (unsigned long long)context->Sp, (unsigned long long)regs[4],
+                      (unsigned long long)regs[5], (unsigned long long)regs[6], (unsigned long long)context->Pc );
+            wine_nx_runtime_trace( buffer );
+            snprintf( buffer, sizeof(buffer), "[SEH] tid=%04x regs r8=%llx r9=%llx r10=%llx r11=%llx r12=%llx "
+                      "r13=%llx r14=%llx r15=%llx", (unsigned int)GetCurrentThreadId(),
+                      (unsigned long long)regs[7], (unsigned long long)regs[8], (unsigned long long)regs[9],
+                      (unsigned long long)regs[10], (unsigned long long)regs[11], (unsigned long long)regs[12],
+                      (unsigned long long)regs[13], (unsigned long long)regs[14] );
+            wine_nx_runtime_trace( buffer );
+            for (i = 0; i < ARRAY_SIZE(regs); i++)
+            {
+                const unsigned char *at = (const unsigned char *)(ULONG_PTR)regs[i];
+                char history[200] = "", bytes[100] = "";
+
+                if (regs[i] < 0x10000 || regs[i] >= (DWORD64)1 << 39) continue;
+                if (&horizon_page_history) horizon_page_history( (ULONG_PTR)regs[i], history, sizeof(history) );
+                if (virtual_check_buffer_for_read( at, 32 ))
+                    snprintf( bytes, sizeof(bytes), "%016llx %016llx %016llx %016llx",
+                              (unsigned long long)((const DWORD64 *)at)[0], (unsigned long long)((const DWORD64 *)at)[1],
+                              (unsigned long long)((const DWORD64 *)at)[2], (unsigned long long)((const DWORD64 *)at)[3] );
+                if (!history[0] && !bytes[0]) continue;
+                snprintf( buffer, sizeof(buffer), "[SEH] tid=%04x %s=%llx [%s] %s", (unsigned int)GetCurrentThreadId(),
+                          names[i], (unsigned long long)regs[i], bytes, history[0] ? history : "never compressed lately" );
+                wine_nx_runtime_trace( buffer );
+            }
+        }
+    }
     /* A fault in a 32-bit game says where its own x86 code was: The Wolf
      * Among Us executed its stack (08B8F4E8, the main thread's) and the log
      * held only Wine's handler afterwards. */
@@ -1923,7 +1973,7 @@ NTSTATUS WINAPI NtRaiseException( EXCEPTION_RECORD *rec, CONTEXT *context, BOOL 
     NTSTATUS status;
 
 #ifdef __SWITCH__
-    if (first_chance) nx_trace_raised_exception( rec );
+    if (first_chance) nx_trace_raised_exception( rec, context );
 #endif
     status = send_debug_event( data, rec, context, first_chance );
 

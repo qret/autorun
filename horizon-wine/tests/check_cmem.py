@@ -55,6 +55,10 @@ print(result.stdout, end='')
 assert result.returncode == 0, result.stdout + result.stderr
 
 mutants = {
+    # a chunk packed again only if it is still the one taken, its old bytes let go
+    'repack into a chunk unpacked meanwhile': ('    if (!chunk || chunk->state != CM_STORED || chunk->check != job->check ||',
+                                               '    if (!chunk || chunk->check != job->check ||'),
+    'repack keeps the old bytes live': ('    store->segments[old_segment].live -= cm_slot( old_length );', ''),
     # short of memory, segments up to three quarters full are copied together
     'no compaction past half': ('#define CM_COMPACT_LIVE_SHORT   (CM_SEGMENT * 3 / 4)',
                                 '#define CM_COMPACT_LIVE_SHORT   (CM_SEGMENT / 2)'),
@@ -1244,6 +1248,9 @@ static unsigned char kind_at( uintptr_t addr )
             return maps[i].fp_freed;
     abort();
 }
+/* The crash history is a ring of notes: none kept here. */
+enum cmem_event { CMEM_EV_PROBED = 1 };
+static void cmem_history_note( uintptr_t addr, size_t size, enum cmem_event event ) { (void)addr; (void)size; (void)event; }
 ''' + function(horizon, 'static size_t cmem_take_out_locked(') + r'''
 static void *seg_alloc( void *ctx ) { (void)ctx; return NULL; }
 static void seg_free( void *ctx, void *s ) { (void)ctx; (void)s; }

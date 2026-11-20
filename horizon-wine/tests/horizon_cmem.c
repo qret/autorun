@@ -472,6 +472,59 @@ static void test_compact_short(void)
             half >> 10, after >> 10, rounds );
 }
 
+/* Chunks a rush packed at the fast level are packed again from their own
+ * bytes when the helper is idle: smaller, still right after an
+ * unpack, and a chunk unpacked or moved in between is left as it is. */
+static void test_repack(void)
+{
+    static unsigned char old[CM_STORED_MAX], plain[CM_CHUNK], again[CM_STORED_MAX];
+    struct cm_repack job;
+    uintptr_t cursor = 0;
+    unsigned int c, taken = 0, put = 0;
+    unsigned long long before;
+    size_t length;
+
+    reset();
+    for (c = 40; c < 72; c++)
+    {
+        fill_chunk( c, 2 );
+        assert( probe( c ) );
+    }
+    now += CM_PROBE_AGE_NS;
+    while (pack_one( CM_PROBE_AGE_NS, 0 )) {}
+    for (c = 40; c < 72; c++)
+    {
+        struct cm_chunk *chunk = cm_find( &store, chunk_addr( c ) );
+        assert( chunk && chunk->state == CM_STORED );
+        chunk->fast = 1;
+    }
+    /* Moved by compaction, or unpacked, after it was taken: not put back. */
+    assert( cm_repack_take( &store, &cursor, 64, old, &job ) );
+    {
+        unsigned int p, first = (unsigned int)((job.addr - (uintptr_t)guest) / CM_PAGE);
+
+        for (p = 0; p < CM_CHUNK_PAGES; p++) fault( first + p );   /* all of it back */
+        assert( !cm_repack_put( &store, &job, old, job.length / 2 ) && store.st.repack_raced == 1 );
+    }
+    before = store.stored_bytes;
+    cursor = 0;
+    while (cm_repack_take( &store, &cursor, 64, old, &job ))
+    {
+        taken++;
+        assert( !decompress( NULL, plain, CM_CHUNK, old, job.length ) && fp_xxh64( plain, CM_CHUNK ) == job.check );
+        length = ZSTD_compressCCtx( cctx, again, sizeof(again), plain, CM_CHUNK, 19 );
+        assert( !ZSTD_isError( length ) );
+        put += (unsigned int)cm_repack_put( &store, &job, again, length );
+    }
+    assert( taken >= 30 && put >= 1 && store.stored_bytes < before && store.st.repacked == put );
+    /* Nothing packed at the fast level is left to take. */
+    cursor = 0;
+    assert( !cm_repack_take( &store, &cursor, 4096, old, &job ) );
+    check_all();
+    printf( "repack: %u taken, %u put back, %llu bytes saved, %llu raced\n", taken, put, store.st.repack_saved,
+            store.st.repack_raced );
+}
+
 static void test_thrash(void)
 {
     unsigned int i;
@@ -1269,6 +1322,7 @@ int main( int argc, char **argv )
     test_touch_wins();
     test_room_and_compaction();
     test_compact_short();
+    test_repack();
     test_thrash();
     test_pace();
     test_sample();
