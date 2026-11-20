@@ -20043,6 +20043,7 @@ __thread int horizon_suspend_pending;
  * one for every unaligned access it has yet to patch, by the hundred, and
  * would hide the access violation among them. */
 int horizon_page_history( uintptr_t addr, char *line, size_t size );
+static struct horizon_mapping *find_overlap_mapping( void *addr, size_t size );
 
 /* An access violation away from the stacks (the guard pages every thread
  * probes, 0x7000000000 up, take hundreds) says what the x86 registers held --
@@ -20066,6 +20067,26 @@ static void horizon_trace_fault_registers( const ThreadExceptionDump *ctx, TEB *
 
     if (far >= 0x7000000000ull && far < 0x8000000000ull) return;
     if (__atomic_add_fetch( &dumped, 1, __ATOMIC_RELAXED ) > HORIZON_FAULT_DUMPS) return;
+    /* The address that faulted: what compression did there, and what the
+     * mappings say -- nothing mapped, a reservation, given up, or mapped
+     * (then the fault should not have reached the program). */
+    {
+        const char *state = "lock busy";
+        struct horizon_mapping *mapping;
+
+        if (!pthread_mutex_trylock( &mapping_mutex ))
+        {
+            mapping = far ? find_overlap_mapping( (void *)(uintptr_t)far, 1 ) : NULL;
+            state = !mapping ? "nothing mapped there" : mapping->fp_freed ? "given up" :
+                    mapping->reservation ? (mapping->prot == PROT_NONE ? "reserved, not committed" : "lazy, not touched") :
+                    "mapped";
+            pthread_mutex_unlock( &mapping_mutex );
+        }
+        if (!horizon_page_history( (uintptr_t)far, history, sizeof(history) ))
+            snprintf( history, sizeof(history), "never compressed lately" );
+        snprintf( buf, sizeof(buf), "[EXC] tid=%04x fault at %llx: %s; %s", tid, far, state, history );
+        wine_nx_runtime_trace( buf );
+    }
     len = snprintf( buf, sizeof(buf), "[EXC] tid=%04x x86", tid );
     for (i = 0; i < ARRAY_SIZE(names) && len < sizeof(buf); i++)
     {
@@ -20094,6 +20115,9 @@ static void horizon_trace_program_fault( const ThreadExceptionDump *ctx, const E
     if (now - __atomic_exchange_n( &last_ms[kind], now, __ATOMIC_RELAXED ) > 500)
         __atomic_store_n( &burst[kind], 0, __ATOMIC_RELAXED );
     count = __atomic_add_fetch( &burst[kind], 1, __ATOMIC_RELAXED );
+    /* Registers first: a burst of faults on the stacks' guard pages must not
+     * hide the one access violation that matters. */
+    if (!kind) horizon_trace_fault_registers( ctx, teb );
     if (count > (kind ? 2 : 8) && (count & (count - 1))) return;
     snprintf( buf, sizeof(buf),
               "[EXC] fault %u to the program: tid=%04x code=0x%08x %s 0x%llx pc=0x%llx sp=0x%llx lr=0x%llx fp=0x%llx",
@@ -20104,7 +20128,6 @@ static void horizon_trace_program_fault( const ThreadExceptionDump *ctx, const E
               (unsigned long long)ctx->far.x, (unsigned long long)ctx->pc.x, (unsigned long long)ctx->sp.x,
               (unsigned long long)ctx->lr.x, (unsigned long long)ctx->fp.x );
     wine_nx_runtime_trace( buf );
-    if (!kind) horizon_trace_fault_registers( ctx, teb );
 }
 #endif
 
