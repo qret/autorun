@@ -23375,6 +23375,8 @@ static struct
     size_t free, heap_free;
 } cmem_profile;
 
+static int cmem_fast_locked(void);
+
 static BOOL cmem_active(void)
 {
     return __atomic_load_n( &cmem_on, __ATOMIC_ACQUIRE );
