@@ -23383,13 +23383,18 @@ static BOOL cmem_active(void)
 }
 
 /* The thrash pause (cm_note_unpacked) holds compression back while there is
- * room, never in a rush -- the store's rush included: an early build paused 30 s at
- * 1171 MB free as Mewgenics read 87 MB of what it had loaded, in 186 ms of
- * unpacking, and ran out: an early build paused it for 30 s as Mewgenics, out of memory
- * at 94 MB free, unpacked what it had just loaded, and the game ran out. */
+ * room, and no longer once the pressure says the room runs out
+ * (CM_RUSH_U): an early build paused 30 s at 1171 MB free and pressure 0.70 as
+ * Mewgenics read 87 MB of what it had loaded, and ran out; an earlier build,
+ * never pausing in the rush it is in from the start on what it learned, took
+ * out and unpacked 250 MB the game was using in its first 35 s, at pressure
+ * under 0.3, and the game failed on a bad read with 0.9-1.5 GB free
+ * An earlier build paused it for 30 s as Mewgenics, out of memory at 94 MB
+ * free, unpacked what it had just loaded, and the game ran out. */
 static BOOL cmem_paused( uint64_t now )
 {
-    return cm_paused( cmem, now ) && !cmem_policy.assist && !cmem_policy.rush && cmem_profile.free >= CM_DIRECT_BELOW;
+    return cm_paused( cmem, now ) && !cmem_policy.assist && cmem_policy.u < CM_RUSH_U &&
+           cmem_profile.free >= CM_DIRECT_BELOW;
 }
 
 static void *cmem_segment_alloc( void *ctx )

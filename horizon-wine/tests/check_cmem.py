@@ -271,8 +271,8 @@ def wiring_error_of(t):
             '(void *)(uintptr_t)(CMEM_HELPER | fast), &packed );' not in helper or \
             helper.index('pthread_mutex_unlock( &mapping_mutex );') > helper.index('cm_job_pack('):
         return 'the helper out of its bounds'
-    if '&& !cmem_policy.assist && !cmem_policy.rush && cmem_profile.free' not in function(h, 'static BOOL cmem_paused('):
-        return 'the thrash pause in a rush'
+    if '&& !cmem_policy.assist && cmem_policy.u < CM_RUSH_U &&' not in function(h, 'static BOOL cmem_paused('):
+        return 'the thrash pause under pressure, or none in a learned rush'
     if 'return cmem_fast_ok && (cmem_policy.rush || cmem_policy.assist) ? CMEM_FAST : 0;' not in function(h, 'static int cmem_fast_locked(') or 'cmem_fast_ok = fast && !wine_nx_cmem_decompress(' not in function(h, 'static int cmem_bench(') or             'fast = cmem_fast_locked();' not in helper or 'fast = cmem_fast_locked();' not in function(h, 'static BOOL cmem_round('):
         return 'the fast level not where it is wanted'
     conf_helper = function(h, 'int horizon_cmem_configure(')
@@ -429,9 +429,12 @@ wiring_mutants = {
                                     'busy = 1;'),
     'the helper on the background context': ('horizon', '(void *)(uintptr_t)(CMEM_HELPER | fast), &packed );',
                                              '(void *)(uintptr_t)(CMEM_BACKGROUND | fast), &packed );'),
-    # the thrash pause in a rush, the fast level never, the helper off core 3
-    'thrash pause in a rush': ('horizon', '&& !cmem_policy.assist && !cmem_policy.rush && cmem_profile.free',
-                               '&& !cmem_policy.assist && cmem_profile.free'),
+    # the thrash pause under pressure, the fast level never, the helper off core 3
+    'thrash pause under pressure': ('horizon', '&& !cmem_policy.assist && cmem_policy.u < CM_RUSH_U &&',
+                                    '&& !cmem_policy.assist &&'),
+    # no thrash pause in the rush learned from the start
+    'no thrash pause in a learned rush': ('horizon', '&& !cmem_policy.assist && cmem_policy.u < CM_RUSH_U &&',
+                                          '&& !cmem_policy.assist && !cmem_policy.rush &&'),
     'never the fast level': ('horizon', '    return cmem_fast_ok && (cmem_policy.rush || cmem_policy.assist) ? CMEM_FAST : 0;', '    return 0;'),
     'fast level unchecked': ('horizon', '        cmem_fast_ok = fast && !wine_nx_cmem_decompress(', '        cmem_fast_ok = 1 || !wine_nx_cmem_decompress('),
     'no way back to core 2': ('horizon', 'cmem_helper, NULL, NULL, 0x10000, 0x3b, 2 ) )', 'cmem_helper, NULL, NULL, 0x10000, 0x3b, 9 ) )'),
