@@ -20,7 +20,11 @@
 #define CMEM_COMPRESSORS 3
 static ZSTD_CCtx *contexts[CMEM_COMPRESSORS];
 static ZSTD_DCtx *unpacker;
-static void *memory[CMEM_COMPRESSORS + 1];
+/* The helper's own (wine_nx_cmem_decompress_helper): it unpacks what it packs
+ * again outside mapping_mutex, where every other unpack is under it -- an earlier build
+ * shared one context and corrupted it. */
+static ZSTD_DCtx *helper_unpacker;
+static void *memory[CMEM_COMPRESSORS + 2];
 static size_t context_bytes;
 
 /* Gives the contexts back: compression could not start after all. */
@@ -28,13 +32,13 @@ void wine_nx_cmem_fini( void )
 {
     unsigned int i;
 
-    for (i = 0; i < CMEM_COMPRESSORS + 1; i++)
+    for (i = 0; i < CMEM_COMPRESSORS + 2; i++)
     {
         free( memory[i] );
         memory[i] = NULL;
     }
     for (i = 0; i < CMEM_COMPRESSORS; i++) contexts[i] = NULL;
-    unpacker = NULL;
+    unpacker = helper_unpacker = NULL;
     context_bytes = 0;
 }
 
@@ -63,6 +67,13 @@ int wine_nx_cmem_init( size_t *bytes )
         return -1;
     }
     context_bytes += dsize;
+    if (!(memory[CMEM_COMPRESSORS + 1] = aligned_alloc( 64, (dsize + 63) & ~(size_t)63 )) ||
+        !(helper_unpacker = ZSTD_initStaticDCtx( memory[CMEM_COMPRESSORS + 1], dsize )))
+    {
+        wine_nx_cmem_fini();
+        return -1;
+    }
+    context_bytes += dsize;
 done:
     if (bytes) *bytes = context_bytes;
     return 0;
@@ -82,5 +93,12 @@ size_t wine_nx_cmem_compress( int which, void *dst, size_t capacity, const void 
 int wine_nx_cmem_decompress( void *dst, size_t size, const void *src, size_t length )
 {
     size_t got = ZSTD_decompressDCtx( unpacker, dst, size, src, length );
+    return ZSTD_isError( got ) || got != size ? -1 : 0;
+}
+
+/* The helper's alone: the one above is for unpacks under mapping_mutex. */
+int wine_nx_cmem_decompress_helper( void *dst, size_t size, const void *src, size_t length )
+{
+    size_t got = ZSTD_decompressDCtx( helper_unpacker, dst, size, src, length );
     return ZSTD_isError( got ) || got != size ? -1 : 0;
 }

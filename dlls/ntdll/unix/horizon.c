@@ -23354,6 +23354,9 @@ extern int wine_nx_cmem_init( size_t *bytes ) __attribute__((weak));
 extern size_t wine_nx_cmem_compress( int which, void *dst, size_t capacity, const void *src,
                                      size_t size ) __attribute__((weak));
 extern int wine_nx_cmem_decompress( void *dst, size_t size, const void *src, size_t length ) __attribute__((weak));
+/* The helper's own context: it unpacks outside mapping_mutex (cmem_repack_one). */
+extern int wine_nx_cmem_decompress_helper( void *dst, size_t size, const void *src, size_t length )
+    __attribute__((weak));
 extern void wine_nx_cmem_fini(void) __attribute__((weak));
 extern size_t wine_nx_native_heap_free_estimate( size_t *lower_bound );
 
@@ -24211,12 +24214,15 @@ static BOOL cmem_repack_one(void)
     size_t length;
     BOOL taken;
 
+    if (!wine_nx_cmem_decompress_helper) return FALSE;
     pthread_mutex_lock( &mapping_mutex );
     taken = !releasing_everything && cmem && cmem_policy.background &&
             cm_repack_take( cmem, &cmem_repack_cursor, 512, cmem_repack_in, &job );
     pthread_mutex_unlock( &mapping_mutex );
     if (!taken) return FALSE;
-    if (wine_nx_cmem_decompress( cmem_helper_copy, CM_CHUNK, cmem_repack_in, job.length ) ||
+    /* Its own context: wine_nx_cmem_decompress's is for unpacks under the
+     * lock, and an earlier build corrupted it from here. */
+    if (wine_nx_cmem_decompress_helper( cmem_helper_copy, CM_CHUNK, cmem_repack_in, job.length ) ||
         fp_xxh64( cmem_helper_copy, CM_CHUNK ) != job.check)
         return TRUE;   /* left as it is; the next one */
     length = wine_nx_cmem_compress( CMEM_HELPER, cmem_helper_out, CM_STORED_MAX, cmem_helper_copy, CM_CHUNK );

@@ -239,6 +239,12 @@ def wiring_error(t):
 
 def wiring_error_of(t):
     h, v, rt, st, la = t['horizon'], t['virtual'], t['runtime'], t['settings'], t['launcher']
+    # the helper unpacks outside mapping_mutex with a context of its own;
+    # an earlier build shared the one the locked unpacks use and corrupted it
+    repack = function(h, 'static BOOL cmem_repack_one(')
+    if 'wine_nx_cmem_decompress_helper( cmem_helper_copy, CM_CHUNK, cmem_repack_in, job.length )' not in repack or \
+            'wine_nx_cmem_decompress(' in repack:
+        return 'the helper unpacks with the shared context'
     # a chunk written without a fault after its copy is not packed
     end = function(h, 'static size_t cmem_job_end_locked(')
     if 'else if (cmem_written_behind_locked( job, packed ))' not in end or \
@@ -451,6 +457,9 @@ def wiring_error_of(t):
 texts = {'horizon': horizon, 'virtual': virtual, 'runtime': runtime, 'settings': settings_h, 'launcher': launcher}
 assert wiring_error(texts) is None, wiring_error(texts)
 wiring_mutants = {
+    #
+    'repack with the shared unpacker': ('horizon', 'wine_nx_cmem_decompress_helper( cmem_helper_copy, CM_CHUNK, cmem_repack_in, job.length )',
+                                        'wine_nx_cmem_decompress( cmem_helper_copy, CM_CHUNK, cmem_repack_in, job.length )'),
     # compaction runs while a range comes back; no packing then
     'nothing while a range comes back': ('horizon', '    if (!cmem_active()) return 0;\n    /* Copying segments together',
                                          '    if (!cmem_active() || page_out_refilling) return 0;\n    /* Copying segments together'),
