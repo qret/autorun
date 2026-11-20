@@ -24309,6 +24309,70 @@ void horizon_cmem_exclude( const void *addr, size_t size )
     horizon_file_pages_resident( wine_nx_window_address( addr ), size );
 }
 
+/* [MEMMAP], every 10 s beside [MEMUSE] (runtime.c): the program's memory
+ * (program_mb there) by what holds it, walking the mappings. Mewgenics ran
+ * out with program_mb at ~2.6 GB and no way to tell how much of it
+ * compression could take. Mapped ranges with their
+ * pages, by kind: what compression may take (prog: the program's own
+ * allocations), what it never takes (keep: stacks, TEBs, memory lent to the
+ * GPU or another process), allocations nobody marked (untracked), code,
+ * views of sections, views of files; ranges given up and still holding their
+ * pages (probed) or not (out: in the store or read back from a file);
+ * reservations committed on first touch (lazy, address space only). Then the
+ * store's segments and the pool's free pages. Ranges sharing pages (aliases)
+ * count once each, so the sum may pass program_mb. Under mapping_mutex for
+ * the walk, a few milliseconds with tens of thousands of mappings. */
+int horizon_memory_map_report( char *line, size_t size )
+{
+    unsigned long long prog = 0, keep = 0, untracked = 0, code = 0, section = 0, file = 0;
+    unsigned long long probed = 0, out = 0, lazy = 0, segments = 0, pool_free;
+    unsigned int count = 0;
+    struct rb_entry *entry;
+    u64 start = armGetSystemTick();
+    unsigned int tries;
+
+    /* As [CMEM] waits (cmem_report_lock): a little, never long, and never
+     * for a lock its caller might hold; not had, no line. */
+    for (tries = 0; pthread_mutex_trylock( &mapping_mutex ); tries++)
+    {
+        if (tries >= 25) return 0;
+        svcSleepThread( 1000000 );
+    }
+    for (entry = rb_head( mappings.root ); entry; entry = rb_next( entry ))
+    {
+        const struct horizon_mapping *mapping = RB_ENTRY_VALUE( entry, const struct horizon_mapping, entry );
+        unsigned long long bytes = mapping->size;
+
+        count++;
+        if (mapping->fp_freed)
+        {
+            if (mapping->fp_freed == PAGE_OUT_PROBE) probed += bytes;
+            else out += bytes;
+        }
+        else if (mapping->reservation)
+        {
+            if (mapping->prot != PROT_NONE) lazy += bytes;
+        }
+        else if (mapping->section_state != SECTION_NONE || mapping->section) section += bytes;
+        else if (!mapping->backing) continue;
+        else if (mapping->backing->code_addr || (mapping->prot & PROT_EXEC)) code += bytes;
+        else if (mapping->backing->fd != -1 || mapping->file) file += bytes;
+        else if (mapping->page_out_flags & PAGE_OUT_KEEP) keep += bytes;
+        else if (mapping->page_out_flags & PAGE_OUT_PROGRAM) prog += bytes;
+        else untracked += bytes;
+    }
+    if (cmem) segments = cmem->segment_bytes;
+    pool_free = file_pages_pool_free();
+    pthread_mutex_unlock( &mapping_mutex );
+    snprintf( line, size, "[MEMMAP] program_mb=%llu prog_mb=%llu keep_mb=%llu untracked_mb=%llu code_mb=%llu "
+              "section_mb=%llu file_mb=%llu probed_mb=%llu out_mb=%llu lazy_mb=%llu cmem_segments_mb=%llu "
+              "pool_free_mb=%llu mappings=%u walk_ms=%llu",
+              horizon_memory_program_bytes() >> 20, prog >> 20, keep >> 20, untracked >> 20, code >> 20,
+              section >> 20, file >> 20, probed >> 20, out >> 20, lazy >> 20, segments >> 20, pool_free >> 20,
+              count, armTicksToNs( armGetSystemTick() - start ) / 1000000 );
+    return 1;
+}
+
 /* The [CMEM] line, every 10 s beside [FILEPAGE] (runtime.c); counts since the
  * game started. With the switch off it says only on=0. */
 static BOOL cmem_report_lock(void)

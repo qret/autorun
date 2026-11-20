@@ -2023,6 +2023,21 @@ static void runtime_report_memory( struct mallinfo *heap_out, unsigned long long
                   runtime_reserve.taken, fex_code >> 20, (unsigned long long)fex_mapped >> 20, fex_arenas,
                   box64_code >> 20, stacks >> 20, stack_threads, rest > counted ? (rest - counted) >> 20 : 0,
                   (unsigned long long)reserve_request >> 10, reserve_kept, spill_slabs, spill_allocs );
+        /* Then the program's memory by what holds it (horizon.c), with all of
+         * its Vulkan memory and how much of that is in program_mb already. */
+        {
+            extern int horizon_memory_map_report( char *line, size_t size ) __attribute__((weak));
+            extern unsigned long long wine_nx_vulkan_total_bytes( unsigned long long *in_program )
+                __attribute__((weak));
+            char map[512];
+            unsigned long long vk_in_program = 0, vk_total;
+
+            if (horizon_memory_map_report && horizon_memory_map_report( map, sizeof(map) ))
+            {
+                vk_total = wine_nx_vulkan_total_bytes ? wine_nx_vulkan_total_bytes( &vk_in_program ) : 0;
+                log_line( "%s vk_live_mb=%llu vk_in_program_mb=%llu", map, vk_total >> 20, vk_in_program >> 20 );
+            }
+        }
         /* Beside it, what file pages hold and have given up. */
         {
             char pages[1400];

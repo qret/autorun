@@ -433,6 +433,18 @@ unsigned long long wine_nx_vulkan_live_bytes(void)
     return live > 0 ? live : 0;
 }
 
+/* All of the program's Vulkan memory live now, and how much of it is counted
+ * in the program's own pages already (imported host mappings): [MEMMAP]. */
+unsigned long long wine_nx_vulkan_total_bytes( unsigned long long *in_program )
+{
+    LONGLONG live = __atomic_load_n( &nx_memory_alloc_bytes, __ATOMIC_RELAXED ) -
+                    __atomic_load_n( &nx_memory_free_bytes, __ATOMIC_RELAXED );
+    LONGLONG elsewhere = __atomic_load_n( &nx_memory_elsewhere_bytes, __ATOMIC_RELAXED );
+
+    if (in_program) *in_program = elsewhere > 0 ? elsewhere : 0;
+    return live > 0 ? live : 0;
+}
+
 static BOOL nx_memory_log_failure(void)
 {
     return __atomic_add_fetch( &nx_memory_failure_logs, 1, __ATOMIC_RELAXED ) <= 32;
