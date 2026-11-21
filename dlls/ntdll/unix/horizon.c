@@ -19874,6 +19874,7 @@ extern int wine_nx_box64_describe_native_pc( ULONG_PTR pc, const unsigned long l
 extern int wine_nx_box64_callret_trap( ULONG_PTR *pc ) __attribute__((weak));
 static BOOL
 horizon_commit_lazy_fault( unsigned long long address, unsigned int esr );
+static BOOL horizon_permission_fault_closed( unsigned long long address, unsigned int esr );
 
 #if defined(__aarch64__)
 /* KUSER_SHARED_DATA is not always at 0x7ffe0000 on Horizon (virtual_alloc_first_teb).
@@ -20138,13 +20139,14 @@ static void horizon_trace_program_fault( const ThreadExceptionDump *ctx, const E
     if (!kind) horizon_trace_fault_registers( ctx, teb );
     if (count > (kind ? 2 : 8) && (count & (count - 1))) return;
     snprintf( buf, sizeof(buf),
-              "[EXC] fault %u to the program: tid=%04x code=0x%08x %s 0x%llx pc=0x%llx sp=0x%llx lr=0x%llx fp=0x%llx",
+              "[EXC] fault %u to the program: tid=%04x code=0x%08x %s 0x%llx pc=0x%llx sp=0x%llx lr=0x%llx fp=0x%llx "
+              "esr=0x%x",
               count, (unsigned)HandleToULong( teb->ClientId.UniqueThread ), (unsigned)rec->ExceptionCode,
               rec->NumberParameters < 2 ? "at" :
               rec->ExceptionInformation[0] == EXCEPTION_EXECUTE_FAULT ? "executing" :
               rec->ExceptionInformation[0] == EXCEPTION_WRITE_FAULT ? "writing" : "reading",
               (unsigned long long)ctx->far.x, (unsigned long long)ctx->pc.x, (unsigned long long)ctx->sp.x,
-              (unsigned long long)ctx->lr.x, (unsigned long long)ctx->fp.x );
+              (unsigned long long)ctx->lr.x, (unsigned long long)ctx->fp.x, (unsigned)ctx->esr );
     wine_nx_runtime_trace( buf );
 }
 #endif
@@ -20264,6 +20266,7 @@ void __libnx_exception_handler( ThreadExceptionDump *ctx )
         }
     }
     if (horizon_commit_lazy_fault( ctx->far.x, ctx->esr )) horizon_resume_exception( ctx );
+    if (horizon_permission_fault_closed( ctx->far.x, ctx->esr )) horizon_resume_exception( ctx );
     /* File pages the file could not give back as they were: the program's
      * memory is lost, which Windows reports as an in-page error. The run ends
      * with a reason ([FILEPAGE] refault ...), never with other data. */
@@ -23950,7 +23953,7 @@ static int cmem_job_begin( void *ctx, struct cm_job *job )
  * left alone. Under mapping_mutex. */
 static unsigned long long cmem_behind, cmem_behind_last;
 static unsigned int cmem_behind_turn;
-#define CMEM_BEHIND_EVERY 16   /* one chunk in this many is looked at: a hash of 64 KB under the lock each */
+#define CMEM_BEHIND_EVERY 1    /* every chunk (earlier builds looked at one in 16 and found none): a hash of 64 KB under the lock each */
 
 static BOOL cmem_written_behind_locked( const struct cm_job *job, const struct cm_packed *packed )
 {
@@ -26310,6 +26313,48 @@ done:
     pthread_mutex_unlock( &mapping_mutex );
     if (handled) errno = saved_errno;
     return handled;
+}
+
+/* A chunk coming back is mapped with no access first and given its own
+ * access after (map_code_memory_range: svcMapProcessCodeMemory, then
+ * set_code_memory_perm), both under mapping_mutex. A thread touching it
+ * between the two takes a permission fault, not a translation fault, which
+ * horizon_commit_lazy_fault and horizon_transient_page_fault leave alone, and
+ * the program got an access violation on memory that was there.
+ * Once mapping_mutex is free the window is closed: the access is
+ * taken again if the kernel now allows it. A page the program or Wine made
+ * read-only (FEX's code pages, write watches, guard pages) still does not
+ * allow it, and its fault goes on as before. */
+static unsigned int horizon_permission_resumed;
+
+static BOOL horizon_permission_fault_closed( unsigned long long address, unsigned int esr )
+{
+    unsigned int exception_class = esr >> 26, count;
+    u32 needed = (esr & 0x40) ? (Perm_R | Perm_W) : Perm_R;
+    struct horizon_mapping *mapping;
+    MemoryInfo info;
+    u32 page_info;
+    BOOL ours;
+
+    if (exception_class != 0x24 && exception_class != 0x25) return FALSE;
+    if (((esr & 0x3f) & ~3u) != 0x0c || (esr & (1u << 10))) return FALSE;  /* permission fault, FAR valid */
+    pthread_mutex_lock( &mapping_mutex );
+    mapping = find_overlap_mapping( (void *)(uintptr_t)address, 1 );
+    ours = mapping && !mapping->reservation && !mapping->fp_freed && mapping->backing &&
+           (mapping->prot & ((esr & 0x40) ? PROT_WRITE : PROT_READ));
+    pthread_mutex_unlock( &mapping_mutex );
+    if (!ours || horizon_fault_repeats( address )) return FALSE;
+    if (R_FAILED( svcQueryMemory( &info, &page_info, address ) ) || (info.perm & needed) != needed) return FALSE;
+    count = __atomic_add_fetch( &horizon_permission_resumed, 1, __ATOMIC_RELAXED );
+    if (count <= 8 || !(count & (count - 1)))
+    {
+        char message[200];
+
+        snprintf( message, sizeof(message), "[HMAP] permission fault at %#llx while it was mapped back (esr=0x%x): "
+                  "taken again (%u so far)", address, esr, count );
+        wine_nx_runtime_trace( message );
+    }
+    return TRUE;
 }
 
 static Result check_thread_local_range( u64 cursor, u64 end, u64 *conflict )

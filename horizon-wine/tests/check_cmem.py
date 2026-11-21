@@ -253,6 +253,16 @@ def wiring_error_of(t):
     behind = function(h, 'static BOOL cmem_written_behind_locked(')
     if 'changed = fp_xxh64( job->source, CM_CHUNK ) != packed->check;' not in behind or             'if (++cmem_behind_turn % CMEM_BEHIND_EVERY) return FALSE;' not in behind:
         return 'the written-behind check reads the copy, not the pages'
+    # the check looks at every chunk
+    if '#define CMEM_BEHIND_EVERY 1 ' not in h:
+        return 'the written-behind check samples chunks again'
+    # a permission fault in map_code_memory_range's window is taken again
+    handler = function(h, 'void __libnx_exception_handler(')
+    closed = function(h, 'static BOOL horizon_permission_fault_closed(')
+    if 'if (horizon_permission_fault_closed( ctx->far.x, ctx->esr )) horizon_resume_exception( ctx );' not in handler or \
+            '(info.perm & needed) != needed) return FALSE;' not in closed or \
+            '!mapping->fp_freed' not in closed:
+        return 'a permission fault on a chunk being mapped back reaches the program'
     # compaction short of memory -- in the reclaim path first, and in
     # the round under pressure, several segments up to three quarters full
     reclaim = function(h, 'static size_t cmem_reclaim_locked(')
@@ -464,8 +474,10 @@ wiring_mutants = {
     'nothing while a range comes back': ('horizon', '    if (!cmem_active()) return 0;\n    /* Copying segments together',
                                          '    if (!cmem_active() || page_out_refilling) return 0;\n    /* Copying segments together'),
     'packing while a range comes back': ('horizon', '    if (page_out_refilling) return freed;\n', ''),
-    # the trap looks at one chunk in sixteen
-    'trap on every chunk': ('horizon', '    if (++cmem_behind_turn % CMEM_BEHIND_EVERY) return FALSE;\n', ''),
+    # the trap looks at every chunk
+    'trap on one chunk in sixteen': ('horizon', '#define CMEM_BEHIND_EVERY 1 ', '#define CMEM_BEHIND_EVERY 16 '),
+    'permission window to the program': ('horizon', '    if (horizon_permission_fault_closed( ctx->far.x, ctx->esr )) horizon_resume_exception( ctx );\n', ''),
+    'permission fault resumed whatever the kernel says': ('horizon', '(info.perm & needed) != needed) return FALSE;', '0) return FALSE;'),
     #
     'written behind ignored': ('horizon', '        else if (cmem_written_behind_locked( job, packed ))' + chr(10) +
                                '            cmem_put_back_locked( mapping, (char *)job->addr, CM_CHUNK, TRUE );' + chr(10), ''),
