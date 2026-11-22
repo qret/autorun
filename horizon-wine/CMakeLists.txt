@@ -942,6 +942,12 @@ else()
     endforeach()
     # libnx's virtmemLock, counted: under it nothing waits for mapping_mutex.
     target_link_options(wine-nx-runtime PRIVATE -Wl,--wrap=virtmemLock -Wl,--wrap=virtmemUnlock)
+    # An exception slot for every thread, as the SD swap gives one above
+    # (fex_exceptions.c): compressed memory and file pages take memory away
+    # under the runtime's own threads too.
+    if(WINE_NX_FEX)
+        target_link_options(wine-nx-runtime PRIVATE -Wl,--wrap=threadCreate -Wl,--wrap=threadClose)
+    endif()
 endif()
 # File pages read back on an FS session of their own, in every build.
 target_sources(wine-nx-runtime PRIVATE source/file_pages_io.c)

@@ -2078,7 +2078,7 @@ static void runtime_report_memory( struct mallinfo *heap_out, unsigned long long
             extern int horizon_memory_map_report( char *line, size_t size ) __attribute__((weak));
             extern unsigned long long wine_nx_vulkan_total_bytes( unsigned long long *in_program )
                 __attribute__((weak));
-            char map[640];
+            char map[768];   /* [MEMMAP] is ~520 bytes with the counts */
             unsigned long long vk_in_program = 0, vk_total;
 
             if (horizon_memory_map_report && horizon_memory_map_report( map, sizeof(map) ))

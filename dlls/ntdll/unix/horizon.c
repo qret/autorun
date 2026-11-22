@@ -20003,8 +20003,9 @@ static BOOL horizon_redirect_alias_window( ThreadExceptionDump *ctx )
  */
 static BOOL horizon_transient_page_fault( ThreadExceptionDump *ctx )
 {
-    static u64 last_address;
-    static unsigned int repeats;
+    /* Per thread, as horizon_fault_repeats. */
+    static __thread u64 last_address;
+    static __thread unsigned int repeats;
     unsigned int exception_class = ctx->esr >> 26, fault_status = ctx->esr & 0x3f, i;
     u32 needed = (ctx->esr & 0x40) ? (Perm_R | Perm_W) : Perm_R;
     MemoryInfo info;
@@ -20228,6 +20229,102 @@ static BOOL horizon_exception_ends_thread( const ThreadExceptionDump *ctx )
            wine_nx_in_runtime_code && !wine_nx_in_runtime_code( ctx->pc.x );
 }
 
+#if defined(__aarch64__)
+/* What the exception path itself does
+ *
+ *
+ * - A fault on a thread FEX has not taken -- the runtime's own, compressed
+ *   memory's worker and helper among them, whose slot now comes with their
+ *   creation (fex_exceptions.c), or a Windows thread before FEX starts it --
+ *   shared libnx's one dump and stack with every other such thread as before.
+ *   Counted, and the first ones written: a log says whether such faults
+ *   happen at all. A thread with no slot even now (all were taken) is counted
+ *   apart.
+ * - Compressed memory's probe reads a chunk where the program sees it, under
+ *   mapping_mutex (cmem_sample_raw_locked, cmem_raw_verify_locked). A read of
+ *   a file into that memory makes its pages the kernel's for the call
+ *   (KPageTableBase::SetupForIpcClient: KernelReadWrite|NotMapped), and the
+ *   probe's read faults; horizon_commit_lazy_fault would take mapping_mutex,
+ *   which the thread holds, and wait for itself for ever. Such a fault waits
+ *   until the kernel gives the page back, and the read is taken again.
+ * - A line written from here goes through the card's IPC, whose message is
+ *   built in the thread's TLS, and the code the fault stopped may have been
+ *   building or reading one: horizon_fault_trace puts the TLS back. */
+extern int wine_nx_fex_exception_slot_kind(void) __attribute__((weak));
+static unsigned int horizon_native_faults, horizon_slotless_faults, horizon_locked_read_waits;
+__thread int horizon_program_read_locked;
+
+static void horizon_fault_trace( const char *message )
+{
+    unsigned char saved[0x100];
+
+    memcpy( saved, armGetTls(), sizeof(saved) );
+    wine_nx_runtime_trace( message );
+    memcpy( armGetTls(), saved, sizeof(saved) );
+}
+
+static void horizon_count_fault_slot( const ThreadExceptionDump *ctx )
+{
+    unsigned int count, *counter;
+    char buf[256];
+    int kind;
+
+    if (!wine_nx_fex_exception_slot_kind || !horizon_uses_fex()) return;
+    if ((kind = wine_nx_fex_exception_slot_kind()) == 2) return;
+    counter = kind ? &horizon_native_faults : &horizon_slotless_faults;
+    count = __atomic_add_fetch( counter, 1, __ATOMIC_RELAXED );
+    if (count > 8 && (count & (count - 1))) return;
+    snprintf( buf, sizeof(buf), "[EXC] fault %u on %s: far=0x%llx pc=0x%llx lr=0x%llx esr=0x%x", count,
+              kind ? "a thread FEX has not taken, on its own exception slot"
+                   : "a thread without an exception slot, on libnx's one dump and stack",
+              (unsigned long long)ctx->far.x, (unsigned long long)ctx->pc.x, (unsigned long long)ctx->lr.x,
+              (unsigned)ctx->esr );
+    horizon_fault_trace( buf );
+}
+
+static BOOL horizon_locked_read_fault( const ThreadExceptionDump *ctx )
+{
+    unsigned int exception_class = ctx->esr >> 26, count, i;
+    MemoryInfo info;
+    u32 page_info;
+    char buf[200];
+
+    if (!horizon_program_read_locked) return FALSE;
+    if (exception_class != 0x24 && exception_class != 0x25) return FALSE;
+    if (ctx->esr & (1u << 10)) return FALSE;  /* FnV: FAR means nothing */
+    count = __atomic_add_fetch( &horizon_locked_read_waits, 1, __ATOMIC_RELAXED );
+    if (count <= 8 || !(count & (count - 1)))
+    {
+        snprintf( buf, sizeof(buf), "[CMEM] a probe's read at 0x%llx faulted (esr=0x%x) under mapping_mutex: "
+                  "waited for the page (%u so far)", (unsigned long long)ctx->far.x, (unsigned)ctx->esr, count );
+        horizon_fault_trace( buf );
+    }
+    /* Up to 2 s, then the read is taken again, faults again and waits again:
+     * a page that never comes back is seen in the log, not a silent hang. */
+    for (i = 0; i < 20000; i++)
+    {
+        if (R_SUCCEEDED( svcQueryMemory( &info, &page_info, ctx->far.x ) ) && (info.perm & Perm_R) &&
+            !(info.attr & MemAttr_IsIpcMapped))
+            break;
+        svcSleepThread( 100000ULL );
+    }
+    return TRUE;
+}
+
+/* For [MEMMAP]. */
+extern unsigned int wine_nx_threads_without_slot __attribute__((weak));
+
+static void horizon_fault_slot_counts( unsigned int *native, unsigned int *slotless, unsigned int *read_waits,
+                                       unsigned int *unslotted_threads )
+{
+    *native = __atomic_load_n( &horizon_native_faults, __ATOMIC_RELAXED );
+    *slotless = __atomic_load_n( &horizon_slotless_faults, __ATOMIC_RELAXED );
+    *read_waits = __atomic_load_n( &horizon_locked_read_waits, __ATOMIC_RELAXED );
+    *unslotted_threads = &wine_nx_threads_without_slot ?
+                         __atomic_load_n( &wine_nx_threads_without_slot, __ATOMIC_RELAXED ) : 0;
+}
+#endif
+
 void __libnx_exception_handler( ThreadExceptionDump *ctx )
 {
     EXCEPTION_RECORD rec = { 0 };
@@ -20239,6 +20336,8 @@ void __libnx_exception_handler( ThreadExceptionDump *ctx )
 
 #if defined(__aarch64__)
     wine_nx_kernel_enter( NULL );
+    horizon_count_fault_slot( ctx );
+    if (horizon_locked_read_fault( ctx )) horizon_resume_exception( ctx );
 #ifdef WINE_NX_SWAP_POC
     if (((const unsigned int *)ctx)[3] == 0xfec0 && horizon_swap_fault( ctx->far.x, ctx->esr ))
         horizon_resume_exception( ctx );
@@ -20288,7 +20387,7 @@ void __libnx_exception_handler( ThreadExceptionDump *ctx )
                       "[EXC] transient fault at 0x%llx pc=0x%llx kind=%s; the page is back, resumed (%u)",
                       (unsigned long long)ctx->far.x, (unsigned long long)ctx->pc.x,
                       (ctx->esr & 0x40) ? "write" : "read", count );
-            wine_nx_runtime_trace( buf );
+            horizon_fault_trace( buf );
         }
         horizon_resume_exception( ctx );
     }
@@ -23683,6 +23782,67 @@ static void *cmem_reserve_take_locked( size_t size )
  * range is still mapped: a range the kernel no longer maps but the tree
  * still calls mapped would have every fault on it "handled" with nothing
  * done, for ever (horizon_commit_lazy_fault). */
+/* A probed chunk is mapped back as it was (cmem_put_back_locked): the same
+ * pages of its backing, which nothing may hold or write while it is out -- the
+ * program's mapping is gone, and the source is ours again. One probed chunk in
+ * CMEM_PROBE_CHECK_EVERY is fingerprinted when it goes out and again when it
+ * comes back; a difference is a write past the program's mapping, the pages
+ * given to someone else too. Two earlier builds failed
+ * on objects in chunks only probed and put back. A record is
+ * the chunk's address and the time of its probe (since_ns), so one probed
+ * again since, or packed and given back meanwhile, is not compared. Under
+ * mapping_mutex. */
+#define CMEM_PROBE_CHECK_EVERY 4
+#define CMEM_PROBE_CHECKS 4096
+static struct
+{
+    uintptr_t addr;
+    uint64_t since;
+    uint64_t check;
+} cmem_probe_checks[CMEM_PROBE_CHECKS];
+static unsigned int cmem_probe_check_turn;
+static unsigned long long cmem_probe_checked, cmem_probe_changed;
+
+static unsigned int cmem_probe_check_slot( uintptr_t addr )
+{
+    return (unsigned int)(addr / CM_CHUNK) % CMEM_PROBE_CHECKS;
+}
+
+static void cmem_probe_check_out_locked( uintptr_t addr, const char *source )
+{
+    struct cm_chunk *chunk = cm_find( cmem, addr );
+    unsigned int slot = cmem_probe_check_slot( addr );
+
+    if (++cmem_probe_check_turn % CMEM_PROBE_CHECK_EVERY || !chunk || chunk->state != CM_PROBED) return;
+    cmem_probe_checks[slot].addr = addr;
+    cmem_probe_checks[slot].since = chunk->since_ns;
+    cmem_probe_checks[slot].check = fp_xxh64( source, CM_CHUNK );
+}
+
+static void cmem_probe_check_back_locked( uintptr_t addr, const char *source )
+{
+    struct cm_chunk *chunk = cm_find( cmem, addr );
+    unsigned int slot = cmem_probe_check_slot( addr );
+    char message[200];
+
+    if (cmem_probe_checks[slot].addr != addr) return;
+    cmem_probe_checks[slot].addr = 0;
+    if (!chunk || (chunk->state != CM_PROBED && chunk->state != CM_PACKING) ||
+        chunk->since_ns != cmem_probe_checks[slot].since)
+        return;
+    cmem_probe_checked++;
+    if (fp_xxh64( source, CM_CHUNK ) == cmem_probe_checks[slot].check) return;
+    cmem_probe_changed++;
+    cmem_history_note( addr, CM_CHUNK, CMEM_EV_BEHIND );
+    if (cmem_probe_changed <= 8 || !(cmem_probe_changed & (cmem_probe_changed - 1)))
+    {
+        snprintf( message, sizeof(message), "[CMEM] probed chunk %#llx changed while it was out: written past the "
+                  "program's mapping (%llu of %llu checked so far)", (unsigned long long)addr, cmem_probe_changed,
+                  cmem_probe_checked );
+        wine_nx_runtime_trace( message );
+    }
+}
+
 static size_t cmem_take_out_locked( struct horizon_mapping *mapping, char *start, size_t size, uint64_t now )
 {
     char *heap = (char *)mapping->backing->heap_addr + mapping->source_offset + (start - (char *)mapping->addr);
@@ -23718,7 +23878,11 @@ static size_t cmem_take_out_locked( struct horizon_mapping *mapping, char *start
     piece->fp_freed = PAGE_OUT_PROBE;
     cmem_history_note( (uintptr_t)start, size, CMEM_EV_PROBED );
     page_out_account( (uintptr_t)start, size, PAGE_OUT_NONE, PAGE_OUT_PROBE );
-    for (at = 0; at < size; at += CM_CHUNK) cm_probe_note( cmem, (uintptr_t)start + at, now );
+    for (at = 0; at < size; at += CM_CHUNK)
+    {
+        cm_probe_note( cmem, (uintptr_t)start + at, now );
+        cmem_probe_check_out_locked( (uintptr_t)start + at, heap + at );
+    }
     return size;
 }
 
@@ -23737,13 +23901,32 @@ static uintptr_t cmem_window_end( const struct horizon_mapping *mapping, uintptr
     return dest_end < source_end ? dest_end : source_end;
 }
 
+/* Reading the program's memory where it sees it, under mapping_mutex: a
+ * fault there must not take the lock (horizon_locked_read_fault). The
+ * fences keep the compiler from moving the read across the mark. */
+extern __thread int horizon_program_read_locked;
+
+static inline void cmem_program_read( int delta )
+{
+    __atomic_signal_fence( __ATOMIC_SEQ_CST );
+    horizon_program_read_locked += delta;
+    __atomic_signal_fence( __ATOMIC_SEQ_CST );
+}
+
 /* Whether the chunk at addr, still mapped, does not compress, by its
  * sample's entropy (cm_entropy_raw; earlier builds compressed the sample with zstd,
  * and the probe looked at ~50 MB/s), read where the program sees it: its
  * source is the kernel's while aliased. Under mapping_mutex. */
 static BOOL cmem_sample_raw_locked( uintptr_t addr )
 {
-    return cm_entropy_raw( (const void *)addr );
+    BOOL raw;
+
+    /* A fault here waits for the page, mapping_mutex held
+     * (horizon_locked_read_fault). */
+    cmem_program_read( 1 );
+    raw = cm_entropy_raw( (const void *)addr );
+    cmem_program_read( -1 );
+    return raw;
 }
 
 /* Whether what the sample calls incompressible is: one chunk in
@@ -23761,7 +23944,9 @@ static void cmem_raw_verify_locked( uintptr_t addr )
     size_t length;
 
     if (++cmem_raw_turn % CMEM_RAW_VERIFY_EVERY) return;
+    cmem_program_read( 1 );
     length = wine_nx_cmem_compress( CMEM_DIRECT, cmem_direct_out, CM_STORED_MAX, (const void *)addr, CM_CHUNK );
+    cmem_program_read( -1 );
     cmem_raw_tested++;
     if (!length || length > CM_STORED_MAX) return;
     cmem_raw_fit++;
@@ -23854,6 +24039,11 @@ static int cmem_put_back_locked( struct horizon_mapping *mapping, char *start, s
 
     if (!(piece = split_backing_mapping_metadata( mapping, start, size ))) return -1;
     heap = (char *)piece->backing->heap_addr + piece->source_offset;
+    /* Before it is the program's again: the source is still ours to read. */
+    if (cmem)
+        for (at = cm_chunk_addr( (uintptr_t)start + CM_CHUNK - 1 ); at + CM_CHUNK <= (uintptr_t)start + size;
+             at += CM_CHUNK)
+            cmem_probe_check_back_locked( at, heap + (at - (uintptr_t)start) );
     if (map_code_memory_range( start, heap, size, piece->prot, ENOMEM ))
     {
         cmem_profile.remap_failed++;
@@ -24703,8 +24893,8 @@ int horizon_memory_map_report( char *line, size_t size )
     unsigned long long prog = 0, keep = 0, untracked = 0, untracked_ro = 0, code = 0, section = 0, file = 0;
     unsigned long long probed = 0, out = 0, lazy = 0, segments = 0, pool_free;
     unsigned long long behind, behind_last, raw_tested, raw_fit, raw_saved, repacked = 0, repack_saved = 0,
-                       repack_raced = 0;
-    unsigned int count = 0;
+                       repack_raced = 0, probe_checked, probe_changed;
+    unsigned int count = 0, native_faults, slotless_faults, read_waits, unslotted_threads;
     struct rb_entry *entry;
     u64 start = armGetSystemTick();
     unsigned int tries;
@@ -24764,15 +24954,23 @@ int horizon_memory_map_report( char *line, size_t size )
         repack_saved = cmem->st.repack_saved;
         repack_raced = cmem->st.repack_raced;
     }
+    probe_checked = cmem_probe_checked;
+    probe_changed = cmem_probe_changed;
     pthread_mutex_unlock( &mapping_mutex );
+    /* Faults on threads FEX has not taken, on threads with no slot, and
+     * probe reads that waited for a page (horizon_count_fault_slot). */
+    horizon_fault_slot_counts( &native_faults, &slotless_faults, &read_waits, &unslotted_threads );
     snprintf( line, size, "[MEMMAP] program_mb=%llu prog_mb=%llu keep_mb=%llu untracked_mb=%llu untracked_ro_mb=%llu "
               "code_mb=%llu section_mb=%llu file_mb=%llu probed_mb=%llu out_mb=%llu lazy_mb=%llu cmem_segments_mb=%llu "
               "pool_free_mb=%llu mappings=%u walk_ms=%llu written_behind=%llu last_behind=%#llx "
-              "raw_tested=%llu raw_fit=%llu raw_saved_kb=%llu repacked=%llu repack_saved_kb=%llu repack_raced=%llu",
+              "raw_tested=%llu raw_fit=%llu raw_saved_kb=%llu repacked=%llu repack_saved_kb=%llu repack_raced=%llu "
+              "probe_checked=%llu probe_changed=%llu native_faults=%u slotless_faults=%u unslotted_threads=%u "
+              "probe_read_waits=%u",
               horizon_memory_program_bytes() >> 20, prog >> 20, keep >> 20, untracked >> 20, untracked_ro >> 20,
               code >> 20, section >> 20, file >> 20, probed >> 20, out >> 20, lazy >> 20, segments >> 20,
               pool_free >> 20, count, armTicksToNs( armGetSystemTick() - start ) / 1000000, behind,
-              behind_last, raw_tested, raw_fit, raw_saved >> 10, repacked, repack_saved >> 10, repack_raced );
+              behind_last, raw_tested, raw_fit, raw_saved >> 10, repacked, repack_saved >> 10, repack_raced,
+              probe_checked, probe_changed, native_faults, slotless_faults, unslotted_threads, read_waits );
     return 1;
 }
 
@@ -26201,14 +26399,17 @@ static BOOL horizon_swap_fault( unsigned long long address, unsigned int esr )
 }
 #endif
 
-/* Whether a fault at address -- its page -- has come back 256 times in a row:
- * memory the tree says is mapped that the kernel does not map. Resumed for
- * ever it would hang the thread; not handled, it ends the run with a reason.
- * One exception at a time per process, as horizon_transient_page_fault. */
+/* Whether a fault at address -- its page -- has come back 256 times in a row
+ * on this thread: memory the tree says is mapped that the kernel does not map.
+ * Resumed for ever it would hang the thread; not handled, it ends the run
+ * with a reason. Per thread: the kernel lets one exception in at a time only
+ * until svcReturnFromException, which the entry calls before the handler
+ * runs, so handlers of different threads run together (it was one count
+ * for the process, which another thread's fault reset or ran up). */
 static BOOL horizon_fault_repeats( unsigned long long address )
 {
-    static unsigned long long last_page;
-    static unsigned int repeats;
+    static __thread unsigned long long last_page;
+    static __thread unsigned int repeats;
     unsigned long long page = address & ~0xfffull;
 
     if (__atomic_exchange_n( &last_page, page, __ATOMIC_RELAXED ) != page)
@@ -26352,7 +26553,7 @@ static BOOL horizon_permission_fault_closed( unsigned long long address, unsigne
 
         snprintf( message, sizeof(message), "[HMAP] permission fault at %#llx while it was mapped back (esr=0x%x): "
                   "taken again (%u so far)", address, esr, count );
-        wine_nx_runtime_trace( message );
+        horizon_fault_trace( message );
     }
     return TRUE;
 }

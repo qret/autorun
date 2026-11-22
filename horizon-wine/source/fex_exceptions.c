@@ -2,9 +2,30 @@
 #include <pthread.h>
 #include <stdint.h>
 #include <stdlib.h>
-#ifdef WINE_NX_SWAP_POC
 #include <switch.h>
-#endif
+
+/*
+ * Exception slots (fex_context.S, __wrap___libnx_exception_entry): a thread
+ * with one takes its faults on a dump and a stack of its own and resumes with
+ * every register as it was. A thread without one falls back to libnx's entry,
+ * whose dump and stack (__nx_exceptiondump, __nx_exception_stack) are one for
+ * the process, and to horizon_restore_exception_context, which gives up x17.
+ * The kernel lets only one exception in at a time, but only until
+ * svcReturnFromException, which libnx's entry calls before it runs the
+ * handler (Mesosphere's EnterUserException/LeaveUserException): two such
+ * threads faulting together share that one dump and stack. newlib's memcpy
+ * keeps data in x16/x17.
+ *
+ * FEX gives a Windows thread its slot when it starts it (fex_unix.c,
+ * attach_thread). Before, every other thread -- the runtime's own:
+ * compressed memory's worker and helper, which read the program's memory and
+ * so fault on it as any thread does, the servers, the compositor -- had none.
+ * The SD swap (WINE_NX_SWAP_POC), which takes memory away under every thread
+ * as compressed memory does, gave each thread a slot when it is created;
+ * now every build does. A thread made
+ * when all slots are taken still starts, as every thread did before, and is
+ * counted (wine_nx_threads_without_slot).
+ */
 
 #define FEX_EXCEPTION_SLOTS 256
 #define FEX_EXCEPTION_STACK 0x10000
@@ -17,16 +38,14 @@ struct fex_exception_slot
 };
 
 struct fex_exception_slot wine_nx_fex_exception_slots[FEX_EXCEPTION_SLOTS];
+/* Whether FEX took the slot's thread (a Windows thread), or the slot came
+ * with the thread's creation only (the runtime's own threads). By index. */
+static unsigned char slot_from_fex[FEX_EXCEPTION_SLOTS];
+unsigned int wine_nx_threads_without_slot;
 static pthread_mutex_t slots_lock = PTHREAD_MUTEX_INITIALIZER;
-#ifdef WINE_NX_SWAP_POC
 static int slot_key = -1;
-#define get_slot() threadTlsGet( slot_key )
+#define get_slot() ((struct fex_exception_slot *)threadTlsGet( slot_key ))
 static int set_slot( void *slot ) { threadTlsSet( slot_key, slot ); return 0; }
-#else
-static pthread_key_t slot_key;
-#define get_slot() pthread_getspecific( slot_key )
-static int set_slot( void *slot ) { return pthread_setspecific( slot_key, slot ); }
-#endif
 static pthread_once_t slot_once = PTHREAD_ONCE_INIT;
 static int key_error;
 
@@ -34,6 +53,7 @@ static void detach( void *pointer )
 {
     struct fex_exception_slot *slot = pointer;
     pthread_mutex_lock( &slots_lock );
+    __atomic_store_n( &slot_from_fex[slot - wine_nx_fex_exception_slots], 0, __ATOMIC_RELAXED );
     __atomic_store_n( &slot->tls, 0, __ATOMIC_RELEASE );
     free( slot->dump );
     slot->dump = slot->stack_top = NULL;
@@ -42,27 +62,29 @@ static void detach( void *pointer )
 
 static void make_key(void)
 {
-#ifdef WINE_NX_SWAP_POC
     if ((slot_key = threadTlsAlloc( detach )) < 0) key_error = ENOMEM;
-#else
-    key_error = pthread_key_create( &slot_key, detach );
-#endif
 }
 
 int wine_nx_fex_exception_attach(void)
 {
+    struct fex_exception_slot *slot;
     uintptr_t tls;
     unsigned int i;
     int error = ENOMEM;
 
     pthread_once( &slot_once, make_key );
     if (key_error) return key_error;
-    if (get_slot()) return 0;
+    /* Given when the thread was made: FEX takes it as it is. */
+    if ((slot = get_slot()))
+    {
+        __atomic_store_n( &slot_from_fex[slot - wine_nx_fex_exception_slots], 1, __ATOMIC_RELAXED );
+        return 0;
+    }
     __asm__( "mrs %0, tpidrro_el0" : "=r"(tls) );
     pthread_mutex_lock( &slots_lock );
     for (i = 0; i < FEX_EXCEPTION_SLOTS; i++)
     {
-        struct fex_exception_slot *slot = &wine_nx_fex_exception_slots[i];
+        slot = &wine_nx_fex_exception_slots[i];
         if (__atomic_load_n( &slot->tls, __ATOMIC_RELAXED )) continue;
         if (!(slot->dump = malloc( FEX_EXCEPTION_STACK + 0x400 ))) break;
         slot->stack_top = (char *)slot->dump + FEX_EXCEPTION_STACK + 0x400;
@@ -72,6 +94,7 @@ int wine_nx_fex_exception_attach(void)
             slot->dump = slot->stack_top = NULL;
             break;
         }
+        __atomic_store_n( &slot_from_fex[i], 1, __ATOMIC_RELAXED );
         __atomic_store_n( &slot->tls, tls, __ATOMIC_RELEASE );
         error = 0;
         break;
@@ -92,9 +115,19 @@ void wine_nx_fex_exception_detach(void)
 #endif
 }
 
+/* For the fault handler (horizon.c): 0 no slot of its own, 1 a slot from the
+ * thread's creation only (a thread of the runtime's own, or a Windows thread
+ * before FEX took it), 2 FEX's. */
+int wine_nx_fex_exception_slot_kind(void)
+{
+    struct fex_exception_slot *slot;
+
+    if (slot_key < 0 || !(slot = get_slot())) return 0;
+    return __atomic_load_n( &slot_from_fex[slot - wine_nx_fex_exception_slots], __ATOMIC_RELAXED ) ? 2 : 1;
+}
+
 _Static_assert( sizeof(struct fex_exception_slot) == 24, "exception slot ABI" );
 
-#ifdef WINE_NX_SWAP_POC
 struct exception_thread
 {
     Thread *thread;
@@ -128,7 +161,10 @@ Result __wrap_threadCreate( Thread *thread, ThreadFunc entry, void *arg, void *s
     Result rc;
     pthread_once( &slot_once, make_key );
     if (key_error || !(start = calloc( 1, sizeof(*start) )))
-        return MAKERESULT( Module_Libnx, LibnxError_OutOfMemory );
+    {
+        __atomic_add_fetch( &wine_nx_threads_without_slot, 1, __ATOMIC_RELAXED );
+        return __real_threadCreate( thread, entry, arg, stack, size, priority, core );
+    }
     pthread_mutex_lock( &slots_lock );
     for (i = 0; i < FEX_EXCEPTION_SLOTS; i++)
     {
@@ -136,12 +172,19 @@ Result __wrap_threadCreate( Thread *thread, ThreadFunc entry, void *arg, void *s
         if (__atomic_load_n( &slot->tls, __ATOMIC_RELAXED )) continue;
         if (!(slot->dump = malloc( FEX_EXCEPTION_STACK + 0x400 ))) break;
         slot->stack_top = (char *)slot->dump + FEX_EXCEPTION_STACK + 0x400;
+        __atomic_store_n( &slot_from_fex[i], 0, __ATOMIC_RELAXED );
         __atomic_store_n( &slot->tls, UINTPTR_MAX, __ATOMIC_RELEASE );
         start->slot = slot;
         break;
     }
     pthread_mutex_unlock( &slots_lock );
-    if (!start->slot) { free( start ); return MAKERESULT( Module_Libnx, LibnxError_OutOfMemory ); }
+    /* No slot left: the thread starts as every thread did before. */
+    if (!start->slot)
+    {
+        free( start );
+        __atomic_add_fetch( &wine_nx_threads_without_slot, 1, __ATOMIC_RELAXED );
+        return __real_threadCreate( thread, entry, arg, stack, size, priority, core );
+    }
     start->thread = thread;
     start->entry = entry;
     start->arg = arg;
@@ -170,4 +213,3 @@ Result __wrap_threadClose( Thread *thread )
     }
     return rc;
 }
-#endif

@@ -304,7 +304,7 @@ def wiring_error_of(t):
         return 'a run across 2 MB windows'
     if 'cmem_cursor = raw ? at + CM_CHUNK : map_end;' not in probe:
         return 'a first chunk raw skips its mapping'
-    if 'return cm_entropy_raw( (const void *)addr );' not in function(h, 'static BOOL cmem_sample_raw_locked('):
+    if 'raw = cm_entropy_raw( (const void *)addr );' not in function(h, 'static BOOL cmem_sample_raw_locked('):
         return 'the sample read from the source'
     # a helper compresses under pressure only, with a context of its
     # own, outside every lock; nothing waits after the probe in a rush
@@ -461,6 +461,45 @@ def wiring_error_of(t):
     if 'cmem_reclaim_locked( min( size - trimmed + FILE_PAGES_CHUNK, FILE_PAGES_BATCH ), FALSE )' not in \
             function(h, 'size_t horizon_file_pages_native_reclaim('):
         return 'the runtime\'s heap probes while refused'
+    # a probe's read of the program's memory under mapping_mutex
+    # that faults (a file read into it: the kernel's for the call) waits for the
+    # page instead of taking mapping_mutex again in the handler
+    handler = function(h, 'void __libnx_exception_handler(')
+    if 'if (horizon_locked_read_fault( ctx )) horizon_resume_exception( ctx );' not in handler or \
+            handler.index('horizon_locked_read_fault( ctx )') > handler.index('horizon_commit_lazy_fault( ctx->far.x'):
+        return 'a probe read faulting under mapping_mutex takes it again'
+    if 'if (!horizon_program_read_locked) return FALSE;' not in function(h, 'static BOOL horizon_locked_read_fault('):
+        return 'every fault waits as a probe read'
+    sample = function(h, 'static BOOL cmem_sample_raw_locked(')
+    if not (sample.index('cmem_program_read( 1 );') < sample.index('cm_entropy_raw(') < sample.index('cmem_program_read( -1 );')):
+        return 'the probe sample read unmarked'
+    verify = function(h, 'static void cmem_raw_verify_locked(')
+    if not (verify.index('cmem_program_read( 1 );') < verify.index('wine_nx_cmem_compress(') <
+            verify.index('cmem_program_read( -1 );')):
+        return 'the raw verify read unmarked'
+    # a fault's repeats counted per thread, not for the process
+    for head in ('static BOOL horizon_fault_repeats(', 'static BOOL horizon_transient_page_fault('):
+        if 'static __thread unsigned int repeats;' not in function(h, head):
+            return 'repeats counted for the process: ' + head
+    # what the handler writes on the way back puts the TLS back
+    if 'horizon_fault_trace( buf );' not in handler[handler.index('if (horizon_transient_page_fault( ctx ))'):] or \
+            'horizon_fault_trace( message );' not in function(h, 'static BOOL horizon_permission_fault_closed('):
+        return 'a resumed fault writes through the TLS of the code it stopped'
+    trace = function(h, 'static void horizon_fault_trace(')
+    if not (trace.index('memcpy( saved, armGetTls()') < trace.index('wine_nx_runtime_trace( message );') <
+            trace.index('memcpy( armGetTls(), saved')):
+        return 'the TLS not put back'
+    # a probed chunk fingerprinted out and checked back (cmem_probe_check_*)
+    take = function(h, 'static size_t cmem_take_out_locked(')
+    if take.index('cm_probe_note( cmem, (uintptr_t)start + at, now );') > \
+            take.index('cmem_probe_check_out_locked( (uintptr_t)start + at, heap + at );'):
+        return 'the probe fingerprinted before its record says probed'
+    back = function(h, 'static int cmem_put_back_locked(')
+    if back.index('cmem_probe_check_back_locked( at, heap + (at - (uintptr_t)start) );') > \
+            back.index('map_code_memory_range( start, heap'):
+        return 'a probed chunk checked after the program has it again'
+    if 'horizon_count_fault_slot( ctx );' not in handler:
+        return 'faults on threads FEX has not taken not counted'
     return None
 
 
@@ -559,6 +598,23 @@ wiring_mutants = {
     'raw counted as saving nothing': ('horizon', 'cm_pace_packed( &cmem_policy, 0, 1 );', 'cm_pace_packed( &cmem_policy, 0, 0 );'),
     'the next run learns s_est alone': ('horizon', 'cmem_policy.s_est * (1 - cmem_policy.raw_share) * 100',
                                         'cmem_policy.s_est * 100'),
+    #
+    'probe read fault takes mapping_mutex again': ('horizon', '    if (horizon_locked_read_fault( ctx )) horizon_resume_exception( ctx );\n', ''),
+    'every fault waits as a probe read': ('horizon', '    if (!horizon_program_read_locked) return FALSE;\n', ''),
+    'probe sample unmarked': ('horizon', '    cmem_program_read( 1 );\n    raw = cm_entropy_raw(', '    raw = cm_entropy_raw('),
+    'raw verify unmarked': ('horizon', '    cmem_program_read( 1 );\n    length = wine_nx_cmem_compress(', '    length = wine_nx_cmem_compress('),
+    'repeats for the process': ('horizon', '    static __thread unsigned long long last_page;\n    static __thread unsigned int repeats;',
+                                '    static unsigned long long last_page;\n    static unsigned int repeats;'),
+    'transient repeats for the process': ('horizon', '    static __thread u64 last_address;\n    static __thread unsigned int repeats;',
+                                          '    static u64 last_address;\n    static unsigned int repeats;'),
+    'permission line through the stopped TLS': ('horizon', '        horizon_fault_trace( message );\n    }\n    return TRUE;',
+                                                '        wine_nx_runtime_trace( message );\n    }\n    return TRUE;'),
+    'TLS not put back': ('horizon', '    wine_nx_runtime_trace( message );\n    memcpy( armGetTls(), saved, sizeof(saved) );',
+                         '    wine_nx_runtime_trace( message );'),
+    'probe checked after the program has it': ('horizon',
+        '            cmem_probe_check_back_locked( at, heap + (at - (uintptr_t)start) );\n    if (map_code_memory_range( start, heap, size, piece->prot, ENOMEM ))\n    {\n        cmem_profile.remap_failed++;\n        return -1;\n    }\n',
+        '    if (map_code_memory_range( start, heap, size, piece->prot, ENOMEM ))\n    {\n        cmem_profile.remap_failed++;\n        return -1;\n    }\n            cmem_probe_check_back_locked( at, heap + (at - (uintptr_t)start) );\n'),
+    'slot faults not counted': ('horizon', '    horizon_count_fault_slot( ctx );\n', ''),
 }
 for name, (key, old, new) in wiring_mutants.items():
     assert texts[key].count(old) == 1, name
@@ -1272,6 +1328,8 @@ static unsigned char kind_at( uintptr_t addr )
 /* The crash history is a ring of notes: none kept here. */
 enum cmem_event { CMEM_EV_PROBED = 1 };
 static void cmem_history_note( uintptr_t addr, size_t size, enum cmem_event event ) { (void)addr; (void)size; (void)event; }
+/* The probe's fingerprint has a test of its own below. */
+static void cmem_probe_check_out_locked( uintptr_t addr, const char *source ) { (void)addr; (void)source; }
 ''' + function(horizon, 'static size_t cmem_take_out_locked(') + r'''
 static void *seg_alloc( void *ctx ) { (void)ctx; return NULL; }
 static void seg_free( void *ctx, void *s ) { (void)ctx; (void)s; }
@@ -1343,6 +1401,97 @@ for name, (old, new) in take_out_mutants.items():
     assert take_out_host.count(old) == 1, name
     result = run_host('take-out-' + name.replace(' ', '-'), take_out_host.replace(old, new))
     assert result.returncode != 0, f'mutant survived: {name}'
+    print(f'mutant fails as it should: {name}')
+
+# A probed chunk fingerprinted when it goes out and checked
+# when it comes back -- the real cmem_probe_check_* with the real store.
+probe_check_host = r'''
+#include <assert.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+typedef int BOOL;
+#define TRUE 1
+#define FALSE 0
+#include "horizon_file_pages.h"
+#include "horizon_cmem.h"
+static struct cm_store *cmem;
+enum cmem_event { CMEM_EV_PROBED = 1, CMEM_EV_BEHIND = 7 };
+static unsigned int noted, traced;
+static void cmem_history_note( uintptr_t addr, size_t size, enum cmem_event event )
+{ (void)addr; (void)size; assert( event == CMEM_EV_BEHIND ); noted++; }
+static void wine_nx_runtime_trace( const char *message ) { assert( strstr( message, "changed while it was out" ) ); traced++; }
+''' + horizon[horizon.index('#define CMEM_PROBE_CHECK_EVERY'):horizon.index('static size_t cmem_take_out_locked(')] + r'''
+static void *seg_alloc( void *ctx ) { (void)ctx; return NULL; }
+static void seg_free( void *ctx, void *s ) { (void)ctx; (void)s; }
+static const struct cm_segment_ops ops = { seg_alloc, seg_free };
+#define BASE ((uintptr_t)0x40000000)
+static unsigned char pages[64][CM_CHUNK];
+
+static void out( unsigned int i, uint64_t now )
+{
+    cm_probe_note( cmem, BASE + (uintptr_t)i * CM_CHUNK, now );
+    cmem_probe_check_out_locked( BASE + (uintptr_t)i * CM_CHUNK, (const char *)pages[i] );
+}
+
+static void back( unsigned int i ) { cmem_probe_check_back_locked( BASE + (uintptr_t)i * CM_CHUNK, (const char *)pages[i] ); }
+
+int main( void )
+{
+    unsigned int i;
+    cmem = calloc( 1, sizeof(*cmem) );
+    cm_store_init( cmem, &ops, NULL );
+    for (i = 0; i < 64; i++) memset( pages[i], (int)i + 1, CM_CHUNK );
+    /* Every fourth chunk is fingerprinted; back as it went, nothing said. */
+    for (i = 0; i < 16; i++) out( i, 1000 );
+    for (i = 0; i < 16; i++) back( i );
+    assert( cmem_probe_checked == 4 && !cmem_probe_changed && !noted && !traced );
+    /* Written while out: said, once, and noted in the history. */
+    for (i = 16; i < 32; i++) out( i, 2000 );
+    for (i = 16; i < 32; i++) pages[i][CM_CHUNK - 1] ^= 0x5a;
+    for (i = 16; i < 32; i++) back( i );
+    assert( cmem_probe_checked == 8 && cmem_probe_changed == 4 && noted == 4 && traced == 4 );
+    /* Back twice: the record went with the first. */
+    for (i = 16; i < 32; i++) back( i );
+    assert( cmem_probe_checked == 8 );
+    /* Probed again since (its time changed), or kept meanwhile: not compared. */
+    for (i = 32; i < 48; i++) out( i, 3000 );
+    for (i = 32; i < 48; i++)
+    {
+        /* as cm_candidate does: kept, its keep over, its record freed, probed anew */
+        cm_keep( cmem, cm_find( cmem, BASE + (uintptr_t)i * CM_CHUNK ), 3200 );
+        cm_record_free( cmem, cm_find( cmem, BASE + (uintptr_t)i * CM_CHUNK ) );
+        cm_probe_note( cmem, BASE + (uintptr_t)i * CM_CHUNK, 3500 );
+    }
+    for (i = 32; i < 48; i++) pages[i][0] ^= 1;
+    for (i = 32; i < 48; i++) back( i );
+    for (i = 48; i < 64; i++) out( i, 4000 );
+    /* kept until the very time it was probed at: only its state tells */
+    for (i = 48; i < 64; i++) cm_keep( cmem, cm_find( cmem, BASE + (uintptr_t)i * CM_CHUNK ), 4000 );
+    for (i = 48; i < 64; i++) pages[i][0] ^= 1;
+    for (i = 48; i < 64; i++) back( i );
+    assert( cmem_probe_checked == 8 && cmem_probe_changed == 4 );
+    puts( "a probed chunk is checked when it comes back, once, and only the probe it was fingerprinted at" );
+    return 0;
+}
+'''
+result = run_host('probe-check', probe_check_host)
+print(result.stdout, end='')
+assert result.returncode == 0, result.stdout + result.stderr
+probe_check_mutants = {
+    'fingerprinted wrong': ('    cmem_probe_checks[slot].check = fp_xxh64( source, CM_CHUNK );',
+                            '    cmem_probe_checks[slot].check = fp_xxh64( source, CM_CHUNK / 2 );'),
+    'a change let through': ('    if (fp_xxh64( source, CM_CHUNK ) == cmem_probe_checks[slot].check) return;',
+                             '    if (1 || fp_xxh64( source, CM_CHUNK ) == cmem_probe_checks[slot].check) return;'),
+    'the record kept after it came back': ('    cmem_probe_checks[slot].addr = 0;\n', ''),
+    'a later probe compared': ('        chunk->since_ns != cmem_probe_checks[slot].since)', '        0)'),
+    'a kept chunk compared': ('(chunk->state != CM_PROBED && chunk->state != CM_PACKING) ||', '0 ||'),
+}
+for name, (old, new) in probe_check_mutants.items():
+    assert probe_check_host.count(old) == 1, name
+    result = run_host('probe-check-' + name.replace(' ', '-'), probe_check_host.replace(old, new))
+    assert result.returncode != 0, f'mutant survived: {name}\n{result.stdout}{result.stderr}'
     print(f'mutant fails as it should: {name}')
 
 # The fault handler: a fault that repeats at one address on memory the tree
