@@ -172,6 +172,15 @@ extern int horizon_cmem_configure( int on, char *line, size_t size );
 extern int horizon_cmem_report( char *line, size_t size );
 extern int horizon_cmem_crash_line( char *line, size_t size );
 static int runtime_compress_memory = 1;
+/* Wine's heap checks (dlls/ntdll/heap.c, heap_set_debug_flags), as a debugger
+ * would have them (unix/env.c, init_peb): a used block's header and tail
+ * checked at every free and realloc, a freed block filled with 0xfeeefeee.
+ * A read after free then shows as that pattern, a write past a block or over
+ * its header as err:heap at its free -- where the program went wrong, not
+ * where it fell later. Off unless heap-check.txt is in the game's folder;
+ * slower, and a little more memory a block. 64-bit games: WoW64's PEB is
+ * filled elsewhere. Mewgenics' heap failures. */
+static int runtime_heap_check;
 /* What compression needed in the game's last run, kept for the next
  * (horizon_cmem_learn): beside its settings, <exe>.wine-nx-memory.txt (or in
  * program-settings for a game on a USB drive), Autorun's file and not the
@@ -2806,6 +2815,13 @@ static void runtime_init_peb_process( TEB *teb, void *module,
     peb->ImageSubSystem             = main_image_info.SubSystemType;
     peb->ImageSubSystemMajorVersion = main_image_info.MajorSubsystemVersion;
     peb->ImageSubSystemMinorVersion = main_image_info.MinorSubsystemVersion;
+    /* Before the process heap is made (loader.c): every heap reads it there. */
+    if (runtime_heap_check)
+    {
+        peb->NtGlobalFlag |= FLG_HEAP_ENABLE_TAIL_CHECK | FLG_HEAP_ENABLE_FREE_CHECK | FLG_HEAP_VALIDATE_PARAMETERS;
+        log_line( "[HEAP] checks on (heap-check.txt): NtGlobalFlag=0x%x -- tails and freed blocks checked at every "
+                  "free, freed blocks filled with 0xfeeefeee", (unsigned int)peb->NtGlobalFlag );
+    }
 }
 
 static int dll_name_matches( const char *loaded, const char *wanted )
@@ -6689,6 +6705,15 @@ int main( int argc, char **argv )
                                        (int)(slash + 1 - target), target ) : -1;
 
         if (length > 0 && (size_t)length < sizeof(marker) && !access( marker, F_OK )) runtime_compress_memory = 0;
+    }
+    /* Wine's heap checks for one game: heap-check.txt in its folder. */
+    {
+        char marker[520];
+        const char *slash = strrchr( target, '/' );
+        int length = slash ? snprintf( marker, sizeof(marker), "%.*sheap-check.txt",
+                                       (int)(slash + 1 - target), target ) : -1;
+
+        runtime_heap_check = length > 0 && (size_t)length < sizeof(marker) && !access( marker, F_OK );
     }
     /* Targeted wakes left off for one game: no-targeted-wakes.txt in its folder. */
     if (runtime_targeted_wakes)

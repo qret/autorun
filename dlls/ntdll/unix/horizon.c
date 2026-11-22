@@ -20067,7 +20067,13 @@ static void horizon_trace_fault_registers( const ThreadExceptionDump *ctx, TEB *
     char buf[320], history[200];
     size_t len;
 
-    if (far >= 0x7000000000ull && far < 0x8000000000ull) return;
+    /* A stack's guard page lies below the thread's own sp (a probe of a frame
+     * being grown); a wild pointer elsewhere in 0x70..-0x80.. is not one.
+     * An earlier build skipped the whole range, and Mewgenics' heap failure there, reading
+     * 0x713EB60030 far from its sp, went without registers. */
+    if (far >= 0x7000000000ull && far < 0x8000000000ull && far < ctx->sp.x + 0x100000ull &&
+        far + 0x4000000ull > ctx->sp.x)
+        return;
     if (__atomic_add_fetch( &dumped, 1, __ATOMIC_RELAXED ) > HORIZON_FAULT_DUMPS) return;
     /* The address that faulted: what compression did there, and what the
      * mappings say -- nothing mapped, a reservation, given up, or mapped

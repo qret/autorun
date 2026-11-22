@@ -500,6 +500,18 @@ def wiring_error_of(t):
         return 'a probed chunk checked after the program has it again'
     if 'horizon_count_fault_slot( ctx );' not in handler:
         return 'faults on threads FEX has not taken not counted'
+    # a wild pointer in 0x70..-0x80.. away from the thread's sp gets its registers
+    if 'far < ctx->sp.x + 0x100000ull &&\n        far + 0x4000000ull > ctx->sp.x)' not in \
+            function(h, 'static void horizon_trace_fault_registers('):
+        return 'every fault in 0x70..-0x80.. taken for a stack probe'
+    # heap-check.txt turns Wine's heap checks on before the process heap is made
+    peb = function(rt, 'static void runtime_init_peb_process(')
+    if 'if (runtime_heap_check)' not in peb or \
+            'peb->NtGlobalFlag |= FLG_HEAP_ENABLE_TAIL_CHECK | FLG_HEAP_ENABLE_FREE_CHECK | FLG_HEAP_VALIDATE_PARAMETERS;' not in peb:
+        return 'the heap checks never set'
+    if 'runtime_heap_check = length > 0 && (size_t)length < sizeof(marker) && !access( marker, F_OK );' not in rt or \
+            rt.index('"%.*sheap-check.txt"') > rt.index('runtime_init_peb_process( teb, module, params );'):
+        return 'heap-check.txt not read before the PEB is made'
     return None
 
 
@@ -615,6 +627,13 @@ wiring_mutants = {
         '            cmem_probe_check_back_locked( at, heap + (at - (uintptr_t)start) );\n    if (map_code_memory_range( start, heap, size, piece->prot, ENOMEM ))\n    {\n        cmem_profile.remap_failed++;\n        return -1;\n    }\n',
         '    if (map_code_memory_range( start, heap, size, piece->prot, ENOMEM ))\n    {\n        cmem_profile.remap_failed++;\n        return -1;\n    }\n            cmem_probe_check_back_locked( at, heap + (at - (uintptr_t)start) );\n'),
     'slot faults not counted': ('horizon', '    horizon_count_fault_slot( ctx );\n', ''),
+    #
+    'the whole range taken for stack probes': ('horizon', ' && far < ctx->sp.x + 0x100000ull &&\n        far + 0x4000000ull > ctx->sp.x)',
+                                                     ')'),
+    'heap checks never set': ('runtime', '    if (runtime_heap_check)\n    {\n        peb->NtGlobalFlag |=',
+                              '    if (0)\n    {\n        peb->NtGlobalFlag |='),
+    'heap-check.txt ignored': ('runtime', 'runtime_heap_check = length > 0 && (size_t)length < sizeof(marker) && !access( marker, F_OK );',
+                               'runtime_heap_check = 0;'),
 }
 for name, (key, old, new) in wiring_mutants.items():
     assert texts[key].count(old) == 1, name
