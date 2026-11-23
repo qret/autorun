@@ -21,6 +21,20 @@ and an ERR says nothing. The traps' counts
 (wine_nx_heap_traps) say what they looked at, and the runtime's [HEAPTRAP]
 line made of them (dlls/ntdll/unix/horizon_heap_traps.h) says them right.
 
+A free block with bad links -- a header of two
+floats, NULL links, a back pointer out of its subheap, a link of
+two floats 1.0 -- is left where it is: the block freed beside it
+stays unfreed, a search goes on in new memory, nothing is written through
+them. And HEAPTRAP owners: for the process heap with the flags (here a heap
+of the test's), each block the game allocates has a record -- thread, the
+game's return addresses (the game's code is a section of its own here, as on
+the console the heap is no part of the game's image), size, when; the
+array's reallocations, moving with it; who freed it -- said after the trap
+lines (tail, double free, a group block not free and the overflowed array
+before it), when another thread grows an array (cross), and when a block in
+use is handed out again; the [HEAPTRAP] line counts them, with the site that
+most threads reallocated at.
+
 Then each of a few mutants of that code must fail the same test."""
 from pathlib import Path
 import os
@@ -66,14 +80,28 @@ assert lfh_free.index('heap_trap_lfh_free( heap, block, block_size, group, i, fp
 lfh_alloc = function(region, 'static NTSTATUS heap_allocate_block_lfh')
 assert lfh_alloc.index('find_free_bin_block(') < lfh_alloc.index('heap_trap_lfh_take( heap, block, block_size, fp )') < \
     lfh_alloc.index('block_set_type( block, BLOCK_TYPE_USED );')
-for name in ('static struct block *find_free_block', 'static NTSTATUS heap_free_block(',
-             'static NTSTATUS heap_resize_block('):
-    body = function(region, name)
-    assert body.count('list_remove( &entry->entry );') == body.count('heap_trap_unlink( heap, entry, ') > 0, name
-    for at in range(body.count('list_remove( &entry->entry );')):
-        cut = body.split('list_remove( &entry->entry );')[at]
-        assert cut.rstrip().endswith('__func__ );'), f'{name}: a list_remove without heap_trap_unlink before it'
-assert region.count('unsafe_block_from_ptr( heap, heap_flags, ptr, __builtin_frame_address( 0 ), __func__ )') == 1
+# Every list_remove of a free list's entry comes after heap_trap_unlink said
+# its links are good (a bad one is left where it is, not written through).
+body = function(region, 'static struct block *find_free_block')
+assert body.count('list_remove( &entry->entry );') == 1
+assert body.index('if (!heap_trap_entry_ok( entry ))') < \
+    body.index('if (!heap_trap_unlink( heap, entry, NULL, __func__ )) break;\n            list_remove( &entry->entry );')
+body = function(region, 'static NTSTATUS heap_free_block(')
+assert body.count('list_remove( &entry->entry );') == 2
+assert body.index('(after && !heap_trap_unlink( heap, after, NULL, __func__ ))') < \
+    body.index('(before && !heap_trap_unlink( heap, before, block, __func__ ))') < \
+    body.index('return STATUS_SUCCESS;') < body.index('list_remove( &entry->entry );')
+body = function(region, 'static NTSTATUS heap_resize_block(')
+assert body.count('list_remove( &entry->entry );') == 1
+assert 'if (!heap_trap_unlink( heap, entry, NULL, __func__ )) return STATUS_NO_MEMORY;\n        list_remove( &entry->entry );' in body
+assert region.count('list_remove( &entry->entry );') == 4
+assert region.count('unsafe_block_from_ptr( heap, heap_flags, ptr, fp, __func__ )') == 2
+# HEAPTRAP owners: the process heap's table, the hooks on its paths
+assert 'heap_owner_start( heap );' in function(region, 'HANDLE WINAPI RtlCreateHeap')
+realloc = function(region, 'void *WINAPI RtlReAllocateHeap')
+assert realloc.index('memcpy( ret, ptr, min( size, old_size ) );') < \
+    realloc.index('heap_owner_realloc( block, (struct block *)ret - 1, size, fp );') < \
+    realloc.index('RtlFreeHeap( heap, flags, ptr );') < realloc.index('heap_owner_realloc( block, block, size, fp );')
 # A size or user value asked of a pointer that is none stays a WARN (kernelbase asks so of its HGLOBALs).
 assert heap.count('unsafe_block_from_ptr( heap, heap_flags, ptr, NULL, NULL )') == 4
 assert 'if (err && api) heap_trap_bad_block( heap, flags, block, err, fp, api );' in region
@@ -245,21 +273,45 @@ NTSTATUS WINAPI RtlSetHeapInformation( HANDLE handle, HEAP_INFORMATION_CLASS inf
     return STATUS_SUCCESS;
 }
 
-/* The game's code: frees that the traps tell apart by where they come from. */
-extern char __executable_start[], __etext[];
+/* The game's code: frees that the traps tell apart by where they come from.
+ * Its image is a section of its own, so that the heap's code is no part of it,
+ * as on the console, where the game is x64 code and the heap is ntdll.dll's
+ * (the owners' stack walk passes the heap's frames to the game's first). */
+#define GAME __attribute__((noinline, section("game_text")))
+extern char __start_game_text[], __stop_game_text[];
 static const void *called_from;
 static volatile BOOLEAN freed_result;
-static __attribute__((noinline)) BOOLEAN game_free( HANDLE heap, void *ptr )
+static GAME BOOLEAN game_free( HANDLE heap, void *ptr )
 {
     called_from = __builtin_return_address( 0 );
     freed_result = RtlFreeHeap( heap, 0, ptr );
     return freed_result;
 }
-static __attribute__((noinline)) BOOLEAN game_free_again( HANDLE heap, void *ptr )
+static GAME BOOLEAN game_free_again( HANDLE heap, void *ptr )
 {
     called_from = __builtin_return_address( 0 );
     freed_result = RtlFreeHeap( heap, 0, ptr );
     return freed_result;
+}
+/* The game's allocations and reallocations, each on a thread of its own
+ * (HEAPTRAP owners): the lines it makes say that thread. */
+static void *volatile game_result;
+static void on_thread( unsigned int tid ) { test_teb.ClientId.UniqueThread = (HANDLE)(ULONG_PTR)tid; }
+static GAME void *game_alloc( HANDLE heap, SIZE_T size, unsigned int tid )
+{
+    on_thread( tid );
+    called_from = __builtin_return_address( 0 );
+    game_result = RtlAllocateHeap( heap, 0, size );
+    on_thread( 0x38 );
+    return game_result;
+}
+static GAME void *game_realloc( HANDLE heap, void *ptr, SIZE_T size, unsigned int tid )
+{
+    on_thread( tid );
+    called_from = __builtin_return_address( 0 );
+    game_result = RtlReAllocateHeap( heap, 0, ptr, size );
+    on_thread( 0x38 );
+    return game_result;
 }
 static const char *exe( const void *addr )
 {
@@ -267,7 +319,7 @@ static const char *exe( const void *addr )
     static unsigned int next;
     char *out = buffer[next++ % 4];
 
-    snprintf( out, 32, "exe+%#x", (unsigned int)((const char *)addr - __executable_start) );
+    snprintf( out, 32, "exe+%#x", (unsigned int)((const char *)addr - __start_game_text) );
     return out;
 }
 
@@ -383,14 +435,15 @@ static void workload( HANDLE heap, unsigned int seed )
     assert( heap_validate( heap ) && !lock_depth );
 }
 
-int main( void )
+int GAME main( void )
 {
     static struct list loop = { &loop, &loop };
-    void *frames[8], *ptrs[4], *x, *y, *z;
-    const void *ret0, *ret1, *first_from;
-    HANDLE h0, h1, h2, h3, h4, h5, h6, h7, h8;
-    char line[512];
-    unsigned int lines;
+    void *frames[8], *ptrs[4], *x, *y, *z, *arrays[2];
+    const void *ret0, *ret1, *first_from, *site_from;
+    HANDLE h0, h1, h2, h3, h4, h5, h6, h7, h8, ho, hu;
+    char line[1536];
+    unsigned int lines, count;
+    SIZE_T size;
     DWORD *words;
     int i;
 
@@ -398,8 +451,8 @@ int main( void )
     test_teb.ClientId.UniqueThread = (HANDLE)0x38;
     test_teb.Tib.StackBase = (char *)__builtin_frame_address( 0 ) + 2 * sizeof(void *);
     test_teb.DeallocationStack = (char *)__builtin_frame_address( 0 ) - (8 << 20);
-    test_peb.ImageBaseAddress = (HMODULE)__executable_start;
-    test_nt.OptionalHeader.SizeOfImage = __etext - __executable_start;
+    test_peb.ImageBaseAddress = (HMODULE)__start_game_text;
+    test_nt.OptionalHeader.SizeOfImage = __stop_game_text - __start_game_text;
 
     /* The frame walk: only frames above, below the stack's base. */
     frames[0] = &frames[4]; frames[1] = (void *)0x1111; frames[4] = NULL; frames[5] = (void *)0x2222;
@@ -428,7 +481,7 @@ int main( void )
     say( fmt( "0038:err:heap:heap_trap_origin HEAPTRAP self-test: free #1 is the first from the game's image: %s, "
               "by ret1 (ret0 ", exe( called_from ) ) );
     assert( wine_nx_heap_traps.frees == 1 && wine_nx_heap_traps.looked == 1 && wine_nx_heap_traps.game_ret1 == 1 );
-    assert( wine_nx_heap_traps.first_game == (unsigned int)((const char *)called_from - __executable_start) + 1 );
+    assert( wine_nx_heap_traps.first_game == (unsigned int)((const char *)called_from - __start_game_text) + 1 );
     assert( wine_nx_heap_traps.heap_flags == ((struct heap *)h1)->flags );
     assert( wine_nx_heap_traps.version == HEAP_TRAPS_VERSION && wine_nx_heap_traps.channel == &__wine_dbch_heap.flags );
 
@@ -644,6 +697,193 @@ int main( void )
     assert( heap_traps_format( &wine_nx_heap_traps, line, 40 ) == 39 && strlen( line ) == 39 );
     assert( !heap_traps_format( NULL, line, sizeof(line) ) );
 
+    /* A free block's bad links are left alone. A merge with the block
+     * after the one freed, whose header is two floats (0.6549, 1.0: a trace,
+     * its flags say free) and whose links are NULL: the freed block stays
+     * unfreed, where list_remove wrote to NULL + 8 under the heap's lock. */
+    hu = create( 0 );
+    ptrs[0] = alloc( hu, 0x400 );
+    ptrs[1] = alloc( hu, 0x400 );
+    ptrs[2] = alloc( hu, 0x400 );
+    assert( RtlFreeHeap( hu, 0, ptrs[1] ) );
+    words = (DWORD *)BLOCK( ptrs[1] );
+    words[0] = 0x3f27a7a8;
+    words[1] = 0x3f800000;
+    ((void **)ptrs[1])[0] = ((void **)ptrs[1])[1] = NULL;
+    count = wine_nx_heap_traps.leaked;
+    begin();
+    assert( RtlFreeHeap( hu, 0, ptrs[0] ) && !lock_depth );
+    say( fmt( "heap %p block %p type 0x80 flags 0x3f size ", hu, BLOCK( ptrs[1] ) ) );
+    say( ": not a free block; data -; in heap_free_block, left where it is\n" );
+    assert( wine_nx_heap_traps.leaked == count + 1 );
+
+    /* ...a back pointer out of its subheap (a header's PREV_FREE written
+     * over): not followed */
+    hu = create( 0 );
+    ptrs[0] = alloc( hu, 0x400 );
+    ptrs[1] = alloc( hu, 0x400 );
+    ptrs[2] = alloc( hu, 0x400 );
+    FLAGS( ptrs[1] ) |= 0x02;
+    ((void **)BLOCK( ptrs[1] ))[-1] = (void *)0x40;
+    begin();
+    assert( RtlFreeHeap( hu, 0, ptrs[1] ) && !lock_depth );
+    say( fmt( "block %p (the back pointer of %p): the free block before it is not in its subheap; "
+              "in heap_free_block, left where it is\n", (void *)0x40, BLOCK( ptrs[1] ) ) );
+    assert( wine_nx_heap_traps.leaked == count + 2 );
+
+    /* ...and a search passing a free block too small for it, whose link on
+     * is two floats 1.0: it stops there, the block comes from new
+     * memory */
+    hu = create( 0 );
+    ptrs[0] = alloc( hu, 0x400 );
+    ptrs[1] = alloc( hu, 0x400 );
+    ptrs[2] = alloc( hu, 0x400 );
+    assert( RtlFreeHeap( hu, 0, ptrs[1] ) );
+    ((void **)ptrs[1])[0] = (void *)(ULONG_PTR)0x3f8000003f800000ull;
+    count = wine_nx_heap_traps.lists_cut;
+    begin();
+    x = alloc( hu, 0x4e0 );
+    say( fmt( "heap %p block %p type 0x46 flags 0x1 size 0x410 next 0x3f8000003f800000 prev ", hu, BLOCK( ptrs[1] ) ) );
+    say( ": a link points nowhere; data " );
+    say( "; in find_free_block, left where it is\n" );
+    assert( wine_nx_heap_traps.lists_cut == count + 1 );
+
+    /* HEAPTRAP owners: no table for a heap without the flags; one for the
+     * process heap with them -- here a heap of the test's, as its process
+     * heap (h1) has none. Used at random it stays whole and says nothing. */
+    heap_owner_start( h7 );
+    assert( !heap_owner_heap );
+    ho = create( FLG_HEAP_ENABLE_TAIL_CHECK | FLG_HEAP_ENABLE_FREE_CHECK );
+    heap_owner_start( ho );
+    assert( heap_owner_heap == ho && heap_owners );
+    begin();
+    workload( ho, 3 );
+    say_not( "HEAPTRAP" );
+    assert( wine_nx_heap_traps.owners > 1000 );
+
+    /* An array the game allocates on one thread and grows on another: said
+     * as it grows, with where each came from (the game's return addresses,
+     * its caller's among them). Then an overflow of it, at its free. */
+    begin();
+    x = game_alloc( ho, 0x50, 0x48 );
+    site_from = called_from;
+    count = wine_nx_heap_traps.frees;
+    say_not( "HEAPTRAP" );
+    y = game_realloc( ho, x, 0x78, 0xc4 );
+    say( fmt( "00c4:err:heap:heap_owner_realloc HEAPTRAP owner cross #1 block %p (was %p): reallocated by 00c4, "
+              "its last by 0048; alloc 0x50 by 0048 at #", BLOCK( y ), BLOCK( x ) ) );
+    /* the game's first return address is in game_alloc, the next its caller's */
+    say( fmt( "alloc 0x50 by 0048 at #%u from exe+", count ) );
+    say( fmt( "<%s", exe( site_from ) ) );
+    say( fmt( "; realloc 0x78 by 00c4 at #%u from exe+", count ) );
+    say( fmt( "<%s", exe( called_from ) ) );
+    say( "; in use, 2 threads\n" );
+    size = block_get_size( (struct block *)BLOCK( y ) );
+    memset( (char *)y + 0x78, 0x11, 4 );
+    begin();
+    assert( game_free( ho, y ) );
+    say( fmt( "HEAPTRAP tail-overwritten #2 heap %p block %p", ho, BLOCK( y ) ) );
+    say( fmt( "0038:err:heap:heap_owner_say HEAPTRAP owner of tail-overwritten #2 block %p: alloc 0x50 by 0048 at #",
+              BLOCK( y ) ) );
+    say( "; realloc 0x78 by 00c4 at #" );
+    say( "; in use, 2 threads\n" );
+    say( fmt( "HEAPTRAP owner after tail-overwritten #2 (+%#x) block %p: no record", (unsigned int)size,
+              BLOCK( y ) + size ) );
+
+    /* Two threads growing one array: the second reallocates the block the
+     * first one's realloc moved and freed. Refused, with that block's record:
+     * who allocated it, who moved it and freed it. */
+    for (i = 0; i < 40; i++) alloc( ho, 0x30 );
+    x = game_alloc( ho, 0x30, 0x48 );
+    assert( FLAGS( x ) & 0x80 );
+    y = game_realloc( ho, x, 0x200, 0x50 );
+    assert( y && y != x );
+    begin();
+    assert( !game_realloc( ho, x, 0x300, 0x60 ) );
+    say( "0060:err:heap:heap_trap_bad_block HEAPTRAP double-free #" );
+    say( ": waiting in the ring (slot " );
+    say( "first by tid 0050 " );
+    say( fmt( "again: RtlReAllocateHeap by %s (ret0 ", exe( called_from ) ) );
+    say( fmt( "0060:err:heap:heap_owner_say HEAPTRAP owner of double-free #" ) );
+    say( fmt( " block %p: alloc 0x30 by 0048 at #", BLOCK( x ) ) );
+    say( "; realloc 0x200 by 0050 at #" );
+    say( "; freed 0x30 by 0050 at #" );
+    say( "; freed, 2 threads\n" );
+
+    /* An array of two indices (8 bytes) written past, over the free group
+     * block after it: that block is kept back when it comes to be handed
+     * out, and the array before it is named, its tail overwritten. */
+    for (i = 0; i < 40; i++) alloc( ho, 0x8 );
+    x = game_alloc( ho, 0x8, 0x48 );
+    assert( FLAGS( x ) & 0x80 );
+    size = block_get_size( (struct block *)BLOCK( x ) );
+    words = x;
+    for (i = 0; i < 24; i++) words[i] = i;
+    begin();
+    z = alloc( ho, 0x8 );
+    say( fmt( "HEAPTRAP lfh-block-not-free #2 heap %p block %p", ho, BLOCK( x ) + size ) );
+    say( fmt( "HEAPTRAP owner of lfh-block-not-free #2 block %p: no record", BLOCK( x ) + size ) );
+    say( fmt( "HEAPTRAP owner before lfh-block-not-free #2 (%#x back, in use, its tail overwritten) block %p: "
+              "alloc 0x8 by 0048 at #", (unsigned int)size, BLOCK( x ) ) );
+
+    /* An overflow over a block in use as well (one run: tens of KB of
+     * indices over a group): the nearest block overwritten is named, and
+     * the farthest, where it began. */
+    for (i = 0; i < 40; i++) alloc( ho, 0x18 );
+    x = game_alloc( ho, 0x18, 0x48 );
+    y = game_alloc( ho, 0x18, 0x50 );
+    size = block_get_size( (struct block *)BLOCK( x ) );
+    assert( (FLAGS( x ) & 0x80) && BLOCK( y ) == BLOCK( x ) + size );
+    words = x;
+    for (i = 0; i < (int)(2 * size / 4); i++) words[i] = 0x181a + i;
+    begin();
+    z = alloc( ho, 0x18 );
+    say( fmt( "HEAPTRAP owner before lfh-block-not-free #3 (%#x back, in use, its tail overwritten) block %p: "
+              "alloc 0x18 by 0050 at #", (unsigned int)size, BLOCK( y ) ) );
+    say( fmt( "HEAPTRAP owner before lfh-block-not-free #3 (%#x back, the farthest in use, its tail overwritten) "
+              "block %p: alloc 0x18 by 0048 at #", (unsigned int)(2 * size), BLOCK( x ) ) );
+
+    /* A block handed out while its record says it is in use. */
+    x = game_alloc( ho, 0x60, 0x48 );
+    begin();
+    heap_owner_alloc( x, 0x60, __builtin_frame_address( 0 ) );
+    say( fmt( "HEAPTRAP owner again #1 (handed out while its record says in use) block %p: alloc 0x60 by 0048 at #",
+              BLOCK( x ) ) );
+    assert( wine_nx_heap_traps.owners_again == 1 );
+
+    /* Two arrays grown at one site by two threads, after a third allocated
+     * them: the most threads reallocating at one site, and the most
+     * reallocations by another thread than the array's last. */
+    for (i = 0; i < 2; i++) arrays[i] = game_alloc( ho, 0x30, 0x48 );
+    begin();
+    for (i = 0; i < 2; i++)
+    {
+        arrays[i] = game_realloc( ho, arrays[i], 0x38, 0x74 + 4 * i );
+        site_from = called_from;
+    }
+    say( "HEAPTRAP owner cross #3 block " );
+    say( ": reallocated by 0074, its last by 0048; alloc 0x30 by 0048 at #" );
+    say( ": reallocated by 0078, its last by 0048; alloc 0x30 by 0048 at #" );
+    assert( wine_nx_heap_traps.cross == 4 && wine_nx_heap_traps.threads_most == 2 &&
+            wine_nx_heap_traps.cross_most == 2 );
+
+    /* The runtime's line says them. */
+    assert( heap_traps_format( &wine_nx_heap_traps, line, sizeof(line) ) == (int)strlen( line ) );
+    if (!strstr( line, fmt( "; left alone: leaked=%u lists_cut=%u; owners=%u (lost=0 again=1 sites=%u); "
+                            "cross-thread reallocs=4, most 2 at exe+", wine_nx_heap_traps.leaked,
+                            wine_nx_heap_traps.lists_cut, wine_nx_heap_traps.owners, wine_nx_heap_traps.sites ) ) ||
+        !strstr( strstr( line, "cross-thread reallocs=" ), fmt( "<%s", exe( site_from ) ) ) ||
+        !strstr( strstr( line, "; most threads reallocating at one site 2 at exe+" ), fmt( "<%s", exe( site_from ) ) ))
+    {
+        fprintf( stderr, "the [HEAPTRAP] line: %s\n", line );
+        exit( 1 );
+    }
+    /* an ntdll.dll of version 1 is said as before */
+    wine_nx_heap_traps.version = 1;
+    assert( heap_traps_format( &wine_nx_heap_traps, line, sizeof(line) ) == (int)strlen( line ) );
+    assert( !strstr( line, "owners=" ) && strstr( line, "; heap channel=0" ) );
+    wine_nx_heap_traps.version = HEAP_TRAPS_VERSION;
+
     assert( !RtlDestroyHeap( h3 ) && !RtlDestroyHeap( h8 ) && !lock_depth );
     if (getenv( "HEAP_TRAPS_LOG" )) fputs( logged, stdout );
     puts( "heap traps: frame walk, self-test, armed at the 4096th free, counts and the [HEAPTRAP] line, "
@@ -672,8 +912,8 @@ mutants = [
      '    if (tmp && !heap_trap_ring_exit( heap, flags, tmp, &old )) return NULL;\n', ''),
     ('a write in the ring is not seen', 'if (data[i] == BLOCK_FILL_FREE) continue;', 'continue;'),
     ('a changed header in the ring is freed again',
-     "                 heap_trap_data( info->head, head, sizeof(head) ) );\n        return FALSE;",
-     "                 heap_trap_data( info->head, head, sizeof(head) ) );\n        return TRUE;"),
+     "            }\n        }\n        return FALSE;\n    }\n    if (!(flags & HEAP_FREE_CHECKING_ENABLED)) return TRUE;",
+     "            }\n        }\n        return TRUE;\n    }\n    if (!(flags & HEAP_FREE_CHECKING_ENABLED)) return TRUE;"),
     ('the tail is not looked at', '    heap_trap_tail( heap, flags, block, fp );\n', ''),
     ('a group block not free is handed out',
      '        if (!heap_trap_lfh_take( heap, block, block_size, fp )) return STATUS_UNSUCCESSFUL;\n', ''),
@@ -686,8 +926,10 @@ mutants = [
      'heap_free_block_lfh( heap, heap_flags, block, fp )) == STATUS_INVALID_PARAMETER)',
      'heap_free_block_lfh( heap, heap_flags, block, fp )) == STATUS_NO_MEMORY)'),
     ('a broken link is not seen before a block is handed out',
-     '            heap_trap_unlink( heap, entry, NULL, __func__ );\n            list_remove', '            list_remove'),
-    ('a broken link is not seen before a merge', '        heap_trap_unlink( heap, entry, block, __func__ );\n', ''),
+     '            if (!heap_trap_unlink( heap, entry, NULL, __func__ )) break;\n            list_remove',
+     '            list_remove'),
+    ('a broken link is not seen before a merge', '(before && !heap_trap_unlink( heap, before, block, __func__ ))',
+     '(0)'),
     ('every line is said', 'return count <= 16 || !(count & (count - 1)) ? count : 0;', 'return count;'),
     ('the frame walk reads below its frame', 'next <= frame || ', ''),
     ('the frame walk reads past the stack', 'next + 2 * sizeof(void *) > high', '0'),
@@ -703,6 +945,41 @@ mutants = [
     ('a group block taken not counted', '    HEAP_TRAP_COUNT_UP( lfh_take_checked );\n', ''),
     ('a large free not counted', '        HEAP_TRAP_COUNT_UP( large_frees );\n', ''),
     ('a line not counted', '    __atomic_add_fetch( &wine_nx_heap_traps.lines, 1, __ATOMIC_RELAXED );\n', ''),
+    # bad links left alone (earlier runs hung or failed through them)
+    ('a bad neighbour is unlinked all the same', '        HEAP_TRAP_COUNT_UP( leaked );\n        return STATUS_SUCCESS;\n',
+     '        HEAP_TRAP_COUNT_UP( leaked );\n'),
+    ('a back pointer out of its subheap is followed', '    outside = end && (', '    outside = 0 && ('),
+    ('a search follows a link it cannot', '        if (!heap_trap_entry_ok( entry ))\n', '        if (0)\n'),
+    ('a link to nowhere is taken for one', '    ULONG_PTR addr = (ULONG_PTR)link;\n', '    ULONG_PTR addr = (ULONG_PTR)link;\n    return 1;\n'),
+    # ...and HEAPTRAP owners: who allocated, grew and freed a block
+    ('owners without the heap flags',
+     '    if (heap_owner_heap || !(heap->flags & (HEAP_TAIL_CHECKING_ENABLED | HEAP_FREE_CHECKING_ENABLED))) return;',
+     '    if (heap_owner_heap) return;'),
+    ('no record at an allocation', '    if (!status && heap == heap_owner_heap) heap_owner_alloc( ptr, size, fp );\n', ''),
+    ('the stack walk stops at the first return address', '        at[n++] = heap_trap_exe_offset( value ) + 1;\n',
+     '        break;\n'),
+    ('a moved array leaves its record behind', '            owner->alloc = from->alloc;\n', ''),
+    ('the moved block keeps no realloc',
+     '    if (from && from != owner && !(from->flags & HEAP_OWNER_FREED)) heap_owner_append( from, &event );\n', ''),
+    ('a free is not in the record', '    if (heap == heap_owner_heap) heap_owner_free( block, fp );\n', ''),
+    ('a realloc by another thread is not said', '    if (count > 16 && (count & (count - 1))) return;\n    copy = *owner;',
+     '    return;\n    copy = *owner;'),
+    ('a tail overwritten names no owner',
+     '    snprintf( context, sizeof(context), "of tail-overwritten #%u", count );\n    heap_owner_say( block, context );\n',
+     ''),
+    ('a second free names no owner',
+     '    snprintf( context, sizeof(context), "of double-free #%u", count );\n    heap_owner_say( block, context );\n', ''),
+    ('a group block not free names none before it', '    heap_owner_before( block, "lfh-block-not-free", count );\n', ''),
+    ('the tail of a block before is not looked at',
+     'for (i = 0; i < BLOCK_ALIGN; i++) if (tail[i] != BLOCK_FILL_TAIL) return "in use, its tail overwritten";',
+     'for (i = 0; i < BLOCK_ALIGN; i++) if (0) return "in use, its tail overwritten";'),
+    ('where a long overflow began is not said', '            {\n                farthest = at;\n                continue;\n',
+     '            {\n                continue;\n'),
+    ('a block handed out again is not said', '        if (count <= 16 || !(count & (count - 1)))\n        {\n'
+     '            snprintf( context, sizeof(context), "again #%u', '        if (0)\n        {\n'
+     '            snprintf( context, sizeof(context), "again #%u'),
+    ('the site with the most threads is not kept', '            wine_nx_heap_traps.threads_most = threads;\n', ''),
+    ('a cross-thread realloc is not counted at its site', '    if (!cross) return;\n    crossed =', '    return;\n    crossed ='),
 ]
 
 # ...and of the runtime's line (unix/horizon_heap_traps.h)
@@ -711,6 +988,10 @@ header_mutants = [
      '__atomic_load_n( &traps->frees, __ATOMIC_RELAXED ),', '__atomic_load_n( &traps->looked, __ATOMIC_RELAXED ),'),
     ('the line leaves out the traps that fired', '        if (count) len += snprintf(', '        if (0) len += snprintf('),
     ('the line runs past its buffer', '    return (unsigned int)len >= size ? (int)size - 1 : len;', '    return len;'),
+    ('the line leaves out the owners', 'traps->version < 2) return', 'traps->version < 3) return'),
+    ('a version 1 ntdll.dll is said with counts it has not', 'if ((unsigned int)len >= size || traps->version < 2)',
+     'if ((unsigned int)len >= size)'),
+    ('a site is said from its last return address', '"%sexe+%#x", i ? "<" : "", site[i] - 1', '"%sexe+%#x", i ? "<" : "", site[0] - 1'),
 ]
 
 compiler = os.environ.get('CC', 'clang')

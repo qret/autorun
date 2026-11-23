@@ -16,6 +16,11 @@
  * one lost now and then only makes them a little low. The layout is the
  * same for the ARM64EC ntdll.dll and the runtime: 32-bit counts and one
  * pointer, all of them aligned.
+ *
+ * Version 2 adds the owners' counts at the end (heap.c, HEAPTRAP
+ * owners: who allocated and grew each block of the process heap), and the
+ * blocks and searches the traps left alone rather than write through a bad
+ * link. A version 1 ntdll.dll's counts are said as before.
  */
 
 #ifndef __WINE_HORIZON_HEAP_TRAPS_H
@@ -23,8 +28,9 @@
 
 #include <stdio.h>
 
-#define HEAP_TRAPS_VERSION 1
+#define HEAP_TRAPS_VERSION 2
 #define HEAP_TRAPS_REASONS 8
+#define HEAP_TRAPS_SITE_DEPTH 3
 
 struct heap_traps
 {
@@ -48,7 +54,33 @@ struct heap_traps
     unsigned int heap_flags;       /* the process heap's flags */
     unsigned int pad;
     const volatile unsigned char *channel; /* the heap channel's flags: 0xff not looked at yet, 0x02 err */
+    /* version 2 */
+    unsigned int leaked;           /* blocks left unfreed: a neighbour to merge with had bad links */
+    unsigned int lists_cut;        /* free list searches stopped at an entry with bad links */
+    unsigned int owners;           /* blocks of the process heap given an owner record (the heap flags) */
+    unsigned int owners_lost;      /* records of blocks in use given up for newer ones, their set full */
+    unsigned int owners_again;     /* blocks handed out while their record said in use */
+    unsigned int sites;            /* the game's call sites seen */
+    unsigned int cross;            /* reallocations of an array by another thread than its last */
+    unsigned int cross_most;       /* the most of them at one site */
+    unsigned int cross_site[HEAP_TRAPS_SITE_DEPTH]; /* that site: the game's return addresses, offsets + 1 */
+    unsigned int threads_most;     /* the most threads that reallocated arrays at one site */
+    unsigned int threads_site[HEAP_TRAPS_SITE_DEPTH]; /* that site */
 };
+
+/* A site as the game's return addresses, its own first: exe+0x..<exe+0x... */
+static inline int heap_traps_site( const unsigned int *site, char *out, unsigned int size )
+{
+    unsigned int i;
+    int len = 0;
+
+    if (size) *out = 0;
+    for (i = 0; i < HEAP_TRAPS_SITE_DEPTH && site[i] && (unsigned int)len < size; i++)
+        len += snprintf( out + len, size - len, "%sexe+%#x", i ? "<" : "", site[i] - 1 );
+    if (!len && size) len = snprintf( out, size, "-" );
+    if ((unsigned int)len >= size) len = size ? (int)size - 1 : 0;
+    return len;
+}
 
 /* The [HEAPTRAP] line for the counts as they are; its length, 0 when there
  * is nothing to say. */
@@ -61,7 +93,7 @@ static inline int heap_traps_format( const struct heap_traps *traps, char *line,
     unsigned int i, fired = 0, channel;
     int len;
 
-    if (!traps || traps->version != HEAP_TRAPS_VERSION) return 0;
+    if (!traps || !traps->version || traps->version > HEAP_TRAPS_VERSION) return 0;
     for (i = 0; i < HEAP_TRAPS_REASONS; i++) fired += __atomic_load_n( &traps->said[i], __ATOMIC_RELAXED );
     channel = traps->channel ? *traps->channel : 0x100;
     len = snprintf( line, size, "[HEAPTRAP] frees=%u (large=%u ring=%u lfh=%u lists=%u) looked=%u game=%u+%u",
@@ -92,6 +124,25 @@ static inline int heap_traps_format( const struct heap_traps *traps, char *line,
     if ((unsigned int)len >= size) return size - 1;
     len += snprintf( line + len, size - len, "; lines=%u; process heap flags=%#x; heap channel=%#x",
                      __atomic_load_n( &traps->lines, __ATOMIC_RELAXED ), traps->heap_flags, channel );
+    if ((unsigned int)len >= size || traps->version < 2) return (unsigned int)len >= size ? (int)size - 1 : len;
+    {
+        char cross[64], threads[64];
+
+        heap_traps_site( traps->cross_site, cross, sizeof(cross) );
+        heap_traps_site( traps->threads_site, threads, sizeof(threads) );
+        len += snprintf( line + len, size - len, "; left alone: leaked=%u lists_cut=%u; owners=%u (lost=%u again=%u "
+                         "sites=%u); cross-thread reallocs=%u, most %u at %s; most threads reallocating at one "
+                         "site %u at %s",
+                         __atomic_load_n( &traps->leaked, __ATOMIC_RELAXED ),
+                         __atomic_load_n( &traps->lists_cut, __ATOMIC_RELAXED ),
+                         __atomic_load_n( &traps->owners, __ATOMIC_RELAXED ),
+                         __atomic_load_n( &traps->owners_lost, __ATOMIC_RELAXED ),
+                         __atomic_load_n( &traps->owners_again, __ATOMIC_RELAXED ),
+                         __atomic_load_n( &traps->sites, __ATOMIC_RELAXED ),
+                         __atomic_load_n( &traps->cross, __ATOMIC_RELAXED ),
+                         __atomic_load_n( &traps->cross_most, __ATOMIC_RELAXED ), cross,
+                         __atomic_load_n( &traps->threads_most, __ATOMIC_RELAXED ), threads );
+    }
     return (unsigned int)len >= size ? (int)size - 1 : len;
 }
 

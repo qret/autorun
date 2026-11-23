@@ -2120,7 +2120,7 @@ static void runtime_report_memory( struct mallinfo *heap_out, unsigned long long
          * never reached the log. */
         {
             extern int horizon_heap_traps_report( char *line, size_t size ) __attribute__((weak));
-            char traps[512];
+            char traps[900];
 
             if (horizon_heap_traps_report && horizon_heap_traps_report( traps, sizeof(traps) ))
                 log_line( "%s", traps );
@@ -4461,7 +4461,7 @@ static NTSTATUS runtime_prepare_arm64ec(void)
     {
         extern int horizon_heap_traps_version(void);
         extern int horizon_heap_traps_report( char *line, size_t size );
-        char traps[512];
+        char traps[900];
 
         if (horizon_heap_traps_version() && horizon_heap_traps_report( traps, sizeof(traps) ))
             log_line( "[HEAPTRAP] this ntdll.dll keeps the heap traps' counts (version %d); before the program: %s",

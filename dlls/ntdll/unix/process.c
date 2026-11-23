@@ -1036,7 +1036,7 @@ NTSTATUS WINAPI NtTerminateProcess( HANDLE handle, LONG exit_code )
                 extern void horizon_report_unhandled_fault( unsigned int tid, unsigned int status )
                     __attribute__((weak));
                 extern int horizon_heap_traps_report( char *line, size_t size ) __attribute__((weak));
-                char traps[512];
+                char traps[900];
 
                 if (horizon_report_unhandled_fault)
                     horizon_report_unhandled_fault( HandleToULong( NtCurrentTeb()->ClientId.UniqueThread ),

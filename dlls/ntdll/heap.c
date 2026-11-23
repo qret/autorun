@@ -663,7 +663,7 @@ struct heap_traps wine_nx_heap_traps = { HEAP_TRAPS_VERSION, .channel = &__wine_
  * channel's flags are asked. */
 static void __attribute__((format(printf, 2, 3))) heap_trap_line( const char *function, const char *format, ... )
 {
-    char buffer[768];
+    char buffer[1024];
     va_list args;
     int len, more;
 
@@ -766,6 +766,552 @@ static const char *heap_trap_data( const void *ptr, char *buffer, size_t size )
     return buffer;
 }
 
+/* HEAPTRAP owners. Earlier traps caught Mewgenics writing far past two
+ * arrays of its own, a mesh's vertices and its indices, each asked for two
+ * elements: its mesh builder grows an
+ * array only when the size equals the capacity, and counts with an "inc"
+ * that takes no lock, so two threads building one mesh would leave the size
+ * past the capacity and the array never grown again. Which threads built it
+ * the traps could not say. Now, for the process heap with the heap flags
+ * (heap-check.txt: the tail or the free check), each block the game asks for
+ * has a record: who allocated it (thread, the game's return addresses,
+ * size, when), the last reallocations of the array -- an array grows by
+ * realloc, which moves a group block every time, and the record goes with
+ * it -- and who freed it. A trap line about a block is followed by the
+ * records of that block, of the one after it or of the nearest ones before
+ * it (heap_owner_say, heap_owner_before). A reallocation by another thread
+ * than the array's last is said when it happens (owner cross), and so is a
+ * block handed out while its record says it is in use (owner again).
+ *
+ * The records lie in a table of their own, not in the heap: an overflow
+ * writes past a block, where a record in its tail would be the first thing
+ * it spoils, and the heap's layout stays as it was. Without the flags there
+ * is no table, and each path costs one compare. The table holds
+ * HEAP_OWNER_COUNT records of 80 bytes (10 MB) in sets of HEAP_OWNER_WAYS by
+ * the block's address; in a full set the oldest freed record goes first,
+ * then the oldest. A free marks its record and keeps it, so a second free or
+ * a realloc of a freed block finds who freed it. No lock: a slot is taken by
+ * a compare and swap of its key, and only the thread that holds a block
+ * writes its record. "When" is the count of frees so far (frees). */
+#define HEAP_OWNER_COUNT    (1 << 17)
+#define HEAP_OWNER_WAYS     8
+#define HEAP_OWNER_SITES    8192
+#define HEAP_OWNER_DEPTH    HEAP_TRAPS_SITE_DEPTH
+#define HEAP_OWNER_FRAMES   4       /* frame records walked to the game's first return address */
+#define HEAP_OWNER_SCAN     160     /* pointers on the stack above it looked at for the next ones */
+#define HEAP_OWNER_BACK     0x20000 /* how far before a block records are looked for (one run: tens of KB) */
+#define HEAP_OWNER_BUSY     ((ULONG_PTR)1)
+#define HEAP_OWNER_FREED    0x01    /* its block was freed */
+#define HEAP_OWNER_NO_ALLOC 0x02    /* its array grew from a block that had no record */
+
+/* The stack walk reads what lies on the stack, a sanitizer's poisoned
+ * guards between a test's locals as well. */
+#if defined(__GNUC__) || defined(__clang__)
+#define HEAP_OWNER_NO_ASAN __attribute__((no_sanitize_address))
+#else
+#define HEAP_OWNER_NO_ASAN
+#endif
+
+struct heap_owner_event
+{
+    WORD  site;   /* in heap_owner_sites, 0 unknown */
+    WORD  tid;
+    DWORD size;   /* asked */
+    DWORD when;   /* frees so far */
+};
+
+struct heap_owner
+{
+    ULONG_PTR block;      /* its block's header; 0 a free slot, HEAP_OWNER_BUSY being written */
+    DWORD     threads;    /* bit (tid / 4) % 32 of each thread that allocated or reallocated it */
+    WORD      reallocs;   /* all reallocations of the array */
+    BYTE      kept;       /* of them in realloc[], the last ones */
+    BYTE      flags;
+    struct heap_owner_event alloc, realloc[3], freed;
+};
+
+struct heap_owner_site
+{
+    LONG  state;                  /* 0 free, 1 being written, 2 ready */
+    unsigned int at[HEAP_OWNER_DEPTH];   /* the game's return addresses, offsets + 1, its own first */
+    LONG  reallocs;
+    LONG  cross;                  /* reallocations by another thread than the array's last */
+    DWORD threads[2];             /* bit (tid / 4) % 64 of each thread that reallocated here */
+};
+
+static struct heap *heap_owner_heap;  /* the process heap with the flags, else NULL: no records */
+static struct heap_owner *heap_owners;
+static struct heap_owner_site *heap_owner_sites;
+
+/* The table, for the process heap when it has the tail or the free check
+ * (RtlCreateHeap); once. */
+static void heap_owner_start( struct heap *heap )
+{
+    SIZE_T size = HEAP_OWNER_COUNT * sizeof(struct heap_owner) + HEAP_OWNER_SITES * sizeof(struct heap_owner_site);
+    void *addr = NULL;
+
+    if (heap_owner_heap || !(heap->flags & (HEAP_TAIL_CHECKING_ENABLED | HEAP_FREE_CHECKING_ENABLED))) return;
+    if (NtAllocateVirtualMemory( NtCurrentProcess(), &addr, 0, &size, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE ))
+        return;
+    heap_owners = addr;
+    heap_owner_sites = (struct heap_owner_site *)(heap_owners + HEAP_OWNER_COUNT);
+    heap_owner_heap = heap;
+}
+
+static inline WORD heap_owner_tid(void)
+{
+    return HandleToULong( NtCurrentTeb()->ClientId.UniqueThread );
+}
+
+/* Whether ret, an address in the game's image, follows a call: a direct one
+ * to the function callee lies in (the return address one frame in: it
+ * starts before callee, less than 256 KB before; a stale pointer left on the
+ * stack seldom calls that one), through a jmp to it if that is what it
+ * calls (realloc's to _realloc_base), or an indirect one. */
+static BOOL heap_owner_after_call( const unsigned char *ret, const unsigned char *callee )
+{
+    const unsigned char *target;
+    int rel;
+
+    if (heap_trap_exe_offset( ret ) < 8) return FALSE;
+    if (ret[-5] == 0xe8)
+    {
+        memcpy( &rel, ret - 4, sizeof(rel) );
+        target = (const unsigned char *)((ULONG_PTR)ret + rel);
+        if (heap_trap_exe_offset( target ) >= 0 && heap_trap_exe_offset( target + 5 ) >= 0 && target[0] == 0xe9)
+        {
+            memcpy( &rel, target + 1, sizeof(rel) );
+            target = (const unsigned char *)((ULONG_PTR)target + 5 + rel);
+        }
+        return target <= callee && callee - target < 0x40000;
+    }
+    if (ret[-6] == 0xff && ret[-5] == 0x15) return TRUE;                          /* call [rip+disp32] */
+    if (ret[-2] == 0xff && ((ret[-1] & 0xf8) == 0xd0 || (ret[-1] & 0xf8) == 0x10)) return TRUE; /* reg, [reg] */
+    if (ret[-3] == 0xff && ((ret[-2] & 0xf8) == 0x50 || ret[-2] == 0x14)) return TRUE; /* [reg+disp8], [sib] */
+    if (ret[-4] == 0xff && ret[-3] == 0x54) return TRUE;                          /* [sib+disp8] */
+    if (ret[-6] == 0xff && (ret[-5] & 0xf8) == 0x90) return TRUE;                 /* [reg+disp32] */
+    if (ret[-7] == 0xff && ret[-6] == 0x94) return TRUE;                          /* [sib+disp32] */
+    return FALSE;
+}
+
+/* The game's return addresses of a call into the heap whose frame is fp,
+ * as offsets in its image + 1, 0 for none. The first lies in the frame
+ * record of the entry thunk the x64 code came through (heap_trap_callers),
+ * a few of the heap's own frames below it walked past (RtlReAllocateHeap's
+ * call of RtlAllocateHeap). The x64 stack above that record has no frame
+ * records: the next ones are pointers into the image that follow a call
+ * (heap_owner_after_call), from the CRT's malloc or realloc out to the
+ * game's code that called it. Only the thread's stack is read. */
+static void HEAP_OWNER_NO_ASAN heap_owner_stack( const void *fp, unsigned int at[HEAP_OWNER_DEPTH] )
+{
+    const NT_TIB *tib = &NtCurrentTeb()->Tib;
+    const char *low = NtCurrentTeb()->DeallocationStack ? NtCurrentTeb()->DeallocationStack : tib->StackLimit;
+    const char *high = tib->StackBase, *frame = fp, *next, *stop;
+    const unsigned char *ret = NULL, *value;
+    const void * const *slot;
+    LONG_PTR offset = -1;
+    unsigned int i, n = 0;
+
+    for (i = 0; i < HEAP_OWNER_DEPTH; i++) at[i] = 0;
+    for (i = 0; i < HEAP_OWNER_FRAMES; i++)
+    {
+        if (!frame || (ULONG_PTR)frame % sizeof(void *) || frame < low || frame + 2 * sizeof(void *) > high) return;
+        ret = ((const void * const *)frame)[1];
+        if ((offset = heap_trap_exe_offset( ret )) >= 0) break;
+        next = ((const void * const *)frame)[0];
+        if (next <= frame) return;
+        frame = next;
+    }
+    if (offset < 0) return;
+    at[n++] = offset + 1;
+    stop = frame + (2 + HEAP_OWNER_SCAN) * sizeof(void *);
+    if (stop > high) stop = high;
+    for (slot = (const void * const *)(frame + 2 * sizeof(void *)); (const char *)(slot + 1) <= stop; slot++)
+    {
+        value = *slot;
+        if (value == ret || heap_trap_exe_offset( value ) < 8 || !heap_owner_after_call( value, ret )) continue;
+        at[n++] = heap_trap_exe_offset( value ) + 1;
+        ret = value;
+        if (n == HEAP_OWNER_DEPTH) break;
+    }
+}
+
+/* The site of these return addresses in heap_owner_sites, 0 when none or
+ * the table is full. */
+static WORD heap_owner_site( const unsigned int at[HEAP_OWNER_DEPTH] )
+{
+    struct heap_owner_site *site;
+    ULONG64 hash = 0;
+    unsigned int i, index;
+    LONG state;
+
+    if (!at[0]) return 0;
+    for (i = 0; i < HEAP_OWNER_DEPTH; i++) hash = (hash + at[i]) * 0x9e3779b97f4a7c15ull;
+    index = (unsigned int)((hash >> 32) % (HEAP_OWNER_SITES - 1)) + 1;
+    for (i = 0; i < 64; i++, index = index % (HEAP_OWNER_SITES - 1) + 1)
+    {
+        site = heap_owner_sites + index;
+        if (!(state = __atomic_load_n( &site->state, __ATOMIC_ACQUIRE )) &&
+            __sync_bool_compare_and_swap( &site->state, 0, 1 ))
+        {
+            memcpy( site->at, at, sizeof(site->at) );
+            __atomic_store_n( &site->state, 2, __ATOMIC_RELEASE );
+            __atomic_add_fetch( &wine_nx_heap_traps.sites, 1, __ATOMIC_RELAXED );
+            return index;
+        }
+        if (!state) state = __atomic_load_n( &site->state, __ATOMIC_ACQUIRE );
+        if (state == 2 && !memcmp( site->at, at, sizeof(site->at) )) return index;
+    }
+    return 0;
+}
+
+static struct heap_owner *heap_owner_set( const void *block )
+{
+    ULONG64 hash = ((ULONG64)(ULONG_PTR)block >> 3) * 0x9e3779b97f4a7c15ull;
+    return heap_owners + (unsigned int)((hash >> 32) % (HEAP_OWNER_COUNT / HEAP_OWNER_WAYS)) * HEAP_OWNER_WAYS;
+}
+
+static struct heap_owner *heap_owner_find( const void *block )
+{
+    struct heap_owner *set = heap_owner_set( block );
+    unsigned int i;
+
+    for (i = 0; i < HEAP_OWNER_WAYS; i++)
+        if (__atomic_load_n( &set[i].block, __ATOMIC_ACQUIRE ) == (ULONG_PTR)block) return set + i;
+    return NULL;
+}
+
+/* How much a record is worth keeping: a free slot least, then a freed
+ * record, then one in use; the older the less. */
+static ULONG64 heap_owner_worth( const struct heap_owner *owner, ULONG_PTR key )
+{
+    const struct heap_owner_event *last = owner->kept ? &owner->realloc[owner->kept - 1] : &owner->alloc;
+
+    if (!key) return 0;
+    if (owner->flags & HEAP_OWNER_FREED) return ((ULONG64)1 << 32) + owner->freed.when;
+    return ((ULONG64)2 << 32) + last->when;
+}
+
+/* A slot for block's record, held (HEAP_OWNER_BUSY) until its key is
+ * stored: its own old record, else the least worth keeping in its set. */
+static struct heap_owner *heap_owner_take( const void *block )
+{
+    struct heap_owner *set = heap_owner_set( block ), *pick;
+    ULONG_PTR key, pick_key;
+    ULONG64 worth, pick_worth;
+    unsigned int i, tries;
+
+    for (tries = 0; tries < 4; tries++)
+    {
+        pick = NULL;
+        pick_key = 0;
+        pick_worth = ~(ULONG64)0;
+        for (i = 0; i < HEAP_OWNER_WAYS; i++)
+        {
+            key = __atomic_load_n( &set[i].block, __ATOMIC_ACQUIRE );
+            if (key == (ULONG_PTR)block)
+            {
+                pick = set + i;
+                pick_key = key;
+                break;
+            }
+            if (key == HEAP_OWNER_BUSY || (worth = heap_owner_worth( set + i, key )) >= pick_worth) continue;
+            pick = set + i;
+            pick_key = key;
+            pick_worth = worth;
+        }
+        if (!pick) return NULL;
+        if (!__sync_bool_compare_and_swap( &pick->block, pick_key, HEAP_OWNER_BUSY )) continue;
+        if (pick_key && pick_key != (ULONG_PTR)block && !(pick->flags & HEAP_OWNER_FREED))
+            HEAP_TRAP_COUNT_UP( owners_lost );
+        return pick;
+    }
+    return NULL;
+}
+
+static void heap_owner_event_set( struct heap_owner_event *event, const unsigned int at[HEAP_OWNER_DEPTH], SIZE_T size )
+{
+    event->site = heap_owner_site( at );
+    event->tid = heap_owner_tid();
+    event->size = (ULONG64)size > 0xffffffff ? 0xffffffff : size;
+    event->when = __atomic_load_n( &wine_nx_heap_traps.frees, __ATOMIC_RELAXED );
+}
+
+/* One event of a record, for a line: "alloc 0x50 by 0048 at #123 from
+ * exe+0xd6d23c<exe+0xd6d1a6<exe+0xa00cff". */
+static int heap_owner_event_text( const char *what, const struct heap_owner_event *event, char *out, int size )
+{
+    char site[64] = "-";
+
+    if (size <= 0) return 0;
+    if (event->site && event->site < HEAP_OWNER_SITES &&
+        __atomic_load_n( &heap_owner_sites[event->site].state, __ATOMIC_ACQUIRE ) == 2)
+        heap_traps_site( heap_owner_sites[event->site].at, site, sizeof(site) );
+    return snprintf( out, size, "%s %#x by %04x at #%u from %s", what, (unsigned int)event->size,
+                     (unsigned int)event->tid, (unsigned int)event->when, site );
+}
+
+/* A record, for a line: how the array came and grew, who freed it, how many
+ * threads allocated and reallocated it. */
+static void heap_owner_text( const struct heap_owner *owner, char *out, int size )
+{
+    unsigned int i, kept = min( owner->kept, ARRAY_SIZE(owner->realloc) );
+    int len = 0;
+
+    if (owner->flags & HEAP_OWNER_NO_ALLOC)
+        len += snprintf( out + len, size - len, "alloc unknown (grew from a block with no record)" );
+    else
+        len += heap_owner_event_text( "alloc", &owner->alloc, out + len, size - len );
+    if (owner->reallocs > kept && len < size)
+        len += snprintf( out + len, size - len, "; %u reallocs, the last %u:", owner->reallocs, kept );
+    for (i = 0; i < kept && len < size; i++)
+    {
+        len += snprintf( out + len, size - len, "; " );
+        if (len < size) len += heap_owner_event_text( "realloc", &owner->realloc[i], out + len, size - len );
+    }
+    if ((owner->flags & HEAP_OWNER_FREED) && len < size)
+    {
+        len += snprintf( out + len, size - len, "; " );
+        if (len < size) len += heap_owner_event_text( "freed", &owner->freed, out + len, size - len );
+    }
+    if (len < size)
+        snprintf( out + len, size - len, "; %s, %u thread%s", owner->flags & HEAP_OWNER_FREED ? "freed" : "in use",
+                  __builtin_popcount( owner->threads ), __builtin_popcount( owner->threads ) == 1 ? "" : "s" );
+}
+
+/* A block's record as a line after a trap's: "HEAPTRAP owner <context>
+ * block <its header>: <record>". */
+static void DECLSPEC_NOINLINE heap_owner_say( const void *block, const char *context )
+{
+    struct heap_owner *owner, copy;
+    char text[640];
+
+    if (!heap_owner_heap) return;
+    if (!(owner = heap_owner_find( block )))
+    {
+        TRAP( "HEAPTRAP owner %s block %p: no record (not the game's, from before the records, or given up)\n",
+              context, block );
+        return;
+    }
+    copy = *owner;
+    heap_owner_text( &copy, text, sizeof(text) );
+    TRAP( "HEAPTRAP owner %s block %p: %s\n", context, block, text );
+}
+
+/* Whether the 16 bytes past a block's data, by its record's size, are still
+ * the tail check's 0xab; a block in use only, which is mapped. */
+static const char *heap_owner_tail( const struct heap_owner *owner )
+{
+    const struct heap_owner_event *last = owner->kept ? &owner->realloc[owner->kept - 1] : &owner->alloc;
+    const unsigned char *tail = (const unsigned char *)owner->block + sizeof(struct block) + last->size;
+    unsigned int i;
+
+    if (owner->flags & HEAP_OWNER_FREED) return "freed";
+    if (!(heap_owner_heap->flags & HEAP_TAIL_CHECKING_ENABLED) || last->size >= HEAP_MIN_LARGE_BLOCK_SIZE)
+        return "in use";
+    for (i = 0; i < BLOCK_ALIGN; i++) if (tail[i] != BLOCK_FILL_TAIL) return "in use, its tail overwritten";
+    return "in use, its tail whole";
+}
+
+/* The records before a block that a trap names, up to HEAP_OWNER_BACK:
+ * the nearest of any; the nearest block in use with its tail overwritten,
+ * if that one is not it -- what wrote over this one, if it was an overflow;
+ * and the farthest such block, when another: where an overflow of tens of
+ * KB began (indices over 0xD552B000-0xD5533000, a group of
+ * blocks 0x60 and its neighbours, the block in use in it overwritten too).
+ * Only the table is read for the addresses in between, and only a block in
+ * use for its tail. */
+static void DECLSPEC_NOINLINE heap_owner_before( const void *block, const char *trap, unsigned int count )
+{
+    static const char overwritten[] = "in use, its tail overwritten";
+    const char *at, *start = block, *farthest = NULL, *state;
+    struct heap_owner *owner, copy;
+    char context[160];
+    BOOL said = FALSE, nearest = FALSE;
+
+    if (!heap_owner_heap) return;
+    for (at = start - BLOCK_ALIGN; at >= start - HEAP_OWNER_BACK && at < start; at -= BLOCK_ALIGN)
+    {
+        if (!(owner = heap_owner_find( at ))) continue;
+        copy = *owner;
+        if (copy.block != (ULONG_PTR)at) continue;
+        state = heap_owner_tail( &copy );
+        if (!strcmp( state, overwritten ))
+        {
+            if (nearest)
+            {
+                farthest = at;
+                continue;
+            }
+            nearest = TRUE;
+        }
+        else if (said) continue;
+        snprintf( context, sizeof(context), "before %s #%u (%#x back, %s)", trap, count,
+                  (unsigned int)(start - at), state );
+        heap_owner_say( at, context );
+        said = TRUE;
+    }
+    if (farthest)
+    {
+        snprintf( context, sizeof(context), "before %s #%u (%#x back, the farthest %s)", trap, count,
+                  (unsigned int)(start - farthest), overwritten );
+        heap_owner_say( farthest, context );
+    }
+    if (!said)
+        TRAP( "HEAPTRAP owner before %s #%u block %p: no record within %#x before it\n", trap, count, block,
+              HEAP_OWNER_BACK );
+}
+
+/* RtlAllocateHeap of the owner heap: a block handed out. One whose record
+ * says it is in use is said (owner again); the game's gets its record,
+ * another's only drops a stale one. The game's: one with a return address
+ * in its image within HEAP_OWNER_FRAMES frames (Wine's own DLLs have none). */
+static void DECLSPEC_NOINLINE heap_owner_alloc( const void *ptr, SIZE_T size, const void *fp )
+{
+    const struct block *block = (const struct block *)ptr - 1;
+    struct heap_owner *owner;
+    unsigned int at[HEAP_OWNER_DEPTH];
+    char context[64];
+    unsigned int count;
+
+    if (block_get_flags( block ) & BLOCK_FLAG_LARGE) return;
+    if ((owner = heap_owner_find( block )) && !(owner->flags & HEAP_OWNER_FREED))
+    {
+        count = __atomic_add_fetch( &wine_nx_heap_traps.owners_again, 1, __ATOMIC_RELAXED );
+        if (count <= 16 || !(count & (count - 1)))
+        {
+            snprintf( context, sizeof(context), "again #%u (handed out while its record says in use)", count );
+            heap_owner_say( block, context );
+        }
+    }
+    heap_owner_stack( fp, at );
+    if (!at[0])
+    {
+        if (owner) __sync_bool_compare_and_swap( &owner->block, (ULONG_PTR)block, 0 );
+        return;
+    }
+    if (!(owner = heap_owner_take( block ))) return;
+    memset( (char *)owner + sizeof(owner->block), 0, sizeof(*owner) - sizeof(owner->block) );
+    heap_owner_event_set( &owner->alloc, at, size );
+    owner->threads = 1u << ((owner->alloc.tid >> 2) % 32);
+    __atomic_store_n( &owner->block, (ULONG_PTR)block, __ATOMIC_RELEASE );
+    HEAP_TRAP_COUNT_UP( owners );
+}
+
+/* The site's count of threads that reallocated there, and of reallocations
+ * by another thread than the array's last; the most of each, for the
+ * [HEAPTRAP] line. */
+static void heap_owner_site_count( WORD index, WORD tid, BOOL cross )
+{
+    struct heap_owner_site *site = heap_owner_sites + index;
+    DWORD bit = 1u << ((tid >> 2) % 32), *word = &site->threads[((tid >> 2) / 32) % 2];
+    unsigned int threads, crossed;
+
+    if (!index || index >= HEAP_OWNER_SITES) return;
+    __atomic_add_fetch( &site->reallocs, 1, __ATOMIC_RELAXED );
+    if (!(__atomic_load_n( word, __ATOMIC_RELAXED ) & bit))
+    {
+        __atomic_or_fetch( word, bit, __ATOMIC_RELAXED );
+        threads = __builtin_popcount( site->threads[0] ) + __builtin_popcount( site->threads[1] );
+        if (threads > wine_nx_heap_traps.threads_most)
+        {
+            memcpy( wine_nx_heap_traps.threads_site, site->at, sizeof(site->at) );
+            wine_nx_heap_traps.threads_most = threads;
+        }
+    }
+    if (!cross) return;
+    crossed = __atomic_add_fetch( &site->cross, 1, __ATOMIC_RELAXED );
+    if (crossed > wine_nx_heap_traps.cross_most)
+    {
+        memcpy( wine_nx_heap_traps.cross_site, site->at, sizeof(site->at) );
+        wine_nx_heap_traps.cross_most = crossed;
+    }
+}
+
+/* A reallocation at the end of a record's; the last ones are kept. */
+static void heap_owner_append( struct heap_owner *owner, const struct heap_owner_event *event )
+{
+    if (owner->kept >= ARRAY_SIZE(owner->realloc))
+    {
+        memmove( owner->realloc, owner->realloc + 1, sizeof(owner->realloc) - sizeof(owner->realloc[0]) );
+        owner->kept = ARRAY_SIZE(owner->realloc) - 1;
+    }
+    owner->realloc[owner->kept++] = *event;
+    if (owner->reallocs < 0xffff) owner->reallocs++;
+    owner->threads |= 1u << ((event->tid >> 2) % 32);
+}
+
+/* RtlReAllocateHeap of the owner heap, done: the array's record goes from
+ * block old to block now (the same when it was resized in place) with this
+ * reallocation, which for a moved block is the allocation RtlAllocateHeap
+ * just recorded for it; the old block's record gets it too, as the free
+ * that follows will say who freed it. A reallocation by another thread than
+ * the array's last (owner cross) is said with the array's record. */
+static void DECLSPEC_NOINLINE heap_owner_realloc( const struct block *old, const struct block *now, SIZE_T size,
+                                                  const void *fp )
+{
+    struct heap_owner *from, *owner, copy;
+    struct heap_owner_event event;
+    unsigned int at[HEAP_OWNER_DEPTH];
+    unsigned int count, last = 0;
+    char text[640];
+    BOOL cross;
+
+    if (block_get_flags( now ) & BLOCK_FLAG_LARGE) return;
+    from = heap_owner_find( old );
+    if (!(owner = old == now ? from : heap_owner_find( now ))) return;
+    if (old == now)
+    {
+        heap_owner_stack( fp, at );
+        heap_owner_event_set( &event, at, size );
+    }
+    else
+    {
+        event = owner->alloc;
+        if (from && !(from->flags & HEAP_OWNER_FREED))
+        {
+            owner->alloc = from->alloc;
+            memcpy( owner->realloc, from->realloc, sizeof(owner->realloc) );
+            owner->kept = from->kept;
+            owner->reallocs = from->reallocs;
+            owner->threads = from->threads;
+            owner->flags = from->flags & HEAP_OWNER_NO_ALLOC;
+        }
+        else
+        {
+            memset( &owner->alloc, 0, sizeof(owner->alloc) );
+            owner->kept = owner->reallocs = 0;
+            owner->threads = 0;
+            owner->flags = HEAP_OWNER_NO_ALLOC;
+        }
+    }
+    if (owner->kept) last = owner->realloc[owner->kept - 1].tid + 1;
+    else if (!(owner->flags & HEAP_OWNER_NO_ALLOC)) last = owner->alloc.tid + 1;
+    cross = last && last != event.tid + 1u;
+    heap_owner_append( owner, &event );
+    if (from && from != owner && !(from->flags & HEAP_OWNER_FREED)) heap_owner_append( from, &event );
+    heap_owner_site_count( event.site, event.tid, cross );
+    if (!cross) return;
+    count = __atomic_add_fetch( &wine_nx_heap_traps.cross, 1, __ATOMIC_RELAXED );
+    if (count > 16 && (count & (count - 1))) return;
+    copy = *owner;
+    heap_owner_text( &copy, text, sizeof(text) );
+    TRAP( "HEAPTRAP owner cross #%u block %p (was %p): reallocated by %04x, its last by %04x; %s\n",
+          count, now, old, (unsigned int)event.tid, last - 1, text );
+}
+
+/* A free of the owner heap: its record says who freed it, and is kept. */
+static void DECLSPEC_NOINLINE heap_owner_free( const struct block *block, const void *fp )
+{
+    struct heap_owner *owner;
+    unsigned int at[HEAP_OWNER_DEPTH];
+
+    if (!(owner = heap_owner_find( block ))) return;
+    heap_owner_stack( fp, at );
+    heap_owner_event_set( &owner->freed, at, block_get_size( block ) - sizeof(*block) - block->tail_size );
+    __atomic_or_fetch( &owner->flags, HEAP_OWNER_FREED, __ATOMIC_RELEASE );
+}
+
 /* Who called RtlFreeHeap, looked at for all of the first frees and then for
  * one in HEAP_TRAP_LOOK_EVERY: how many came from the game's image, and once,
  * the first of them (the self-test: it shows the frame walk points into the
@@ -817,7 +1363,7 @@ static void DECLSPEC_NOINLINE heap_trap_bad_block( struct heap *heap, ULONG flag
 {
     struct heap_trap_free first = { 0 };
     const void *ret0, *ret1;
-    char where[32], first_where[32], data[48], head[48];
+    char where[32], first_where[32], data[48], head[48], context[64];
     unsigned int count, i = MAX_FREE_PENDING, age = 0;
 
     heap_trap_callers( fp, &ret0, &ret1 );
@@ -837,6 +1383,11 @@ static void DECLSPEC_NOINLINE heap_trap_bad_block( struct heap *heap, ULONG flag
         TRAP( "HEAPTRAP bad-pointer #%u heap %p ptr %p: %s; header %02x%02x %04x %04x %04x; %s by %s (ret0 %p)\n",
               count, heap, block + 1, err, block->block_flags, block->block_type, block->base_offset,
               block->tail_size, block->block_size, api, heap_trap_where( ret1, where, sizeof(where) ), ret0 );
+        /* HEAPTRAP owners: whose the block was, and what lay before its header */
+        if (heap != heap_owner_heap) return;
+        snprintf( context, sizeof(context), "of bad-pointer #%u", count );
+        heap_owner_say( block, context );
+        heap_owner_before( block, "bad-pointer", count );
         return;
     }
     if (!(count = heap_trap_said( HEAP_TRAP_DOUBLE_FREE ))) return;
@@ -861,17 +1412,23 @@ static void DECLSPEC_NOINLINE heap_trap_bad_block( struct heap *heap, ULONG flag
         TRAP( "HEAPTRAP double-free #%u heap %p block %p size %#x type %#x flags %#x: %s; data %s; %s by %s (ret0 %p)\n",
               count, heap, block, block_get_size( block ), block_get_type( block ), block_get_flags( block ), err,
               heap_trap_data( block + 1, data, sizeof(data) ), api, heap_trap_where( ret1, where, sizeof(where) ), ret0 );
+    /* HEAPTRAP owners: how the array came, grew and was freed -- a realloc
+     * of a block another thread's realloc moved and freed lands here */
+    if (heap != heap_owner_heap) return;
+    snprintf( context, sizeof(context), "of double-free #%u", count );
+    heap_owner_say( block, context );
 }
 
 /* With the tail check (0x10) the 16 bytes past a block's data are 0xab from
  * its allocation on; Wine looks at them only with 0x80 or HeapValidate
  * At the free they name an overflow of up to 16 bytes and
- * whose block it was. The free goes on as before. */
+ * whose block it was, with the records of the block and of the one after it
+ * (HEAPTRAP owners). The free goes on as before. */
 static void heap_trap_tail( const struct heap *heap, ULONG flags, const struct block *block, const void *fp )
 {
     const unsigned char *tail;
     const void *ret0, *ret1;
-    char where[32], data[48], head[48];
+    char where[32], data[48], head[48], context[64];
     unsigned int i, count;
 
     if (!(flags & HEAP_TAIL_CHECKING_ENABLED) || block->tail_size < BLOCK_ALIGN ||
@@ -886,6 +1443,11 @@ static void heap_trap_tail( const struct heap *heap, ULONG flags, const struct b
           count, heap, block, block_get_size( block ), (unsigned int)(tail - (const unsigned char *)(block + 1)),
           (unsigned int)(tail + i - (const unsigned char *)(block + 1)), heap_trap_data( tail, data, sizeof(data) ),
           heap_trap_data( block + 1, head, sizeof(head) ), heap_trap_where( ret1, where, sizeof(where) ), ret0 );
+    if (heap != heap_owner_heap) return;
+    snprintf( context, sizeof(context), "of tail-overwritten #%u", count );
+    heap_owner_say( block, context );
+    snprintf( context, sizeof(context), "after tail-overwritten #%u (+%#x)", count, block_get_size( block ) );
+    heap_owner_say( (const char *)block + block_get_size( block ), context );
 }
 
 /* A block leaving the ring is as heap_delay_free left it: 'D', the size it
@@ -899,7 +1461,7 @@ static BOOL heap_trap_ring_exit( const struct heap *heap, ULONG flags, const str
 {
     const DWORD *data = (const DWORD *)(block + 1);
     unsigned int i, words, changed = 0, first = 0, last = 0, count, size = info->size;
-    char where[32], at[48], head[48];
+    char where[32], at[48], head[48], context[64];
 
     HEAP_TRAP_COUNT_UP( ring_checked );
     if (!size) size = block_get_size( block );
@@ -907,11 +1469,19 @@ static BOOL heap_trap_ring_exit( const struct heap *heap, ULONG flags, const str
         block_get_size( block ) != size)
     {
         if ((count = heap_trap_said( HEAP_TRAP_UAF_WRITE )))
+        {
             TRAP( "HEAPTRAP uaf-write #%u heap %p block %p: its header changed in the ring (type %#x flags %#x "
                   "size %#x, %#x at the free); left unfreed; freed by tid %04x %s (ret0 %p) head %s\n",
                   count, heap, block, block_get_type( block ), block_get_flags( block ), block_get_size( block ),
                   size, (unsigned int)info->tid, heap_trap_where( info->ret1, where, sizeof(where) ), info->ret0,
                   heap_trap_data( info->head, head, sizeof(head) ) );
+            if (heap == heap_owner_heap)
+            {
+                snprintf( context, sizeof(context), "of uaf-write #%u", count );
+                heap_owner_say( block, context );
+                heap_owner_before( block, "uaf-write", count );
+            }
+        }
         return FALSE;
     }
     if (!(flags & HEAP_FREE_CHECKING_ENABLED)) return TRUE;
@@ -929,36 +1499,82 @@ static BOOL heap_trap_ring_exit( const struct heap *heap, ULONG flags, const str
           count, heap, block, size, changed, first * 4, last * 4, i * 4, heap_trap_data( data + i, at, sizeof(at) ),
           (unsigned int)info->tid, heap_trap_where( info->ret1, where, sizeof(where) ), info->ret0,
           heap_trap_data( info->head, head, sizeof(head) ) );
+    if (heap == heap_owner_heap)
+    {
+        snprintf( context, sizeof(context), "of uaf-write #%u", count );
+        heap_owner_say( block, context );
+    }
     return TRUE;
 }
 
-/* A free block about to leave its list: links that point back at it, and
- * for the free block before a freed one, that it ends where that one starts
- * (end). One run failed in heap code reading a bad link (ntdll+0x9B88C);
- * this says so before, with what was written into the block. Only what
- * list_remove reads and writes is read; nothing changes. */
-static void heap_trap_unlink( const struct heap *heap, const struct entry *entry, const void *end,
+/* A link of a free list's entry that can be followed: not NULL, a pointer's
+ * alignment, below the top of the user's address space. One run read one of
+ * 3f8000003f800000 (two floats 1.0), one run wrote through one of NULL. */
+static inline BOOL heap_trap_link_ok( const struct list *link )
+{
+    ULONG_PTR addr = (ULONG_PTR)link;
+
+#ifdef _WIN64
+    if (addr >> 47) return FALSE;
+#endif
+    return addr && !(addr % sizeof(void *));
+}
+
+/* A free list's entry as a search passes it, with what it reads anyway: a
+ * free block, and a link on to follow. */
+static inline BOOL heap_trap_entry_ok( const struct entry *entry )
+{
+    return block_get_type( &entry->block ) == BLOCK_TYPE_FREE && (block_get_flags( &entry->block ) & BLOCK_FLAG_FREE) &&
+           heap_trap_link_ok( entry->entry.next );
+}
+
+/* A free block about to leave its list: links that can be followed and
+ * point back at it, and for the free block before a freed one (end), that
+ * it lies in that one's subheap and ends where that one starts. One run
+ * failed in heap code reading a bad link (ntdll+0x9B88C); one run hung,
+ * list_remove writing through a NULL link under the heap's lock. Only what
+ * list_remove reads is read, each once it is known to be there, and nothing
+ * changes. FALSE when one is bad: the caller leaves the entry where it is --
+ * the block it frees is left unfreed, a leak, and a search for a free block
+ * goes on in new memory -- rather than write through it. */
+static BOOL heap_trap_unlink( const struct heap *heap, const struct entry *entry, const struct block *end,
                               const char *site )
 {
-    const struct list *next = entry->entry.next, *prev = entry->entry.prev;
+    const struct list *next = NULL, *prev = NULL;
     const char *why;
     char data[48];
     unsigned int count;
-    BOOL free_block = block_get_type( &entry->block ) == BLOCK_TYPE_FREE &&
-                      (block_get_flags( &entry->block ) & BLOCK_FLAG_FREE);
+    BOOL free_block = FALSE, outside;
 
     HEAP_TRAP_COUNT_UP( unlink_checked );
-    if (!free_block) why = "not a free block";
+    outside = end && ((const char *)entry < (const char *)first_block( block_get_subheap( heap, end ) ) ||
+                      (const char *)(entry + 1) > (const char *)end ||
+                      ((const char *)end - (const char *)entry) % BLOCK_ALIGN);
+    if (outside) why = "the free block before it is not in its subheap";
+    else if (!(free_block = block_get_type( &entry->block ) == BLOCK_TYPE_FREE &&
+                            (block_get_flags( &entry->block ) & BLOCK_FLAG_FREE)))
+        why = "not a free block";
+    else if (!heap_trap_link_ok( next = entry->entry.next ) || !heap_trap_link_ok( prev = entry->entry.prev ))
+        why = "a link points nowhere";
     else if (next->prev != &entry->entry) why = "next does not point back";
     else if (prev->next != &entry->entry) why = "prev does not point back";
     else if (end && (const char *)entry + block_get_size( &entry->block ) != (const char *)end)
         why = "it does not end where the next block starts";
-    else return;
-    if (!(count = heap_trap_said( HEAP_TRAP_UNLINK ))) return;
-    TRAP( "HEAPTRAP unlink #%u heap %p block %p type %#x flags %#x size %#x next %p prev %p: %s; data %s; in %s\n",
-          count, heap, entry, block_get_type( &entry->block ), block_get_flags( &entry->block ),
-          block_get_size( &entry->block ), next, prev, why,
-          free_block ? heap_trap_data( entry + 1, data, sizeof(data) ) : "-", site );
+    else return TRUE;
+    if (!(count = heap_trap_said( HEAP_TRAP_UNLINK ))) return FALSE;
+    if (outside)
+        TRAP( "HEAPTRAP unlink #%u heap %p block %p (the back pointer of %p): %s; in %s, left where it is\n",
+              count, heap, entry, end, why, site );
+    else
+        TRAP( "HEAPTRAP unlink #%u heap %p block %p type %#x flags %#x size %#x next %p prev %p: %s; data %s; "
+              "in %s, left where it is\n",
+              count, heap, entry, block_get_type( &entry->block ), block_get_flags( &entry->block ),
+              block_get_size( &entry->block ), entry->entry.next, entry->entry.prev, why,
+              free_block ? heap_trap_data( entry + 1, data, sizeof(data) ) : "-", site );
+    if (heap != heap_owner_heap) return FALSE;
+    /* HEAPTRAP owners: what lies before it, which may have written over it */
+    heap_owner_before( outside ? end : &entry->block, "unlink", count );
+    return FALSE;
 }
 
 static SIZE_T get_free_list_block_size( unsigned int index )
@@ -1254,6 +1870,7 @@ static struct block *heap_delay_free( struct heap *heap, ULONG flags, struct blo
     struct block *tmp;
 
     heap_trap_tail( heap, flags, block, fp );
+    if (heap == heap_owner_heap) heap_owner_free( block, fp );
     if (!heap->pending_free) return block;
     HEAP_TRAP_COUNT_UP( ring_frees );
 
@@ -1285,25 +1902,38 @@ static NTSTATUS heap_free_block( struct heap *heap, ULONG flags, struct block *b
 {
     SUBHEAP *subheap = block_get_subheap( heap, block );
     SIZE_T block_size = block_get_size( block );
-    struct entry *entry;
+    struct entry *entry, *after = NULL, *before = NULL;
     struct block *next;
 
     if ((next = next_block( subheap, block )) && (block_get_flags( next ) & BLOCK_FLAG_FREE))
+        after = (struct entry *)next;
+    if (block_get_flags( block ) & BLOCK_FLAG_PREV_FREE) before = *((struct entry **)block - 1);
+
+    /* HEAPTRAP: both free blocks to merge with are looked at before either
+     * leaves its list. One with bad links is left where it is, and so is this
+     * block, unfreed: a leak, where list_remove would write through those
+     * links under the heap's lock (one run hung so). */
+    if ((after && !heap_trap_unlink( heap, after, NULL, __func__ )) ||
+        (before && !heap_trap_unlink( heap, before, block, __func__ )))
+    {
+        HEAP_TRAP_COUNT_UP( leaked );
+        return STATUS_SUCCESS;
+    }
+
+    if (after)
     {
         /* merge with next block if it is free */
-        entry = (struct entry *)next;
+        entry = after;
         block_size += block_get_size( &entry->block );
-        heap_trap_unlink( heap, entry, NULL, __func__ );
         list_remove( &entry->entry );
         next = next_block( subheap, next );
     }
 
-    if (block_get_flags( block ) & BLOCK_FLAG_PREV_FREE)
+    if (before)
     {
         /* merge with previous block if it is free */
-        entry = *((struct entry **)block - 1);
+        entry = before;
         block_size += block_get_size( &entry->block );
-        heap_trap_unlink( heap, entry, block, __func__ );
         list_remove( &entry->entry );
         block = &entry->block;
     }
@@ -1497,15 +2127,24 @@ static struct block *find_free_block( struct heap *heap, ULONG flags, SIZE_T blo
     {
         entry = LIST_ENTRY( ptr, struct entry, entry );
         block = &entry->block;
+        /* HEAPTRAP: an entry whose link on cannot be followed, or one about to
+         * be taken whose links are bad, ends the search, and the block comes
+         * from new memory (one run failed following two floats 1.0) */
+        if (!heap_trap_entry_ok( entry ))
+        {
+            heap_trap_unlink( heap, entry, NULL, __func__ );
+            break;
+        }
         if (block_get_flags( block ) == BLOCK_FLAG_FREE_LINK) continue;
         if (block_get_size( block ) >= block_size)
         {
             if (!subheap_commit( heap, block_get_subheap( heap, block ), block, block_size )) return NULL;
-            heap_trap_unlink( heap, entry, NULL, __func__ );
+            if (!heap_trap_unlink( heap, entry, NULL, __func__ )) break;
             list_remove( &entry->entry );
             return block;
         }
     }
+    if (ptr) HEAP_TRAP_COUNT_UP( lists_cut );
 
     /* make sure we can fit the block and a free entry at the end */
     total_size = sizeof(SUBHEAP) + block_size + sizeof(struct entry);
@@ -1982,6 +2621,7 @@ HANDLE WINAPI RtlCreateHeap( ULONG flags, void *addr, SIZE_T total_size, SIZE_T 
         process_heap = heap;  /* assume the first heap we create is the process main heap */
         list_init( &process_heap->entry );
         wine_nx_heap_traps.heap_flags = heap->flags;  /* HEAPTRAP: for the runtime's line */
+        heap_owner_start( heap );                     /* HEAPTRAP owners, with the heap flags */
     }
 
     return heap;
@@ -2320,7 +2960,7 @@ static BOOL heap_trap_lfh_take( const struct heap *heap, const struct block *blo
                                 const void *fp )
 {
     const void *ret0, *ret1;
-    char where[32], data[48];
+    char where[32], data[48], context[64];
     unsigned int count;
 
     HEAP_TRAP_COUNT_UP( lfh_take_checked );
@@ -2335,6 +2975,12 @@ static BOOL heap_trap_lfh_take( const struct heap *heap, const struct block *blo
           count, heap, block, block_get_type( block ), block_get_flags( block ), block_get_size( block ),
           (unsigned int)block_size, block_get_group_index( block ),
           heap_trap_data( block + 1, data, sizeof(data) ), heap_trap_where( ret1, where, sizeof(where) ), ret0 );
+    /* HEAPTRAP owners: whose it was last, and the blocks before it in use
+     * that may have written over it (a trace: the array just before) */
+    if (heap != heap_owner_heap) return FALSE;
+    snprintf( context, sizeof(context), "of lfh-block-not-free #%u", count );
+    heap_owner_say( block, context );
+    heap_owner_before( block, "lfh-block-not-free", count );
     return FALSE;
 }
 
@@ -2514,6 +3160,8 @@ void heap_thread_detach(void)
  */
 void *WINAPI DECLSPEC_HOTPATCH RtlAllocateHeap( HANDLE handle, ULONG flags, SIZE_T size )
 {
+    /* HEAPTRAP: this frame's record leads to who allocates (heap_owner_stack) */
+    const void *fp = __builtin_frame_address( 0 );
     struct heap *heap;
     SIZE_T block_size;
     void *ptr = NULL;
@@ -2525,8 +3173,7 @@ void *WINAPI DECLSPEC_HOTPATCH RtlAllocateHeap( HANDLE handle, ULONG flags, SIZE
         status = STATUS_NO_MEMORY;
     else if (block_size >= HEAP_MIN_LARGE_BLOCK_SIZE)
         status = heap_allocate_large( heap, heap_flags, block_size, size, &ptr );
-    else if (heap->bins && !heap_allocate_block_lfh( heap, heap_flags, block_size, size, &ptr,
-                                                         __builtin_frame_address( 0 ) ))
+    else if (heap->bins && !heap_allocate_block_lfh( heap, heap_flags, block_size, size, &ptr, fp ))
         status = STATUS_SUCCESS;
     else
     {
@@ -2543,6 +3190,7 @@ void *WINAPI DECLSPEC_HOTPATCH RtlAllocateHeap( HANDLE handle, ULONG flags, SIZE
     }
 
     if (!status) valgrind_notify_alloc( ptr, size, flags & HEAP_ZERO_MEMORY );
+    if (!status && heap == heap_owner_heap) heap_owner_alloc( ptr, size, fp );
 
     TRACE( "handle %p, flags %#lx, size %#Ix, return %p, status %#lx.\n", handle, flags, size, ptr, status );
     heap_set_status( heap, flags, status );
@@ -2646,7 +3294,8 @@ static NTSTATUS heap_resize_block( struct heap *heap, ULONG flags, struct block 
     {
         /* merge with next block if it is free */
         struct entry *entry = (struct entry *)next;
-        heap_trap_unlink( heap, entry, NULL, __func__ );
+        /* HEAPTRAP: bad links: the block is moved instead, and its free leaves it be */
+        if (!heap_trap_unlink( heap, entry, NULL, __func__ )) return STATUS_NO_MEMORY;
         list_remove( &entry->entry );
         old_block_size += block_get_size( next );
     }
@@ -2723,6 +3372,8 @@ static NTSTATUS heap_resize_in_place( struct heap *heap, ULONG flags, struct blo
  */
 void *WINAPI RtlReAllocateHeap( HANDLE handle, ULONG flags, void *ptr, SIZE_T size )
 {
+    /* HEAPTRAP: this frame's record leads to who reallocates */
+    const void *fp = __builtin_frame_address( 0 );
     SIZE_T block_size, old_size;
     struct block *block;
     struct heap *heap;
@@ -2736,7 +3387,7 @@ void *WINAPI RtlReAllocateHeap( HANDLE handle, ULONG flags, void *ptr, SIZE_T si
         status = STATUS_INVALID_HANDLE;
     else if ((block_size = heap_get_block_size( heap, heap_flags, size )) == ~0U)
         status = STATUS_NO_MEMORY;
-    else if (!(block = unsafe_block_from_ptr( heap, heap_flags, ptr, __builtin_frame_address( 0 ), __func__ )))
+    else if (!(block = unsafe_block_from_ptr( heap, heap_flags, ptr, fp, __func__ )))
         status = STATUS_INVALID_PARAMETER;
     else if ((status = heap_resize_in_place( heap, heap_flags, block, block_size, size,
                                         &old_size, &ret )))
@@ -2748,10 +3399,13 @@ void *WINAPI RtlReAllocateHeap( HANDLE handle, ULONG flags, void *ptr, SIZE_T si
         else
         {
             memcpy( ret, ptr, min( size, old_size ) );
+            /* HEAPTRAP owners: the array's record goes with it, before the free marks the old one's */
+            if (heap == heap_owner_heap) heap_owner_realloc( block, (struct block *)ret - 1, size, fp );
             RtlFreeHeap( heap, flags, ptr );
             status = STATUS_SUCCESS;
         }
     }
+    else if (heap == heap_owner_heap) heap_owner_realloc( block, block, size, fp );
 
     TRACE( "handle %p, flags %#lx, ptr %p, size %#Ix, return %p, status %#lx.\n", handle, flags, ptr, size, ret, status );
     heap_set_status( heap, flags, status );
