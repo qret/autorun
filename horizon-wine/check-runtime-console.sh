@@ -128,6 +128,8 @@ python3 "$root/horizon-wine/tests/check_dll_open_paths.py"
 python3 "$root/horizon-wine/tests/check_memory_status.py"
 python3 "$root/horizon-wine/tests/check_memuse.py"
 TMPDIR="$build" python3 "$root/horizon-wine/tests/check_native_heap.py"
+# Wine's heap with the traps of the fork's ntdll.dll (dlls/ntdll/heap.c, HEAPTRAP)
+TMPDIR="$build" python3 "$root/horizon-wine/tests/check_heap_traps.py"
 TMPDIR="$build" python3 "$root/horizon-wine/tests/check_fex_code_memory.py"
 python3 "$root/horizon-wine/tests/check_user_profile.py"
 python3 "$root/horizon-wine/tests/check_sims2_setup.py"

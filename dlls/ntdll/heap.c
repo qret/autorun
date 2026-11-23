@@ -330,7 +330,7 @@ C_ASSERT( HEAP_MIN_LARGE_BLOCK_SIZE <= HEAP_INITIAL_GROW_SIZE );
 
 static struct heap *process_heap;  /* main process heap */
 
-static NTSTATUS heap_free_block_lfh( struct heap *heap, ULONG flags, struct block *block );
+static NTSTATUS heap_free_block_lfh( struct heap *heap, ULONG flags, struct block *block, const void *fp );
 
 /* check if memory range a contains memory range b */
 static inline BOOL contains( const void *a, SIZE_T a_size, const void *b, SIZE_T b_size )
@@ -598,6 +598,294 @@ static void heap_set_status( const struct heap *heap, ULONG flags, NTSTATUS stat
 {
     if (status == STATUS_NO_MEMORY && (flags & HEAP_GENERATE_EXCEPTIONS)) RtlRaiseStatus( status );
     if (status) RtlSetLastWin32ErrorAndNtStatusFromNtStatus( status );
+}
+
+/* HEAPTRAP: checks that name what spoils the heap when a block ends up in two
+ * owners' hands, as Mewgenics' did (an earlier build failed on a free block of
+ * the process heap's last free list, and stopped failing with the heap flags,
+ * which hide a second free and a write after a free). The design is
+ * This ntdll.dll reaches
+ * a game only through fork-dlls, with fork-ntdll.txt in its folder (runtime.c,
+ * runtime_prepare_arm64ec); every other game runs the DLL repository's.
+ *
+ * Without the heap flags they cost a few reads on the paths they guard and
+ * allocate nothing, so the heap's layout and a correct program's run stay as
+ * they were. An operation known to be wrong -- freeing a group block of
+ * another heap or one whose bit says it is free already, handing out a group
+ * block whose header is not free -- is refused, a free as Windows refuses a
+ * bad one (FALSE, STATUS_INVALID_PARAMETER), where Wine would set a bit in
+ * memory that is not that block's group. With the free check (heap-check.txt,
+ * 0x20) a freed block waits in pending_free for 1024 frees, and beside the
+ * ring lies who freed each block (struct heap_trap_free): a second free and a
+ * block written to while it waited are told with that.
+ *
+ * Each line is an ERR of the heap channel with HEAPTRAP and its reason, which
+ * reaches the game's log where WARN does not (some logs have no warn: line);
+ * the first 16 of each reason are said, then the 32nd, the 64th... */
+enum heap_trap
+{
+    HEAP_TRAP_DOUBLE_FREE,      /* a block freed again: waiting in the ring, or free already */
+    HEAP_TRAP_BAD_POINTER,      /* a pointer that is no block of this heap */
+    HEAP_TRAP_UAF_WRITE,        /* a block written to while it waited in the ring */
+    HEAP_TRAP_TAIL,             /* the 16 bytes past a block's data overwritten */
+    HEAP_TRAP_LFH_NOT_FREE,     /* a group block about to be handed out whose header is not free */
+    HEAP_TRAP_LFH_BIT,          /* a group block freed whose bit says it is free already */
+    HEAP_TRAP_LFH_FOREIGN,      /* a group block freed whose group is not this heap's */
+    HEAP_TRAP_UNLINK,           /* a free block leaving its list whose links do not point back */
+    HEAP_TRAP_COUNT
+};
+
+static LONG heap_trap_counts[HEAP_TRAP_COUNT];
+static LONG heap_trap_armed, heap_trap_tested, heap_trap_frees;
+
+/* Who freed a block in the ring, kept beside pending_free (heap_trap_ring). */
+struct heap_trap_free
+{
+    const void *ret0;     /* the return address into RtlFreeHeap's caller */
+    const void *ret1;     /* and into that one's caller: the game's code for a free from x64 */
+    ULONG64     head[2];  /* the block's first 16 bytes before the fill: a C++ object's vtable */
+    DWORD       tid;
+    DWORD       size;     /* block_get_size() at the free */
+};
+
+static inline struct heap_trap_free *heap_trap_ring( const struct heap *heap )
+{
+    return (struct heap_trap_free *)(heap->pending_free + MAX_FREE_PENDING);
+}
+
+/* This trap's count when the line is to be said, else 0. */
+static unsigned int heap_trap_said( enum heap_trap trap )
+{
+    LONG count = InterlockedIncrement( &heap_trap_counts[trap] );
+    return count <= 16 || !(count & (count - 1)) ? count : 0;
+}
+
+/* The return addresses of a heap function's caller (ret0) and of its caller
+ * (ret1), from the frame record at fp, the function's own
+ * (__builtin_frame_address). From x64 the call goes through an entry thunk:
+ * FEX puts the x64 return address in lr and the thunk keeps it in its frame
+ * record, so ret0 lies in the thunk and ret1 in the game.
+ * Only frame records above fp and below the thread's stack base are read, so
+ * a frame pointer that is none (an x64 rbp) gives NULL, never a fault. */
+static void heap_trap_callers( const void *fp, const void **ret0, const void **ret1 )
+{
+    const NT_TIB *tib = &NtCurrentTeb()->Tib;
+    const char *low = NtCurrentTeb()->DeallocationStack ? NtCurrentTeb()->DeallocationStack : tib->StackLimit;
+    const char *high = tib->StackBase, *frame = fp, *next;
+
+    *ret0 = *ret1 = NULL;
+    if (!frame || (ULONG_PTR)frame % sizeof(void *) || frame < low || frame + 2 * sizeof(void *) > high) return;
+    *ret0 = ((const void * const *)frame)[1];
+    next = ((const void * const *)frame)[0];
+    if ((ULONG_PTR)next % sizeof(void *) || next <= frame || next + 2 * sizeof(void *) > high) return;
+    *ret1 = ((const void * const *)next)[1];
+}
+
+/* The offset of an address in the game's image, or -1. */
+static LONG_PTR heap_trap_exe_offset( const void *addr )
+{
+    static const char *exe;
+    static SIZE_T exe_size;
+    const IMAGE_NT_HEADERS *nt;
+    const char *base;
+
+    /* The image stays where it is: the first look that finds it is kept. */
+    if (!exe_size && (base = (const char *)NtCurrentTeb()->Peb->ImageBaseAddress) &&
+        (nt = RtlImageNtHeader( (HMODULE)base )))
+    {
+        exe = base;
+        exe_size = nt->OptionalHeader.SizeOfImage;
+    }
+    if (!exe_size || (const char *)addr < exe || (const char *)addr >= exe + exe_size) return -1;
+    return (const char *)addr - exe;
+}
+
+/* An address as exe+offset when it lies in the game's image, else as is. */
+static const char *heap_trap_where( const void *addr, char *buffer, size_t size )
+{
+    LONG_PTR offset = heap_trap_exe_offset( addr );
+
+    if (offset >= 0) snprintf( buffer, size, "exe+%#x", (unsigned int)offset );
+    else snprintf( buffer, size, "%p", addr );
+    return buffer;
+}
+
+/* Four DWORDs at ptr, for a line. */
+static const char *heap_trap_data( const void *ptr, char *buffer, size_t size )
+{
+    const DWORD *data = ptr;
+
+    snprintf( buffer, size, "%08x %08x %08x %08x", (unsigned int)data[0], (unsigned int)data[1],
+              (unsigned int)data[2], (unsigned int)data[3] );
+    return buffer;
+}
+
+/* Once: the traps are in, and the first free from the game's own code with
+ * the addresses heap_trap_callers found, which shows they point into it.
+ * Called from RtlFreeHeap until that free came (or a million did not). */
+static void DECLSPEC_NOINLINE heap_trap_self_test( const void *fp )
+{
+    const void *ret0, *ret1;
+    char where[32];
+
+    if (!ReadNoFence( &heap_trap_armed ) && !InterlockedExchange( &heap_trap_armed, 1 ))
+        ERR( "HEAPTRAP armed: this ntdll.dll checks the heap; process heap %p flags %#x, %s\n",
+             process_heap, process_heap ? (unsigned int)process_heap->flags : 0,
+             process_heap && process_heap->pending_free ? "freed blocks wait for 1024 frees, who freed each kept"
+                                                        : "no delayed free (no free check)" );
+    heap_trap_callers( fp, &ret0, &ret1 );
+    if (heap_trap_exe_offset( ret1 ) >= 0)
+    {
+        if (!InterlockedExchange( &heap_trap_tested, 1 ))
+            ERR( "HEAPTRAP self-test: the game's first free comes from %s (ret0 %p)\n",
+                 heap_trap_where( ret1, where, sizeof(where) ), ret0 );
+    }
+    /* counted without a lock: a lost count only makes this later */
+    else if (++heap_trap_frees >= 1 << 20 && !InterlockedExchange( &heap_trap_tested, 1 ))
+        ERR( "HEAPTRAP self-test: no free from the game's code in the first 1048576; the last from %p (ret0 %p)\n",
+             ret1, ret0 );
+}
+
+/* A pointer unsafe_block_from_ptr does not take, said: a second free of a
+ * block waiting in the ring with who freed it first (the slot is looked for
+ * under the lock, on this error path only), of a free block, or a pointer
+ * that is none of this heap's. Its 8-byte header is read, which that function
+ * read already; the data only of a block that has the header of one. */
+static void DECLSPEC_NOINLINE heap_trap_bad_block( struct heap *heap, ULONG flags, const struct block *block,
+                                                   const char *err, const void *fp, const char *api )
+{
+    struct heap_trap_free first = { 0 };
+    const void *ret0, *ret1;
+    char where[32], first_where[32], data[48], head[48];
+    unsigned int count, i = MAX_FREE_PENDING, age = 0;
+
+    heap_trap_callers( fp, &ret0, &ret1 );
+    if ((ULONG_PTR)(block + 1) % BLOCK_ALIGN ||
+        (block_get_type( block ) != BLOCK_TYPE_DEAD && block_get_type( block ) != BLOCK_TYPE_FREE))
+    {
+        if (!(count = heap_trap_said( HEAP_TRAP_BAD_POINTER ))) return;
+        ERR( "HEAPTRAP bad-pointer #%u heap %p ptr %p: %s; header %02x%02x %04x %04x %04x; %s by %s (ret0 %p)\n",
+             count, heap, block + 1, err, block->block_flags, block->block_type, block->base_offset,
+             block->tail_size, block->block_size, api, heap_trap_where( ret1, where, sizeof(where) ), ret0 );
+        return;
+    }
+    if (!(count = heap_trap_said( HEAP_TRAP_DOUBLE_FREE ))) return;
+    if (block_get_type( block ) == BLOCK_TYPE_DEAD && heap->pending_free)
+    {
+        heap_lock( heap, flags );
+        for (i = 0; i < MAX_FREE_PENDING; i++) if (heap->pending_free[i] == block) break;
+        if (i < MAX_FREE_PENDING)
+        {
+            first = heap_trap_ring( heap )[i];
+            age = (heap->pending_pos + MAX_FREE_PENDING - 1 - i) % MAX_FREE_PENDING;
+        }
+        heap_unlock( heap, flags );
+    }
+    if (i < MAX_FREE_PENDING)
+        ERR( "HEAPTRAP double-free #%u heap %p block %p size %#x: waiting in the ring (slot %u, %u frees ago); "
+             "first by tid %04x %s (ret0 %p) head %s; again: %s by %s (ret0 %p)\n",
+             count, heap, block, block_get_size( block ), i, age, (unsigned int)first.tid,
+             heap_trap_where( first.ret1, first_where, sizeof(first_where) ), first.ret0,
+             heap_trap_data( first.head, head, sizeof(head) ), api, heap_trap_where( ret1, where, sizeof(where) ), ret0 );
+    else
+        ERR( "HEAPTRAP double-free #%u heap %p block %p size %#x type %#x flags %#x: %s; data %s; %s by %s (ret0 %p)\n",
+             count, heap, block, block_get_size( block ), block_get_type( block ), block_get_flags( block ), err,
+             heap_trap_data( block + 1, data, sizeof(data) ), api, heap_trap_where( ret1, where, sizeof(where) ), ret0 );
+}
+
+/* With the tail check (0x10) the 16 bytes past a block's data are 0xab from
+ * its allocation on; Wine looks at them only with 0x80 or HeapValidate
+ * At the free they name an overflow of up to 16 bytes and
+ * whose block it was. The free goes on as before. */
+static void heap_trap_tail( const struct heap *heap, ULONG flags, const struct block *block, const void *fp )
+{
+    const unsigned char *tail;
+    const void *ret0, *ret1;
+    char where[32], data[48], head[48];
+    unsigned int i, count;
+
+    if (!(flags & HEAP_TAIL_CHECKING_ENABLED) || block->tail_size < BLOCK_ALIGN ||
+        block->tail_size > block_get_size( block ) - sizeof(*block))
+        return;
+    tail = (const unsigned char *)block + block_get_size( block ) - block->tail_size;
+    for (i = 0; i < BLOCK_ALIGN; i++) if (tail[i] != BLOCK_FILL_TAIL) break;
+    if (i == BLOCK_ALIGN || !(count = heap_trap_said( HEAP_TRAP_TAIL ))) return;
+    heap_trap_callers( fp, &ret0, &ret1 );
+    ERR( "HEAPTRAP tail-overwritten #%u heap %p block %p size %#x (asked %#x): +%#x %s; head %s; freed by %s (ret0 %p)\n",
+         count, heap, block, block_get_size( block ), (unsigned int)(tail - (const unsigned char *)(block + 1)),
+         (unsigned int)(tail + i - (const unsigned char *)(block + 1)), heap_trap_data( tail, data, sizeof(data) ),
+         heap_trap_data( block + 1, head, sizeof(head) ), heap_trap_where( ret1, where, sizeof(where) ), ret0 );
+}
+
+/* A block leaving the ring is as heap_delay_free left it: 'D', the size it
+ * had, filled with 0xfeeefeee. Wine frees it as it comes (it looks only with
+ * 0x80 or HeapValidate). Written to while it waited: said with who freed it
+ * and what it held, and freed as before. Its header changed (a write before
+ * it, or the block queued twice by two frees at once): said and left
+ * unfreed, as its header can no longer say what to free (FALSE). */
+static BOOL heap_trap_ring_exit( const struct heap *heap, ULONG flags, const struct block *block,
+                                 const struct heap_trap_free *info )
+{
+    const DWORD *data = (const DWORD *)(block + 1);
+    unsigned int i, words, changed = 0, first = 0, last = 0, count, size = info->size;
+    char where[32], at[48], head[48];
+
+    if (!size) size = block_get_size( block );
+    if (block_get_type( block ) != BLOCK_TYPE_DEAD || (block_get_flags( block ) & BLOCK_FLAG_FREE) ||
+        block_get_size( block ) != size)
+    {
+        if ((count = heap_trap_said( HEAP_TRAP_UAF_WRITE )))
+            ERR( "HEAPTRAP uaf-write #%u heap %p block %p: its header changed in the ring (type %#x flags %#x "
+                 "size %#x, %#x at the free); left unfreed; freed by tid %04x %s (ret0 %p) head %s\n",
+                 count, heap, block, block_get_type( block ), block_get_flags( block ), block_get_size( block ),
+                 size, (unsigned int)info->tid, heap_trap_where( info->ret1, where, sizeof(where) ), info->ret0,
+                 heap_trap_data( info->head, head, sizeof(head) ) );
+        return FALSE;
+    }
+    if (!(flags & HEAP_FREE_CHECKING_ENABLED)) return TRUE;
+    words = (size - sizeof(*block)) / sizeof(DWORD);
+    for (i = 0; i < words; i++)
+    {
+        if (data[i] == BLOCK_FILL_FREE) continue;
+        if (!changed++) first = i;
+        last = i;
+    }
+    if (!changed || !(count = heap_trap_said( HEAP_TRAP_UAF_WRITE ))) return TRUE;
+    i = min( first & ~3u, words - 4 );
+    ERR( "HEAPTRAP uaf-write #%u heap %p block %p size %#x: %u dwords written from +%#x to +%#x, at +%#x %s; "
+         "freed by tid %04x %s (ret0 %p) head %s\n",
+         count, heap, block, size, changed, first * 4, last * 4, i * 4, heap_trap_data( data + i, at, sizeof(at) ),
+         (unsigned int)info->tid, heap_trap_where( info->ret1, where, sizeof(where) ), info->ret0,
+         heap_trap_data( info->head, head, sizeof(head) ) );
+    return TRUE;
+}
+
+/* A free block about to leave its list: links that point back at it, and
+ * for the free block before a freed one, that it ends where that one starts
+ * (end). One run failed in heap code reading a bad link (ntdll+0x9B88C);
+ * this says so before, with what was written into the block. Only what
+ * list_remove reads and writes is read; nothing changes. */
+static void heap_trap_unlink( const struct heap *heap, const struct entry *entry, const void *end,
+                              const char *site )
+{
+    const struct list *next = entry->entry.next, *prev = entry->entry.prev;
+    const char *why;
+    char data[48];
+    unsigned int count;
+    BOOL free_block = block_get_type( &entry->block ) == BLOCK_TYPE_FREE &&
+                      (block_get_flags( &entry->block ) & BLOCK_FLAG_FREE);
+
+    if (!free_block) why = "not a free block";
+    else if (next->prev != &entry->entry) why = "next does not point back";
+    else if (prev->next != &entry->entry) why = "prev does not point back";
+    else if (end && (const char *)entry + block_get_size( &entry->block ) != (const char *)end)
+        why = "it does not end where the next block starts";
+    else return;
+    if (!(count = heap_trap_said( HEAP_TRAP_UNLINK ))) return;
+    ERR( "HEAPTRAP unlink #%u heap %p block %p type %#x flags %#x size %#x next %p prev %p: %s; data %s; in %s\n",
+         count, heap, entry, block_get_type( &entry->block ), block_get_flags( &entry->block ),
+         block_get_size( &entry->block ), next, prev, why,
+         free_block ? heap_trap_data( entry + 1, data, sizeof(data) ) : "-", site );
 }
 
 static SIZE_T get_free_list_block_size( unsigned int index )
@@ -885,11 +1173,21 @@ static void insert_free_block( struct heap *heap, ULONG flags, SUBHEAP *subheap,
 }
 
 
-static struct block *heap_delay_free( struct heap *heap, ULONG flags, struct block *block )
+/* fp: RtlFreeHeap's frame, for who frees (HEAPTRAP). NULL when a block that
+ * left the ring is not to be freed (heap_trap_ring_exit). */
+static struct block *heap_delay_free( struct heap *heap, ULONG flags, struct block *block, const void *fp )
 {
+    struct heap_trap_free info, old;
     struct block *tmp;
 
+    heap_trap_tail( heap, flags, block, fp );
     if (!heap->pending_free) return block;
+
+    /* HEAPTRAP: who frees it and what it held, kept beside it in the ring */
+    heap_trap_callers( fp, &info.ret0, &info.ret1 );
+    memcpy( info.head, block + 1, sizeof(info.head) );
+    info.tid = HandleToULong( NtCurrentTeb()->ClientId.UniqueThread );
+    info.size = block_get_size( block );
 
     block_set_type( block, BLOCK_TYPE_DEAD );
     mark_block_free( block + 1, block_get_size( block ) - sizeof(*block), flags );
@@ -897,11 +1195,14 @@ static struct block *heap_delay_free( struct heap *heap, ULONG flags, struct blo
     heap_lock( heap, flags );
 
     tmp = heap->pending_free[heap->pending_pos];
+    old = heap_trap_ring( heap )[heap->pending_pos];
     heap->pending_free[heap->pending_pos] = block;
+    heap_trap_ring( heap )[heap->pending_pos] = info;
     heap->pending_pos = (heap->pending_pos + 1) % MAX_FREE_PENDING;
 
     heap_unlock( heap, flags );
 
+    if (tmp && !heap_trap_ring_exit( heap, flags, tmp, &old )) return NULL;
     return tmp;
 }
 
@@ -918,6 +1219,7 @@ static NTSTATUS heap_free_block( struct heap *heap, ULONG flags, struct block *b
         /* merge with next block if it is free */
         entry = (struct entry *)next;
         block_size += block_get_size( &entry->block );
+        heap_trap_unlink( heap, entry, NULL, __func__ );
         list_remove( &entry->entry );
         next = next_block( subheap, next );
     }
@@ -927,6 +1229,7 @@ static NTSTATUS heap_free_block( struct heap *heap, ULONG flags, struct block *b
         /* merge with previous block if it is free */
         entry = *((struct entry **)block - 1);
         block_size += block_get_size( &entry->block );
+        heap_trap_unlink( heap, entry, block, __func__ );
         list_remove( &entry->entry );
         block = &entry->block;
     }
@@ -1124,6 +1427,7 @@ static struct block *find_free_block( struct heap *heap, ULONG flags, SIZE_T blo
         if (block_get_size( block ) >= block_size)
         {
             if (!subheap_commit( heap, block_get_subheap( heap, block ), block, block_size )) return NULL;
+            heap_trap_unlink( heap, entry, NULL, __func__ );
             list_remove( &entry->entry );
             return block;
         }
@@ -1362,7 +1666,9 @@ static BOOL heap_validate( const struct heap *heap )
     return TRUE;
 }
 
-static inline struct block *unsafe_block_from_ptr( struct heap *heap, ULONG flags, const void *ptr )
+/* fp and api: the heap function's frame and name, for HEAPTRAP's line */
+static inline struct block *unsafe_block_from_ptr( struct heap *heap, ULONG flags, const void *ptr,
+                                                   const void *fp, const char *api )
 {
     struct block *block = (struct block *)ptr - 1;
     const char *err = NULL;
@@ -1406,7 +1712,11 @@ static inline struct block *unsafe_block_from_ptr( struct heap *heap, ULONG flag
         err = "invalid block type";
     }
 
-    if (err) WARN( "heap %p, block %p: %s\n", heap, block, err );
+    /* HEAPTRAP double-free, bad-pointer: a free or a reallocation refused as
+     * before, now said aloud; a size or user value asked of a pointer that is
+     * none (kernelbase asks so of its HGLOBALs) is left to WARN as it was */
+    if (err && api) heap_trap_bad_block( heap, flags, block, err, fp, api );
+    else if (err) WARN( "heap %p, block %p: %s\n", heap, block, err );
     return err ? NULL : block;
 }
 
@@ -1486,8 +1796,11 @@ static void heap_set_debug_flags( HANDLE handle )
     if ((heap->flags & HEAP_GROWABLE) && !heap->pending_free &&
         ((flags & HEAP_FREE_CHECKING_ENABLED) || RUNNING_ON_VALGRIND))
     {
+        /* with who freed each block after the ring (heap_trap_ring): 40 KB
+         * more a heap, and only a heap with the free check has one */
         heap->pending_free = RtlAllocateHeap( handle, HEAP_ZERO_MEMORY,
-                                              MAX_FREE_PENDING * sizeof(*heap->pending_free) );
+                                              MAX_FREE_PENDING * (sizeof(*heap->pending_free) +
+                                                                  sizeof(struct heap_trap_free)) );
         heap->pending_pos = 0;
     }
 }
@@ -1638,7 +1951,10 @@ HANDLE WINAPI RtlDestroyHeap( HANDLE handle )
         heap->pending_free = NULL;
         for (tmp = pending; *tmp && tmp != pending + MAX_FREE_PENDING; ++tmp)
         {
-            if (!heap_free_block_lfh( heap, heap->flags, *tmp )) continue;
+            NTSTATUS status = heap_free_block_lfh( heap, heap->flags, *tmp, NULL );
+
+            /* a group block it refused is no block of the subheaps (HEAPTRAP) */
+            if (!status || status == STATUS_INVALID_PARAMETER) continue;
             heap_free_block( heap, heap->flags, *tmp );
         }
         RtlFreeHeap( handle, 0, pending );
@@ -1918,8 +2234,80 @@ static struct block *find_free_bin_block( struct heap *heap, ULONG flags, SIZE_T
     return block;
 }
 
+/* HEAPTRAP lfh-block-not-free: the block find_free_bin_block took by its
+ * bit, which only a free of it sets, has the header a free puts there. When
+ * not, the bit was set by no free of this block (a write into the group, a
+ * header overwritten from the block before it, or a fault of the LFH), and
+ * handing it out would give it a second owner: it is said and kept back, and
+ * the allocation goes to the heap's lists, as one does when the LFH has none.
+ * One compare a block. */
+static BOOL heap_trap_lfh_take( const struct heap *heap, const struct block *block, SIZE_T block_size,
+                                const void *fp )
+{
+    const void *ret0, *ret1;
+    char where[32], data[48];
+    unsigned int count;
+
+    if (block_get_type( block ) == BLOCK_TYPE_FREE &&
+        (block_get_flags( block ) & (BLOCK_FLAG_FREE | BLOCK_FLAG_LFH)) == (BLOCK_FLAG_FREE | BLOCK_FLAG_LFH) &&
+        block_get_size( block ) == block_size)
+        return TRUE;
+    if (!(count = heap_trap_said( HEAP_TRAP_LFH_NOT_FREE ))) return FALSE;
+    heap_trap_callers( fp, &ret0, &ret1 );
+    ERR( "HEAPTRAP lfh-block-not-free #%u heap %p block %p type %#x flags %#x size %#x (bin %#x) "
+         "index %u: kept back; data %s; for %s (ret0 %p)\n",
+         count, heap, block, block_get_type( block ), block_get_flags( block ), block_get_size( block ),
+         (unsigned int)block_size, block_get_group_index( block ),
+         heap_trap_data( block + 1, data, sizeof(data) ), heap_trap_where( ret1, where, sizeof(where) ), ret0 );
+    return FALSE;
+}
+
+/* HEAPTRAP lfh-foreign-group, lfh-bit-already-free: before a group block's
+ * bit is set, its group is one of this heap's in use (a large one is only
+ * looked at for its header) and the block lies in it, and its bit is not set
+ * already. Wine looks only at the block's own type: a block of another heap
+ * freed with this one, or one whose header points into another group (an
+ * overflow of the block before it), would set a bit there and make a block
+ * in use "free". A few reads; the block is refused and left as it is. */
+static BOOL heap_trap_lfh_free( const struct heap *heap, const struct block *block, SIZE_T block_size,
+                                struct group *group, UINT index, const void *fp )
+{
+    const struct block *group_block = (const struct block *)group - 1;
+    const void *ret0, *ret1;
+    const char *why = NULL;
+    char where[32], data[48];
+    unsigned int count;
+    LONG bits = 0;
+
+    if (index >= GROUP_BLOCK_COUNT) why = "its index is past a group";
+    else if (!(block_get_flags( group_block ) & BLOCK_FLAG_LFH)) why = "its group is no LFH group";
+    else if (block_get_flags( group_block ) & BLOCK_FLAG_LARGE)
+    {
+        if (block_get_type( group_block ) != BLOCK_TYPE_LARGE) why = "its group's large block is none";
+    }
+    else if (block_get_type( group_block ) != BLOCK_TYPE_USED) why = "its group's block is not in use";
+    else if ((const char *)block + block_size > (const char *)group_block + block_get_size( group_block ))
+        why = "it lies past its group";
+    else if (block_get_subheap( heap, group_block )->user_value != heap) why = "its group is another heap's";
+    if (!why && !((bits = ReadNoFence( &group->free_bits )) & (1 << index))) return TRUE;
+
+    if (!(count = heap_trap_said( why ? HEAP_TRAP_LFH_FOREIGN : HEAP_TRAP_LFH_BIT ))) return FALSE;
+    heap_trap_callers( fp, &ret0, &ret1 );
+    if (why)
+        ERR( "HEAPTRAP lfh-foreign-group #%u heap %p block %p size %#x group %p index %u: %s; refused; data %s; "
+             "freed by %s (ret0 %p)\n", count, heap, block, (unsigned int)block_size, group, index, why,
+             heap_trap_data( block + 1, data, sizeof(data) ), heap_trap_where( ret1, where, sizeof(where) ), ret0 );
+    else
+        ERR( "HEAPTRAP lfh-bit-already-free #%u heap %p block %p size %#x group %p index %u bits %#x: refused; "
+             "data %s; freed by %s (ret0 %p)\n", count, heap, block, (unsigned int)block_size, group, index,
+             (unsigned int)bits, heap_trap_data( block + 1, data, sizeof(data) ),
+             heap_trap_where( ret1, where, sizeof(where) ), ret0 );
+    return FALSE;
+}
+
+/* fp: RtlAllocateHeap's frame, for HEAPTRAP's line */
 static NTSTATUS heap_allocate_block_lfh( struct heap *heap, ULONG flags, SIZE_T block_size,
-                                         SIZE_T size, void **ret )
+                                         SIZE_T size, void **ret, const void *fp )
 {
     struct bin *bin, *last = heap->bins + BLOCK_SIZE_BIN_COUNT - 1;
     struct block *block;
@@ -1934,6 +2322,7 @@ static NTSTATUS heap_allocate_block_lfh( struct heap *heap, ULONG flags, SIZE_T 
 
     if ((block = find_free_bin_block( heap, flags, block_size, bin )))
     {
+        if (!heap_trap_lfh_take( heap, block, block_size, fp )) return STATUS_UNSUCCESSFUL;
         block_set_type( block, BLOCK_TYPE_USED );
         block_set_flags( block, (BYTE)~BLOCK_FLAG_LFH, BLOCK_USER_FLAGS( flags ) );
         block->tail_size = block_size - sizeof(*block) - size;
@@ -1945,12 +2334,15 @@ static NTSTATUS heap_allocate_block_lfh( struct heap *heap, ULONG flags, SIZE_T 
     return block ? STATUS_SUCCESS : STATUS_NO_MEMORY;
 }
 
-static NTSTATUS heap_free_block_lfh( struct heap *heap, ULONG flags, struct block *block )
+/* fp: RtlFreeHeap's frame, for HEAPTRAP's line; STATUS_INVALID_PARAMETER
+ * when the block is refused (heap_trap_lfh_free) */
+static NTSTATUS heap_free_block_lfh( struct heap *heap, ULONG flags, struct block *block, const void *fp )
 {
     struct bin *bin, *last = heap->bins + BLOCK_SIZE_BIN_COUNT - 1;
     SIZE_T i, block_size = block_get_size( block );
     struct group *group = block_get_group( block );
     NTSTATUS status = STATUS_SUCCESS;
+    LONG bits;
 
     if (!(block_get_flags( block ) & BLOCK_FLAG_LFH)) return STATUS_UNSUCCESSFUL;
 
@@ -1958,17 +2350,25 @@ static NTSTATUS heap_free_block_lfh( struct heap *heap, ULONG flags, struct bloc
     if (bin == last) return STATUS_UNSUCCESSFUL;
 
     i = block_get_group_index( block );
+    if (!heap_trap_lfh_free( heap, block, block_size, group, i, fp )) return STATUS_INVALID_PARAMETER;
     valgrind_make_writable( block, sizeof(*block) );
     block_set_type( block, BLOCK_TYPE_FREE );
     block_set_flags( block, (BYTE)~BLOCK_FLAG_LFH, BLOCK_FLAG_FREE );
     mark_block_free( block + 1, (char *)block + block_size - (char *)(block + 1), flags );
 
     /* if this was the last used block in a group and GROUP_FLAG_FREE was set */
-    if (InterlockedOr( &group->free_bits, 1 << i ) == ~(1 << i))
+    if ((bits = InterlockedOr( &group->free_bits, 1 << i )) == ~(1 << i))
     {
         /* thread now owns the group, and can release it to its bin */
         group->free_bits = ~GROUP_FLAG_FREE;
         status = heap_release_bin_group( heap, flags, bin, group );
+    }
+    else if ((bits & (1 << i)) && heap_trap_said( HEAP_TRAP_LFH_BIT ))
+    {
+        /* HEAPTRAP: set between heap_trap_lfh_free and here, by a free of the
+         * same block at the same time; too late to refuse */
+        ERR( "HEAPTRAP lfh-bit-already-free heap %p block %p group %p index %u bits %#x: "
+             "freed twice at once\n", heap, block, group, (unsigned int)i, (unsigned int)bits );
     }
 
     return status;
@@ -2048,7 +2448,8 @@ void *WINAPI DECLSPEC_HOTPATCH RtlAllocateHeap( HANDLE handle, ULONG flags, SIZE
         status = STATUS_NO_MEMORY;
     else if (block_size >= HEAP_MIN_LARGE_BLOCK_SIZE)
         status = heap_allocate_large( heap, heap_flags, block_size, size, &ptr );
-    else if (heap->bins && !heap_allocate_block_lfh( heap, heap_flags, block_size, size, &ptr ))
+    else if (heap->bins && !heap_allocate_block_lfh( heap, heap_flags, block_size, size, &ptr,
+                                                         __builtin_frame_address( 0 ) ))
         status = STATUS_SUCCESS;
     else
     {
@@ -2077,7 +2478,9 @@ void *WINAPI DECLSPEC_HOTPATCH RtlAllocateHeap( HANDLE handle, ULONG flags, SIZE
  */
 BOOLEAN WINAPI DECLSPEC_HOTPATCH RtlFreeHeap( HANDLE handle, ULONG flags, void *ptr )
 {
-    struct block *block;
+    /* HEAPTRAP: this frame's record leads to who frees (heap_trap_callers) */
+    const void *fp = __builtin_frame_address( 0 );
+    struct block *block, *freed = NULL;
     struct heap *heap;
     ULONG heap_flags;
     NTSTATUS status;
@@ -2085,18 +2488,22 @@ BOOLEAN WINAPI DECLSPEC_HOTPATCH RtlFreeHeap( HANDLE handle, ULONG flags, void *
     if (!ptr) return TRUE;
 
     valgrind_notify_free( ptr );
+    if (!ReadNoFence( &heap_trap_tested )) heap_trap_self_test( fp );
 
     if (!(heap = unsafe_heap_from_handle( handle, flags, &heap_flags )))
         status = STATUS_INVALID_PARAMETER;
-    else if (!(block = unsafe_block_from_ptr( heap, heap_flags, ptr )))
+    else if (!(block = unsafe_block_from_ptr( heap, heap_flags, ptr, fp, __func__ )))
         status = STATUS_INVALID_PARAMETER;
     else if (block_get_flags( block ) & BLOCK_FLAG_LARGE)
         status = heap_free_large( heap, heap_flags, block );
-    else if (!(block = heap_delay_free( heap, heap_flags, block )))
+    else if (!(block = heap_delay_free( heap, heap_flags, freed = block, fp )))
         status = STATUS_SUCCESS;
-    else if (!heap_free_block_lfh( heap, heap_flags, block ))
-        status = STATUS_SUCCESS;
-    else
+    else if ((status = heap_free_block_lfh( heap, heap_flags, block, fp )) == STATUS_INVALID_PARAMETER)
+    {
+        /* refused (HEAPTRAP lfh-*); a block out of the ring is not this call's to answer for */
+        if (block != freed) status = STATUS_SUCCESS;
+    }
+    else if (status)
     {
         SIZE_T block_size = block_get_size( block ), bin = BLOCK_SIZE_BIN( block_size );
 
@@ -2152,6 +2559,7 @@ static NTSTATUS heap_resize_block( struct heap *heap, ULONG flags, struct block 
     {
         /* merge with next block if it is free */
         struct entry *entry = (struct entry *)next;
+        heap_trap_unlink( heap, entry, NULL, __func__ );
         list_remove( &entry->entry );
         old_block_size += block_get_size( next );
     }
@@ -2241,7 +2649,7 @@ void *WINAPI RtlReAllocateHeap( HANDLE handle, ULONG flags, void *ptr, SIZE_T si
         status = STATUS_INVALID_HANDLE;
     else if ((block_size = heap_get_block_size( heap, heap_flags, size )) == ~0U)
         status = STATUS_NO_MEMORY;
-    else if (!(block = unsafe_block_from_ptr( heap, heap_flags, ptr )))
+    else if (!(block = unsafe_block_from_ptr( heap, heap_flags, ptr, __builtin_frame_address( 0 ), __func__ )))
         status = STATUS_INVALID_PARAMETER;
     else if ((status = heap_resize_in_place( heap, heap_flags, block, block_size, size,
                                         &old_size, &ret )))
@@ -2356,7 +2764,7 @@ SIZE_T WINAPI RtlSizeHeap( HANDLE handle, ULONG flags, const void *ptr )
 
     if (!(heap = unsafe_heap_from_handle( handle, flags, &heap_flags )))
         status = STATUS_INVALID_PARAMETER;
-    else if (!(block = unsafe_block_from_ptr( heap, heap_flags, ptr )))
+    else if (!(block = unsafe_block_from_ptr( heap, heap_flags, ptr, NULL, NULL )))
         status = STATUS_INVALID_PARAMETER;
     else
     {
@@ -2643,7 +3051,7 @@ BOOLEAN WINAPI RtlGetUserInfoHeap( HANDLE handle, ULONG flags, void *ptr, void *
 
     if (!(heap = unsafe_heap_from_handle( handle, flags, &heap_flags )))
         status = STATUS_SUCCESS;
-    else if (!(block = unsafe_block_from_ptr( heap, heap_flags, ptr )))
+    else if (!(block = unsafe_block_from_ptr( heap, heap_flags, ptr, NULL, NULL )))
     {
         status = STATUS_INVALID_PARAMETER;
         *user_value = 0;
@@ -2687,7 +3095,7 @@ BOOLEAN WINAPI RtlSetUserValueHeap( HANDLE handle, ULONG flags, void *ptr, void 
 
     if (!(heap = unsafe_heap_from_handle( handle, flags, &heap_flags )))
         ret = TRUE;
-    else if (!(block = unsafe_block_from_ptr( heap, heap_flags, ptr )))
+    else if (!(block = unsafe_block_from_ptr( heap, heap_flags, ptr, NULL, NULL )))
         ret = FALSE;
     else if (!(block_get_flags( block ) & BLOCK_FLAG_USER_INFO))
         ret = FALSE;
@@ -2732,7 +3140,7 @@ BOOLEAN WINAPI RtlSetUserFlagsHeap( HANDLE handle, ULONG flags, void *ptr, ULONG
 
     if (!(heap = unsafe_heap_from_handle( handle, flags, &heap_flags )))
         ret = TRUE;
-    else if (!(block = unsafe_block_from_ptr( heap, heap_flags, ptr )))
+    else if (!(block = unsafe_block_from_ptr( heap, heap_flags, ptr, NULL, NULL )))
         ret = FALSE;
     else if (!(block_get_flags( block ) & BLOCK_FLAG_USER_INFO))
         ret = FALSE;
