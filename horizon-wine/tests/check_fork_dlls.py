@@ -11,7 +11,11 @@ the fork's FEX when the file is there and the fork's modules are on for it
 ARM64EC FEX on the same terms (runtime_choose_fex_arm64ec_fork), named to
 ntdll in the registry (runtime_prepare_arm64ec); 32-bit threads are suspended
 through the fork's wow64.dll only when it really was opened from fork-dlls and
-the FEX is the fork's (runtime_wow64_suspend_choose).
+the FEX is the fork's (runtime_wow64_suspend_choose). system32's ntdll.dll is
+the fork's for a 64-bit game with fork-ntdll.txt in its folder only, mapped by
+its path in fork-dlls with the DLL repository's in its place when it does not
+load (runtime_prepare_arm64ec); without the marker it is not even looked at,
+and a 32-bit ntdll.dll is never taken.
 
 Then each of a few mutants of that code must fail the same test."""
 from pathlib import Path
@@ -52,7 +56,11 @@ main = runtime[runtime.index('main_image_info.Machine = target_machine;'):]
 assert main.index('runtime_fex_fork = runtime_choose_fex_fork( target_machine );') < \
     main.index('runtime_fex_fork ? WINE_SYSTEM_DIR "/" RUNTIME_FEX_FORK_DLL :') < \
     main.index('runtime_fork_dlls_prepare( runtime_fork_dlls && runtime_fork_game, '
-               'runtime_fex_window || runtime_fex_fork );')
+               'runtime_fex_window || runtime_fex_fork,\n                               target_machine );') < \
+    main.index('if (runtime_fork_ntdll && runtime_fork_dll_index( "system32/ntdll.dll" ) < 0)')
+# The marker is read before the list (main parses the game's folder first).
+assert runtime.index('"%.*sfork-ntdll.txt"') < runtime.index('main_image_info.Machine = target_machine;')
+assert 'runtime_fork_ntdll = length > 0 && (size_t)length < sizeof(marker) && !access( marker, F_OK );' in runtime
 start = function(runtime, 'static NTSTATUS runtime_start_wow64')
 assert start.index('runtime_fex_window ? 2 : runtime_fex_fork ? 3 : runtime_fex );') < \
     start.index('runtime_wow64_suspend_choose();') < start.index('map_pe_image( WINE_NX_RUNTIME_SYSWOW64')
@@ -73,6 +81,8 @@ assert main.index('runtime_fex_arm64ec_fork = runtime_choose_fex_arm64ec_fork( t
     main.index('runtime_fex_arm64ec_fork ? "FEX-2609, fork build (" RUNTIME_FEX_ARM64EC_FORK_DLL ")" :') < \
     main.index('status = runtime_prepare_arm64ec();')
 arm64ec = function(runtime, 'static NTSTATUS runtime_prepare_arm64ec')
+assert arm64ec.index('wine_nx_load_apiset_dll();') < arm64ec.index("/* The fork's build of ntdll.dll") < \
+    arm64ec.index('log_line( "[AMD64] ARM64EC ntdll=%p status=%08x", ntdll, status );')
 assert 'runtime_fex_arm64ec_fork ? RUNTIME_FEX_ARM64EC_FORK_DLL : "libarm64ecfex.dll";' in arm64ec
 assert 'WCHAR cpu_name[32];' in arm64ec and len('libarm64ecfex-fork.dll') < 32
 load = function(loader, 'static void load_arm64ec_module')
@@ -99,7 +109,10 @@ redirect = function(file_c, 'static void horizon_fork_dll_redirect')
 prepare = function(runtime, 'static void runtime_fork_dlls_prepare')
 choose = function(runtime, 'static int runtime_choose_fex_fork')
 choose64 = function(runtime, 'static int runtime_choose_fex_arm64ec_fork')
+index = function(runtime, 'static int runtime_fork_dll_index')
 opened = function(runtime, 'static int runtime_fork_dll_opened')
+choice = arm64ec[arm64ec.index("    /* The fork's build of ntdll.dll"):
+                 arm64ec.index('    log_line( "[AMD64] ARM64EC ntdll=%p')]
 suspend = function(runtime, 'static void runtime_wow64_suspend_choose')
 plain_header = header.split('#define __WINE_HORIZON_FORK_DLLS_H', 1)[1].rsplit('#endif', 1)[0]
 
@@ -115,6 +128,9 @@ fixture = r'''
 typedef unsigned int ACCESS_MASK;
 typedef unsigned int ULONG;
 typedef unsigned short USHORT;
+typedef void *HMODULE, *HANDLE;
+typedef size_t SIZE_T;
+typedef unsigned int NTSTATUS;
 #define IMAGE_FILE_MACHINE_I386  0x014c
 #define IMAGE_FILE_MACHINE_AMD64 0x8664
 #define WINE_NX_SHARED_ROOT CARD
@@ -144,13 +160,58 @@ struct horizon_fork_dlls horizon_fork_dlls;
 unsigned int horizon_fork_dlls_opened;
 int horizon_wow64_suspend_enabled;
 static int runtime_fex, runtime_fex_window, runtime_fex_fork, runtime_fork_dlls, runtime_fork_game;
+static int runtime_fork_ntdll;
 
 REDIRECT
 PREPARE
 CHOOSE
 ECPICK
+INDEX
 OPENED
 SUSPEND
+
+/* runtime_prepare_arm64ec's choice of ntdll.dll, with the mapping counted. */
+static char image[4096];
+static const char *mapped;
+static unsigned int maps, unmaps;
+static NTSTATUS map_fork_status, prepare_status;
+static unsigned int map_pe_image( const char *path, void **module, SIZE_T *view_size )
+{
+    NTSTATUS status = strstr( path, "/fork-dlls/" ) ? map_fork_status : 0;
+
+    mapped = path;
+    maps++;
+    *module = status ? NULL : image;
+    *view_size = status ? 0 : sizeof(image);
+    return status;
+}
+static NTSTATUS virtual_relocate_module( void *module ) { return module != image; }
+static NTSTATUS wine_nx_prepare_arm64ec_ntdll( HMODULE module )
+{
+    NTSTATUS status = prepare_status;
+
+    prepare_status = 0;
+    return module == image ? status : 1;
+}
+#define NtCurrentProcess() ((HANDLE)~(size_t)0)
+static NTSTATUS NtUnmapViewOfSection( HANDLE process, void *module )
+{
+    assert( module == image );
+    unmaps++;
+    return 0;
+}
+static NTSTATUS choose_ntdll(void)
+{
+    HMODULE ntdll = NULL;
+    SIZE_T size;
+    NTSTATUS status;
+    int fork;
+
+    maps = unmaps = 0;
+CHOICE
+    assert( !status == (ntdll == image) );
+    return status;
+}
 
 static void put( const char *relative, const char *data, size_t size )
 {
@@ -250,7 +311,7 @@ int main( void )
     /* No list on the card: nothing said, nothing replaced. */
     runtime_fork_dlls = 1;
     runtime_fork_game = 1;
-    runtime_fork_dlls_prepare( 1, 1 );
+    runtime_fork_dlls_prepare( 1, 1, IMAGE_FILE_MACHINE_I386 );
     assert( !horizon_fork_dlls.count && !logged[0] );
     name = open_as( CARD "/drive_c/windows/system32/wow64.dll", 0x80100000u, 1, 0x20 );
     assert( !strcmp( name, CARD "/drive_c/windows/system32/wow64.dll" ) );
@@ -260,18 +321,18 @@ int main( void )
     memset( block, 'M', sizeof(block) );
     put( "fork-dlls/system32/wow64.dll", block, sizeof(block) );
     card_list( list );
-    runtime_fork_dlls_prepare( 0, 1 );
+    runtime_fork_dlls_prepare( 0, 1, IMAGE_FILE_MACHINE_I386 );
     assert( !horizon_fork_dlls.count && strstr( logged, "[FORKDLL] off for this game (fork-dlls=0" ) );
     logged[0] = 0;
     runtime_fork_dlls = 0;
-    runtime_fork_dlls_prepare( 0, 1 );
+    runtime_fork_dlls_prepare( 0, 1, IMAGE_FILE_MACHINE_I386 );
     assert( !horizon_fork_dlls.count && strstr( logged, "fork-dlls: false in settings.json" ) );
     runtime_fork_dlls = 1;
     logged[0] = 0;
-    runtime_fork_dlls_prepare( 1, 0 );
+    runtime_fork_dlls_prepare( 1, 0, IMAGE_FILE_MACHINE_I386 );
     assert( !horizon_fork_dlls.count && strstr( logged, "system32/wow64.dll needs the fork's FEX" ) );
     logged[0] = 0;
-    runtime_fork_dlls_prepare( 1, 1 );
+    runtime_fork_dlls_prepare( 1, 1, IMAGE_FILE_MACHINE_I386 );
     assert( horizon_fork_dlls.count == 1 && strstr( logged, "[FORKDLL] system32/wow64.dll ready (4096 bytes" ) );
 
     /* Opens with the list in place. */
@@ -294,24 +355,79 @@ int main( void )
     /* What leaves the list unused. */
     card_list( "commit 0123456789\nsystem32/wow64.dll 4096 fex\n" );
     logged[0] = 0;
-    runtime_fork_dlls_prepare( 1, 1 );
+    runtime_fork_dlls_prepare( 1, 1, IMAGE_FILE_MACHINE_I386 );
     assert( !horizon_fork_dlls.count && strstr( logged, "of build 0123456789 and this runtime is 1c8f943f7c" ) );
     card_list( "commit 1c8f943f7c\nsystem32/wow64.dll 4097 fex\n" );
     logged[0] = 0;
-    runtime_fork_dlls_prepare( 1, 1 );
+    runtime_fork_dlls_prepare( 1, 1, IMAGE_FILE_MACHINE_I386 );
     assert( !horizon_fork_dlls.count && strstr( logged, "not the size the list has, 4097 bytes" ) );
     card_list( "commit 1c8f943f7c\nsyswow64/dsound.dll 10\n" );
     logged[0] = 0;
-    runtime_fork_dlls_prepare( 1, 1 );
+    runtime_fork_dlls_prepare( 1, 1, IMAGE_FILE_MACHINE_I386 );
     assert( !horizon_fork_dlls.count && strstr( logged, "syswow64/dsound.dll: missing, the list has 10 bytes" ) );
     put( "fork-dlls/syswow64/ntdll.dll", block, 4096 );
     card_list( "commit 1c8f943f7c\nsyswow64/ntdll.dll 4096\n" );
     logged[0] = 0;
-    runtime_fork_dlls_prepare( 1, 1 );
+    runtime_fork_dlls_prepare( 1, 1, IMAGE_FILE_MACHINE_I386 );
     assert( !horizon_fork_dlls.count && strstr( logged, "does not take ntdll.dll" ) );
+    runtime_fork_ntdll = 1;
+    logged[0] = 0;
+    runtime_fork_dlls_prepare( 1, 1, IMAGE_FILE_MACHINE_AMD64 );
+    assert( !horizon_fork_dlls.count && strstr( logged, "syswow64/ntdll.dll: the runtime does not take ntdll.dll" ) );
+    runtime_fork_ntdll = 0;
+
+    /* system32's ntdll.dll: the fork's for a 64-bit game with fork-ntdll.txt only. */
+    card_list( "commit 1c8f943f7c\nsystem32/ntdll.dll 4096\n" );
+    logged[0] = 0;
+    runtime_fork_dlls_prepare( 1, 0, IMAGE_FILE_MACHINE_AMD64 );  /* no marker, and no file yet */
+    assert( !horizon_fork_dlls.count &&
+            strstr( logged, "system32/ntdll.dll: only for a game with fork-ntdll.txt in its folder" ) );
+    assert( !choose_ntdll() && maps == 1 && !strcmp( mapped, CARD "/drive_c/windows/system32/ntdll.dll" ) );
+    put( "fork-dlls/system32/ntdll.dll", block, 4096 );
+    runtime_fork_ntdll = 1;
+    logged[0] = 0;
+    runtime_fork_dlls_prepare( 1, 0, IMAGE_FILE_MACHINE_I386 );
+    assert( !horizon_fork_dlls.count && strstr( logged, "system32/ntdll.dll is for 64-bit games" ) );
+    assert( !choose_ntdll() && maps == 1 && !strcmp( mapped, CARD "/drive_c/windows/system32/ntdll.dll" ) );
+    card_list( "commit 1c8f943f7c\nsystem32/ntdll.dll 4097\n" );
+    logged[0] = 0;
+    runtime_fork_dlls_prepare( 1, 0, IMAGE_FILE_MACHINE_AMD64 );
+    assert( !horizon_fork_dlls.count && strstr( logged, "system32/ntdll.dll: not the size the list has, 4097" ) );
+    card_list( "commit 1c8f943f7c\nsystem32/ntdll.dll 4096\n" );
+    logged[0] = 0;
+    runtime_fork_dlls_prepare( 1, 0, IMAGE_FILE_MACHINE_AMD64 );
+    assert( horizon_fork_dlls.count == 1 && strstr( logged, "[FORKDLL] system32/ntdll.dll ready (4096 bytes" ) );
+    horizon_fork_dlls_opened = 0;
+    logged[0] = 0;
+    assert( !choose_ntdll() && maps == 1 && !strcmp( mapped, CARD "/fork-dlls/system32/ntdll.dll" ) );
+    assert( strstr( logged, "[FORKDLL] ntdll.dll from fork-dlls (fork-ntdll.txt; system32/ntdll.dll, 4096 bytes, "
+                            "build 1c8f943f7c)" ) );
+    assert( runtime_fork_dll_opened( "system32/ntdll.dll" ) );
+    /* a read of it by name gets the same file */
+    name = open_as( CARD "/drive_c/windows/system32/ntdll.dll", 0x80100000u, 1, 0x20 );
+    assert( !strcmp( name, CARD "/fork-dlls/system32/ntdll.dll" ) );
+    free( name );
+    /* the fork's does not load: the DLL repository's */
+    horizon_fork_dlls_opened = 0;
+    prepare_status = 0xc000007b;
+    logged[0] = 0;
+    assert( !choose_ntdll() && maps == 2 && unmaps == 1 && !strcmp( mapped, CARD "/drive_c/windows/system32/ntdll.dll" ) );
+    assert( strstr( logged, "system32/ntdll.dll from fork-dlls did not load, status=c000007b" ) );
+    assert( !runtime_fork_dll_opened( "system32/ntdll.dll" ) );
+    map_fork_status = 0xc0000034;
+    assert( !choose_ntdll() && maps == 2 && !unmaps && !strcmp( mapped, CARD "/drive_c/windows/system32/ntdll.dll" ) );
+    map_fork_status = 0;
+    runtime_fork_ntdll = 0;
+    /* with the other modules: only the marker's game loses ntdll.dll's line */
+    put( "fork-dlls/system32/wow64.dll", block, 4096 );
+    card_list( "commit 1c8f943f7c\nsystem32/wow64.dll 4096 fex\nsystem32/ntdll.dll 4096\n" );
+    logged[0] = 0;
+    runtime_fork_dlls_prepare( 1, 1, IMAGE_FILE_MACHINE_AMD64 );
+    assert( horizon_fork_dlls.count == 1 && runtime_fork_dll_index( "system32/wow64.dll" ) == 0 &&
+            runtime_fork_dll_index( "system32/ntdll.dll" ) < 0 );
     card_list( "commit 1c8f943f7c\nsystem32/wow64.dll 4096 fex\nsystem32\n" );
     logged[0] = 0;
-    runtime_fork_dlls_prepare( 1, 1 );
+    runtime_fork_dlls_prepare( 1, 1, IMAGE_FILE_MACHINE_I386 );
     assert( !horizon_fork_dlls.count && strstr( logged, "cannot be read" ) );
 
     /* The fork's FEX for a 32-bit game outside the window. */
@@ -357,7 +473,7 @@ int main( void )
 
     /* 32-bit suspension: the fork's wow64.dll opened and the fork's FEX. */
     card_list( list );
-    runtime_fork_dlls_prepare( 1, 1 );
+    runtime_fork_dlls_prepare( 1, 1, IMAGE_FILE_MACHINE_I386 );
     assert( horizon_fork_dlls.count == 1 );
     horizon_fork_dlls_opened = 0;
     runtime_fex_fork = 1;
@@ -389,7 +505,7 @@ def build_source(parts):
 
 
 parts = {'HEADER': plain_header, 'REDIRECT': redirect, 'PREPARE': prepare, 'CHOOSE': choose,
-         'ECPICK': choose64, 'OPENED': opened, 'SUSPEND': suspend}
+         'ECPICK': choose64, 'INDEX': index, 'OPENED': opened, 'SUSPEND': suspend, 'CHOICE': choice}
 mutants = [
     ('a name compared with its case', 'HEADER',
      'while (*want && horizon_fork_dlls_lower( *have ) == *want)', 'while (*want && *have == *want)'),
@@ -412,6 +528,18 @@ mutants = [
      'if (!access( WINE_SYSTEM_DIR "/" RUNTIME_FEX_ARM64EC_FORK_DLL, R_OK )) return 1;', 'return 1;'),
     ("suspension without the fork's wow64.dll", 'SUSPEND',
      '&&\n                                    runtime_fork_dll_opened( "system32/wow64.dll" )', ''),
+    ("system32's ntdll.dll taken for a 32-bit game", 'PREPARE',
+     '!strcmp( dll->path, "system32/ntdll.dll" ) && machine != IMAGE_FILE_MACHINE_AMD64', '0'),
+    ("system32's ntdll.dll taken without fork-ntdll.txt", 'PREPARE',
+     '!strcmp( dll->path, "system32/ntdll.dll" ) && !runtime_fork_ntdll', '0'),
+    ('the 32-bit ntdll.dll taken', 'PREPARE',
+     ' && strcmp( dll->path, "system32/ntdll.dll" ))', ' && 0)'),
+    ("the DLL repository's ntdll.dll not mapped when the fork's does not load", 'CHOICE',
+     '            ntdll = NULL;\n', ''),
+    ("the fork's ntdll.dll not noted as opened", 'CHOICE',
+     '            __atomic_fetch_or( &horizon_fork_dlls_opened, 1u << fork, __ATOMIC_RELAXED );\n', ''),
+    ("the fork's ntdll.dll view kept when it does not load", 'CHOICE',
+     '            if (ntdll) NtUnmapViewOfSection( NtCurrentProcess(), ntdll );\n', ''),
 ]
 
 compiler = os.environ.get('CC', 'clang')

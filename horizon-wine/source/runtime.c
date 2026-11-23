@@ -823,6 +823,12 @@ static unsigned int runtime_window_shift, runtime_window_bits;
  * its settings or no-fork-dlls.txt in its folder. */
 static int runtime_fork_dlls = 1;
 static int runtime_fork_game;
+/* The fork's own ntdll.dll (fork-dlls/system32/ntdll.dll, with the heap
+ * traps of dlls/ntdll/heap.c, HEAPTRAP) for one 64-bit game: fork-ntdll.txt in
+ * its folder. Every other game keeps the DLL repository's, as before: a game
+ * fails on Wine's heap (Mewgenics) without anyone else's changing
+ * with it. */
+static int runtime_fork_ntdll;
 /* The registry server fills in a copied game's own keys and values as it asks
  * for them (horizon_registry_fill.h) unless registry-fill=0 in its settings. */
 static int runtime_registry_fill_game = 1;
@@ -3283,8 +3289,10 @@ extern void wine_nx_load_apiset_dll(void);
 /* The list of the fork's own modules this game uses (horizon_fork_dlls.h),
  * before its first module is loaded. Without fork-dlls/fork-dlls.txt nothing
  * is said and nothing changes. fork_fex: the game runs with the fork's FEX
- * (alias window or fork build), which a module marked "fex" needs. */
-static void runtime_fork_dlls_prepare( int enabled, int fork_fex )
+ * (alias window or fork build), which a module marked "fex" needs; machine:
+ * the game's, since system32's ntdll.dll is the fork's for a 64-bit game with
+ * fork-ntdll.txt only (runtime_fork_ntdll). */
+static void runtime_fork_dlls_prepare( int enabled, int fork_fex, USHORT machine )
 {
     static const char list_path[] = WINE_NX_SHARED_ROOT "/" HORIZON_FORK_DLLS_FOLDER "/" HORIZON_FORK_DLLS_LIST;
     static struct horizon_fork_dlls listed;
@@ -3325,9 +3333,19 @@ static void runtime_fork_dlls_prepare( int enabled, int fork_fex )
 
         snprintf( path, sizeof(path), "%s/%s/%s", WINE_NX_SHARED_ROOT, HORIZON_FORK_DLLS_FOLDER, dll->path );
         /* The runtime maps ntdll.dll by its path (map_pe_image), past this
-         * list; a fork ntdll.dll would meet the DLL repository's. */
-        if (!strcmp( leaf, "ntdll.dll" ))
+         * list: the 32-bit one always, and system32's for a 64-bit game in
+         * runtime_prepare_arm64ec, which takes the fork's when it is ready
+         * here. A 32-bit game's native loader opens system32's by name and
+         * keeps the DLL repository's: the fork builds it for its ARM64EC code
+         * only. And only for the game with fork-ntdll.txt, before its size is
+         * looked at, so that no other game's start changes. */
+        if (!strcmp( leaf, "ntdll.dll" ) && strcmp( dll->path, "system32/ntdll.dll" ))
             log_line( "[FORKDLL] %s: the runtime does not take ntdll.dll from fork-dlls; the DLL repository's is used",
+                      dll->path );
+        else if (!strcmp( dll->path, "system32/ntdll.dll" ) && machine != IMAGE_FILE_MACHINE_AMD64)
+            log_line( "[FORKDLL] %s is for 64-bit games; the DLL repository's runs this one", dll->path );
+        else if (!strcmp( dll->path, "system32/ntdll.dll" ) && !runtime_fork_ntdll)
+            log_line( "[FORKDLL] %s: only for a game with fork-ntdll.txt in its folder; the DLL repository's is used",
                       dll->path );
         else if (stat( path, &st ) || (unsigned long long)st.st_size != dll->size)
             log_line( "[FORKDLL] %s: %s %llu bytes; the DLL repository's is used", dll->path,
@@ -3369,14 +3387,23 @@ static int runtime_choose_fex_arm64ec_fork( USHORT machine )
     return 0;
 }
 
+/* The fork's module path in the list this game uses, or -1. */
+static int runtime_fork_dll_index( const char *path )
+{
+    unsigned int i;
+
+    for (i = 0; i < horizon_fork_dlls.count; i++)
+        if (!strcmp( horizon_fork_dlls.dlls[i].path, path )) return i;
+    return -1;
+}
+
 /* Whether the fork's module path opened from fork-dlls (file.c). */
 static int runtime_fork_dll_opened( const char *path )
 {
-    unsigned int i, opened = __atomic_load_n( &horizon_fork_dlls_opened, __ATOMIC_RELAXED );
+    unsigned int opened = __atomic_load_n( &horizon_fork_dlls_opened, __ATOMIC_RELAXED );
+    int i = runtime_fork_dll_index( path );
 
-    for (i = 0; i < horizon_fork_dlls.count; i++)
-        if (!strcmp( horizon_fork_dlls.dlls[i].path, path )) return !!(opened & (1u << i));
-    return 0;
+    return i >= 0 && (opened & (1u << i));
 }
 
 /* SuspendThread of a 32-bit thread stops it, and GetThreadContext reads its
@@ -4316,6 +4343,7 @@ static NTSTATUS runtime_prepare_arm64ec(void)
     const char *cpu_module = !runtime_fex ? "winebox64ec.dll" :
                              runtime_fex_arm64ec_fork ? RUNTIME_FEX_ARM64EC_FORK_DLL : "libarm64ecfex.dll";
     unsigned int i;
+    int fork;
     UNICODE_STRING value = {0};
     HMODULE ntdll = NULL;
     HANDLE key;
@@ -4334,9 +4362,38 @@ static NTSTATUS runtime_prepare_arm64ec(void)
     if (status) return status;
 
     wine_nx_load_apiset_dll();
-    status = map_pe_image( WINE_SYSTEM_DIR "/ntdll.dll", (void **)&ntdll, &size );
-    if (!status) status = virtual_relocate_module( ntdll );
-    if (!status) status = wine_nx_prepare_arm64ec_ntdll( ntdll );
+    /* The fork's build of ntdll.dll when the list has it for this game
+     * (runtime_fork_dlls_prepare: fork-ntdll.txt, a 64-bit game, this
+     * runtime's commit and its size), the DLL repository's when it is not
+     * there or does not load. The DLL repository's file in system32 stays as
+     * it is, so its updater's size check (horizon_dlls_ready) still holds.
+     * As an earlier build took it, for one game now. */
+    if ((fork = runtime_fork_dll_index( "system32/ntdll.dll" )) >= 0)
+    {
+        status = map_pe_image( WINE_NX_SHARED_ROOT "/" HORIZON_FORK_DLLS_FOLDER "/system32/ntdll.dll",
+                               (void **)&ntdll, &size );
+        if (!status) status = virtual_relocate_module( ntdll );
+        if (!status) status = wine_nx_prepare_arm64ec_ntdll( ntdll );
+        if (!status)
+        {
+            __atomic_fetch_or( &horizon_fork_dlls_opened, 1u << fork, __ATOMIC_RELAXED );
+            log_line( "[FORKDLL] ntdll.dll from fork-dlls (fork-ntdll.txt; system32/ntdll.dll, %llu bytes, build %s)",
+                      horizon_fork_dlls.dlls[fork].size, horizon_fork_dlls.commit );
+        }
+        else
+        {
+            log_line( "[FORKDLL] system32/ntdll.dll from fork-dlls did not load, status=%08x; "
+                      "the DLL repository's is used", status );
+            if (ntdll) NtUnmapViewOfSection( NtCurrentProcess(), ntdll );
+            ntdll = NULL;
+        }
+    }
+    if (!ntdll)
+    {
+        status = map_pe_image( WINE_SYSTEM_DIR "/ntdll.dll", (void **)&ntdll, &size );
+        if (!status) status = virtual_relocate_module( ntdll );
+        if (!status) status = wine_nx_prepare_arm64ec_ntdll( ntdll );
+    }
     log_line( "[AMD64] ARM64EC ntdll=%p status=%08x", ntdll, status );
     if (status) return status;
     status = init_thread_stack( teb, 0, main_image_info.MaximumStackSize, main_image_info.CommittedStackSize );
@@ -6750,6 +6807,18 @@ int main( int argc, char **argv )
 
         if (length > 0 && (size_t)length < sizeof(marker) && !access( marker, F_OK )) runtime_compress_memory = 0;
     }
+    /* The fork's own ntdll.dll with the heap traps for one 64-bit game:
+     * fork-ntdll.txt in its folder (runtime_fork_dlls_prepare). Apart from
+     * heap-check.txt, which keeps working with either ntdll.dll: one thing
+     * changes at a time. */
+    {
+        char marker[520];
+        const char *slash = strrchr( target, '/' );
+        int length = slash ? snprintf( marker, sizeof(marker), "%.*sfork-ntdll.txt",
+                                       (int)(slash + 1 - target), target ) : -1;
+
+        runtime_fork_ntdll = length > 0 && (size_t)length < sizeof(marker) && !access( marker, F_OK );
+    }
     /* Wine's heap checks for one game: heap-check.txt in its folder. */
     {
         char marker[520];
@@ -7001,7 +7070,13 @@ int main( int argc, char **argv )
                          runtime_fex_fork ? "FEX-2609, fork build (" RUNTIME_FEX_FORK_DLL ")" :
                          runtime_fex_arm64ec_fork ? "FEX-2609, fork build (" RUNTIME_FEX_ARM64EC_FORK_DLL ")" :
                          runtime_fex ? "FEX-2609" : "Box64" );
-    runtime_fork_dlls_prepare( runtime_fork_dlls && runtime_fork_game, runtime_fex_window || runtime_fex_fork );
+    runtime_fork_dlls_prepare( runtime_fork_dlls && runtime_fork_game, runtime_fex_window || runtime_fex_fork,
+                               target_machine );
+    /* fork-ntdll.txt, and the fork's ntdll.dll is not going to run the game:
+     * the lines above say why (no list, off for it, another build, size). */
+    if (runtime_fork_ntdll && runtime_fork_dll_index( "system32/ntdll.dll" ) < 0)
+        log_line( "[FORKDLL] fork-ntdll.txt is in the game's folder, but the fork's ntdll.dll is not taken for it%s; "
+                  "the DLL repository's runs it", target_machine != IMAGE_FILE_MACHINE_AMD64 ? " (64-bit games only)" : "" );
     /* Before any guest code runs or its image is mapped: keep the window's
      * addresses for it and tell Box64 where it is. */
     if (window_game && target_machine == IMAGE_FILE_MACHINE_I386)

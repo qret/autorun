@@ -23,9 +23,13 @@ out="$horizon_wine/build-fork-dlls"
 # combase.dll puts a thread that creates a COM object before any CoInitialize
 # into an implicit MTA, as Windows does once some thread made one
 # (dlls/combase/combase.c, 8c325ff0): Helldivers asks for XAudio2 that way.
-# Only system32's for now, the 64-bit game it was made for.
+# Only system32's for now, the 64-bit game it was made for. ntdll.dll (ARM64X,
+# as the DLL repository's) carries the heap traps (dlls/ntdll/heap.c,
+# HEAPTRAP); the runtime maps it for a 64-bit game with
+# fork-ntdll.txt in its folder only (runtime.c, runtime_prepare_arm64ec).
 modules="system32:dlls/wow64/aarch64-windows/wow64.dll:fex
 system32:dlls/combase/aarch64-windows/combase.dll:
+system32:dlls/ntdll/aarch64-windows/ntdll.dll:
 syswow64:dlls/dinput8/i386-windows/dinput8.dll:
 syswow64:dlls/dinput/i386-windows/dinput.dll:"
 

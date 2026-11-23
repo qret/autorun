@@ -108,7 +108,11 @@ if fork_dlls.is_dir():
         path, size, *needs = line.split()
         folder, name = path.split("/")
         assert folder in ("system32", "syswow64") and name == name.lower() and set(needs) <= {"fex"}, line
-        assert name != "ntdll.dll", "the runtime maps ntdll.dll by its path; fork-dlls cannot replace it"
+        # The runtime maps ntdll.dll by its path: system32's from fork-dlls for
+        # a 64-bit game with fork-ntdll.txt (runtime_prepare_arm64ec), the
+        # 32-bit one never.
+        assert name != "ntdll.dll" or path == "system32/ntdll.dll", \
+            "the runtime maps the 32-bit ntdll.dll by its path; fork-dlls cannot replace it"
         assert (fork_dlls / path).stat().st_size == int(size), f"fork-dlls/{path} is not {size} bytes"
         assert (dlls / "drive_c/windows" / path).is_file(), f"fork-dlls/{path} replaces no module of the DLL repository"
         listed.add(path)
@@ -119,6 +123,28 @@ if fork_dlls.is_dir():
         assert "Name: __wine_switch_cpu_dll" in own_wow64, "the fork's wow64.dll lacks the Switch CPU selection"
         assert b"BTCpuSuspendLocalThread" in (fork_dlls / "system32/wow64.dll").read_bytes(), \
             "the fork's wow64.dll does not suspend through the CPU module"
+    if "system32/ntdll.dll" in listed:
+        own_ntdll = fork_dlls / "system32/ntdll.dll"
+        own_bytes = own_ntdll.read_bytes()
+        # ARM64X as the DLL repository's: the header says ARM64.
+        header = int.from_bytes(own_bytes[0x3c:0x40], "little")
+        assert own_bytes[:2] == b"MZ" and own_bytes[header:header + 4] == b"PE\0\0" and \
+            int.from_bytes(own_bytes[header + 4:header + 6], "little") == 0xAA64, "the fork's ntdll.dll is not ARM64X"
+        own_exports = inspect(own_ntdll, "--coff-exports")
+        assert "Name: pWow64PrepareForException\n" in own_exports, "the fork's ntdll.dll lacks the WoW64 bootstrap hook"
+        # What the runtime looks up in it before it runs (unix/loader.c,
+        # wine_nx_prepare_arm64ec_ntdll): a name missing there fails the game's
+        # start instead of falling back.
+        for export in ("DbgUiRemoteBreakin", "KiRaiseUserExceptionDispatcher", "KiUserExceptionDispatcher",
+                       "KiUserApcDispatcher", "KiUserCallbackDispatcher", "KiUserEmulationDispatcher",
+                       "LdrInitializeThunk", "LdrSystemDllInitBlock", "RtlUserThreadStart", "__wine_ctrl_routine",
+                       "__wine_syscall_dispatcher", "__wine_unix_call_dispatcher",
+                       "__wine_unix_call_dispatcher_arm64ec", "__wine_unixlib_handle"):
+            assert f"Name: {export}\n" in own_exports, f"the fork's ntdll.dll lacks {export}"
+        assert b"wine_nx_user_shared_data\0" in own_bytes, "the fork's ntdll.dll lacks wine_nx_user_shared_data"
+        # What it is shipped for (dlls/ntdll/heap.c).
+        assert b"HEAPTRAP armed" in own_bytes and b"HEAPTRAP double-free" in own_bytes, \
+            "the fork's ntdll.dll has no heap traps"
 
 wow64 = card("drive_c/windows/system32/wow64.dll")
 assert "Name: __wine_switch_cpu_dll" in inspect(wow64, "--coff-exports"), "Missing Switch CPU selection export"
