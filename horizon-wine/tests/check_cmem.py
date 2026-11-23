@@ -514,6 +514,8 @@ def wiring_error_of(t):
             'runtime_heap_check = RUNTIME_HEAP_CHECK_DEFAULT;' not in rt or \
             '!(flags & ~(unsigned long)RUNTIME_HEAP_CHECK_DEFAULT))' not in rt:
         return 'heap-check.txt sets other flags than the three'
+    if "if (at[0] == '0' && (at[1] == 'x' || at[1] == 'X') &&" not in rt or 'if (!memcmp( at, "\\xef\\xbb\\xbf", 3 )) at += 3;' not in rt:
+        return 'heap-check.txt read as decimal or with Notepad\'s mark'
     if 'runtime_heap_check = length > 0 && (size_t)length < sizeof(marker) && !access( marker, F_OK );' not in rt or \
             rt.index('"%.*sheap-check.txt"') > rt.index('runtime_init_peb_process( teb, module, params );'):
         return 'heap-check.txt not read before the PEB is made'
@@ -639,8 +641,9 @@ wiring_mutants = {
                               '    if (0)\n    {\n        peb->NtGlobalFlag |='),
     'heap-check.txt ignored': ('runtime', 'runtime_heap_check = length > 0 && (size_t)length < sizeof(marker) && !access( marker, F_OK );',
                                'runtime_heap_check = 0;'),
-    'any flags taken from heap-check.txt': ('runtime', '                    !(flags & ~(unsigned long)RUNTIME_HEAP_CHECK_DEFAULT))\n',
-                                            '                    1)\n'),
+    'heap-check.txt read without 0x': ('runtime', "if (at[0] == '0' && (at[1] == 'x' || at[1] == 'X') &&", 'if (('),
+    'any flags taken from heap-check.txt': ('runtime', '                        !(flags & ~(unsigned long)RUNTIME_HEAP_CHECK_DEFAULT))\n',
+                                            '                        1)\n'),
 }
 for name, (key, old, new) in wiring_mutants.items():
     assert texts[key].count(old) == 1, name

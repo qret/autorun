@@ -2823,9 +2823,15 @@ static void runtime_init_peb_process( TEB *teb, void *module,
     if (runtime_heap_check)
     {
         peb->NtGlobalFlag |= (ULONG)runtime_heap_check;
-        log_line( "[HEAP] debug flags on (heap-check.txt): NtGlobalFlag=0x%x -- block tails, freed blocks filled "
-                  "with 0xfeeefeee and held back for 1024 frees; nothing is checked at a free",
-                  (unsigned int)peb->NtGlobalFlag );
+        /* What each does in heap_flags_from_global_flag: 0x40 sets the other
+         * two as well; 0x20 alone is the fill and the delayed free. */
+        log_line( "[HEAP] debug flags on (heap-check.txt): NtGlobalFlag=0x%x --%s%s%s; nothing is checked at a free",
+                  (unsigned int)peb->NtGlobalFlag,
+                  runtime_heap_check & (FLG_HEAP_ENABLE_TAIL_CHECK | FLG_HEAP_VALIDATE_PARAMETERS) ?
+                      " block tails" : "",
+                  runtime_heap_check & (FLG_HEAP_ENABLE_FREE_CHECK | FLG_HEAP_VALIDATE_PARAMETERS) ?
+                      ", freed blocks filled with 0xfeeefeee and held back for 1024 frees" : "",
+                  runtime_heap_check & FLG_HEAP_VALIDATE_PARAMETERS ? ", parameters validated" : "" );
     }
 }
 
@@ -5919,6 +5925,16 @@ static int runtime_forwarder_resource_short( unsigned long long id )
     if (resource >= wine_nx_forwarder_sys_resource( 0, 0 )) return 0;
     log_line( "[FORWARDER] %016llx: the kernel resource is %llu MB, this release asks for %u MB", id,
               (unsigned long long)resource >> 20, wine_nx_forwarder_sys_resource( 0, 0 ) >> 20 );
+    /* Rebuilt already and started again, and still short: the console gives
+     * this process another NPDM (an override on the card, say). Rebuilding
+     * again at every start would change nothing; left alone from now on. */
+    if (access( RUNTIME_FORWARDER_RESTART_FILE, F_OK ) == 0)
+    {
+        log_line( "[FORWARDER] %016llx: still short after it was rebuilt and Autorun started again; not rebuilt "
+                  "again (forwarders-skip.txt)", id );
+        runtime_forwarder_skip( id );
+        return 0;
+    }
     return 1;
 }
 
@@ -6063,8 +6079,9 @@ static int launcher_update_forwarders( char *report, size_t size )
         size_t used = strlen( report );
 
         snprintf( report + used, size - used, "\n\n%d of %d HOME Menu entries could not be updated. They start "
-                  "as before, with 96 MB less memory for games, and are left alone from now on; installing one "
-                  "again from Quick setup brings it up to date.",
+                  "as before -- with video recording on (96 MB less memory for games) or with less room for a "
+                  "game's memory mappings -- and are left alone from now on; installing one again from Quick setup "
+                  "brings it up to date.",
                   failed, runtime_stale_forwarder_count );
     }
     return failed;
@@ -6753,9 +6770,21 @@ int main( int argc, char **argv )
             runtime_heap_check = RUNTIME_HEAP_CHECK_DEFAULT;
             if (file)
             {
-                if (fgets( text, sizeof(text), file ) && (flags = strtoul( text, NULL, 0 )) &&
-                    !(flags & ~(unsigned long)RUNTIME_HEAP_CHECK_DEFAULT))
-                    runtime_heap_check = (int)flags;
+                char *at = text;
+
+                /* Hexadecimal only, with 0x: "10" would be ten, and Notepad
+                 * starts its UTF-8 with a byte order mark. Anything else: the
+                 * three, and the log says the file was not understood. */
+                if (fgets( text, sizeof(text), file ))
+                {
+                    if (!memcmp( at, "\xef\xbb\xbf", 3 )) at += 3;
+                    while (*at == ' ' || *at == '\t') at++;
+                    if (at[0] == '0' && (at[1] == 'x' || at[1] == 'X') && (flags = strtoul( at, NULL, 16 )) &&
+                        !(flags & ~(unsigned long)RUNTIME_HEAP_CHECK_DEFAULT))
+                        runtime_heap_check = (int)flags;
+                    else if (*at && *at != '\r' && *at != '\n')
+                        log_line( "[HEAP] heap-check.txt not understood (\"%.12s\"): the three flags", at );
+                }
                 fclose( file );
             }
         }

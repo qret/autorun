@@ -166,6 +166,8 @@ def runtime_checks(runtime, launcher, launcher_forwarder):
     assert 'svcGetInfo( &program, InfoType_ProgramId, CUR_PROCESS_HANDLE, 0 ) ) || program != id) return 0;' in short
     assert 'svcGetInfo( &resource, InfoType_SystemResourceSizeTotal, CUR_PROCESS_HANDLE, 0 )' in short
     assert 'if (resource >= wine_nx_forwarder_sys_resource( 0, 0 )) return 0;' in short
+    # Rebuilt and started again, still short: skipped from then on, not rebuilt at every start.
+    assert short.index('if (access( RUNTIME_FORWARDER_RESTART_FILE, F_OK ) == 0)') < short.index('runtime_forwarder_skip( id );')
 
 
 # What the loader leaves outside the heap gave the kernel resource its 32 MB.
@@ -195,6 +197,7 @@ runtime_mutants = {
                                   'svcGetResourceLimitPeakValue( &limit, (Handle)limit_handle, LimitableResource_Memory )'),
     'Autorun\'s short resource not rebuilt': (
         '        else if (bits == 39 && !runtime_forwarder_skipped( id ) && runtime_forwarder_resource_short( id ))\n', '        else if (0)\n'),
+    'short again after the restart, rebuilt for ever': ('        runtime_forwarder_skip( id );\n        return 0;\n', '        return 1;\n'),
     'another forwarder\'s resource judged': (
         'svcGetInfo( &program, InfoType_ProgramId, CUR_PROCESS_HANDLE, 0 ) ) || program != id) return 0;',
         'svcGetInfo( &program, InfoType_ProgramId, CUR_PROCESS_HANDLE, 0 ) )) return 0;'),
