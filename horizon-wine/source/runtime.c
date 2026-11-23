@@ -182,7 +182,9 @@ static int runtime_compress_memory = 1;
  * its free is not handed out again meanwhile -- with them Mewgenics stopped
  * failing. Off unless heap-check.txt is in the game's folder;
  * slower. 64-bit games: WoW64's PEB is filled elsewhere. */
-static int runtime_heap_check;
+static int runtime_heap_check;   /* the NtGlobalFlag heap bits to set, 0 for none */
+#define RUNTIME_HEAP_CHECK_DEFAULT \
+    (FLG_HEAP_ENABLE_TAIL_CHECK | FLG_HEAP_ENABLE_FREE_CHECK | FLG_HEAP_VALIDATE_PARAMETERS)
 /* What compression needed in the game's last run, kept for the next
  * (horizon_cmem_learn): beside its settings, <exe>.wine-nx-memory.txt (or in
  * program-settings for a game on a USB drive), Autorun's file and not the
@@ -2820,7 +2822,7 @@ static void runtime_init_peb_process( TEB *teb, void *module,
     /* Before the process heap is made (loader.c): every heap reads it there. */
     if (runtime_heap_check)
     {
-        peb->NtGlobalFlag |= FLG_HEAP_ENABLE_TAIL_CHECK | FLG_HEAP_ENABLE_FREE_CHECK | FLG_HEAP_VALIDATE_PARAMETERS;
+        peb->NtGlobalFlag |= (ULONG)runtime_heap_check;
         log_line( "[HEAP] debug flags on (heap-check.txt): NtGlobalFlag=0x%x -- block tails, freed blocks filled "
                   "with 0xfeeefeee and held back for 1024 frees; nothing is checked at a free",
                   (unsigned int)peb->NtGlobalFlag );
@@ -6739,6 +6741,24 @@ int main( int argc, char **argv )
                                        (int)(slash + 1 - target), target ) : -1;
 
         runtime_heap_check = length > 0 && (size_t)length < sizeof(marker) && !access( marker, F_OK );
+        /* Empty, the three flags a debugger sets; a number in it (0x10, 0x20,
+         * 0x40 or a sum of them), only those: what the delayed free does apart
+         * from the tails is told by one at a time. */
+        if (runtime_heap_check)
+        {
+            FILE *file = fopen( marker, "r" );
+            char text[32] = "";
+            unsigned long flags;
+
+            runtime_heap_check = RUNTIME_HEAP_CHECK_DEFAULT;
+            if (file)
+            {
+                if (fgets( text, sizeof(text), file ) && (flags = strtoul( text, NULL, 0 )) &&
+                    !(flags & ~(unsigned long)RUNTIME_HEAP_CHECK_DEFAULT))
+                    runtime_heap_check = (int)flags;
+                fclose( file );
+            }
+        }
     }
     /* Targeted wakes left off for one game: no-targeted-wakes.txt in its folder. */
     if (runtime_targeted_wakes)

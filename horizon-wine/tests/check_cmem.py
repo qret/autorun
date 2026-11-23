@@ -506,9 +506,14 @@ def wiring_error_of(t):
         return 'every fault in 0x70..-0x80.. taken for a stack probe'
     # heap-check.txt turns Wine's heap checks on before the process heap is made
     peb = function(rt, 'static void runtime_init_peb_process(')
-    if 'if (runtime_heap_check)' not in peb or \
-            'peb->NtGlobalFlag |= FLG_HEAP_ENABLE_TAIL_CHECK | FLG_HEAP_ENABLE_FREE_CHECK | FLG_HEAP_VALIDATE_PARAMETERS;' not in peb:
+    if 'if (runtime_heap_check)' not in peb or 'peb->NtGlobalFlag |= (ULONG)runtime_heap_check;' not in peb:
         return 'the heap checks never set'
+    # an empty heap-check.txt sets the three flags; a number in it, only
+    # those of the three it names, and nothing else
+    if '(FLG_HEAP_ENABLE_TAIL_CHECK | FLG_HEAP_ENABLE_FREE_CHECK | FLG_HEAP_VALIDATE_PARAMETERS)' not in rt or \
+            'runtime_heap_check = RUNTIME_HEAP_CHECK_DEFAULT;' not in rt or \
+            '!(flags & ~(unsigned long)RUNTIME_HEAP_CHECK_DEFAULT))' not in rt:
+        return 'heap-check.txt sets other flags than the three'
     if 'runtime_heap_check = length > 0 && (size_t)length < sizeof(marker) && !access( marker, F_OK );' not in rt or \
             rt.index('"%.*sheap-check.txt"') > rt.index('runtime_init_peb_process( teb, module, params );'):
         return 'heap-check.txt not read before the PEB is made'
@@ -634,6 +639,8 @@ wiring_mutants = {
                               '    if (0)\n    {\n        peb->NtGlobalFlag |='),
     'heap-check.txt ignored': ('runtime', 'runtime_heap_check = length > 0 && (size_t)length < sizeof(marker) && !access( marker, F_OK );',
                                'runtime_heap_check = 0;'),
+    'any flags taken from heap-check.txt': ('runtime', '                    !(flags & ~(unsigned long)RUNTIME_HEAP_CHECK_DEFAULT))\n',
+                                            '                    1)\n'),
 }
 for name, (key, old, new) in wiring_mutants.items():
     assert texts[key].count(old) == 1, name
