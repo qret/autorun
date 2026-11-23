@@ -97,6 +97,12 @@ forwarder_mutants = {
                                              '    if (R_FAILED( rc ))\n    {\n        goto done;\n    }\n\n    /* Updated,'),
     'the database not set on update': ('    rc = ncmContentMetaDatabaseSet( &database, &meta_key, &meta_data, sizeof(meta_data) );\n',
                                        '    if (!in_place) rc = ncmContentMetaDatabaseSet( &database, &meta_key, &meta_data, sizeof(meta_data) );\n'),
+    # 48 MB of kernel resource for Autorun, 16 for the rest
+    'Autorun left at 16 MB': ('#define FORWARDER_SYS_RESOURCE_AUTORUN (48u * 1024 * 1024)',
+                              '#define FORWARDER_SYS_RESOURCE_AUTORUN (16u * 1024 * 1024)'),
+    'Autorun 32-bit given 48 MB': ('    return address_space_32bit || game_id ? FORWARDER_SYS_RESOURCE_OTHER : FORWARDER_SYS_RESOURCE_AUTORUN;',
+                                   '    return game_id ? FORWARDER_SYS_RESOURCE_OTHER : FORWARDER_SYS_RESOURCE_AUTORUN;'),
+    'the resource not in the NPDM': ('    meta.sys_resource_size = sys_resource_size;', '    meta.sys_resource_size = 16 * 1024 * 1024;'),
 }
 if npdm and Path(npdm).is_file():
     result = builder('original', forwarder)
@@ -153,6 +159,23 @@ def runtime_checks(runtime, launcher, launcher_forwarder):
     init = runtime.index('log_line( "[INIT] processors=%u memory=%llu MB used=%llu MB"')
     repeat = runtime.index('if (runtime_video_capture_note[0]) log_line( "[FORWARDER] %s", runtime_video_capture_note );')
     assert 0 < repeat - init < 300
+    # Autorun built with the 16 MB resource is rebuilt too -- only the one
+    # this process runs from, which alone can tell, and never one skipped.
+    assert 'else if (bits == 39 && !runtime_forwarder_skipped( id ) && runtime_forwarder_resource_short( id ))' in find
+    short = definition(runtime, 'runtime_forwarder_resource_short')
+    assert 'svcGetInfo( &program, InfoType_ProgramId, CUR_PROCESS_HANDLE, 0 ) ) || program != id) return 0;' in short
+    assert 'svcGetInfo( &resource, InfoType_SystemResourceSizeTotal, CUR_PROCESS_HANDLE, 0 )' in short
+    assert 'if (resource >= wine_nx_forwarder_sys_resource( 0, 0 )) return 0;' in short
+
+
+# What the loader leaves outside the heap gave the kernel resource its 32 MB.
+hbl = (hw / 'hbl/source/main.c').read_text(encoding='utf-8')
+margin = int(re.search(r'#define HB_HEAP_MARGIN (0x[0-9a-fA-F]+)', hbl).group(1), 16)
+autorun_mb = int(re.search(r'#define FORWARDER_SYS_RESOURCE_AUTORUN \((\d+)u', forwarder).group(1))
+other_mb = int(re.search(r'#define FORWARDER_SYS_RESOURCE_OTHER +\((\d+)u', forwarder).group(1))
+assert margin + (autorun_mb - other_mb) * 1024 * 1024 == 0x6000000, 'the 64-bit heap is not what it was'
+assert 'if (size > HB_HEAP_MARGIN && !is32BitAddressSpace())' in hbl, 'the margin taken from Autorun 32-bit'
+print('kernel resource: Autorun 48 MB, Autorun 32-bit and shortcuts 16 MB; the margin gave Autorun\'s 32 MB')
 
 
 runtime_checks(runtime, launcher, launcher_forwarder)
@@ -170,6 +193,11 @@ runtime_mutants = {
     'the title\'s NACP not logged': ('    runtime_log_video_capture();\n', ''),
     'the pool limit not logged': ('svcGetResourceLimitLimitValue( &limit, (Handle)limit_handle, LimitableResource_Memory )',
                                   'svcGetResourceLimitPeakValue( &limit, (Handle)limit_handle, LimitableResource_Memory )'),
+    'Autorun\'s short resource not rebuilt': (
+        '        else if (bits == 39 && !runtime_forwarder_skipped( id ) && runtime_forwarder_resource_short( id ))\n', '        else if (0)\n'),
+    'another forwarder\'s resource judged': (
+        'svcGetInfo( &program, InfoType_ProgramId, CUR_PROCESS_HANDLE, 0 ) ) || program != id) return 0;',
+        'svcGetInfo( &program, InfoType_ProgramId, CUR_PROCESS_HANDLE, 0 ) )) return 0;'),
     'not repeated in the game\'s log': (
         '        if (runtime_video_capture_note[0]) log_line( "[FORWARDER] %s", runtime_video_capture_note );\n', ''),
 }

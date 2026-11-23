@@ -35,6 +35,12 @@ unsigned long long wine_nx_forwarder_title_id( const char *nro_path, const char 
 unsigned long long wine_nx_forwarder_title_id_space( const char *nro_path, const char *args, int address_space_32bit );
 unsigned long long wine_nx_forwarder_game_title_id( unsigned int game_id );
 
+/* The kernel resource a forwarder's NPDM asks for (forwarder.c): 48 MB for
+ * Autorun, which runs every 64-bit game, 16 MB for Autorun 32-bit and a game
+ * shortcut. A process started from an older Autorun has 16 MB and
+ * wants it rebuilt (runtime.c, runtime_find_stale_forwarders). */
+unsigned int wine_nx_forwarder_sys_resource( int address_space_32bit, unsigned int game_id );
+
 /* Where the installer says what the console made of what it wrote. */
 extern void (*wine_nx_forwarder_report)( const char *line );
 

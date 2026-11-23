@@ -113,8 +113,13 @@ fail0:
     }
 }
 
-// The 96 MiB nx-hbloader leaves outside the heap.
-#define HB_HEAP_MARGIN 0x6000000
+// What is left outside the heap. nx-hbloader leaves 96 MiB, the buffer am
+// takes for automatic video recording (its calculateMaxHeapSize, only when the
+// NACP says 2); our forwarders say 1 now, and am takes nothing for it.
+// 32 MiB of it went to the kernel resource Autorun's NPDM asks for
+// (48 MiB instead of 16, source/forwarder.c), so a 64-bit game's heap is as
+// it was. Built into the forwarder with that NPDM: the two come together.
+#define HB_HEAP_MARGIN 0x4000000
 
 static bool is32BitAddressSpace(void) {
     u64 base = 0, size = 0;

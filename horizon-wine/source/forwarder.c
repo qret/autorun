@@ -687,7 +687,26 @@ static int exosphere_moved_debug_flags( void )
 #define NPDM_SPACE_32BIT_NO_ALIAS 2u
 #define NPDM_SPACE_39BIT 3u
 
-static int npdm_patch( u8 *npdm, size_t size, u64 tid, unsigned int address_space )
+/* The kernel's resource of the process (page tables and memory blocks for its
+ * mappings, KSecureSystemResource): taken out of the application's limit in one
+ * piece when it starts, never grown after. Compressed memory maps a game's
+ * memory 64 KB at a time, and Mewgenics used 16 of 16 MB with a gigabyte still
+ * to load: probes stopped at 80 % and the kernel refused mappings (0xCE01,
+ * 48 MB for Autorun, which every 64-bit
+ * game runs in; its loader leaves 32 MB less outside the heap
+ * (hbl/source/main.c, HB_HEAP_MARGIN), so the heap stays as it was. Autorun
+ * 32-bit keeps 16 MB: there the heap is held to its 2 GB region and every
+ * megabyte of the resource would come out of it. A game shortcut relays to
+ * Autorun and runs nothing itself. */
+#define FORWARDER_SYS_RESOURCE_AUTORUN (48u * 1024 * 1024)
+#define FORWARDER_SYS_RESOURCE_OTHER   (16u * 1024 * 1024)
+
+unsigned int wine_nx_forwarder_sys_resource( int address_space_32bit, unsigned int game_id )
+{
+    return address_space_32bit || game_id ? FORWARDER_SYS_RESOURCE_OTHER : FORWARDER_SYS_RESOURCE_AUTORUN;
+}
+
+static int npdm_patch( u8 *npdm, size_t size, u64 tid, unsigned int address_space, u32 sys_resource_size )
 {
     const u8 ADDRESS_SPACE_SHIFT = 1;
     const u8 ADDRESS_SPACE_MASK = 0x7 << 1;
@@ -706,7 +725,7 @@ static int npdm_patch( u8 *npdm, size_t size, u64 tid, unsigned int address_spac
     snprintf( meta.title_name, sizeof(meta.title_name), "%s", "Application" );
     memset( meta.product_code, 0, sizeof(meta.product_code) );
     meta.flags = (meta.flags & ~ADDRESS_SPACE_MASK) | (u8)(address_space << ADDRESS_SPACE_SHIFT);
-    meta.sys_resource_size = 16 * 1024 * 1024;
+    meta.sys_resource_size = sys_resource_size;
     aci0.program_id = tid;
     acid.program_id_min = tid;
     acid.program_id_max = tid;
@@ -1073,7 +1092,8 @@ static Result forwarder_build_and_install( const struct wine_nx_forwarder *reque
     *step = "building the program";
     memcpy( npdm, wine_nx_hbl_npdm, wine_nx_hbl_npdm_size );
     if (!npdm_patch( npdm, wine_nx_hbl_npdm_size, tid,
-                     request->address_space_32bit ? NPDM_SPACE_32BIT_NO_ALIAS : NPDM_SPACE_39BIT ))
+                     request->address_space_32bit ? NPDM_SPACE_32BIT_NO_ALIAS : NPDM_SPACE_39BIT,
+                     wine_nx_forwarder_sys_resource( request->address_space_32bit, request->game_id ) ))
     { rc = MAKERESULT( Module_Libnx, LibnxError_BadInput ); goto done; }
     exefs[0] = (struct file_entry){ "main", wine_nx_hbl_main, wine_nx_hbl_main_size };
     exefs[1] = (struct file_entry){ "main.npdm", npdm, wine_nx_hbl_npdm_size };

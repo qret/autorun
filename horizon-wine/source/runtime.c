@@ -172,14 +172,16 @@ extern int horizon_cmem_configure( int on, char *line, size_t size );
 extern int horizon_cmem_report( char *line, size_t size );
 extern int horizon_cmem_crash_line( char *line, size_t size );
 static int runtime_compress_memory = 1;
-/* Wine's heap checks (dlls/ntdll/heap.c, heap_set_debug_flags), as a debugger
- * would have them (unix/env.c, init_peb): a used block's header and tail
- * checked at every free and realloc, a freed block filled with 0xfeeefeee.
- * A read after free then shows as that pattern, a write past a block or over
- * its header as err:heap at its free -- where the program went wrong, not
- * where it fell later. Off unless heap-check.txt is in the game's folder;
- * slower, and a little more memory a block. 64-bit games: WoW64's PEB is
- * filled elsewhere. Mewgenics' heap failures. */
+/* Wine's heap debug flags (dlls/ntdll/heap.c, heap_set_debug_flags), as a
+ * debugger would have them (unix/env.c, init_peb). What they do there
+ * a tail added to every block and a used block
+ * filled with 0xbaadf00d, 32-48 bytes more a block; a freed block filled with
+ * 0xfeeefeee and held back for the next 1024 frees (pending_free), every free
+ * under the heap's lock. Nothing is checked at a free: that wants 0x80 or
+ * HeapValidate. A read after free shows as 0xfeeefeee, a block used after
+ * its free is not handed out again meanwhile -- with them Mewgenics stopped
+ * failing. Off unless heap-check.txt is in the game's folder;
+ * slower. 64-bit games: WoW64's PEB is filled elsewhere. */
 static int runtime_heap_check;
 /* What compression needed in the game's last run, kept for the next
  * (horizon_cmem_learn): beside its settings, <exe>.wine-nx-memory.txt (or in
@@ -2819,8 +2821,9 @@ static void runtime_init_peb_process( TEB *teb, void *module,
     if (runtime_heap_check)
     {
         peb->NtGlobalFlag |= FLG_HEAP_ENABLE_TAIL_CHECK | FLG_HEAP_ENABLE_FREE_CHECK | FLG_HEAP_VALIDATE_PARAMETERS;
-        log_line( "[HEAP] checks on (heap-check.txt): NtGlobalFlag=0x%x -- tails and freed blocks checked at every "
-                  "free, freed blocks filled with 0xfeeefeee", (unsigned int)peb->NtGlobalFlag );
+        log_line( "[HEAP] debug flags on (heap-check.txt): NtGlobalFlag=0x%x -- block tails, freed blocks filled "
+                  "with 0xfeeefeee and held back for 1024 frees; nothing is checked at a free",
+                  (unsigned int)peb->NtGlobalFlag );
     }
 }
 
@@ -5903,6 +5906,20 @@ static void runtime_forwarder_skip( unsigned long long id )
     fclose( file );
 }
 
+/* 1 when this process was started from the forwarder with this id and the
+ * kernel gave it less resource than that forwarder asks for now. */
+static int runtime_forwarder_resource_short( unsigned long long id )
+{
+    u64 program = 0, resource = 0;
+
+    if (R_FAILED( svcGetInfo( &program, InfoType_ProgramId, CUR_PROCESS_HANDLE, 0 ) ) || program != id) return 0;
+    if (R_FAILED( svcGetInfo( &resource, InfoType_SystemResourceSizeTotal, CUR_PROCESS_HANDLE, 0 ) )) return 0;
+    if (resource >= wine_nx_forwarder_sys_resource( 0, 0 )) return 0;
+    log_line( "[FORWARDER] %016llx: the kernel resource is %llu MB, this release asks for %u MB", id,
+              (unsigned long long)resource >> 20, wine_nx_forwarder_sys_resource( 0, 0 ) >> 20 );
+    return 1;
+}
+
 static int runtime_find_stale_forwarders( void )
 {
     struct launcher_catalog *catalog = NULL;
@@ -5936,11 +5953,19 @@ static int runtime_find_stale_forwarders( void )
 
         if (runtime_forwarder_stale( id, nacp ))
             runtime_stale_forwarders[count++] = (struct runtime_stale_forwarder){ id, 0, bits == 32 };
+        /* Running from an older Autorun build: its NPDM gave the kernel
+         * 16 MB of resource, not the 48 it asks for now (forwarder.c,
+         * wine_nx_forwarder_sys_resource). Only this process can tell, and only
+         * of the forwarder it was started from: rebuilt as the video capture
+         * ones are, and started again with the new NPDM. */
+        else if (bits == 39 && !runtime_forwarder_skipped( id ) && runtime_forwarder_resource_short( id ))
+            runtime_stale_forwarders[count++] = (struct runtime_stale_forwarder){ id, 0, 0 };
     }
     nsExit();
     free( nacp );
     for (i = 0; i < count; i++)
-        log_line( "[FORWARDER] %016llx (%s) was built before this release (video capture on); the launcher updates it",
+        log_line( "[FORWARDER] %016llx (%s) was built before this release (video capture on, or a 16 MB kernel "
+                  "resource); the launcher updates it",
                   runtime_stale_forwarders[i].id, runtime_stale_forwarders[i].game_id ? "game shortcut" :
                   runtime_stale_forwarders[i].address_space_32bit ? "Autorun 32-bit" : "Autorun" );
     /* All up to date: the next rebuild may start Autorun again once more. */
