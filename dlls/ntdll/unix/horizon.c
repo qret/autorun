@@ -20054,18 +20054,108 @@ static const char *horizon_fault_mapping_state( uintptr_t addr, unsigned long lo
  * lately to the page each that points into memory lies in. Mewgenics failed
  * on pointers its own code had filled reading zero and in Wine's heap
  * NtRaiseException sees only some of them. The ring only,
- * no memory read here. The first HORIZON_FAULT_DUMPS of them. */
+ * no memory read here. The first HORIZON_FAULT_DUMPS of them.
+ *
+ * Every such fault is kept as well, registers and all, in a ring of the last
+ * HORIZON_FAULTS_KEPT; the program may handle it, and the one it does not is
+ * written when the program ends on it (horizon_report_unhandled_fault, from
+ * NtTerminateProcess). A fault in memory the program reserved and has not
+ * committed, or in a page of its own it may not touch (a guard page), is a
+ * probe: each new thread of Mewgenics reads a few far below its sp, inside
+ * its own stack's reservation (pc 0x7fffc374c4), and handles them.
+ * Those are kept and not written: in one early run they took all six dumps before
+ * the fault the game ended on came. */
 #define HORIZON_FAULT_DUMPS 6
-static void horizon_trace_fault_registers( const ThreadExceptionDump *ctx, TEB *teb )
+#define HORIZON_FAULTS_KEPT 128
+
+struct horizon_kept_fault
+{
+    unsigned int tid;              /* 0 while the record is written */
+    unsigned int seq;
+    unsigned long long far, pc, lr, sp, fp, x[29];
+    unsigned int esr;
+    unsigned int written;          /* its registers were written when it came */
+    const char *state;             /* horizon_fault_mapping_state's */
+    unsigned long long map_start, map_end, kernel_addr, kernel_size;
+    unsigned int kernel_type, kernel_attr, kernel_perm;
+};
+
+static struct horizon_kept_fault horizon_kept_faults[HORIZON_FAULTS_KEPT];
+static unsigned int horizon_kept_fault_seq;
+
+/* A probe of the program's own reservation (above): not written when it comes. */
+static BOOL horizon_fault_is_probe( const struct horizon_kept_fault *fault )
+{
+    if (!strcmp( fault->state, "reserved, not committed" )) return TRUE;
+    /* mapped, but the kernel lets nothing touch it: a guard page */
+    return !strcmp( fault->state, "mapped" ) && fault->kernel_type != 0xff && !fault->kernel_perm;
+}
+
+/* The lines of a fault: where it was, the x86 registers, the native ones, and
+ * what compression did to the pages they point into. */
+static void horizon_write_fault( const struct horizon_kept_fault *fault )
 {
     static const char *const names[] = { "rax", "rcx", "rdx", "rbx", "rbp", "rsi", "rdi", "r8", "r9", "r10",
                                          "r11", "r12", "r13", "r14", "r15" };
     static const int index[] = { 8, 0, 1, 27, -1, 25, 26, 2, 3, 4, 5, 19, 20, 21, 22 };
-    static unsigned int dumped;
-    unsigned long long far = ctx->far.x, value;
-    unsigned int tid = (unsigned)HandleToULong( teb->ClientId.UniqueThread ), i;
+    unsigned long long far = fault->far, value;
+    unsigned int tid = fault->tid, i;
     char buf[320], history[200];
     size_t len;
+
+    /* The address that faulted: what compression did there, and what the
+     * mappings say -- nothing mapped, a reservation, given up, or mapped
+     * (then the fault should not have reached the program). */
+    if (!horizon_page_history( (uintptr_t)far, history, sizeof(history) ))
+        snprintf( history, sizeof(history), "never compressed lately" );
+    /* And the kernel's own view of it. */
+    snprintf( buf, sizeof(buf), "[EXC] tid=%04x fault at %llx: %s [%llx-%llx]; kernel type=%u attr=%u perm=%u "
+              "[%llx+%llx]; %s", tid, far, fault->state, fault->map_start, fault->map_end, fault->kernel_type,
+              fault->kernel_attr, fault->kernel_perm, fault->kernel_addr, fault->kernel_size, history );
+    wine_nx_runtime_trace( buf );
+    /* The chunk before: an earlier build read the first byte past one restored 205 ms
+     * earlier. */
+    if (far >= 0x10000 && far < (1ull << 39) &&
+        horizon_page_history( (uintptr_t)far - 0x10000, history, sizeof(history) ))
+    {
+        snprintf( buf, sizeof(buf), "[EXC] tid=%04x the chunk before: %s", tid, history );
+        wine_nx_runtime_trace( buf );
+    }
+    len = snprintf( buf, sizeof(buf), "[EXC] tid=%04x x86", tid );
+    for (i = 0; i < ARRAY_SIZE(names) && len < sizeof(buf); i++)
+    {
+        value = index[i] < 0 ? fault->fp : fault->x[index[i]];
+        len += snprintf( buf + len, sizeof(buf) - len, " %s=%llx", names[i], value );
+    }
+    wine_nx_runtime_trace( buf );
+    /* And as they are, for native code (Wine's heap, ntdll+0x9B88C, holds
+     * its subheap in x9). */
+    len = snprintf( buf, sizeof(buf), "[EXC] tid=%04x pc=%llx lr=%llx sp=%llx", tid, fault->pc, fault->lr, fault->sp );
+    for (i = 0; i < 14 && len < sizeof(buf); i++)
+        len += snprintf( buf + len, sizeof(buf) - len, " x%u=%llx", i, fault->x[i] );
+    wine_nx_runtime_trace( buf );
+    len = snprintf( buf, sizeof(buf), "[EXC] tid=%04x", tid );
+    for (i = 14; i < 29 && len < sizeof(buf); i++)
+        len += snprintf( buf + len, sizeof(buf) - len, " x%u=%llx", i, fault->x[i] );
+    wine_nx_runtime_trace( buf );
+    for (i = 0; i < ARRAY_SIZE(names); i++)
+    {
+        value = index[i] < 0 ? fault->fp : fault->x[index[i]];
+        if (value < 0x10000 || value >= (1ull << 39)) continue;
+        if (!horizon_page_history( (uintptr_t)value, history, sizeof(history) )) continue;
+        snprintf( buf, sizeof(buf), "[EXC] tid=%04x %s=%llx %s", tid, names[i], value, history );
+        wine_nx_runtime_trace( buf );
+    }
+}
+
+static void horizon_trace_fault_registers( const ThreadExceptionDump *ctx, TEB *teb )
+{
+    static unsigned int dumped;
+    struct horizon_kept_fault fault, *kept;
+    unsigned long long far = ctx->far.x;
+    MemoryInfo info = { 0 };
+    u32 page_info;
+    unsigned int i;
 
     /* A stack's guard page lies below the thread's own sp (a probe of a frame
      * being grown); a wild pointer elsewhere in 0x70..-0x80.. is not one.
@@ -20074,59 +20164,78 @@ static void horizon_trace_fault_registers( const ThreadExceptionDump *ctx, TEB *
     if (far >= 0x7000000000ull && far < 0x8000000000ull && far < ctx->sp.x + 0x100000ull &&
         far + 0x4000000ull > ctx->sp.x)
         return;
-    if (__atomic_add_fetch( &dumped, 1, __ATOMIC_RELAXED ) > HORIZON_FAULT_DUMPS) return;
-    /* The address that faulted: what compression did there, and what the
-     * mappings say -- nothing mapped, a reservation, given up, or mapped
-     * (then the fault should not have reached the program). */
-    {
-        unsigned long long map_start = 0, map_end = 0;
-        const char *state = horizon_fault_mapping_state( (uintptr_t)far, &map_start, &map_end );
-        MemoryInfo info = { 0 };
-        u32 page_info;
+    memset( &fault, 0, sizeof(fault) );
+    fault.tid = (unsigned)HandleToULong( teb->ClientId.UniqueThread );
+    fault.far = far;
+    fault.pc = ctx->pc.x;
+    fault.lr = ctx->lr.x;
+    fault.sp = ctx->sp.x;
+    fault.fp = ctx->fp.x;
+    for (i = 0; i < 29; i++) fault.x[i] = ctx->cpu_gprs[i].x;
+    fault.esr = ctx->esr;
+    fault.state = horizon_fault_mapping_state( (uintptr_t)far, &fault.map_start, &fault.map_end );
+    if (far < (1ull << 39) && R_FAILED( svcQueryMemory( &info, &page_info, far ) )) info.type = 0xff;
+    fault.kernel_type = info.type & 0xff;
+    fault.kernel_attr = info.attr;
+    fault.kernel_perm = info.perm;
+    fault.kernel_addr = info.addr;
+    fault.kernel_size = info.size;
+    fault.written = !horizon_fault_is_probe( &fault ) &&
+                    __atomic_add_fetch( &dumped, 1, __ATOMIC_RELAXED ) <= HORIZON_FAULT_DUMPS;
 
-        if (!horizon_page_history( (uintptr_t)far, history, sizeof(history) ))
-            snprintf( history, sizeof(history), "never compressed lately" );
-        /* And the kernel's own view of it. */
-        if (far < (1ull << 39) && R_FAILED( svcQueryMemory( &info, &page_info, far ) )) info.type = 0xff;
-        snprintf( buf, sizeof(buf), "[EXC] tid=%04x fault at %llx: %s [%llx-%llx]; kernel type=%u attr=%u perm=%u "
-                  "[%llx+%llx]; %s", tid, far, state, map_start, map_end, (unsigned)(info.type & 0xff),
-                  (unsigned)info.attr, (unsigned)info.perm, (unsigned long long)info.addr,
-                  (unsigned long long)info.size, history );
-        wine_nx_runtime_trace( buf );
-        /* The chunk before: an earlier build read the first byte past one restored 205 ms
-         * earlier. */
-        if (far >= 0x10000 && far < (1ull << 39) &&
-            horizon_page_history( (uintptr_t)far - 0x10000, history, sizeof(history) ))
-        {
-            snprintf( buf, sizeof(buf), "[EXC] tid=%04x the chunk before: %s", tid, history );
-            wine_nx_runtime_trace( buf );
-        }
-    }
-    len = snprintf( buf, sizeof(buf), "[EXC] tid=%04x x86", tid );
-    for (i = 0; i < ARRAY_SIZE(names) && len < sizeof(buf); i++)
+    /* Kept first, the record's thread last: a reader takes only records whole. */
+    fault.seq = __atomic_add_fetch( &horizon_kept_fault_seq, 1, __ATOMIC_RELAXED );
+    kept = &horizon_kept_faults[fault.seq % HORIZON_FAULTS_KEPT];
+    __atomic_store_n( &kept->tid, 0, __ATOMIC_RELEASE );
+    i = fault.tid;
+    fault.tid = 0;
+    *kept = fault;
+    fault.tid = i;
+    __atomic_store_n( &kept->tid, i, __ATOMIC_RELEASE );
+
+    if (fault.written) horizon_write_fault( &fault );
+}
+
+/* The program ends on a status that says an exception (0xc...): the thread
+ * that calls NtTerminateProcess with it is the one whose exception nobody
+ * handled -- kernelbase's UnhandledExceptionFilter ends the process on that
+ * thread. Its last faults kept (horizon_trace_fault_registers), the last
+ * HORIZON_FAULTS_UNHANDLED of them, oldest first, with their registers: the
+ * one the program ended on has the pc "Unhandled page fault ... at address"
+ * names, and may have been a probe or past the dumps when it came. */
+#define HORIZON_FAULTS_UNHANDLED 4
+void horizon_report_unhandled_fault( unsigned int tid, unsigned int status )
+{
+    unsigned int seqs[HORIZON_FAULTS_KEPT], i, j, seq, count = 0, first;
+    struct horizon_kept_fault fault;
+    char buf[200];
+
+    if ((status & 0xc0000000) != 0xc0000000 || !tid) return;
+    for (i = 0; i < HORIZON_FAULTS_KEPT; i++)
     {
-        value = index[i] < 0 ? ctx->fp.x : ctx->cpu_gprs[index[i]].x;
-        len += snprintf( buf + len, sizeof(buf) - len, " %s=%llx", names[i], value );
+        if (__atomic_load_n( &horizon_kept_faults[i].tid, __ATOMIC_ACQUIRE ) != tid) continue;
+        seq = horizon_kept_faults[i].seq;
+        for (j = count++; j && seqs[j - 1] > seq; j--) seqs[j] = seqs[j - 1];
+        seqs[j] = seq;
     }
+    first = count > HORIZON_FAULTS_UNHANDLED ? count - HORIZON_FAULTS_UNHANDLED : 0;
+    snprintf( buf, sizeof(buf), "[EXC] tid=%04x the program ends on %08x; the last faults this thread was handed: %u "
+              "of %u kept", tid, status, count - first, count );
     wine_nx_runtime_trace( buf );
-    /* And as they are, for native code (Wine's heap, ntdll+0x9B88C, holds
-     * its subheap in x9). */
-    len = snprintf( buf, sizeof(buf), "[EXC] tid=%04x pc=%llx lr=%llx sp=%llx", tid, (unsigned long long)ctx->pc.x,
-                    (unsigned long long)ctx->lr.x, (unsigned long long)ctx->sp.x );
-    for (i = 0; i < 14 && len < sizeof(buf); i++)
-        len += snprintf( buf + len, sizeof(buf) - len, " x%u=%llx", i, (unsigned long long)ctx->cpu_gprs[i].x );
-    wine_nx_runtime_trace( buf );
-    len = snprintf( buf, sizeof(buf), "[EXC] tid=%04x", tid );
-    for (i = 14; i < 29 && len < sizeof(buf); i++)
-        len += snprintf( buf + len, sizeof(buf) - len, " x%u=%llx", i, (unsigned long long)ctx->cpu_gprs[i].x );
-    wine_nx_runtime_trace( buf );
-    for (i = 0; i < ARRAY_SIZE(names); i++)
+    for (i = first; i < count; i++)
     {
-        value = index[i] < 0 ? ctx->fp.x : ctx->cpu_gprs[index[i]].x;
-        if (value < 0x10000 || value >= (1ull << 39)) continue;
-        if (!horizon_page_history( (uintptr_t)value, history, sizeof(history) )) continue;
-        snprintf( buf, sizeof(buf), "[EXC] tid=%04x %s=%llx %s", tid, names[i], value, history );
+        const struct horizon_kept_fault *kept = &horizon_kept_faults[seqs[i] % HORIZON_FAULTS_KEPT];
+
+        fault = *kept;
+        /* written over since by another thread's fault: not this one's */
+        if (__atomic_load_n( &kept->tid, __ATOMIC_ACQUIRE ) != tid || fault.seq != seqs[i]) continue;
+        fault.tid = tid;
+        snprintf( buf, sizeof(buf), "[EXC] tid=%04x kept fault #%u: %s 0x%llx pc=0x%llx esr=0x%x%s%s", tid, fault.seq,
+                  fault.esr & 0x40 ? "writing" : "reading", fault.far, fault.pc, fault.esr,
+                  horizon_fault_is_probe( &fault ) ? "; a probe" : "",
+                  fault.written ? "; its registers were written when it came" : "" );
         wine_nx_runtime_trace( buf );
+        horizon_write_fault( &fault );
     }
 }
 

@@ -1028,6 +1028,22 @@ NTSTATUS WINAPI NtTerminateProcess( HANDLE handle, LONG exit_code )
             snprintf( buf, sizeof(buf), "[EXIT] NtTerminateProcess(self) exit_code=0x%08x", (unsigned)exit_code );
             wine_nx_runtime_trace( buf );
             wine_nx_report_dll_opens( exit_code, wine_nx_runtime_trace );
+            {
+                /* An exception nobody handled ends the process on its own
+                 * thread with its status: that thread's last faults, with
+                 * their registers (horizon.c). And what the heap traps of
+                 * the fork's ntdll.dll did, to the end (loader.c). */
+                extern void horizon_report_unhandled_fault( unsigned int tid, unsigned int status )
+                    __attribute__((weak));
+                extern int horizon_heap_traps_report( char *line, size_t size ) __attribute__((weak));
+                char traps[512];
+
+                if (horizon_report_unhandled_fault)
+                    horizon_report_unhandled_fault( HandleToULong( NtCurrentTeb()->ClientId.UniqueThread ),
+                                                    exit_code );
+                if (horizon_heap_traps_report && horizon_heap_traps_report( traps, sizeof(traps) ))
+                    wine_nx_runtime_trace( traps );
+            }
         }
         {
             /* The runtime ends the process; without it there is nothing to

@@ -124,6 +124,8 @@ python3 "$root/horizon-wine/tests/check_horizon_sections.py"
 python3 "$root/horizon-wine/tests/check_horizon_image_info.py"
 python3 "$root/horizon-wine/tests/check_image_refusals.py"
 python3 "$root/horizon-wine/tests/check_exception_fault_lines.py"
+# The registers of the fault a program ends on, past the probes of new threads' stacks (horizon.c)
+TMPDIR="$build" python3 "$root/horizon-wine/tests/check_fault_registers.py"
 python3 "$root/horizon-wine/tests/check_dll_open_paths.py"
 python3 "$root/horizon-wine/tests/check_memory_status.py"
 python3 "$root/horizon-wine/tests/check_memuse.py"
