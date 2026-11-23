@@ -760,8 +760,17 @@ static void DECLSPEC_NOINLINE heap_trap_bad_block( struct heap *heap, ULONG flag
     unsigned int count, i = MAX_FREE_PENDING, age = 0;
 
     heap_trap_callers( fp, &ret0, &ret1 );
-    if ((ULONG_PTR)(block + 1) % BLOCK_ALIGN ||
-        (block_get_type( block ) != BLOCK_TYPE_DEAD && block_get_type( block ) != BLOCK_TYPE_FREE))
+    /* A pointer out of alignment: Wine refuses it without reading its header
+     * (unsafe_block_from_ptr), and so does this -- a stray odd pointer may
+     * point at nothing mapped. */
+    if ((ULONG_PTR)(block + 1) % BLOCK_ALIGN)
+    {
+        if (!(count = heap_trap_said( HEAP_TRAP_BAD_POINTER ))) return;
+        ERR( "HEAPTRAP bad-pointer #%u heap %p ptr %p: %s; %s by %s (ret0 %p)\n", count, heap, block + 1, err, api,
+             heap_trap_where( ret1, where, sizeof(where) ), ret0 );
+        return;
+    }
+    if (block_get_type( block ) != BLOCK_TYPE_DEAD && block_get_type( block ) != BLOCK_TYPE_FREE)
     {
         if (!(count = heap_trap_said( HEAP_TRAP_BAD_POINTER ))) return;
         ERR( "HEAPTRAP bad-pointer #%u heap %p ptr %p: %s; header %02x%02x %04x %04x %04x; %s by %s (ret0 %p)\n",

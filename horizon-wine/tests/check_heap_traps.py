@@ -412,7 +412,8 @@ int main( void )
     /* A bad pointer, and the 16 first lines of a reason, then at 32. */
     begin();
     assert( !game_free( h1, (char *)ptrs[0] + 1 ) );
-    say( fmt( "HEAPTRAP bad-pointer #1 heap %p ptr %p: invalid ptr alignment; header ", h1, (char *)ptrs[0] + 1 ) );
+    /* out of alignment: its header is not read, so none is said */
+    say( fmt( "HEAPTRAP bad-pointer #1 heap %p ptr %p: invalid ptr alignment; RtlFreeHeap by ", h1, (char *)ptrs[0] + 1 ) );
     say( fmt( "; RtlFreeHeap by %s (ret0 ", exe( called_from ) ) );
     for (i = 0; i < 40; i++) assert( !RtlFreeHeap( h1, 0, (char *)ptrs[0] + 1 ) );
     assert( traps( "HEAPTRAP bad-pointer #" ) == 17 );
