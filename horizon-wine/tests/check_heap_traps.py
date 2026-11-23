@@ -511,6 +511,16 @@ int GAME main( void )
     assert( !ret1 );
     heap_trap_callers( (char *)test_teb.DeallocationStack - 64, &ret0, &ret1 );
     assert( !ret0 && !ret1 );
+    /* A frame record at -8 (one run's main thread at start): both walks
+     * stop there, nothing is read at address 0. */
+    frames[0] = (void *)-8;
+    heap_trap_callers( frames, &ret0, &ret1 );
+    assert( ret0 == (void *)0x1111 && !ret1 );
+    {
+        unsigned int at[HEAP_OWNER_DEPTH] = { 1 };
+        heap_owner_stack( frames, at );
+        assert( !at[0] );
+    }
 
     /* The process heap, without the flags: the game's first free, the
      * self-test, through __wine_dbg_write with the heap channel off. */
@@ -1010,7 +1020,7 @@ mutants = [
      '(0)'),
     ('every line is said', 'return count <= 16 || !(count & (count - 1)) ? count : 0;', 'return count;'),
     ('the frame walk reads below its frame', 'next <= frame || ', ''),
-    ('the frame walk reads past the stack', 'next + 2 * sizeof(void *) > high', '0'),
+    ('the frame walk reads past the stack', 'next <= frame || !heap_trap_frame_ok( next, low, high )', 'next <= frame'),
     ('no self-test line',
      'if (!__sync_bool_compare_and_swap( &wine_nx_heap_traps.first_game, 0, (unsigned int)offset + 1 )) return;',
      'return;'),
@@ -1069,7 +1079,10 @@ mutants = [
      '            snprintf( context, sizeof(context), "again #%u', '        if (0)\n        {\n'
      '            snprintf( context, sizeof(context), "again #%u'),
     ('the site with the most threads is not kept', '            wine_nx_heap_traps.threads_most = threads;\n', ''),
-    ('a cross-thread realloc is not counted at its site', '    if (!cross) return;\n    crossed =', '    return;\n    crossed ='),
+    ('a frame record near the end wraps the bound',
+     'frame >= low && frame < high &&\n           (ULONG_PTR)(high - frame) >= 2 * sizeof(void *);',
+     'frame >= low && frame + 2 * sizeof(void *) <= high;'),
+    ('a cross-thread realloc is not counted at its site','    if (!cross) return;\n    crossed =', '    return;\n    crossed ='),
 ]
 
 # ...and of the runtime's line (unix/horizon_heap_traps.h)

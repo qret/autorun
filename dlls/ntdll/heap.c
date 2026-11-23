@@ -713,6 +713,15 @@ static unsigned int heap_trap_said( enum heap_trap trap )
  * record, so ret0 lies in the thunk and ret1 in the game.
  * Only frame records above fp and below the thread's stack base are read, so
  * a frame pointer that is none (an x64 rbp) gives NULL, never a fault. */
+static inline BOOL heap_trap_frame_ok( const char *frame, const char *low, const char *high )
+{
+    /* Measured from the top, not as frame + 16 > high: a record near the
+     * address space's end wraps that sum (one run walked to a frame record
+     * at -8 on the main thread and read address 0). */
+    return frame && !((ULONG_PTR)frame % sizeof(void *)) && frame >= low && frame < high &&
+           (ULONG_PTR)(high - frame) >= 2 * sizeof(void *);
+}
+
 static void heap_trap_callers( const void *fp, const void **ret0, const void **ret1 )
 {
     const NT_TIB *tib = &NtCurrentTeb()->Tib;
@@ -720,10 +729,10 @@ static void heap_trap_callers( const void *fp, const void **ret0, const void **r
     const char *high = tib->StackBase, *frame = fp, *next;
 
     *ret0 = *ret1 = NULL;
-    if (!frame || (ULONG_PTR)frame % sizeof(void *) || frame < low || frame + 2 * sizeof(void *) > high) return;
+    if (!heap_trap_frame_ok( frame, low, high )) return;
     *ret0 = ((const void * const *)frame)[1];
     next = ((const void * const *)frame)[0];
-    if ((ULONG_PTR)next % sizeof(void *) || next <= frame || next + 2 * sizeof(void *) > high) return;
+    if (next <= frame || !heap_trap_frame_ok( next, low, high )) return;
     *ret1 = ((const void * const *)next)[1];
 }
 
@@ -915,7 +924,7 @@ static void HEAP_OWNER_NO_ASAN heap_owner_stack( const void *fp, unsigned int at
     for (i = 0; i < HEAP_OWNER_DEPTH; i++) at[i] = 0;
     for (i = 0; i < HEAP_OWNER_FRAMES; i++)
     {
-        if (!frame || (ULONG_PTR)frame % sizeof(void *) || frame < low || frame + 2 * sizeof(void *) > high) return;
+        if (!heap_trap_frame_ok( frame, low, high )) return;
         ret = ((const void * const *)frame)[1];
         if ((offset = heap_trap_exe_offset( ret )) >= 0) break;
         next = ((const void * const *)frame)[0];
@@ -924,8 +933,7 @@ static void HEAP_OWNER_NO_ASAN heap_owner_stack( const void *fp, unsigned int at
     }
     if (offset < 0) return;
     at[n++] = offset + 1;
-    stop = frame + (2 + HEAP_OWNER_SCAN) * sizeof(void *);
-    if (stop > high) stop = high;
+    stop = (ULONG_PTR)(high - frame) > (2 + HEAP_OWNER_SCAN) * sizeof(void *) ? frame + (2 + HEAP_OWNER_SCAN) * sizeof(void *) : high;
     for (slot = (const void * const *)(frame + 2 * sizeof(void *)); (const char *)(slot + 1) <= stop; slot++)
     {
         value = *slot;
