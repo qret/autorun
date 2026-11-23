@@ -84,8 +84,8 @@ assert lfh_alloc.index('find_free_bin_block(') < lfh_alloc.index('heap_trap_lfh_
 # its links are good (a bad one is left where it is, not written through).
 body = function(region, 'static struct block *find_free_block')
 assert body.count('list_remove( &entry->entry );') == 1
-assert body.index('if (!heap_trap_entry_ok( entry ))') < \
-    body.index('if (!heap_trap_unlink( heap, entry, NULL, __func__ )) break;\n            list_remove( &entry->entry );')
+assert body.index('if (!heap_trap_entry_ok( entry ))') < body.index('if (!heap_trap_unlink( heap, entry, NULL, __func__ ))\n' \
+    '            {\n                ptr = heap_trap_cut( heap, head, last );') < body.index('list_remove( &entry->entry );')
 body = function(region, 'static NTSTATUS heap_free_block(')
 assert body.count('list_remove( &entry->entry );') == 2
 assert body.index('(after && !heap_trap_unlink( heap, after, NULL, __func__ ))') < \
@@ -184,6 +184,29 @@ struct region { char *raw; size_t raw_size; char *base; };
 static struct region regions[8192];
 static unsigned int region_count;
 
+/* The heap's memory lies low, from TEST_SPACE up, and the highest user
+ * address said is TEST_TOP, as on the console every address is below 2^39:
+ * two u32 indices read as a link lie above it. Above the
+ * sanitizer's shadow, which ends at 0x10007fff7fff. */
+#define TEST_SPACE ((uintptr_t)0x110000000000)
+#define TEST_TOP   ((uintptr_t)0x11ffffffffff)
+#ifndef MAP_FIXED_NOREPLACE
+#define MAP_FIXED_NOREPLACE 0x100000
+#endif
+static uintptr_t next_space = TEST_SPACE;
+static unsigned int top_asked;
+
+NTSTATUS WINAPI NtQuerySystemInformation( SYSTEM_INFORMATION_CLASS class, void *info, ULONG size, ULONG *ret_size )
+{
+    SYSTEM_BASIC_INFORMATION *basic = info;
+
+    assert( class == SystemBasicInformation && size == sizeof(*basic) );
+    memset( basic, 0, sizeof(*basic) );
+    basic->HighestUserAddress = (void *)TEST_TOP;
+    top_asked++;
+    return STATUS_SUCCESS;
+}
+
 NTSTATUS WINAPI NtAllocateVirtualMemory( HANDLE process, PVOID *ret, ULONG_PTR zero_bits, SIZE_T *size_ptr,
                                          ULONG type, ULONG protect )
 {
@@ -192,8 +215,11 @@ NTSTATUS WINAPI NtAllocateVirtualMemory( HANDLE process, PVOID *ret, ULONG_PTR z
 
     if (*ret) return STATUS_SUCCESS;  /* a commit in a region reserved already */
     size = (*size_ptr + 0xffff) & ~(size_t)0xffff;
-    raw = mmap( NULL, size + 0x10000, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE, -1, 0 );
-    assert( raw != MAP_FAILED && region_count < 8192 );
+    raw = mmap( (void *)next_space, size + 0x10000, PROT_READ | PROT_WRITE,
+                MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE | MAP_FIXED_NOREPLACE, -1, 0 );
+    assert( raw == (char *)next_space && region_count < 8192 );
+    next_space += size + 0x20000;
+    assert( next_space < TEST_TOP );
     regions[region_count].raw = raw;
     regions[region_count].raw_size = size + 0x10000;
     regions[region_count].base = (char *)(((uintptr_t)raw + 0xffff) & ~(uintptr_t)0xffff);
@@ -435,9 +461,25 @@ static void workload( HANDLE heap, unsigned int seed )
     assert( heap_validate( heap ) && !lock_depth );
 }
 
+/* The free lists' chain, all of them one ring from free_lists[0]: each link
+ * points back. */
+static int lists_whole( HANDLE handle )
+{
+    struct heap *heap = handle;
+    struct list *at = &heap->free_lists[0].entry;
+    unsigned int steps = 0;
+
+    do
+    {
+        if (at->next->prev != at) return 0;
+        at = at->next;
+    } while (at != &heap->free_lists[0].entry && ++steps < 1000000);
+    return at == &heap->free_lists[0].entry;
+}
+
 int GAME main( void )
 {
-    static struct list loop = { &loop, &loop };
+    struct list *loop;
     void *frames[8], *ptrs[4], *x, *y, *z, *arrays[2];
     const void *ret0, *ret1, *first_from, *site_from;
     HANDLE h0, h1, h2, h3, h4, h5, h6, h7, h8, ho, hu;
@@ -634,18 +676,22 @@ int GAME main( void )
     say_not( "HEAPTRAP" );
     assert( wine_nx_heap_traps.tail_checked >= 2 );
 
-    /* A free block's broken link, before it leaves its list to be handed out... */
+    /* A free block's broken link, before it leaves its list to be handed out:
+     * it is cut off with the rest of its list, the chain stays whole... */
+    loop = alloc( create( 0 ), sizeof(*loop) );  /* a list of one, in the heap's memory */
+    loop->next = loop->prev = loop;
     h5 = create( 0 );
     ptrs[0] = alloc( h5, 0x400 );
     ptrs[1] = alloc( h5, 0x400 );
     ptrs[2] = alloc( h5, 0x400 );
     assert( RtlFreeHeap( h5, 0, ptrs[1] ) );
-    ((struct list **)ptrs[1])[0] = &loop;
+    ((struct list **)ptrs[1])[0] = loop;
     begin();
     alloc( h5, 0x400 );
     say( fmt( "HEAPTRAP unlink #1 heap %p block %p type 0x46 flags 0x1 size 0x", h5, BLOCK( ptrs[1] ) ) );
     say( ": next does not point back; data " );
     say( "; in find_free_block" );
+    assert( lists_whole( h5 ) && wine_nx_heap_traps.lists_cut == 1 );
 
     /* ...and before a free block merges with the one freed after it. */
     h6 = create( 0 );
@@ -653,7 +699,7 @@ int GAME main( void )
     ptrs[1] = alloc( h6, 0x400 );
     ptrs[2] = alloc( h6, 0x400 );
     assert( RtlFreeHeap( h6, 0, ptrs[0] ) );
-    ((struct list **)ptrs[0])[1] = &loop;
+    ((struct list **)ptrs[0])[1] = loop;
     begin();
     assert( RtlFreeHeap( h6, 0, ptrs[1] ) );
     say( fmt( "HEAPTRAP unlink #2 heap %p block %p type 0x46 flags 0x1 size 0x", h6, BLOCK( ptrs[0] ) ) );
@@ -732,8 +778,10 @@ int GAME main( void )
     assert( wine_nx_heap_traps.leaked == count + 2 );
 
     /* ...and a search passing a free block too small for it, whose link on
-     * is two floats 1.0: it stops there, the block comes from new
-     * memory */
+     * is two floats 1.0: its list is cut short before it, once,
+     * and the search goes on with the next list. A hundred more searches
+     * that would have met it make no subheap of their own (
+     * breaking off made one each time), and the chain is whole. */
     hu = create( 0 );
     ptrs[0] = alloc( hu, 0x400 );
     ptrs[1] = alloc( hu, 0x400 );
@@ -741,12 +789,31 @@ int GAME main( void )
     assert( RtlFreeHeap( hu, 0, ptrs[1] ) );
     ((void **)ptrs[1])[0] = (void *)(ULONG_PTR)0x3f8000003f800000ull;
     count = wine_nx_heap_traps.lists_cut;
+    lines = list_count( &((struct heap *)hu)->subheap_list );
     begin();
     x = alloc( hu, 0x4e0 );
     say( fmt( "heap %p block %p type 0x46 flags 0x1 size 0x410 next 0x3f8000003f800000 prev ", hu, BLOCK( ptrs[1] ) ) );
     say( ": a link points nowhere; data " );
     say( "; in find_free_block, left where it is\n" );
     assert( wine_nx_heap_traps.lists_cut == count + 1 );
+    for (i = 0; i < 100; i++) assert( alloc( hu, 0x4e0 ) );
+    assert( list_count( &((struct heap *)hu)->subheap_list ) <= lines + 2 );
+    assert( wine_nx_heap_traps.lists_cut == count + 1 && traps( "HEAPTRAP unlink" ) == 1 && lists_whole( hu ) );
+
+    /* ...and a link of two u32 indices, 0000220c00002208 (one run): a
+     * pointer's alignment and below 2^47, but above the highest user address
+     * asked of the system once */
+    hu = create( 0 );
+    ptrs[0] = alloc( hu, 0x400 );
+    ptrs[1] = alloc( hu, 0x400 );
+    ptrs[2] = alloc( hu, 0x400 );
+    assert( RtlFreeHeap( hu, 0, ptrs[1] ) );
+    ((void **)ptrs[1])[0] = (void *)(ULONG_PTR)0x0000220c00002208ull;
+    begin();
+    x = alloc( hu, 0x4e0 );
+    say( fmt( "block %p type 0x46 flags 0x1 size 0x410 next 0x220c00002208 prev ", BLOCK( ptrs[1] ) ) );
+    say( ": a link points nowhere; data " );
+    assert( lists_whole( hu ) && top_asked == 1 );
 
     /* HEAPTRAP owners: no table for a heap without the flags; one for the
      * process heap with them -- here a heap of the test's, as its process
@@ -843,6 +910,17 @@ int GAME main( void )
     say( fmt( "HEAPTRAP owner before lfh-block-not-free #3 (%#x back, the farthest in use, its tail overwritten) "
               "block %p: alloc 0x18 by 0048 at #", (unsigned int)(2 * size), BLOCK( x ) ) );
 
+    /* A record whose size is not its block's (torn by another thread): the
+     * tail it gives lies past the block the trap names, and is not read
+     * */
+    x = game_alloc( ho, 0x2a0, 0x48 );
+    size = block_get_size( (struct block *)BLOCK( x ) );
+    heap_owner_find( BLOCK( x ) )->alloc.size = 0xf0000;
+    begin();
+    heap_owner_before( BLOCK( x ) + size, "test", 1 );
+    say( fmt( "HEAPTRAP owner before test #1 (%#x back, in use) block %p: alloc 0xf0000 by 0048 at #",
+              (unsigned int)size, BLOCK( x ) ) );
+
     /* A block handed out while its record says it is in use. */
     x = game_alloc( ho, 0x60, 0x48 );
     begin();
@@ -926,8 +1004,8 @@ mutants = [
      'heap_free_block_lfh( heap, heap_flags, block, fp )) == STATUS_INVALID_PARAMETER)',
      'heap_free_block_lfh( heap, heap_flags, block, fp )) == STATUS_NO_MEMORY)'),
     ('a broken link is not seen before a block is handed out',
-     '            if (!heap_trap_unlink( heap, entry, NULL, __func__ )) break;\n            list_remove',
-     '            list_remove'),
+     '            if (!heap_trap_unlink( heap, entry, NULL, __func__ ))\n            {',
+     '            if (0)\n            {'),
     ('a broken link is not seen before a merge', '(before && !heap_trap_unlink( heap, before, block, __func__ ))',
      '(0)'),
     ('every line is said', 'return count <= 16 || !(count & (count - 1)) ? count : 0;', 'return count;'),
@@ -950,6 +1028,18 @@ mutants = [
      '        HEAP_TRAP_COUNT_UP( leaked );\n'),
     ('a back pointer out of its subheap is followed', '    outside = end && (', '    outside = 0 && ('),
     ('a search follows a link it cannot', '        if (!heap_trap_entry_ok( entry ))\n', '        if (0)\n'),
+    #
+    ('a link is bounded by 2^47, not the highest user address', 'addr <= heap_trap_user_top();', '!(addr >> 47);'),
+    ('a bad link passed breaks the search off',
+     '            heap_trap_unlink( heap, entry, NULL, __func__ );\n            ptr = heap_trap_cut( heap, head, last );\n'
+     '            continue;\n',
+     '            heap_trap_unlink( heap, entry, NULL, __func__ );\n            HEAP_TRAP_COUNT_UP( lists_cut );\n'
+     '            break;\n'),
+    ('a bad entry to take breaks the search off',
+     '            {\n                ptr = heap_trap_cut( heap, head, last );\n                continue;\n            }\n',
+     '            {\n                break;\n            }\n'),
+    ('the cut leaves the next list pointing back at the bad entry', '    next->entry.prev = &last->entry;\n', ''),
+    ('a tail past the block the trap names is read', ' ||\n        (const char *)tail + BLOCK_ALIGN > limit)', ')'),
     ('a link to nowhere is taken for one', '    ULONG_PTR addr = (ULONG_PTR)link;\n', '    ULONG_PTR addr = (ULONG_PTR)link;\n    return 1;\n'),
     # ...and HEAPTRAP owners: who allocated, grew and freed a block
     ('owners without the heap flags',
@@ -1005,7 +1095,7 @@ with tempfile.TemporaryDirectory() as temp:
         built = subprocess.run([compiler, '-std=gnu11', '-Wall', '-Wextra', '-Werror', '-Wno-unused-function',
                                 '-Wno-unused-parameter', '-Wno-sign-compare', '-Wno-unused-but-set-variable',
                                 '-Wno-missing-field-initializers', '-Wno-unused-variable',
-                                '-DWINE_UNIX_LIB', f'-I{root / "include"}', '-O1', '-g', '-fno-omit-frame-pointer',
+                                '-DWINE_UNIX_LIB', '-D__WINESRC__', f'-I{root / "include"}', '-O1', '-g', '-fno-omit-frame-pointer',
                                 '-fsanitize=address,undefined', '-fno-sanitize=alignment', '-fno-sanitize-recover=all',
                                 str(c), '-o', str(exe)], capture_output=True, text=True)
         if built.returncode:

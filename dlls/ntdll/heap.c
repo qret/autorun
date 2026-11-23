@@ -981,11 +981,18 @@ static struct heap_owner *heap_owner_find( const void *block )
     return NULL;
 }
 
+/* The last event of a record: its last reallocation, else its allocation. */
+static const struct heap_owner_event *heap_owner_last( const struct heap_owner *owner )
+{
+    unsigned int kept = min( owner->kept, ARRAY_SIZE(owner->realloc) );
+    return kept ? &owner->realloc[kept - 1] : &owner->alloc;
+}
+
 /* How much a record is worth keeping: a free slot least, then a freed
  * record, then one in use; the older the less. */
 static ULONG64 heap_owner_worth( const struct heap_owner *owner, ULONG_PTR key )
 {
-    const struct heap_owner_event *last = owner->kept ? &owner->realloc[owner->kept - 1] : &owner->alloc;
+    const struct heap_owner_event *last = heap_owner_last( owner );
 
     if (!key) return 0;
     if (owner->flags & HEAP_OWNER_FREED) return ((ULONG64)1 << 32) + owner->freed.when;
@@ -1099,15 +1106,19 @@ static void DECLSPEC_NOINLINE heap_owner_say( const void *block, const char *con
 }
 
 /* Whether the 16 bytes past a block's data, by its record's size, are still
- * the tail check's 0xab; a block in use only, which is mapped. */
-static const char *heap_owner_tail( const struct heap_owner *owner )
+ * the tail check's 0xab; a block in use only, and only when they lie before
+ * limit, the block the trap names, which is mapped: a size that is not this
+ * block's (a record torn by another thread) is not followed elsewhere
+ * */
+static const char *heap_owner_tail( const struct heap_owner *owner, const char *limit )
 {
-    const struct heap_owner_event *last = owner->kept ? &owner->realloc[owner->kept - 1] : &owner->alloc;
+    const struct heap_owner_event *last = heap_owner_last( owner );
     const unsigned char *tail = (const unsigned char *)owner->block + sizeof(struct block) + last->size;
     unsigned int i;
 
     if (owner->flags & HEAP_OWNER_FREED) return "freed";
-    if (!(heap_owner_heap->flags & HEAP_TAIL_CHECKING_ENABLED) || last->size >= HEAP_MIN_LARGE_BLOCK_SIZE)
+    if (!(heap_owner_heap->flags & HEAP_TAIL_CHECKING_ENABLED) || last->size >= HEAP_MIN_LARGE_BLOCK_SIZE ||
+        (const char *)tail + BLOCK_ALIGN > limit)
         return "in use";
     for (i = 0; i < BLOCK_ALIGN; i++) if (tail[i] != BLOCK_FILL_TAIL) return "in use, its tail overwritten";
     return "in use, its tail whole";
@@ -1134,8 +1145,10 @@ static void DECLSPEC_NOINLINE heap_owner_before( const void *block, const char *
     {
         if (!(owner = heap_owner_find( at ))) continue;
         copy = *owner;
-        if (copy.block != (ULONG_PTR)at) continue;
-        state = heap_owner_tail( &copy );
+        /* the key read again after the copy: a slot taken meanwhile is torn */
+        if (copy.block != (ULONG_PTR)at || __atomic_load_n( &owner->block, __ATOMIC_ACQUIRE ) != (ULONG_PTR)at)
+            continue;
+        state = heap_owner_tail( &copy, start );
         if (!strcmp( state, overwritten ))
         {
             if (nearest)
@@ -1231,12 +1244,16 @@ static void heap_owner_site_count( WORD index, WORD tid, BOOL cross )
 /* A reallocation at the end of a record's; the last ones are kept. */
 static void heap_owner_append( struct heap_owner *owner, const struct heap_owner_event *event )
 {
-    if (owner->kept >= ARRAY_SIZE(owner->realloc))
+    /* kept read once and bounded: two threads may append to one record at once */
+    unsigned int kept = min( owner->kept, ARRAY_SIZE(owner->realloc) );
+
+    if (kept == ARRAY_SIZE(owner->realloc))
     {
         memmove( owner->realloc, owner->realloc + 1, sizeof(owner->realloc) - sizeof(owner->realloc[0]) );
-        owner->kept = ARRAY_SIZE(owner->realloc) - 1;
+        kept--;
     }
-    owner->realloc[owner->kept++] = *event;
+    owner->realloc[kept] = *event;
+    owner->kept = kept + 1;
     if (owner->reallocs < 0xffff) owner->reallocs++;
     owner->threads |= 1u << ((event->tid >> 2) % 32);
 }
@@ -1285,7 +1302,7 @@ static void DECLSPEC_NOINLINE heap_owner_realloc( const struct block *old, const
             owner->flags = HEAP_OWNER_NO_ALLOC;
         }
     }
-    if (owner->kept) last = owner->realloc[owner->kept - 1].tid + 1;
+    if (owner->kept) last = heap_owner_last( owner )->tid + 1;
     else if (!(owner->flags & HEAP_OWNER_NO_ALLOC)) last = owner->alloc.tid + 1;
     cross = last && last != event.tid + 1u;
     heap_owner_append( owner, &event );
@@ -1507,17 +1524,38 @@ static BOOL heap_trap_ring_exit( const struct heap *heap, ULONG flags, const str
     return TRUE;
 }
 
+/* The highest user address, asked once (SystemBasicInformation). On the
+ * Switch it is the process's ASLR region, 0x7fffffffff for an ARM64EC game
+ * (unix/virtual.c, cap_horizon_arm64ec_address_space): two u32 indices read
+ * as a link, 0000182100001820, lie far above it, where a bound of 2^47 let
+ * one in eight through. */
+static ULONG_PTR heap_trap_top;
+
+static ULONG_PTR heap_trap_user_top(void)
+{
+    SYSTEM_BASIC_INFORMATION info;
+    ULONG_PTR top = heap_trap_top;
+
+    if (top) return top;
+    if (!NtQuerySystemInformation( SystemBasicInformation, &info, sizeof(info), NULL ))
+        top = (ULONG_PTR)info.HighestUserAddress;
+#ifdef _WIN64
+    if (!top) top = ((ULONG_PTR)1 << 47) - 1;
+#else
+    if (!top) top = ~(ULONG_PTR)0;
+#endif
+    heap_trap_top = top;
+    return top;
+}
+
 /* A link of a free list's entry that can be followed: not NULL, a pointer's
- * alignment, below the top of the user's address space. One run read one of
+ * alignment, at most the highest user address. One run read one of
  * 3f8000003f800000 (two floats 1.0), one run wrote through one of NULL. */
 static inline BOOL heap_trap_link_ok( const struct list *link )
 {
     ULONG_PTR addr = (ULONG_PTR)link;
 
-#ifdef _WIN64
-    if (addr >> 47) return FALSE;
-#endif
-    return addr && !(addr % sizeof(void *));
+    return addr && !(addr % sizeof(void *)) && addr <= heap_trap_user_top();
 }
 
 /* A free list's entry as a search passes it, with what it reads anyway: a
@@ -2113,9 +2151,28 @@ static SUBHEAP *create_subheap( struct heap *heap, DWORD flags, SIZE_T total_siz
 }
 
 
+/* HEAPTRAP: a free list cut short before a bad entry. The last good entry
+ * the search passed (last, or its list's head) is linked to the head of the
+ * next list, both of them known whole: the bad entry and the rest of its
+ * list are left out for good, a leak, and every list after stays as it was.
+ * Breaking off the search instead (the first take) made each later search
+ * meet the same entry and make a new subheap, growing until memory ran out
+ * Returns where the search goes on. */
+static struct list *heap_trap_cut( struct heap *heap, struct entry *head, struct entry *last )
+{
+    unsigned int index = head - heap->free_lists;
+    struct entry *next = index + 1 < FREE_LIST_COUNT ? &heap->free_lists[index + 1] : &heap->free_lists[0];
+
+    last->entry.next = &next->entry;
+    next->entry.prev = &last->entry;
+    HEAP_TRAP_COUNT_UP( lists_cut );
+    return &last->entry;
+}
+
 static struct block *find_free_block( struct heap *heap, ULONG flags, SIZE_T block_size )
 {
-    struct list *ptr = &find_free_list( heap, block_size, FALSE )->entry;
+    struct entry *head = find_free_list( heap, block_size, FALSE ), *last = head;
+    struct list *ptr = &head->entry;
     struct entry *entry;
     struct block *block;
     SIZE_T total_size;
@@ -2128,23 +2185,34 @@ static struct block *find_free_block( struct heap *heap, ULONG flags, SIZE_T blo
         entry = LIST_ENTRY( ptr, struct entry, entry );
         block = &entry->block;
         /* HEAPTRAP: an entry whose link on cannot be followed, or one about to
-         * be taken whose links are bad, ends the search, and the block comes
-         * from new memory (one run failed following two floats 1.0) */
+         * be taken whose links are bad, is cut off with the rest of its list,
+         * and the search goes on with the next list (one run failed
+         * following two floats 1.0) */
         if (!heap_trap_entry_ok( entry ))
         {
             heap_trap_unlink( heap, entry, NULL, __func__ );
-            break;
+            ptr = heap_trap_cut( heap, head, last );
+            continue;
         }
-        if (block_get_flags( block ) == BLOCK_FLAG_FREE_LINK) continue;
+        if (block_get_flags( block ) == BLOCK_FLAG_FREE_LINK)
+        {
+            if (entry >= heap->free_lists && entry < heap->free_lists + FREE_LIST_COUNT) head = entry;
+            last = entry;
+            continue;
+        }
         if (block_get_size( block ) >= block_size)
         {
             if (!subheap_commit( heap, block_get_subheap( heap, block ), block, block_size )) return NULL;
-            if (!heap_trap_unlink( heap, entry, NULL, __func__ )) break;
+            if (!heap_trap_unlink( heap, entry, NULL, __func__ ))
+            {
+                ptr = heap_trap_cut( heap, head, last );
+                continue;
+            }
             list_remove( &entry->entry );
             return block;
         }
+        last = entry;
     }
-    if (ptr) HEAP_TRAP_COUNT_UP( lists_cut );
 
     /* make sure we can fit the block and a free entry at the end */
     total_size = sizeof(SUBHEAP) + block_size + sizeof(struct entry);
