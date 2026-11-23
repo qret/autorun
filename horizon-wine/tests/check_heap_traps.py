@@ -15,6 +15,12 @@ already (refused, FALSE), and a free block's broken links before it leaves its
 list. A heap used at random, with and without the heap flags, stays whole and
 says nothing; a line is said 16 times, then at 32, 64...
 
+Each line goes to the log by __wine_dbg_write, not as an ERR: the heap
+channel is off here (flags 0), as an earlier build's logs say it may be on the console
+and an ERR says nothing. The traps' counts
+(wine_nx_heap_traps) say what they looked at, and the runtime's [HEAPTRAP]
+line made of them (dlls/ntdll/unix/horizon_heap_traps.h) says them right.
+
 Then each of a few mutants of that code must fail the same test."""
 from pathlib import Path
 import os
@@ -24,6 +30,7 @@ import tempfile
 
 root = Path(__file__).resolve().parents[2]
 heap = (root / 'dlls/ntdll/heap.c').read_text()
+header = (root / 'dlls/ntdll/unix/horizon_heap_traps.h').read_text()
 
 # Where the code sits: the traps on the paths they guard.
 start = heap.index('/* HeapCompatibilityInformation values */')
@@ -43,7 +50,7 @@ def function(source, name):
 
 
 free = function(region, 'BOOLEAN WINAPI DECLSPEC_HOTPATCH RtlFreeHeap')
-assert free.index('const void *fp = __builtin_frame_address( 0 );') < free.index('heap_trap_self_test( fp );') < \
+assert free.index('const void *fp = __builtin_frame_address( 0 );') < free.index('heap_trap_origin( fp, nth );') < \
     free.index('unsafe_block_from_ptr( heap, heap_flags, ptr, fp, __func__ )') < \
     free.index('heap_delay_free( heap, heap_flags, freed = block, fp )') < \
     free.index('heap_free_block_lfh( heap, heap_flags, block, fp )) == STATUS_INVALID_PARAMETER') < \
@@ -97,6 +104,8 @@ static PEB test_peb;
 #define NtCurrentTeb() (&test_teb)
 #define ARRAY_SIZE(x) (sizeof(x) / sizeof((x)[0]))
 
+TRAPS_COUNTS_H
+
 static char logged[1 << 20];
 static void test_log( const char *function, const char *format, ... )
 {
@@ -108,7 +117,22 @@ static void test_log( const char *function, const char *format, ... )
     vsnprintf( logged + used, sizeof(logged) - used, format, args );
     va_end( args );
 }
-#define ERR(...) test_log( __func__, __VA_ARGS__ )
+/* The heap channel as an earlier build may have had it on the console: off. An ERR says
+ * nothing; the traps' lines go by __wine_dbg_write. */
+struct __wine_debug_channel { unsigned char flags; char name[15]; };
+static struct __wine_debug_channel __wine_dbch_heap = { 0, "heap" };
+#define ERR(...) do { if (__wine_dbch_heap.flags & 2) test_log( __func__, __VA_ARGS__ ); } while (0)
+static unsigned int dbg_writes;
+static int __wine_dbg_write( const char *str, unsigned int len )
+{
+    size_t used = strlen( logged );
+
+    assert( len && str[len - 1] == '\n' && used + len < sizeof(logged) );
+    memcpy( logged + used, str, len );
+    logged[used + len] = 0;
+    dbg_writes++;
+    return len;
+}
 #define WARN(...) do { } while (0)
 #define TRACE(...) do { } while (0)
 #define TRACE_ON(channel) 0
@@ -364,7 +388,9 @@ int main( void )
     static struct list loop = { &loop, &loop };
     void *frames[8], *ptrs[4], *x, *y, *z;
     const void *ret0, *ret1, *first_from;
-    HANDLE h1, h2, h3, h4, h5, h6, h7, h8;
+    HANDLE h0, h1, h2, h3, h4, h5, h6, h7, h8;
+    char line[512];
+    unsigned int lines;
     DWORD *words;
     int i;
 
@@ -391,16 +417,33 @@ int main( void )
     heap_trap_callers( (char *)test_teb.DeallocationStack - 64, &ret0, &ret1 );
     assert( !ret0 && !ret1 );
 
-    /* The process heap, without the flags: armed, and the game's first free. */
+    /* The process heap, without the flags: the game's first free, the
+     * self-test, through __wine_dbg_write with the heap channel off. */
     h1 = create( 0 );
     ptrs[0] = alloc( h1, 0x100 );
     ptrs[1] = alloc( h1, 0x100 );
     ptrs[2] = alloc( h1, 0x100 );
     begin();
     assert( game_free( h1, ptrs[1] ) );
-    say( "HEAPTRAP armed: this ntdll.dll checks the heap; process heap " );
-    say( "no delayed free (no free check)" );
-    say( fmt( "HEAPTRAP self-test: the game's first free comes from %s (ret0 ", exe( called_from ) ) );
+    say( fmt( "0038:err:heap:heap_trap_origin HEAPTRAP self-test: free #1 is the first from the game's image: %s, "
+              "by ret1 (ret0 ", exe( called_from ) ) );
+    assert( wine_nx_heap_traps.frees == 1 && wine_nx_heap_traps.looked == 1 && wine_nx_heap_traps.game_ret1 == 1 );
+    assert( wine_nx_heap_traps.first_game == (unsigned int)((const char *)called_from - __executable_start) + 1 );
+    assert( wine_nx_heap_traps.heap_flags == ((struct heap *)h1)->flags );
+    assert( wine_nx_heap_traps.version == HEAP_TRAPS_VERSION && wine_nx_heap_traps.channel == &__wine_dbch_heap.flags );
+
+    /* The 4096th free: the traps say they are in, with what they looked at. */
+    h0 = create( 0 );
+    for (i = 4095 - wine_nx_heap_traps.frees; i > 0; i--) assert( RtlFreeHeap( h0, 0, alloc( h0, 0x30 ) ) );
+    begin();
+    assert( RtlFreeHeap( h0, 0, alloc( h0, 0x30 ) ) );
+    say( fmt( "0038:err:heap:heap_trap_armed HEAPTRAP armed: this ntdll.dll checks the heap; free #4096; "
+              "process heap %p flags 0x2, no delayed free (no free check); 4096 frees looked at, 1+4095 from the "
+              "game's image; checked: ring 0, tail 0, lfh-free ", h1 ) );
+    say( "; fired 0; heap channel 0" );
+    assert( traps( "HEAPTRAP armed" ) == 1 );
+    assert( wine_nx_heap_traps.lfh_frees + wine_nx_heap_traps.list_frees == 4096 );
+    assert( wine_nx_heap_traps.lfh_frees && wine_nx_heap_traps.lfh_free_checked && wine_nx_heap_traps.lfh_take_checked );
 
     /* A second free of a free block: refused, said with who freed it. */
     begin();
@@ -504,6 +547,8 @@ int main( void )
     say( fmt( "freed by tid 0038 %s (ret0 ", exe( first_from ) ) );
     say( "head aaaaaaaa aaaaaaaa aaaaaaaa aaaaaaaa" );
     assert( traps( "HEAPTRAP uaf-write" ) == 1 );
+    /* 1024 wait in the ring: those past it left, looked at */
+    assert( wine_nx_heap_traps.ring_frees == 1102 && wine_nx_heap_traps.ring_checked == 1102 - 1024 );
 
     /* A block queued twice (its header put back as in use between): the
      * second leaves the ring with a changed header and stays unfreed, so its
@@ -534,6 +579,7 @@ int main( void )
     begin();
     assert( game_free( h4, x ) );
     say_not( "HEAPTRAP" );
+    assert( wine_nx_heap_traps.tail_checked >= 2 );
 
     /* A free block's broken link, before it leaves its list to be handed out... */
     h5 = create( 0 );
@@ -560,6 +606,7 @@ int main( void )
     say( fmt( "HEAPTRAP unlink #2 heap %p block %p type 0x46 flags 0x1 size 0x", h6, BLOCK( ptrs[0] ) ) );
     say( ": prev does not point back; data " );
     say( "; in heap_free_block" );
+    assert( wine_nx_heap_traps.unlink_checked >= 2 );
 
     /* Used at random, with and without the flags: whole, and silent. */
     h7 = create( 0 );
@@ -569,10 +616,38 @@ int main( void )
     workload( h8, 2 );
     say_not( "HEAPTRAP" );
     say_not( ":err:" );
+    assert( wine_nx_heap_traps.large_frees && wine_nx_heap_traps.list_frees );
+
+    /* The runtime's line: the counts as they are, every trap that fired by
+     * its name, the lines written -- each of them one __wine_dbg_write. */
+    mark = logged;
+    lines = traps( ":err:heap:" );
+    assert( lines == wine_nx_heap_traps.lines && lines == dbg_writes );
+    assert( heap_traps_format( &wine_nx_heap_traps, line, sizeof(line) ) == (int)strlen( line ) );
+    if (!strstr( line, fmt( "[HEAPTRAP] frees=%u (large=%u ring=%u lfh=%u lists=%u) looked=%u game=%u+%u (first exe+%#x) "
+                            "checked: ring=%u tail=%u lfh_free=%u lfh_take=%u unlink=%u; fired=%u",
+                            wine_nx_heap_traps.frees, wine_nx_heap_traps.large_frees, wine_nx_heap_traps.ring_frees,
+                            wine_nx_heap_traps.lfh_frees, wine_nx_heap_traps.list_frees, wine_nx_heap_traps.looked,
+                            wine_nx_heap_traps.game_ret1, wine_nx_heap_traps.game_ret0, wine_nx_heap_traps.first_game - 1,
+                            wine_nx_heap_traps.ring_checked, wine_nx_heap_traps.tail_checked,
+                            wine_nx_heap_traps.lfh_free_checked, wine_nx_heap_traps.lfh_take_checked,
+                            wine_nx_heap_traps.unlink_checked, 3 + 41 + 2 + 1 + 1 + 1 + 1 + 2 ) ) ||
+        !strstr( line, fmt( " double-free=3 bad-pointer=41 uaf-write=2 tail=1 lfh-not-free=1 lfh-bit=1 lfh-foreign=1 "
+                            "unlink=2; lines=%u; process heap flags=0x2; heap channel=0", lines ) ))
+    {
+        fprintf( stderr, "the [HEAPTRAP] line: %s\n", line );
+        exit( 1 );
+    }
+    /* cut to the buffer, still a string, at its end and early on */
+    i = strlen( line );
+    assert( heap_traps_format( &wine_nx_heap_traps, line, i - 4 ) == i - 5 && strlen( line ) == (size_t)i - 5 );
+    assert( heap_traps_format( &wine_nx_heap_traps, line, 40 ) == 39 && strlen( line ) == 39 );
+    assert( !heap_traps_format( NULL, line, sizeof(line) ) );
 
     assert( !RtlDestroyHeap( h3 ) && !RtlDestroyHeap( h8 ) && !lock_depth );
     if (getenv( "HEAP_TRAPS_LOG" )) fputs( logged, stdout );
-    puts( "heap traps: frame walk, armed, self-test, double free (free, in the ring, two owners), bad pointer, "
+    puts( "heap traps: frame walk, self-test, armed at the 4096th free, counts and the [HEAPTRAP] line, "
+          "lines with the heap channel off, double free (free, in the ring, two owners), bad pointer, "
           "line limit, LFH (not free, foreign group, bit free), ring exit (written, header), tail, unlink, "
           "random use passed" );
     return 0;
@@ -580,10 +655,10 @@ int main( void )
 '''
 
 
-def build_source(text):
+def build_source(text, traps_header=header):
     # A string's address is no constant initializer for the host's compiler.
     text = text.replace('(DWORD_PTR)(__FILE__ ": main process heap section")', '0')
-    return fixture.replace('REGION', text)
+    return fixture.replace('TRAPS_COUNTS_H', traps_header).replace('REGION', text)
 
 
 # Each mutant takes one trap away (or one guard of it), and the test must
@@ -616,7 +691,26 @@ mutants = [
     ('every line is said', 'return count <= 16 || !(count & (count - 1)) ? count : 0;', 'return count;'),
     ('the frame walk reads below its frame', 'next <= frame || ', ''),
     ('the frame walk reads past the stack', 'next + 2 * sizeof(void *) > high', '0'),
-    ('no self-test line', 'if (heap_trap_exe_offset( ret1 ) >= 0)', 'if (0)'),
+    ('no self-test line',
+     'if (!__sync_bool_compare_and_swap( &wine_nx_heap_traps.first_game, 0, (unsigned int)offset + 1 )) return;',
+     'return;'),
+    # the lines whatever the heap channel says,
+    # and the counts the runtime's [HEAPTRAP] line is made of
+    ('a line asks the heap channel', '    __wine_dbg_write( buffer, len );\n', '    ERR( "%s", buffer );\n'),
+    ('frees not counted', '    __atomic_store_n( &wine_nx_heap_traps.frees, nth, __ATOMIC_RELAXED );\n', ''),
+    ('armed at the first free again', 'if (nth == HEAP_TRAP_ARMED_AT || nth == 1 << 20)', 'if (nth == 1 || nth == 1 << 20)'),
+    ('a ring exit not counted', '    HEAP_TRAP_COUNT_UP( ring_checked );\n', ''),
+    ('a group block taken not counted', '    HEAP_TRAP_COUNT_UP( lfh_take_checked );\n', ''),
+    ('a large free not counted', '        HEAP_TRAP_COUNT_UP( large_frees );\n', ''),
+    ('a line not counted', '    __atomic_add_fetch( &wine_nx_heap_traps.lines, 1, __ATOMIC_RELAXED );\n', ''),
+]
+
+# ...and of the runtime's line (unix/horizon_heap_traps.h)
+header_mutants = [
+    ('the line says the lookups for the frees',
+     '__atomic_load_n( &traps->frees, __ATOMIC_RELAXED ),', '__atomic_load_n( &traps->looked, __ATOMIC_RELAXED ),'),
+    ('the line leaves out the traps that fired', '        if (count) len += snprintf(', '        if (0) len += snprintf('),
+    ('the line runs past its buffer', '    return (unsigned int)len >= size ? (int)size - 1 : len;', '    return len;'),
 ]
 
 compiler = os.environ.get('CC', 'clang')
@@ -657,7 +751,20 @@ with tempfile.TemporaryDirectory() as temp:
                         or 'Assertion' in line or 'ERROR: AddressSanitizer' in line or 'runtime error' in line),
                        f'exit {rc}')
             print(f'caught: {what} -- {why.strip()[:150]}')
-    print(f'mutants caught: {caught} of {len(mutants)}')
-    if caught != len(mutants):
+    for i, (what, old, new) in enumerate(header_mutants):
+        assert header.count(old) == 1, f'mutant "{what}": {old!r} is not in horizon_heap_traps.h once'
+        rc, out = run(build_source(region, header.replace(old, new)), f'header_mutant{i}')
+        if rc == 'build':
+            sys.exit(f'FAIL: mutant "{what}" does not build:\n{out}')
+        if rc == 0:
+            print(f'MISSED: mutant "{what}" passes the test')
+        else:
+            caught += 1
+            why = next((line for line in out.splitlines() if 'missing in the log' in line or 'should not be' in line
+                        or 'Assertion' in line or 'ERROR: AddressSanitizer' in line or 'runtime error' in line
+                        or '[HEAPTRAP] line' in line), f'exit {rc}')
+            print(f'caught: {what} -- {why.strip()[:150]}')
+    print(f'mutants caught: {caught} of {len(mutants) + len(header_mutants)}')
+    if caught != len(mutants) + len(header_mutants):
         sys.exit('FAIL: a mutant passed')
 print('PASS heap traps')

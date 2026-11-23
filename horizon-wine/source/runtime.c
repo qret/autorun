@@ -2115,6 +2115,16 @@ static void runtime_report_memory( struct mallinfo *heap_out, unsigned long long
             if (horizon_cmem_report( pages, sizeof(pages) )) log_line( "%s", pages );
             runtime_cmem_memory_keep();
         }
+        /* And what the fork's ntdll.dll's heap traps did, from their counts
+         * (dlls/ntdll/unix/horizon_heap_traps.h): its own lines of them
+         * never reached the log. */
+        {
+            extern int horizon_heap_traps_report( char *line, size_t size ) __attribute__((weak));
+            char traps[512];
+
+            if (horizon_heap_traps_report && horizon_heap_traps_report( traps, sizeof(traps) ))
+                log_line( "%s", traps );
+        }
     }
     if (heap_out) *heap_out = heap;
     if (free_out) *free_out = heap_free;
@@ -2868,6 +2878,39 @@ static IMAGE_NT_HEADERS64 *runtime_nt_headers( void *module )
 
     if (dos->e_magic != IMAGE_DOS_SIGNATURE) return NULL;
     return (IMAGE_NT_HEADERS64 *)((char *)module + dos->e_lfanew);
+}
+
+/* Whether the image at module is the file at path: the same section table and
+ * size of image. Wine maps its builtin of the same name in place of a Wine
+ * builtin it is given (dlls/ntdll/unix/loader.c, load_builtin), and an early build ran
+ * the DLL repository's ntdll.dll while the log named the fork's
+ * The section table is the build's layout, and the
+ * ARM64X fixups of the headers leave it as it is. */
+static int runtime_image_is_file( void *module, const char *path, unsigned int *mapped_size,
+                                  unsigned int *file_size )
+{
+    const IMAGE_NT_HEADERS64 *nt = runtime_nt_headers( module ), *file_nt;
+    unsigned char header[4096];
+    const IMAGE_DOS_HEADER *dos = (const IMAGE_DOS_HEADER *)header;
+    size_t got, table;
+    FILE *file;
+
+    *mapped_size = nt ? nt->OptionalHeader.SizeOfImage : 0;
+    *file_size = 0;
+    if (!nt || !(file = fopen( path, "rb" ))) return 0;
+    got = fread( header, 1, sizeof(header), file );
+    fclose( file );
+    if (got < sizeof(*dos) || dos->e_magic != IMAGE_DOS_SIGNATURE || dos->e_lfanew <= 0 ||
+        (size_t)dos->e_lfanew + sizeof(*file_nt) > got)
+        return 0;
+    file_nt = (const IMAGE_NT_HEADERS64 *)(header + dos->e_lfanew);
+    *file_size = file_nt->OptionalHeader.SizeOfImage;
+    table = file_nt->FileHeader.NumberOfSections * sizeof(IMAGE_SECTION_HEADER);
+    if (file_nt->FileHeader.NumberOfSections != nt->FileHeader.NumberOfSections ||
+        file_nt->FileHeader.SizeOfOptionalHeader != nt->FileHeader.SizeOfOptionalHeader ||
+        (const unsigned char *)IMAGE_FIRST_SECTION( file_nt ) + table > header + got)
+        return 0;
+    return *file_size == *mapped_size && !memcmp( IMAGE_FIRST_SECTION( file_nt ), IMAGE_FIRST_SECTION( nt ), table );
 }
 
 static unsigned int map_pe_image( const char *path, void **module, SIZE_T *view_size )
@@ -4343,7 +4386,7 @@ static NTSTATUS runtime_prepare_arm64ec(void)
     const char *cpu_module = !runtime_fex ? "winebox64ec.dll" :
                              runtime_fex_arm64ec_fork ? RUNTIME_FEX_ARM64EC_FORK_DLL : "libarm64ecfex.dll";
     unsigned int i;
-    int fork;
+    int fork, took_fork = 0;
     UNICODE_STRING value = {0};
     HMODULE ntdll = NULL;
     HANDLE key;
@@ -4377,6 +4420,7 @@ static NTSTATUS runtime_prepare_arm64ec(void)
         if (!status)
         {
             __atomic_fetch_or( &horizon_fork_dlls_opened, 1u << fork, __ATOMIC_RELAXED );
+            took_fork = 1;
             log_line( "[FORKDLL] ntdll.dll from fork-dlls (fork-ntdll.txt; system32/ntdll.dll, %llu bytes, build %s)",
                       horizon_fork_dlls.dlls[fork].size, horizon_fork_dlls.commit );
         }
@@ -4396,6 +4440,36 @@ static NTSTATUS runtime_prepare_arm64ec(void)
     }
     log_line( "[AMD64] ARM64EC ntdll=%p status=%08x", ntdll, status );
     if (status) return status;
+    /* That the image is the fork's file, not one Wine put in its place. */
+    if (took_fork)
+    {
+        unsigned int mapped_size, file_size;
+
+        if (runtime_image_is_file( ntdll, WINE_NX_SHARED_ROOT "/" HORIZON_FORK_DLLS_FOLDER "/system32/ntdll.dll",
+                                   &mapped_size, &file_size ))
+            log_line( "[FORKDLL] ntdll.dll at %p is the file from fork-dlls: its size of image (%#x) and sections "
+                      "are the file's", ntdll, mapped_size );
+        else
+            log_line( "[FORKDLL] the ntdll.dll at %p is not the file from fork-dlls (size of image %#x, the file's "
+                      "%#x, or other sections): another was mapped in its place, and that one runs this game",
+                      ntdll, mapped_size, file_size );
+    }
+    /* fork-ntdll.txt: whether this ntdll.dll keeps HEAPTRAP's counts, which
+     * [HEAPTRAP] lines say every ten seconds from here and when the program
+     * ends (runtime_report_memory, NtTerminateProcess). */
+    if (runtime_fork_ntdll)
+    {
+        extern int horizon_heap_traps_version(void);
+        extern int horizon_heap_traps_report( char *line, size_t size );
+        char traps[512];
+
+        if (horizon_heap_traps_version() && horizon_heap_traps_report( traps, sizeof(traps) ))
+            log_line( "[HEAPTRAP] this ntdll.dll keeps the heap traps' counts (version %d); before the program: %s",
+                      horizon_heap_traps_version(), traps + sizeof("[HEAPTRAP]") );
+        else
+            log_line( "[HEAPTRAP] this ntdll.dll keeps no heap traps' counts (%s); no [HEAPTRAP] lines follow",
+                      took_fork ? "not the fork's build" : "the DLL repository's" );
+    }
     status = init_thread_stack( teb, 0, main_image_info.MaximumStackSize, main_image_info.CommittedStackSize );
     if (status) return status;
     log_line( "[AMD64] loader ready: TEB=%p stack=%p CPU area=%p", teb, teb->Tib.StackBase,

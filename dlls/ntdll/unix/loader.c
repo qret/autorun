@@ -39,6 +39,7 @@
 # include "horizon_mman.h"
 # include "horizon_runtime_paths.h"
 # include "horizon_fork_dlls.h"
+# include "horizon_heap_traps.h"
 #else
 # include <sys/mman.h>
 #endif
@@ -1856,6 +1857,25 @@ static void redirect_ntdll_functions( HMODULE module )
 }
 
 #ifdef __SWITCH__
+/* HEAPTRAP's counts in the ntdll.dll that runs the program, when it keeps
+ * them (horizon_heap_traps.h): the fork's, for a game with fork-ntdll.txt. */
+static struct heap_traps *horizon_heap_traps;
+
+/* The [HEAPTRAP] line, or 0 when that ntdll.dll keeps no counts. The runtime
+ * writes it every ten seconds and when the program ends: it says whether the
+ * traps run and what they looked at, whatever becomes of their own lines. */
+int horizon_heap_traps_report( char *line, size_t size )
+{
+    return size ? heap_traps_format( horizon_heap_traps, line, size ) : 0;
+}
+
+/* The version of HEAPTRAP's counts the ntdll.dll that runs the program
+ * keeps, 0 when it keeps none (the DLL repository's). */
+int horizon_heap_traps_version(void)
+{
+    return horizon_heap_traps ? (int)horizon_heap_traps->version : 0;
+}
+
 NTSTATUS wine_nx_prepare_arm64ec_ntdll( HMODULE module )
 {
     static const char *names[] =
@@ -1886,6 +1906,8 @@ NTSTATUS wine_nx_prepare_arm64ec_ntdll( HMODULE module )
     redirect_ntdll_functions( module );
     shared = (void *)find_named_export( module, exports, "wine_nx_user_shared_data" );
     *shared = user_shared_data;
+    /* Only the fork's build has it (heap.c, HEAPTRAP); the DLL repository's has not. */
+    horizon_heap_traps = (struct heap_traps *)find_named_export( module, exports, "wine_nx_heap_traps" );
     if (!peb->EcCodeBitMap || !is_ec_code( (ULONG_PTR)pLdrInitializeThunk ) ||
         !is_ec_code( (ULONG_PTR)pRtlUserThreadStart ) || !is_ec_code( (ULONG_PTR)pKiUserEmulationDispatcher ))
         return STATUS_INVALID_IMAGE_FORMAT;

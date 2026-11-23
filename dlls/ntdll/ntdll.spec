@@ -1776,6 +1776,8 @@
 @ cdecl -private wine_nx_init_loader_indexes()
 # Where the runtime put KUSER_SHARED_DATA: Horizon cannot always map 0x7ffe0000.
 @ extern -private wine_nx_user_shared_data user_shared_data
+# HEAPTRAP's counts (heap.c), which the runtime writes as its [HEAPTRAP] line.
+@ extern -private wine_nx_heap_traps
 # Set by the Switch WoW64 bootstrap, which bypasses init_wow64().
 @ extern -private -arch=aarch64 pWow64PrepareForException
 @ extern -private __wine_unix_call_dispatcher

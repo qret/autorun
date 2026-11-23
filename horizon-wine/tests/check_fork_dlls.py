@@ -85,6 +85,15 @@ assert arm64ec.index('wine_nx_load_apiset_dll();') < arm64ec.index("/* The fork'
     arm64ec.index('log_line( "[AMD64] ARM64EC ntdll=%p status=%08x", ntdll, status );')
 assert 'runtime_fex_arm64ec_fork ? RUNTIME_FEX_ARM64EC_FORK_DLL : "libarm64ecfex.dll";' in arm64ec
 assert 'WCHAR cpu_name[32];' in arm64ec and len('libarm64ecfex-fork.dll') < 32
+# An early build ran the DLL repository's ntdll.dll for the fork's:
+# the loader keeps a fork module before it swaps a builtin, and the runtime
+# says whether the image it got is the fork's file.
+unix_loader = (root / 'dlls/ntdll/unix/loader.c').read_text()
+builtin = function(unix_loader, 'NTSTATUS load_builtin( struct pe_mapping_info *pe_mapping')
+assert builtin.index('horizon_fork_dlls_find_nt( &horizon_fork_dlls,') < builtin.index('return STATUS_IMAGE_ALREADY_LOADED;') < \
+    builtin.index('if (pe_mapping->image.wine_builtin)')
+assert arm64ec.index('log_line( "[AMD64] ARM64EC ntdll=%p status=%08x", ntdll, status );') < \
+    arm64ec.index('if (runtime_image_is_file( ntdll, WINE_NX_SHARED_ROOT "/" HORIZON_FORK_DLLS_FOLDER "/system32/ntdll.dll",')
 load = function(loader, 'static void load_arm64ec_module')
 assert r'WCHAR module[64] = L"C:\\windows\\system32\\xtajit64.dll";' in load
 assert len('C:\\windows\\system32\\' + 'libarm64ecfex-fork.dll') < 64
@@ -205,11 +214,13 @@ static NTSTATUS choose_ntdll(void)
     HMODULE ntdll = NULL;
     SIZE_T size;
     NTSTATUS status;
-    int fork;
+    int fork, took_fork = 0;
 
     maps = unmaps = 0;
 CHOICE
     assert( !status == (ntdll == image) );
+    /* the fork's file mapped and prepared is the one taken */
+    assert( took_fork == (!status && fork >= 0 && (horizon_fork_dlls_opened & (1u << fork))) );
     return status;
 }
 
@@ -293,6 +304,12 @@ int main( void )
         assert( horizon_fork_dlls_find_nt( &set, NT("\\??\\C:\\windows\\syswow64\\dinput8.dll.bak") ) < 0 );
         assert( horizon_fork_dlls_find_nt( &set, NT("\\??\\C:\\windows\\syswow64\\dinput.dll") ) < 0 );
         assert( horizon_fork_dlls_find_nt( &set, NT("dinput8.dll") ) < 0 );
+        /* The runtime's own map of a fork module, named by its Unix path
+         * (the fork's ntdll.dll was swapped for the DLL repository's). */
+        assert( horizon_fork_dlls_find_nt( &set, NT("sdmc:/switch/wine/fork-dlls/syswow64/dinput8.dll") ) == 1 );
+        assert( horizon_fork_dlls_find_nt( &set, NT("sdmc:/switch/wine/fork-dlls/system32/wow64.dll") ) == 0 );
+        assert( horizon_fork_dlls_find_nt( &set, NT("sdmc:/switch/wine/fork-dlls/system32/dinput8.dll") ) < 0 );
+        assert( horizon_fork_dlls_find_nt( &set, NT("sdmc:/switch/wine/drive_c/game/dinput8.dll") ) < 0 );
 #undef NT
         assert( !horizon_fork_dlls_parse( list, sizeof(list) - 1, &set ) );
     }
@@ -513,6 +530,8 @@ mutants = [
      'horizon_fork_dlls_lower( (char)c ) != *want', '(char)c != *want'),
     ('an NT name taken by its name alone', 'HEADER', "++slashes == 2) break;\n    if (slashes != 2)",
      "++slashes == 1) break;\n    if (slashes != 1)"),
+    # the fork's ntdll.dll, mapped by its Unix path, swapped for the builtin
+    ('a Unix path is no fork module', 'HEADER', " || name[start - 1] == '/')", ')'),
     ('an open that deletes counts as reading', 'HEADER', "0x00010000u /* DELETE */ | ", ''),
     ('a list without a commit is taken', 'HEADER', '    if (!set->commit[0]) goto bad;\n', ''),
     ('a module of another size is taken', 'PREPARE', ' || (unsigned long long)st.st_size != dll->size', ''),

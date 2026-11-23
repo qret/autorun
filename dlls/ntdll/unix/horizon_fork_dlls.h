@@ -177,7 +177,15 @@ static inline int horizon_fork_dlls_find( const struct horizon_fork_dlls *set, c
  * folder: such a file is swapped for the DLL repository's builtin of the same
  * name, and a fork module, which the open has already put in its place, must
  * be kept. The 32-bit dinput8.dll of an early build never ran for that: The Wolf Among Us
- * died at the same dinput8.dll+0xbff8 as before its fix. */
+ * died at the same dinput8.dll+0xbff8 as before its fix.
+ *
+ * The runtime maps system32's ntdll.dll from fork-dlls by its Unix path
+ * (runtime.c, map_pe_image), and the section has that path for a name:
+ * sdmc:/switch/wine/fork-dlls/system32/ntdll.dll. With backslashes alone
+ * ending a folder, the ntdll.dll with the heap traps never ran either: Wine
+ * mapped the DLL repository's in its place, which its crash at that one's
+ * ntdll+0x9B88C and the traps' silence showed. A
+ * slash ends a folder as well. */
 static inline int horizon_fork_dlls_find_nt( const struct horizon_fork_dlls *set, const unsigned short *name,
                                              size_t len )
 {
@@ -186,7 +194,7 @@ static inline int horizon_fork_dlls_find_nt( const struct horizon_fork_dlls *set
 
     if (!set || !set->count || !name) return -1;
     for (start = len; start; start--)
-        if (name[start - 1] == '\\' && ++slashes == 2) break;
+        if ((name[start - 1] == '\\' || name[start - 1] == '/') && ++slashes == 2) break;
     if (slashes != 2) return -1;
     for (i = 0; i < set->count; i++)
     {
