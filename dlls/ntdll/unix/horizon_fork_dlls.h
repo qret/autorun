@@ -192,14 +192,24 @@ static inline int horizon_fork_dlls_find_nt( const struct horizon_fork_dlls *set
     size_t start, slashes = 0;
     unsigned int i;
 
+    int unix_name = 0;
+
     if (!set || !set->count || !name) return -1;
     for (start = len; start; start--)
         if ((name[start - 1] == '\\' || name[start - 1] == '/') && ++slashes == 2) break;
     if (slashes != 2) return -1;
+    unix_name = name[start - 1] == '/';
     for (i = 0; i < set->count; i++)
     {
         const char *want = set->dlls[i].path;
         size_t at = start;
+
+        /* By its Unix path only ntdll.dll, for now: every fork module
+         * opened so never ran before -- combase.dll, dinput8.dll, dinput.dll
+         * and wow64.dll were the DLL repository's all along (an earlier review,
+         * -- and letting them run at last is a change for every
+         * game, to be made and tested apart. */
+        if (unix_name && strcmp( want, "system32/ntdll.dll" )) continue;
 
         while (*want && at < len)
         {

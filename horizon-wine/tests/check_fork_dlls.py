@@ -304,12 +304,21 @@ int main( void )
         assert( horizon_fork_dlls_find_nt( &set, NT("\\??\\C:\\windows\\syswow64\\dinput8.dll.bak") ) < 0 );
         assert( horizon_fork_dlls_find_nt( &set, NT("\\??\\C:\\windows\\syswow64\\dinput.dll") ) < 0 );
         assert( horizon_fork_dlls_find_nt( &set, NT("dinput8.dll") ) < 0 );
-        /* The runtime's own map of a fork module, named by its Unix path
-         * (the fork's ntdll.dll was swapped for the DLL repository's). */
-        assert( horizon_fork_dlls_find_nt( &set, NT("sdmc:/switch/wine/fork-dlls/syswow64/dinput8.dll") ) == 1 );
-        assert( horizon_fork_dlls_find_nt( &set, NT("sdmc:/switch/wine/fork-dlls/system32/wow64.dll") ) == 0 );
+        /* By its Unix path only system32/ntdll.dll is a fork module, for now
+         * the others never ran so and are left as they were. */
+        assert( horizon_fork_dlls_find_nt( &set, NT("sdmc:/switch/wine/fork-dlls/syswow64/dinput8.dll") ) < 0 );
+        assert( horizon_fork_dlls_find_nt( &set, NT("sdmc:/switch/wine/fork-dlls/system32/wow64.dll") ) < 0 );
         assert( horizon_fork_dlls_find_nt( &set, NT("sdmc:/switch/wine/fork-dlls/system32/dinput8.dll") ) < 0 );
         assert( horizon_fork_dlls_find_nt( &set, NT("sdmc:/switch/wine/drive_c/game/dinput8.dll") ) < 0 );
+        /* ...and system32/ntdll.dll is (it was swapped for the DLL
+         * repository's), by its Unix path as by an NT one. */
+        {
+            static const char list3[] = "commit ab\nsystem32/wow64.dll 4096 fex\nsystem32/ntdll.dll 4096\n";
+            assert( !horizon_fork_dlls_parse( list3, sizeof(list3) - 1, &set ) );
+            assert( horizon_fork_dlls_find_nt( &set, NT("sdmc:/switch/wine/fork-dlls/system32/ntdll.dll") ) == 1 );
+            assert( horizon_fork_dlls_find_nt( &set, NT("sdmc:/switch/wine/fork-dlls/system32/wow64.dll") ) < 0 );
+            assert( horizon_fork_dlls_find_nt( &set, NT("\\??\\C:\\windows\\system32\\ntdll.dll") ) == 1 );
+        }
 #undef NT
         assert( !horizon_fork_dlls_parse( list, sizeof(list) - 1, &set ) );
     }
@@ -532,6 +541,9 @@ mutants = [
      "++slashes == 1) break;\n    if (slashes != 1)"),
     # the fork's ntdll.dll, mapped by its Unix path, swapped for the builtin
     ('a Unix path is no fork module', 'HEADER', " || name[start - 1] == '/')", ')'),
+    ('every fork module by its Unix path (before: ntdll.dll only)', 'HEADER',
+     'if (unix_name && strcmp( want, "system32/ntdll.dll" )) continue;',
+     'if (unix_name && 0 && strcmp( want, "system32/ntdll.dll" )) continue;'),
     ('an open that deletes counts as reading', 'HEADER', "0x00010000u /* DELETE */ | ", ''),
     ('a list without a commit is taken', 'HEADER', '    if (!set->commit[0]) goto bad;\n', ''),
     ('a module of another size is taken', 'PREPARE', ' || (unsigned long long)st.st_size != dll->size', ''),
