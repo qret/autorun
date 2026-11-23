@@ -289,13 +289,15 @@ void launcher_forwarder_update_all( struct ui *ui, const struct wine_nx_launcher
     if (options->restart_program && options->forwarders_rebuilt && options->forwarders_rebuilt())
     {
         ui_message( ui, "Forwarders updated",
-                    "Autorun's HOME Menu entries no longer record gameplay video, which gives games 96 MB more "
-                    "memory. Screenshots still work.\n\nAutorun now starts again to use it." );
+                    "Autorun's HOME Menu entries were rebuilt: they do not record gameplay video, which gives games "
+                    "96 MB more memory, and Autorun gives the system three times the room it keeps for a game's "
+                    "memory mappings. Screenshots still work.\n\nAutorun now starts again to use it." );
         options->restart_program();  /* returns only when it could not */
     }
     if (options->forwarders_rebuilt && options->forwarders_rebuilt())
         ui_message( ui, "Forwarders updated",
-                    "Autorun's HOME Menu entries no longer record gameplay video, which gives games 96 MB more "
-                    "memory. Screenshots still work.\n\nStart Autorun again from the HOME Menu to use it." );
+                    "Autorun's HOME Menu entries were rebuilt: they do not record gameplay video, which gives games "
+                    "96 MB more memory, and Autorun gives the system three times the room it keeps for a game's "
+                    "memory mappings. Screenshots still work.\n\nStart Autorun again from the HOME Menu to use it." );
     ui_start_screen( ui );
 }
