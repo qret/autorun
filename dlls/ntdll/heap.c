@@ -1356,7 +1356,10 @@ static void DECLSPEC_NOINLINE heap_owner_free( const struct block *block, const 
  * exception): the thread's CpuStateFrame is EmulatorData[0] of its CPU area,
  * and State.xmm is laid out as SSE on a host without SVE256, as the Switch is
  * (HEAP_TRAP_FEX_XMM6, which tests/check_heap_traps.py checks against FEX's
- * CoreState.h).
+ * CoreState.h). Box64 (winebox64ec, ThreadInit) keeps a thread of its own in
+ * EmulatorData[0] and leaves [1] empty; FEX keeps its InternalThreadState in
+ * [1], the frame lies inside it and points back to it (Core.cpp, CreateThread:
+ * CurrentFrame->Thread). Only such a frame is read; any other says "-".
  *
  * Reading the line: q6 not 1.5 in the thunk means xmm6 was wrong in the x64
  * code before the call; FEX's state xmm6 the same wrong value means it came
@@ -1376,6 +1379,8 @@ static void DECLSPEC_NOINLINE heap_owner_free( const struct block *block, const 
 #define HEAP_TRAP_XMM6_HUGE   ((SIZE_T)256 << 20)
 #define HEAP_TRAP_XMM6_SITES  64
 #define HEAP_TRAP_FEX_XMM6    0x220   /* offsetof(CpuStateFrame, State.xmm.sse.data[6]) */
+#define HEAP_TRAP_FEX_THREAD  0x5e0   /* offsetof(CpuStateFrame, Thread) */
+#define HEAP_TRAP_FEX_SPAN    0x10000 /* the frame lies this near its InternalThreadState */
 #define HEAP_TRAP_THUNK_Q6    0xa0    /* the thunk's q6 lies this far below its frame record */
 
 static struct { LONG site, count; } heap_trap_xmm6_sites[HEAP_TRAP_XMM6_SITES];
@@ -1461,6 +1466,21 @@ static const char *heap_trap_double( ULONG64 bits, char *buffer, size_t size )
     return buffer;
 }
 
+/* FEX's State.xmm[6] of this thread, or NULL when the CPU area holds no FEX
+ * thread (Box64's, none yet). Nothing is read before EmulatorData[1] and the
+ * frame are known to be FEX's pair. */
+static const ULONG64 *heap_trap_fex_xmm6( void )
+{
+    const CHPE_V2_CPU_AREA_INFO *area = NtCurrentTeb()->ChpeV2CpuAreaInfo;
+    const char *frame, *thread;
+
+    if (!area || !(frame = area->EmulatorData[0]) || !(thread = area->EmulatorData[1])) return NULL;
+    /* unsigned: a frame below the thread is as far as one past its span */
+    if (((ULONG_PTR)frame % 64) || (ULONG_PTR)(frame - thread) >= HEAP_TRAP_FEX_SPAN) return NULL;
+    if (*(const char * const *)(frame + HEAP_TRAP_FEX_THREAD) != thread) return NULL;
+    return (const ULONG64 *)(frame + HEAP_TRAP_FEX_XMM6);
+}
+
 /* RtlReAllocateHeap's caller, when it is the game's x64 code: what xmm6 was. */
 static void DECLSPEC_NOINLINE heap_trap_xmm6( const void *fp, const void *ptr, SIZE_T old_size, SIZE_T size )
 {
@@ -1468,8 +1488,7 @@ static void DECLSPEC_NOINLINE heap_trap_xmm6( const void *fp, const void *ptr, S
     const char *low = NtCurrentTeb()->DeallocationStack ? NtCurrentTeb()->DeallocationStack : tib->StackLimit;
     const char *high = tib->StackBase, *frame = fp, *thunk;
     const char *kind = size > HEAP_TRAP_XMM6_HUGE ? "past 256 MB" : "no growth";
-    const CHPE_V2_CPU_AREA_INFO *area;
-    const ULONG64 *q, *state = NULL;
+    const ULONG64 *q, *state;
     unsigned int at[HEAP_OWNER_DEPTH], count, i;
     char where[64], q6[32], q7[32], s6[32], rest[8 * 17 + 1], fex[96];
 
@@ -1498,10 +1517,7 @@ static void DECLSPEC_NOINLINE heap_trap_xmm6( const void *fp, const void *ptr, S
     for (i = 0; i < 8; i++)
         snprintf( rest + 17 * i, sizeof(rest) - 17 * i, "%016llx%s", (unsigned long long)q[4 + 2 * i],
                   i < 7 ? " " : "" );
-    if ((area = NtCurrentTeb()->ChpeV2CpuAreaInfo) && area->EmulatorData[0] &&
-        !((ULONG_PTR)area->EmulatorData[0] % 64))
-        state = (const ULONG64 *)((const char *)area->EmulatorData[0] + HEAP_TRAP_FEX_XMM6);
-    if (state)
+    if ((state = heap_trap_fex_xmm6()))
         snprintf( fex, sizeof(fex), "%s [%016llx %016llx]", heap_trap_double( state[0], s6, sizeof(s6) ),
                   (unsigned long long)state[1], (unsigned long long)state[0] );
     else snprintf( fex, sizeof(fex), "-" );

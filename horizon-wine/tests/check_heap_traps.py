@@ -38,7 +38,9 @@ most threads reallocated at.
 HEAPTRAP xmm6. The game's realloc to no more than the
 block holds, or to past 256 MB, says the x64 caller's xmm6-xmm15 as the
 ARM64EC entry thunk saved them below its frame record, and FEX's State.xmm[6]
-from the thread's CPU area. Here a thunk's frame is laid out by hand on the
+from the thread's CPU area -- only when the area holds FEX's thread, the frame in
+EmulatorData[0] inside and pointing back to the InternalThreadState in [1]
+(Box64 leaves [1] empty: "-"). Here a thunk's frame is laid out by hand on the
 stack, with the thunk's code as clang emits it (heap.o's entry thunks); the
 lines come by the game's site (four, then 8, 16...), a frame that is no thunk
 is said once, and the [HEAPTRAP] line counts them. With FEX's source
@@ -557,7 +559,11 @@ int GAME main( void )
         static const DWORD other[] = { 0xd503201f, 0xd503201f, 0xd503201f, 0xd503201f, 0xd503201f, 0xd503201f,
                                        0xd503201f, 0xd503201f, 0xd503201f, 0xd503201f, 0xd503201f, 0xd63f0120,
                                        0xd503201f };
-        static ULONG64 state[0x400 / 8 + 8] __attribute__((aligned(64)));
+        /* FEX's InternalThreadState, its CpuStateFrame at +0xc0 pointing back
+         * (FEXCore Core.cpp, CreateThread); Box64's own thread */
+        static ULONG64 fex_thread[0x2000 / 8] __attribute__((aligned(64)));
+        static ULONG64 box64_thread[0x240 / 8] __attribute__((aligned(64)));
+        ULONG64 *state = fex_thread + 0xc0 / 8;
         CHPE_V2_CPU_AREA_INFO area = { 0 };
         ULONG64 stack[64] __attribute__((aligned(16)));
         char buffer[48], expect[512];
@@ -612,8 +618,10 @@ int GAME main( void )
          * FEX's State.xmm[6] */
         test_teb.ChpeV2CpuAreaInfo = &area;
         area.EmulatorData[0] = state;
+        area.EmulatorData[1] = fex_thread;
         state[0x220 / 8] = 0x3ff8000000000000ull;
         state[0x220 / 8 + 1] = 0x77;
+        state[0x5e0 / 8] = (ULONG_PTR)fex_thread;
         begin();
         XMM6_FRAME( &thunk[8], xmm6_inner, xmm6_outer );
         heap_trap_xmm6( stack, (void *)0x1234, 0x50, 0x50 );
@@ -641,14 +649,67 @@ int GAME main( void )
         heap_trap_xmm6( stack, (void *)0x5678, 0x8, 0x8 );
         say( fmt( "HEAPTRAP xmm6 #1 realloc 0x5678 0x8 -> 0x8 (no growth) at %s: q6=1.5", exe( xmm6_inner ) ) );
         assert( wine_nx_heap_traps.xmm6_sites == 2 );
-        /* FEX's state not where it should be: not read */
+        /* FEX's state not where it should be, unaligned (its back pointer
+         * where it would be): not read */
         area.EmulatorData[0] = (char *)state + 8;
+        state[(8 + 0x5e0) / 8] = (ULONG_PTR)fex_thread;
         heap_trap_xmm6( stack, (void *)0x5678, 0x8, 0x8 );
         say( "HEAPTRAP xmm6 #2 realloc 0x5678 0x8 -> 0x8 (no growth) at " );
         say( "; FEX state xmm6=-\n" );
+        state[(8 + 0x5e0) / 8] = 0;
         test_teb.ChpeV2CpuAreaInfo = NULL;
         heap_trap_xmm6( stack, (void *)0x5678, 0x8, 0x8 );
         say( "HEAPTRAP xmm6 #3 realloc 0x5678 0x8 -> 0x8 (no growth) at " );
+        /* Whose thread the CPU area holds, each case its site's first line: the
+         * table and the counts are put back for what follows. */
+        {
+            char was_sites[sizeof(heap_trap_xmm6_sites)];
+            unsigned int was_seen = wine_nx_heap_traps.xmm6_seen, was_framed = wine_nx_heap_traps.xmm6_framed;
+            unsigned int was_count = wine_nx_heap_traps.xmm6_sites;
+
+            memcpy( was_sites, heap_trap_xmm6_sites, sizeof(was_sites) );
+#define XMM6_FEX( said ) do { \
+                memset( heap_trap_xmm6_sites, 0, sizeof(heap_trap_xmm6_sites) ); \
+                begin(); \
+                heap_trap_xmm6( stack, (void *)0x5678, 0x8, 0x8 ); \
+                say( "HEAPTRAP xmm6 #1 realloc 0x5678 0x8 -> 0x8 (no growth) at " ); \
+                say( "; FEX state xmm6=" said "\n" ); } while (0)
+            test_teb.ChpeV2CpuAreaInfo = &area;
+            /* Box64's thread in EmulatorData[0] (winebox64ec, ThreadInit),
+             * aligned, with 1.5 where FEX's xmm6 would be; [1] empty: nothing
+             * is read (ASan: FEX's back pointer would lie past the block) */
+            memset( box64_thread, 0, sizeof(box64_thread) );
+            box64_thread[0x220 / 8] = 0x3ff8000000000000ull;
+            area.EmulatorData[0] = box64_thread;
+            area.EmulatorData[1] = NULL;
+            XMM6_FEX( "-" );
+            /* FEX's pair: read */
+            area.EmulatorData[0] = state;
+            area.EmulatorData[1] = fex_thread;
+            XMM6_FEX( "1.5 [0000000000000077 3ff8000000000000]" );
+            /* a frame that does not point back to the thread in [1] */
+            state[0x5e0 / 8] = (ULONG_PTR)box64_thread;
+            XMM6_FEX( "-" );
+            state[0x5e0 / 8] = (ULONG_PTR)fex_thread;
+            /* a frame below the thread in [1], or 64 KB past it, even when
+             * it points back to that thread */
+            area.EmulatorData[1] = (char *)fex_thread + 0x100;
+            state[0x5e0 / 8] = (ULONG_PTR)area.EmulatorData[1];
+            XMM6_FEX( "-" );
+            area.EmulatorData[1] = (char *)state - 0x10000;
+            state[0x5e0 / 8] = (ULONG_PTR)area.EmulatorData[1];
+            XMM6_FEX( "-" );
+            area.EmulatorData[1] = (char *)state - 0xffc0;
+            state[0x5e0 / 8] = (ULONG_PTR)area.EmulatorData[1];
+            XMM6_FEX( "1.5 [0000000000000077 3ff8000000000000]" );
+            state[0x5e0 / 8] = (ULONG_PTR)fex_thread;
+#undef XMM6_FEX
+            test_teb.ChpeV2CpuAreaInfo = NULL;
+            memcpy( heap_trap_xmm6_sites, was_sites, sizeof(was_sites) );
+            wine_nx_heap_traps.xmm6_seen = was_seen;
+            wine_nx_heap_traps.xmm6_framed = was_framed;
+            wine_nx_heap_traps.xmm6_sites = was_count;
+        }
         /* a thunk whose saved registers would lie below the stack: not read */
         seen = wine_nx_heap_traps.xmm6_seen;
         framed = wine_nx_heap_traps.xmm6_framed;
@@ -1277,7 +1338,16 @@ mutants = [
     ('one count for every site', '    for (i = 0; site && i < HEAP_TRAP_XMM6_SITES; i++)', '    for (i = 0; 0 && i < HEAP_TRAP_XMM6_SITES; i++)'),
     ('the site is the realloc\'s own', 'heap_trap_xmm6_said( at[1] ? at[1] : at[0] )', 'heap_trap_xmm6_said( at[0] )'),
     ('FEX\'s state read off its place', '#define HEAP_TRAP_FEX_XMM6    0x220', '#define HEAP_TRAP_FEX_XMM6    0x230'),
-    ('FEX\'s state read unaligned', '        !((ULONG_PTR)area->EmulatorData[0] % 64))', '        1)'),
+    ('FEX\'s state read unaligned', 'if (((ULONG_PTR)frame % 64) || (ULONG_PTR)', 'if ((ULONG_PTR)'),
+    ('Box64\'s thread read as FEX\'s state (no thread in [1] asked for)',
+     '!(frame = area->EmulatorData[0]) || !(thread = area->EmulatorData[1])) return NULL;',
+     '!(frame = area->EmulatorData[0])) return NULL;\n'
+     '    if (!(thread = area->EmulatorData[1])) return (const ULONG64 *)(frame + HEAP_TRAP_FEX_XMM6);'),
+    ('FEX\'s back pointer not compared',
+     '    if (*(const char * const *)(frame + HEAP_TRAP_FEX_THREAD) != thread) return NULL;\n', ''),
+    ('FEX\'s back pointer read off its place', '#define HEAP_TRAP_FEX_THREAD  0x5e0', '#define HEAP_TRAP_FEX_THREAD  0x5e8'),
+    ('a frame far from its thread taken', ' || (ULONG_PTR)(frame - thread) >= HEAP_TRAP_FEX_SPAN) return NULL;',
+     ') return NULL;'),
     ('the double loses its exponent', '    if (e10) snprintf( end, size - (end - buffer), "e%d", e10 );', ''),
     ('a framed realloc not counted', '    __atomic_add_fetch( &wine_nx_heap_traps.xmm6_framed, 1, __ATOMIC_RELAXED );\n', ''),
 ]
@@ -1308,10 +1378,26 @@ def fex_state_offset():
         print(f'FEX state offset: skipped, no FEX source at {source} (set WINE_NX_FEX_DIR)')
         return
     offset = re.search(r'#define HEAP_TRAP_FEX_XMM6 +(0x[0-9a-f]+)', heap).group(1)
+    thread = re.search(r'#define HEAP_TRAP_FEX_THREAD +(0x[0-9a-f]+)', heap).group(1)
+    span = re.search(r'#define HEAP_TRAP_FEX_SPAN +(0x[0-9a-f]+)', heap).group(1)
+    # FEX's CPU area: the frame in [0], its thread in [1] (ARM64EC/Module.cpp);
+    # the frame the thread's own, pointing back to it (Core.cpp, CreateThread).
+    module = (source / 'Source/Windows/ARM64EC/Module.cpp').read_text()
+    core = (source / 'FEXCore/Source/Interface/Core/Core.cpp').read_text()
+    its = (source / 'FEXCore/include/FEXCore/Debug/InternalThreadState.h').read_text()
+    if ('CpuStateFrame*&>(Area->EmulatorData[0])' not in module or
+            'InternalThreadState*&>(Area->EmulatorData[1])' not in module or
+            'Thread->CurrentFrame->Thread = Thread;' not in core or
+            'CpuStateFrame* const CurrentFrame = &BaseFrameState;' not in its):
+        sys.exit('FAIL: FEX keeps its thread in the CPU area otherwise than heap_trap_fex_xmm6 reads it')
     program = '#include <cstddef>\n#include <FEXCore/Core/CoreState.h>\n' \
+        '#include <FEXCore/Debug/InternalThreadState.h>\n' \
         'using FEXCore::Core::CpuStateFrame;\n' \
         f'static_assert(offsetof(CpuStateFrame, State.xmm.sse.data[6]) == {offset}, "State.xmm[6]");\n' \
         'static_assert(offsetof(CpuStateFrame, State) == 0 && alignof(CpuStateFrame) == 64, "the frame");\n' \
+        f'static_assert(offsetof(CpuStateFrame, Thread) == {thread}, "the frame\'s back pointer");\n' \
+        'static_assert(offsetof(FEXCore::Core::InternalThreadState, BaseFrameState) + sizeof(CpuStateFrame) <= ' \
+        f'{span}, "the frame inside its thread");\n' \
         'int main() { return 0; }\n'
     with tempfile.TemporaryDirectory() as temp:
         unit = Path(temp) / 'state.cpp'
@@ -1321,7 +1407,8 @@ def fex_state_offset():
                                 f'-I{source / "External/fmt/include"}', str(unit)], capture_output=True, text=True)
     if built.returncode:
         sys.exit('FAIL: HEAP_TRAP_FEX_XMM6 is not State.xmm[6] in FEX\'s CpuStateFrame:\n' + built.stderr[-1500:])
-    print(f'FEX state offset: State.xmm.sse.data[6] at {offset} in CpuStateFrame ({source})')
+    print(f'FEX state offset: State.xmm.sse.data[6] at {offset}, Thread at {thread} in CpuStateFrame, '
+          f'the frame within {span} of its InternalThreadState ({source})')
 
 
 fex_state_offset()
