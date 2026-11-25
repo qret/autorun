@@ -22,7 +22,9 @@
 # and BridgeReturn (fex/bridge-leaves-as-a-return.patch: returns stop missing
 # after each system and unix call) and L1SpreadAligned
 # (fex/l1-lookup-spreads-aligned-targets.patch: 16-byte aligned call targets
-# no longer share one L1 slot in 16, FEX_L1SPREADALIGNED=0 turns it off); the
+# no longer share one L1 slot in 16, FEX_L1SPREADALIGNED=0 turns it off), and
+# keeps FEX's thread state and call-ret stack out of compressed memory
+# (fex/thread-state-never-compressed.patch, fex_unix.c keep_memory); the
 # window build takes only the three above.
 # --arm64ec builds the ARM64EC FEX for 64-bit games, libarm64ecfex-fork.dll
 # (runtime.c, runtime_fex_arm64ec_fork), from the fork's checkout and patches
@@ -55,6 +57,7 @@ if [ "$fork" = 1 ]; then
         l1-lookup-spreads-aligned-targets; do
         patches="$patches $horizon_wine/fex/$patch.patch"
     done
+    patches="$patches $horizon_wine/fex/thread-state-never-compressed.patch"
     name=libwow64fex-fork.dll
     triple=aarch64-w64-mingw32 target=wow64fex built=libwow64fex.dll
     if [ "$arm64ec" = 1 ]; then

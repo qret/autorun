@@ -1,0 +1,111 @@
+FEX's thread state and call-ret stack never compressed. Both are plain
+VirtualAlloc memory to the runtime, so compressed memory (horizon.c,
+horizon_cmem_track) took them as the program's own: the thread state holds
+State.xmm, where v0-v15 -- the guest's xmm0-xmm15 under ARM64EC -- wait while
+the JIT compiles a block, calls a helper, takes a syscall or an exception, and
+the call-ret stack is read on every guest RET. A value that came back wrong
+there would be a guest register gone wrong
+Mewgenics' growth factor in xmm6). Each is handed to the runtime's
+horizon_cmem_exclude through the unixlib (WINE_NX_FEX_KEEP_MEMORY,
+fex_unix.c) when it is allocated, and the call-ret stack again after each
+reset, which decommits and commits it anew. Ours (Autorun). MIT, as the files
+it changes.
+
+diff --git a/FEXCore/Source/Interface/Core/Core.cpp b/FEXCore/Source/Interface/Core/Core.cpp
+index ed7e5f3..742c4dd 100644
+--- a/FEXCore/Source/Interface/Core/Core.cpp
++++ b/FEXCore/Source/Interface/Core/Core.cpp
+@@ -434,6 +434,9 @@ FEXCore::Core::InternalThreadState* ContextImpl::CreateThread(const FEXCore::Cor
+     .CTX = this,
+   };
+   FEXCore::Allocator::VirtualName("FEXMem_ThreadState", Thread, sizeof(*Thread));
++#ifdef FEX_HORIZON
++  FEXCore::Allocator::HorizonKeepMemory(Thread, sizeof(*Thread));
++#endif
+ 
+   // Copy over the new thread state to the new object
+   if (NewThreadState) {
+@@ -516,6 +519,9 @@ void ContextImpl::ClearCodeCache(FEXCore::Core::InternalThreadState* Thread, boo
+     Thread->LookupCache->ClearCache(lk);
+   }
+   Allocator::VirtualDontNeed(Thread->CallRetStackBase, FEXCore::Core::InternalThreadState::CALLRET_STACK_SIZE);
++#ifdef FEX_HORIZON
++  Allocator::HorizonKeepMemory(Thread->CallRetStackBase, FEXCore::Core::InternalThreadState::CALLRET_STACK_SIZE);
++#endif
+ }
+ 
+ static void IRDumper(FEXCore::Core::InternalThreadState* Thread, IR::IREmitter* IREmitter, uint64_t GuestRIP) {
+@@ -1100,6 +1106,9 @@ void ContextImpl::InvalidateThreadCachedCodeRange(FEXCore::Core::InternalThreadS
+ 
+     // This may cause access violations in the thread on Windows as zeroing is not atomic, this is handled by the frontend
+     Allocator::VirtualDontNeed(Thread->CallRetStackBase, FEXCore::Core::InternalThreadState::CALLRET_STACK_SIZE);
++#ifdef FEX_HORIZON
++    Allocator::HorizonKeepMemory(Thread->CallRetStackBase, FEXCore::Core::InternalThreadState::CALLRET_STACK_SIZE);
++#endif
+   }
+ }
+ 
+diff --git a/FEXCore/Source/Interface/Core/JIT/JIT.cpp b/FEXCore/Source/Interface/Core/JIT/JIT.cpp
+index 5e542b6..195883c 100644
+--- a/FEXCore/Source/Interface/Core/JIT/JIT.cpp
++++ b/FEXCore/Source/Interface/Core/JIT/JIT.cpp
+@@ -824,6 +824,9 @@ CodeBuffer::CodeBufferAllocation Arm64JITCore::AllocateCodeBufferInSharedCache(s
+   // Bring CodeBuffer up to date
+   if (auto Prev = CheckCodeBufferUpdate()) {
+     Allocator::VirtualDontNeed(ThreadState->CallRetStackBase, FEXCore::Core::InternalThreadState::CALLRET_STACK_SIZE);
++#ifdef FEX_HORIZON
++    Allocator::HorizonKeepMemory(ThreadState->CallRetStackBase, FEXCore::Core::InternalThreadState::CALLRET_STACK_SIZE);
++#endif
+     auto lk = ThreadState->LookupCache->AcquireWriteLock();
+     ThreadState->LookupCache->ChangeGuestToHostMapping(*Prev, *CurrentCodeBuffer->LookupCache, lk);
+   }
+diff --git a/FEXCore/include/FEXCore/Utils/Horizon.h b/FEXCore/include/FEXCore/Utils/Horizon.h
+index 2c9e8e4..3ed61a4 100644
+--- a/FEXCore/include/FEXCore/Utils/Horizon.h
++++ b/FEXCore/include/FEXCore/Utils/Horizon.h
+@@ -11,4 +11,6 @@ bool HorizonFreeJit(void* Pointer);
+ void* HorizonWritableAddress(const void* Pointer);
+ void HorizonFlushICache(void* Pointer, size_t Size);
+ bool HorizonProtectCode(uint64_t Address, bool Enable);
++// Memory the runtime must never compress (fex_unix.c, keep_memory).
++void HorizonKeepMemory(const void* Pointer, size_t Size);
+ }
+diff --git a/Source/Windows/Common/CallRetStack.h b/Source/Windows/Common/CallRetStack.h
+index 215591b..4e1641f 100644
+--- a/Source/Windows/Common/CallRetStack.h
++++ b/Source/Windows/Common/CallRetStack.h
+@@ -32,6 +32,9 @@ void InitializeThread(FEXCore::Core::InternalThreadState* Thread) {
+ 
+   Thread->CallRetStackBase = reinterpret_cast<void*>(reinterpret_cast<uintptr_t>(CallRetStackAlloc) + FEXCore::Utils::FEX_PAGE_SIZE);
+   ::VirtualAlloc(Thread->CallRetStackBase, FEXCore::Core::InternalThreadState::CALLRET_STACK_SIZE, MEM_COMMIT, PAGE_READWRITE);
++#ifdef FEX_HORIZON
++  FEXCore::Allocator::HorizonKeepMemory(Thread->CallRetStackBase, FEXCore::Core::InternalThreadState::CALLRET_STACK_SIZE);
++#endif
+ 
+   Thread->CurrentFrame->State.callret_sp = GetInfoThread(Thread).DefaultLocation;
+ }
+diff --git a/Source/Windows/Common/Horizon.cpp b/Source/Windows/Common/Horizon.cpp
+index 46d7057..7dfd156 100644
+--- a/Source/Windows/Common/Horizon.cpp
++++ b/Source/Windows/Common/Horizon.cpp
+@@ -32,6 +32,20 @@ bool HorizonProtectCode(uint64_t Address, bool Enable) {
+   return Call(WINE_NX_FEX_PROTECT_CODE, &Args) == 0;
+ }
+ 
++// The thread state holds the guest's registers whenever translated code
++// leaves the JIT (State.xmm takes v0-v15 for every compile, helper call,
++// syscall and exception), and the call-ret stack is read on every guest
++// RET. Both are plain VirtualAlloc memory to the runtime, which compresses
++// what it has not seen touched for a while; a value that comes back wrong
++// there is a guest register gone wrong. They are kept out of it, as a
++// thread's stack and TEB are. Best effort: a refusal only leaves them as
++// they were before.
++void HorizonKeepMemory(const void* Pointer, size_t Size) {
++  if (!Pointer || !Size) return;
++  wine_nx_fex_range Args {reinterpret_cast<uintptr_t>(Pointer), Size};
++  Call(WINE_NX_FEX_KEEP_MEMORY, &Args);
++}
++
+ void* HorizonAllocateJit(size_t Size) {
+   std::scoped_lock Lock(MappingLock);
+   auto* Entry = Mappings.FindFree();

@@ -13,6 +13,11 @@
 extern NTSTATUS wine_nx_set_fex_code_range( void *base, SIZE_T size, BOOL enable );
 extern NTSTATUS wine_nx_fex_protect_code( void *base, BOOL enable );
 extern int wine_nx_fex_exception_attach(void);
+#ifdef WINE_NX_SWAP_POC
+extern int horizon_swap_exclude( const void *addr, size_t size );
+#else
+extern void horizon_cmem_exclude( const void *addr, size_t size );
+#endif
 static pthread_mutex_t allocation_lock = PTHREAD_MUTEX_INITIALIZER;
 
 static NTSTATUS unsupported( void *args )
@@ -40,6 +45,24 @@ static NTSTATUS protect_code( void *args )
     struct wine_nx_fex_protection *p = args;
     if (!p || p->enable > 1) return STATUS_INVALID_PARAMETER;
     return wine_nx_fex_protect_code( (void *)(uintptr_t)p->address, p->enable );
+}
+
+/* FEX's thread state and call-ret stack (fex/thread-state-never-compressed.patch):
+ * never compressed, as a thread's stack and TEB are not (virtual.c). The
+ * guest's xmm registers wait in the thread state whenever translated code
+ * leaves the JIT. Only ever takes memory out
+ * of compression, so any range is taken as it is said. */
+static NTSTATUS keep_memory( void *args )
+{
+    struct wine_nx_fex_range *p = args;
+
+    if (!p || !p->address || !p->size || p->address + p->size < p->address) return STATUS_INVALID_PARAMETER;
+#ifdef WINE_NX_SWAP_POC
+    horizon_swap_exclude( (const void *)(uintptr_t)p->address, p->size );
+#else
+    horizon_cmem_exclude( (const void *)(uintptr_t)p->address, p->size );
+#endif
+    return STATUS_SUCCESS;
 }
 
 static NTSTATUS allocate( void *args )
@@ -131,10 +154,12 @@ static NTSTATUS heap_free( void *args )
 const unixlib_entry_t wine_nx_fex_unix_funcs[] =
 {
     unsupported, unsupported, unsupported, unsupported, unsupported, unsupported, unsupported,
-    query, allocate, release, flush, attach_thread, heap_allocate, heap_reallocate, heap_free, protect_code
+    query, allocate, release, flush, attach_thread, heap_allocate, heap_reallocate, heap_free, protect_code,
+    keep_memory
 };
 
 C_ASSERT( sizeof(struct wine_nx_fex_query) == 8 );
 C_ASSERT( sizeof(struct wine_nx_fex_memory) == 24 );
 C_ASSERT( sizeof(struct wine_nx_fex_heap) == 24 );
 C_ASSERT( sizeof(struct wine_nx_fex_protection) == 16 );
+C_ASSERT( sizeof(struct wine_nx_fex_range) == 16 );

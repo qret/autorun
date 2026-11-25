@@ -23675,8 +23675,14 @@ int horizon_file_pages_crash_line( char *line, size_t size )
  *
  * Only memory the program allocated (horizon_cmem_track, from
  * NtAllocateVirtualMemory) is taken: no thread's stack, TEB or PEB, nothing
- * of FEX, the graphics driver or the runtime, and nothing lent to a device or
- * another process (horizon_cmem_exclude, PAGE_OUT_KEEP).
+ * of the graphics driver or the runtime, and nothing lent to a device or
+ * another process (horizon_cmem_exclude, PAGE_OUT_KEEP). FEX's translated
+ * code and its heap are the runtime's own memory (fex_unix.c, fex_jit.c), but
+ * the rest it allocates through NtAllocateVirtualMemory as the program does.
+ * Its thread state, where the guest's registers wait whenever translated code
+ * leaves the JIT, and its call-ret stack are kept by FEX itself (fex_unix.c,
+ * keep_memory). Its other pages (lookup caches,
+ * the emulator's stack) are taken like the program's.
  *
  * Nothing works above a mark: 512 MB free in the
  * runtime's heap and the page pool, or ten seconds of the last second's

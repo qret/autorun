@@ -13,10 +13,12 @@
 #define WINE_NX_FEX_HEAP_REALLOC 13
 #define WINE_NX_FEX_HEAP_FREE 14
 #define WINE_NX_FEX_PROTECT_CODE 15
+#define WINE_NX_FEX_KEEP_MEMORY 16
 
 struct wine_nx_fex_query { uint32_t version, size; };
 struct wine_nx_fex_memory { uint64_t size, rx, rw; };
 struct wine_nx_fex_heap { uint64_t size, pointer, zero; };
 struct wine_nx_fex_protection { uint64_t address, enable; };
+struct wine_nx_fex_range { uint64_t address, size; };
 
 #endif
