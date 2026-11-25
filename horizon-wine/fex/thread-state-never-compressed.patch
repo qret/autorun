@@ -8,8 +8,9 @@ there would be a guest register gone wrong
 Mewgenics' growth factor in xmm6). Each is handed to the runtime's
 horizon_cmem_exclude through the unixlib (WINE_NX_FEX_KEEP_MEMORY,
 fex_unix.c) when it is allocated, and the call-ret stack again after each
-reset, which decommits and commits it anew. Ours (Autorun). MIT, as the files
-it changes.
+reset, which decommits and commits it anew. FEX asks for it only when the
+runtime took WINE_NX_FEX_ABI_KEEP_MEMORY in the query: an older runtime's
+table ends before the entry. Ours (Autorun). MIT, as the files it changes.
 
 diff --git a/FEXCore/Source/Interface/Core/Core.cpp b/FEXCore/Source/Interface/Core/Core.cpp
 index ed7e5f3..742c4dd 100644
@@ -85,10 +86,35 @@ index 215591b..4e1641f 100644
    Thread->CurrentFrame->State.callret_sp = GetInfoThread(Thread).DefaultLocation;
  }
 diff --git a/Source/Windows/Common/Horizon.cpp b/Source/Windows/Common/Horizon.cpp
-index 46d7057..7dfd156 100644
+index 46d7057..0261a53 100644
 --- a/Source/Windows/Common/Horizon.cpp
 +++ b/Source/Windows/Common/Horizon.cpp
-@@ -32,6 +32,20 @@ bool HorizonProtectCode(uint64_t Address, bool Enable) {
+@@ -11,6 +11,8 @@ namespace FEXCore::Allocator {
+ namespace {
+ WineNX::FEX::JitRegistry Mappings;
+ std::mutex MappingLock;
++// Whether the runtime has WINE_NX_FEX_KEEP_MEMORY (HorizonInitialize).
++bool KeepMemory;
+ 
+ NTSTATUS Call(unsigned Function, void* Args) {
+   return FEX::Windows::UnixLib::Call(static_cast<FEXUnixLibFunctions>(Function), Args);
+@@ -19,6 +21,15 @@ NTSTATUS Call(unsigned Function, void* Args) {
+ 
+ bool HorizonInitialize() {
+   if (!FEX::Windows::UnixLib::Available() && !FEX::Windows::UnixLib::Init(GetModuleHandleW(L"ntdll.dll"))) return false;
++  // A runtime with WINE_NX_FEX_KEEP_MEMORY takes WINE_NX_FEX_ABI_KEEP_MEMORY
++  // as well as WINE_NX_FEX_ABI_VERSION; one from before it refuses that
++  // version, and its table of calls ends before the entry, which is then
++  // never called. The DLL repository's FEX asks the old version alone.
++  wine_nx_fex_query Keep {WINE_NX_FEX_ABI_KEEP_MEMORY, sizeof(Keep)};
++  if (Call(WINE_NX_FEX_QUERY, &Keep) == 0) {
++    KeepMemory = true;
++    return true;
++  }
+   wine_nx_fex_query Args {WINE_NX_FEX_ABI_VERSION, sizeof(Args)};
+   return Call(WINE_NX_FEX_QUERY, &Args) == 0;
+ }
+@@ -32,6 +43,20 @@ bool HorizonProtectCode(uint64_t Address, bool Enable) {
    return Call(WINE_NX_FEX_PROTECT_CODE, &Args) == 0;
  }
  
@@ -98,10 +124,10 @@ index 46d7057..7dfd156 100644
 +// RET. Both are plain VirtualAlloc memory to the runtime, which compresses
 +// what it has not seen touched for a while; a value that comes back wrong
 +// there is a guest register gone wrong. They are kept out of it, as a
-+// thread's stack and TEB are. Best effort: a refusal only leaves them as
-+// they were before.
++// thread's stack and TEB are. Best effort: a refusal, or a runtime without
++// the call, leaves them as they were before.
 +void HorizonKeepMemory(const void* Pointer, size_t Size) {
-+  if (!Pointer || !Size) return;
++  if (!KeepMemory || !Pointer || !Size) return;
 +  wine_nx_fex_range Args {reinterpret_cast<uintptr_t>(Pointer), Size};
 +  Call(WINE_NX_FEX_KEEP_MEMORY, &Args);
 +}

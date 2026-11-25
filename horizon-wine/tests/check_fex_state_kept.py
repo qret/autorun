@@ -13,6 +13,10 @@ stack is read on every guest RET. On the host:
     HorizonKeepMemory and WINE_NX_FEX_KEEP_MEMORY; the fork builds apply it,
     the window build does not;
  2. the unixlib: keep_memory is entry WINE_NX_FEX_KEEP_MEMORY of the table;
+    the runtime's query takes version 3 (the DLL repository's FEX, the
+    window's) and WINE_NX_FEX_ABI_KEEP_MEMORY, and the patched FEX asks for
+    the latter first and calls the entry only when it was taken: a runtime
+    from before it would have run past its table;
  3. the real horizon_cmem_track, horizon_cmem_exclude, cmem_mark and
     cmem_mark_locked of horizon.c over a table of mappings, with the flag test
     of cmem_usable: memory VirtualAlloc gave is the program's until FEX keeps
@@ -99,9 +103,19 @@ def patch_error(t):
     if 'void HorizonKeepMemory(const void* Pointer, size_t Size);' not in \
             '\n'.join(a for _, a in hunks(patch, 'FEXCore/include/FEXCore/Utils/Horizon.h')):
         return 'HorizonKeepMemory is not declared'
-    body = '\n'.join(a for _, a in hunks(patch, 'Source/Windows/Common/Horizon.cpp'))
+    runs = hunks(patch, 'Source/Windows/Common/Horizon.cpp')
+    body = '\n'.join(a for _, a in runs)
+    # The runtime's word first: FEX asks for the version with the entry, and
+    # only a runtime that took it is asked to keep.
+    asked = [a for b, a in runs if b and 'UnixLib::Init(GetModuleHandleW(L"ntdll.dll"))) return false;' in b]
+    if not asked or not re.search(r'  wine_nx_fex_query Keep \{WINE_NX_FEX_ABI_KEEP_MEMORY, sizeof\(Keep\)\};\n'
+                                  r'  if \(Call\(WINE_NX_FEX_QUERY, &Keep\) == 0\) \{\n'
+                                  r'    KeepMemory = true;\n    return true;\n  \}', asked[0]):
+        return 'FEX does not ask whether the runtime has the entry'
+    if not any(b and 'std::mutex MappingLock;' in b and 'bool KeepMemory;' in a for b, a in runs):
+        return 'FEX has no word of the runtime to keep'
     if not re.search(r'void HorizonKeepMemory\(const void\* Pointer, size_t Size\) \{\n'
-                     r'  if \(!Pointer \|\| !Size\) return;\n'
+                     r'  if \(!KeepMemory \|\| !Pointer \|\| !Size\) return;\n'
                      r'  wine_nx_fex_range Args \{reinterpret_cast<uintptr_t>\(Pointer\), Size\};\n'
                      r'  Call\(WINE_NX_FEX_KEEP_MEMORY, &Args\);\n\}', body):
         return 'HorizonKeepMemory does not ask the runtime'
@@ -124,6 +138,9 @@ def patch_error(t):
         return 'keep_memory is not entry WINE_NX_FEX_KEEP_MEMORY of the table'
     if 'C_ASSERT( sizeof(struct wine_nx_fex_range) == 16 );' not in t['unix']:
         return 'the range has no fixed size'
+    keep = re.search(r'#define WINE_NX_FEX_ABI_KEEP_MEMORY (\d+)\n', t['unixlib'])
+    if not keep or int(keep.group(1)) == 3:
+        return 'no version of its own for the entry'
     return None
 
 
@@ -140,9 +157,13 @@ typedef int BOOL;
 #define FALSE 0
 #define STATUS_SUCCESS 0
 #define STATUS_INVALID_PARAMETER 0xc000000d
+#define STATUS_NO_MEMORY 0xc0000017
+#define STATUS_REVISION_MISMATCH 0xc0000059
+static unsigned int attached;
+static int wine_nx_fex_exception_attach( void ) { attached++; return 0; }
 #define PAGE_OUT_PROGRAM 0x01
 #define PAGE_OUT_KEEP    0x02
-struct wine_nx_fex_range { uint64_t address, size; };
+UNIXLIB
 struct horizon_mapping { void *addr; size_t size; unsigned char page_out_flags; };
 static struct horizon_mapping maps[8];
 static unsigned int map_count;
@@ -181,6 +202,15 @@ USABLE_FLAGS
 }
 
 KEEP_MEMORY
+QUERY
+
+/* The query FEX starts with: the DLL repository's FEX and the window's ask
+ * version 3 and must start; ours asks WINE_NX_FEX_ABI_KEEP_MEMORY first. */
+static NTSTATUS asked( uint32_t version, uint32_t size )
+{
+    struct wine_nx_fex_query q = { version, size };
+    return query( &q );
+}
 
 /* virtual.c: what VirtualAlloc gives is the program's */
 static struct horizon_mapping *virtual_alloc( uintptr_t base, size_t size )
@@ -198,6 +228,11 @@ int main( void )
 {
     struct wine_nx_fex_range range;
     struct horizon_mapping *state, *other, *callret;
+
+    assert( asked( 3, 8 ) == STATUS_SUCCESS && attached == 1 );
+    assert( asked( WINE_NX_FEX_ABI_KEEP_MEMORY, 8 ) == STATUS_SUCCESS && attached == 2 );
+    assert( asked( 2, 8 ) == STATUS_REVISION_MISMATCH && asked( WINE_NX_FEX_ABI_KEEP_MEMORY + 1, 8 ) ==
+            STATUS_REVISION_MISMATCH && asked( 3, 16 ) == STATUS_REVISION_MISMATCH && attached == 2 );
 
     /* CreateThread: the thread state, then the program's own block beside it */
     state = virtual_alloc( 0x10000000, 0x14000 );
@@ -252,7 +287,8 @@ def host_error(t, name):
         .replace('MARK\n', function(h, 'static void cmem_mark(') + '\n') \
         .replace('TRACK', function(h, '\nvoid horizon_cmem_track(').lstrip()) \
         .replace('EXCLUDE', function(h, '\nvoid horizon_cmem_exclude(').lstrip()) \
-        .replace('USABLE_FLAGS', flags[0]).replace('KEEP_MEMORY', keep)
+        .replace('USABLE_FLAGS', flags[0]).replace('KEEP_MEMORY\n', keep + '\n') \
+        .replace('QUERY', function(u, 'static NTSTATUS query(')).replace('UNIXLIB', t['unixlib'])
     tree = work / name
     tree.mkdir()
     (tree / 'kept.c').write_text(source)
@@ -328,6 +364,14 @@ mutants = {
     'keep_memory takes a wrapping range': ('unix', ' || p->address + p->size < p->address)', ')'),
     'entry number off the table': ('unixlib', '#define WINE_NX_FEX_KEEP_MEMORY 16\n', '#define WINE_NX_FEX_KEEP_MEMORY 17\n'),
     'exclude marks nothing': ('horizon', '    cmem_mark( addr, size, PAGE_OUT_KEEP );\n', ''),
+    # M1: a FEX newer than the runtime
+    'the DLL repository\'s FEX refused': ('unix', '(p->version != WINE_NX_FEX_ABI_VERSION && ', '('),
+    'the entry never granted': ('unix', ' && p->version != WINE_NX_FEX_ABI_KEEP_MEMORY))', '))'),
+    'the version bumped for the entry': ('unixlib', '#define WINE_NX_FEX_ABI_VERSION 3\n', '#define WINE_NX_FEX_ABI_VERSION 4\n'),
+    'FEX keeps without the runtime\'s word': ('patch', '+  if (!KeepMemory || !Pointer || !Size) return;', '+  if (!Pointer || !Size) return;'),
+    'FEX asks the old version for the entry': ('patch', '+  wine_nx_fex_query Keep {WINE_NX_FEX_ABI_KEEP_MEMORY, sizeof(Keep)};',
+                                               '+  wine_nx_fex_query Keep {WINE_NX_FEX_ABI_VERSION, sizeof(Keep)};'),
+    'FEX takes a refusal for the entry': ('patch', '+  if (Call(WINE_NX_FEX_QUERY, &Keep) == 0) {', '+  if (Call(WINE_NX_FEX_QUERY, &Keep) != 0) {'),
 }
 caught = 0
 for i, (name, (key, old, new)) in enumerate(mutants.items()):

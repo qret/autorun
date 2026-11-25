@@ -29,7 +29,8 @@ static NTSTATUS unsupported( void *args )
 static NTSTATUS query( void *args )
 {
     struct wine_nx_fex_query *p = args;
-    if (!p || p->size != sizeof(*p) || p->version != WINE_NX_FEX_ABI_VERSION)
+    if (!p || p->size != sizeof(*p) ||
+        (p->version != WINE_NX_FEX_ABI_VERSION && p->version != WINE_NX_FEX_ABI_KEEP_MEMORY))
         return STATUS_REVISION_MISMATCH;
     return wine_nx_fex_exception_attach() ? STATUS_NO_MEMORY : STATUS_SUCCESS;
 }

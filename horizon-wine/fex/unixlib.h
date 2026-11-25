@@ -4,6 +4,10 @@
 #include <stdint.h>
 
 #define WINE_NX_FEX_ABI_VERSION 3
+/* Version 3 and WINE_NX_FEX_KEEP_MEMORY: the runtime takes both in the query,
+ * so the DLL repository's FEX (version 3 alone) still starts, and a FEX that
+ * asks for this one first calls the entry only when the runtime has it. */
+#define WINE_NX_FEX_ABI_KEEP_MEMORY 4
 #define WINE_NX_FEX_QUERY 7
 #define WINE_NX_FEX_ALLOC 8
 #define WINE_NX_FEX_FREE 9
