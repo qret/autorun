@@ -990,6 +990,13 @@ NTSTATUS WINAPI NtContinueEx( CONTEXT *context, KCONTINUE_ARGUMENT *args )
     BOOL alertable;
 
 #ifdef __SWITCH__
+#ifdef __aarch64__
+    /* A context handed out with an exception and continued as it was gets
+     * the vector registers it was handed out with (horizon.c, [XMMGUARD]). */
+    extern void horizon_xmmguard_continue( CONTEXT *context );
+
+    horizon_xmmguard_continue( context );
+#endif
     if (horizon_suspend_pending && context &&
         (context->ContextFlags & CONTEXT_ARM64_FULL) == CONTEXT_ARM64_FULL && is_arm64ec() &&
         !NtCurrentTeb()->ChpeV2CpuAreaInfo->InSimulation &&

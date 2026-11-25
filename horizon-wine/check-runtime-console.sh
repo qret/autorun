@@ -127,6 +127,8 @@ python3 "$root/horizon-wine/tests/check_exception_fault_lines.py"
 TMPDIR="$build" python3 "$root/horizon-wine/tests/check_exception_dump_guard.py"
 # The registers of the fault a program ends on, past the probes of new threads' stacks (horizon.c)
 TMPDIR="$build" python3 "$root/horizon-wine/tests/check_fault_registers.py"
+# A context handed out with an exception and continued as it was keeps its vector registers ([XMMGUARD], horizon.c)
+TMPDIR="$build" python3 "$root/horizon-wine/tests/check_xmm_guard.py"
 python3 "$root/horizon-wine/tests/check_dll_open_paths.py"
 python3 "$root/horizon-wine/tests/check_memory_status.py"
 python3 "$root/horizon-wine/tests/check_memuse.py"

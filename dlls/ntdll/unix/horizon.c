@@ -20314,7 +20314,8 @@ static void horizon_trace_program_fault( const ThreadExceptionDump *ctx, const E
     static unsigned long long last_ms[2];
     static unsigned int burst[2];
     unsigned long long now = armTicksToNs( armGetSystemTick() ) / 1000000ull;
-    unsigned int count, kind = rec->ExceptionCode == STATUS_DATATYPE_MISALIGNMENT;
+    unsigned int count, kind = rec->ExceptionCode == STATUS_DATATYPE_MISALIGNMENT, i;
+    unsigned long long q[3];
     char buf[320];
 
     if (now - __atomic_exchange_n( &last_ms[kind], now, __ATOMIC_RELAXED ) > 500)
@@ -20324,16 +20325,224 @@ static void horizon_trace_program_fault( const ThreadExceptionDump *ctx, const E
      * hide the one access violation that matters. */
     if (!kind) horizon_trace_fault_registers( ctx, teb );
     if (count > (kind ? 2 : 8) && (count & (count - 1))) return;
+    /* And the low halves of q6-q8 as the fault left them: in FEX's code they
+     * are the program's xmm6-xmm8, which Mewgenics found zeroed in frames
+     * that never wrote them after such faults. */
+    for (i = 0; i < ARRAY_SIZE(q); i++) memcpy( &q[i], &ctx->fpu_gprs[6 + i], sizeof(q[i]) );
     snprintf( buf, sizeof(buf),
               "[EXC] fault %u to the program: tid=%04x code=0x%08x %s 0x%llx pc=0x%llx sp=0x%llx lr=0x%llx fp=0x%llx "
-              "esr=0x%x",
+              "esr=0x%x q6=%llx q7=%llx q8=%llx",
               count, (unsigned)HandleToULong( teb->ClientId.UniqueThread ), (unsigned)rec->ExceptionCode,
               rec->NumberParameters < 2 ? "at" :
               rec->ExceptionInformation[0] == EXCEPTION_EXECUTE_FAULT ? "executing" :
               rec->ExceptionInformation[0] == EXCEPTION_WRITE_FAULT ? "writing" : "reading",
               (unsigned long long)ctx->far.x, (unsigned long long)ctx->pc.x, (unsigned long long)ctx->sp.x,
-              (unsigned long long)ctx->lr.x, (unsigned long long)ctx->fp.x, (unsigned)ctx->esr );
+              (unsigned long long)ctx->lr.x, (unsigned long long)ctx->fp.x, (unsigned)ctx->esr, q[0], q[1], q[2] );
     wine_nx_runtime_trace( buf );
+}
+
+/* [XMMGUARD]. Mewgenics' x64 code found a
+ * callee-saved xmm register zeroed in two frames that never wrote it after
+ * loading it (xmm6 = 4 x 1.0f read back as 0), and both threads
+ * had been handed faults just before ("[EXC] fault N to the program"). Most of
+ * those are FEX's own: its lazy commits (OvercommitTracker) and its checks of
+ * self-modifying code take the fault in KiUserExceptionDispatcher and continue
+ * the very native context they were handed (FEX's Module.cpp,
+ * ResetToConsistentState -> NtContinueNative); a handler of the program that
+ * says EXCEPTION_CONTINUE_EXECUTION comes back through NtContinue as well.
+ * Either way a context that comes back at the pc and sp it was handed out
+ * with, its general registers as they were, was continued as it was, and its
+ * vector registers have to come back as they were handed out too.
+ *
+ * call_user_exception_dispatcher keeps each context it hands out, the last
+ * HORIZON_XMMGUARD_KEPT of the thread (a fault taken while another is handled
+ * comes back first); NtContinueEx shows each context it continues to
+ * horizon_xmmguard_continue first. The newest kept one at the same pc and sp
+ * is the one coming back; ones kept after it ended elsewhere. Its general
+ * registers the same: any vector register that differs is said and put back
+ * as it was handed out. Anything else changed: left alone, only counted.
+ *
+ * Which registers a return carries. A handler of the program returns an x64
+ * context, which has no room for x13, x14, x23, x24, x28 and v16-v31
+ * (unwind.h, context_x64_to_arm_base: zeroes), while FEX's own continue hands
+ * the native context back whole. The general registers compared are those
+ * both carry (not x18: the TEB is put back on the way out). v16-v31 only when
+ * x13, x14, x23, x24 and x28 came back as they went and were not all zero:
+ * FEX's translated code holds the guest's rsp in x23 and its state in x28. */
+#define HORIZON_XMMGUARD_KEPT 4
+
+struct horizon_xmmguard_context
+{
+    unsigned int pending;      /* handed out, not come back yet */
+    DWORD64 x[29], fp, lr, sp, pc;
+    DWORD64 v[32][2];          /* low, high */
+};
+
+static __thread struct horizon_xmmguard_context horizon_xmmguard_kept[HORIZON_XMMGUARD_KEPT];
+static __thread unsigned int horizon_xmmguard_handed, horizon_xmmguard_pending;
+
+enum horizon_xmmguard_count
+{
+    XMMGUARD_SNAPSHOTS,        /* contexts handed out and kept */
+    XMMGUARD_COMPARED,         /* came back at their pc and sp, general registers the same */
+    XMMGUARD_RESTORED,         /* of them, with vector registers put back */
+    XMMGUARD_RESTORED_REGS,    /* the registers put back */
+    XMMGUARD_CHANGED,          /* came back at their pc and sp, general registers changed */
+    XMMGUARD_ELSEWHERE,        /* never came back at their pc and sp (unwound, ended, given up) */
+    XMMGUARD_COUNTS
+};
+static unsigned int horizon_xmmguard_counts[XMMGUARD_COUNTS];
+
+static BOOL horizon_xmmguard_on(void)
+{
+    return horizon_uses_fex();
+}
+
+static void horizon_xmmguard_count( enum horizon_xmmguard_count which, unsigned int n )
+{
+    if (n) __atomic_add_fetch( &horizon_xmmguard_counts[which], n, __ATOMIC_RELAXED );
+}
+
+/* The general registers an x64 context carries back (unwind.h). */
+static BOOL horizon_xmmguard_same_gprs( const struct horizon_xmmguard_context *kept, const CONTEXT *context )
+{
+    static const unsigned char carried[] = { 0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 15, 16, 17,
+                                             19, 20, 21, 22, 25, 26, 27 };
+    unsigned int i;
+
+    for (i = 0; i < ARRAY_SIZE(carried); i++)
+        if (kept->x[carried[i]] != context->X[carried[i]]) return FALSE;
+    return kept->fp == context->Fp && kept->lr == context->Lr;
+}
+
+/* How many vector registers came back: 32 from FEX's native continue, 16
+ * through an x64 context. */
+static unsigned int horizon_xmmguard_vectors( const struct horizon_xmmguard_context *kept, const CONTEXT *context )
+{
+    static const unsigned char native[] = { 13, 14, 23, 24, 28 };
+    DWORD64 any = 0;
+    unsigned int i;
+
+    for (i = 0; i < ARRAY_SIZE(native); i++)
+    {
+        if (kept->x[native[i]] != context->X[native[i]]) return 16;
+        any |= kept->x[native[i]];
+    }
+    return any ? 32 : 16;
+}
+
+void horizon_xmmguard_deliver( const CONTEXT *context )
+{
+    struct horizon_xmmguard_context *kept;
+    unsigned int i;
+
+    if (!context || !horizon_xmmguard_on()) return;
+    kept = &horizon_xmmguard_kept[horizon_xmmguard_handed++ % HORIZON_XMMGUARD_KEPT];
+    if (kept->pending)
+    {
+        /* the oldest, given up for this one */
+        kept->pending = 0;
+        horizon_xmmguard_pending--;
+        horizon_xmmguard_count( XMMGUARD_ELSEWHERE, 1 );
+    }
+    for (i = 0; i < 29; i++) kept->x[i] = context->X[i];
+    kept->fp = context->Fp;
+    kept->lr = context->Lr;
+    kept->sp = context->Sp;
+    kept->pc = context->Pc;
+    memcpy( kept->v, context->V, sizeof(kept->v) );
+    kept->pending = 1;
+    horizon_xmmguard_pending++;
+    horizon_xmmguard_count( XMMGUARD_SNAPSHOTS, 1 );
+}
+
+void horizon_xmmguard_continue( CONTEXT *context )
+{
+    struct horizon_xmmguard_context *kept, *found = NULL;
+    unsigned int i, n, vectors, mask = 0, differed = 0, ended = 0, count;
+    char buf[400];
+    size_t len;
+
+    if (!horizon_xmmguard_pending || !context ||
+        (context->ContextFlags & CONTEXT_ARM64_FULL) != CONTEXT_ARM64_FULL)
+        return;
+    /* The newest first; those kept after the one that comes back ended
+     * elsewhere, inside its handler. */
+    for (n = 0; n < HORIZON_XMMGUARD_KEPT && n < horizon_xmmguard_handed; n++)
+    {
+        kept = &horizon_xmmguard_kept[(horizon_xmmguard_handed - 1 - n) % HORIZON_XMMGUARD_KEPT];
+        if (!kept->pending) continue;
+        if (kept->pc == context->Pc && kept->sp == context->Sp)
+        {
+            found = kept;
+            break;
+        }
+    }
+    if (!found) return;
+    for (i = 0; i < n; i++)
+    {
+        kept = &horizon_xmmguard_kept[(horizon_xmmguard_handed - 1 - i) % HORIZON_XMMGUARD_KEPT];
+        if (!kept->pending) continue;
+        kept->pending = 0;
+        horizon_xmmguard_pending--;
+        ended++;
+    }
+    found->pending = 0;
+    horizon_xmmguard_pending--;
+    horizon_xmmguard_count( XMMGUARD_ELSEWHERE, ended );
+    if (!horizon_xmmguard_same_gprs( found, context ))
+    {
+        horizon_xmmguard_count( XMMGUARD_CHANGED, 1 );
+        return;
+    }
+    horizon_xmmguard_count( XMMGUARD_COMPARED, 1 );
+    vectors = horizon_xmmguard_vectors( found, context );
+    for (i = 0; i < vectors; i++)
+    {
+        if (!memcmp( &context->V[i], found->v[i], sizeof(found->v[i]) )) continue;
+        mask |= 1u << i;
+        differed++;
+    }
+    if (!mask) return;
+    count = __atomic_add_fetch( &horizon_xmmguard_counts[XMMGUARD_RESTORED], 1, __ATOMIC_RELAXED );
+    horizon_xmmguard_count( XMMGUARD_RESTORED_REGS, differed );
+    if (count <= 8 || !(count & (count - 1)))
+    {
+        len = snprintf( buf, sizeof(buf), "[XMMGUARD] tid=%04x pc=0x%llx sp=0x%llx restored",
+                        (unsigned)HandleToULong( NtCurrentTeb()->ClientId.UniqueThread ),
+                        (unsigned long long)context->Pc, (unsigned long long)context->Sp );
+        for (i = 0, n = 0; i < vectors && n < 3 && len < sizeof(buf); i++)
+        {
+            DWORD64 now[2];
+
+            if (!(mask & (1u << i))) continue;
+            memcpy( now, &context->V[i], sizeof(now) );
+            len += snprintf( buf + len, sizeof(buf) - len, " v%u: was %016llx%016llx would be %016llx%016llx;", i,
+                             (unsigned long long)found->v[i][1], (unsigned long long)found->v[i][0],
+                             (unsigned long long)now[1], (unsigned long long)now[0] );
+            n++;
+        }
+        if (len < sizeof(buf))
+            snprintf( buf + len, sizeof(buf) - len, " %u differed (mask %#x of %u) (%u)", differed, mask, vectors,
+                      count );
+        wine_nx_runtime_trace( buf );
+    }
+    for (i = 0; i < vectors; i++)
+        if (mask & (1u << i)) memcpy( &context->V[i], found->v[i], sizeof(found->v[i]) );
+}
+
+/* The [XMMGUARD] counts, every ten seconds beside [MEMMAP] and when the
+ * program ends; 0 without FEX. */
+int horizon_xmmguard_report( char *line, size_t size )
+{
+    unsigned int c[XMMGUARD_COUNTS], i;
+
+    if (!size || !horizon_xmmguard_on()) return 0;
+    for (i = 0; i < XMMGUARD_COUNTS; i++) c[i] = __atomic_load_n( &horizon_xmmguard_counts[i], __ATOMIC_RELAXED );
+    snprintf( line, size, "[XMMGUARD] snapshots=%u compared=%u restored=%u restored_regs=%u changed=%u elsewhere=%u",
+              c[XMMGUARD_SNAPSHOTS], c[XMMGUARD_COMPARED], c[XMMGUARD_RESTORED], c[XMMGUARD_RESTORED_REGS],
+              c[XMMGUARD_CHANGED], c[XMMGUARD_ELSEWHERE] );
+    return 1;
 }
 #endif
 

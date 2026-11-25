@@ -2125,6 +2125,15 @@ static void runtime_report_memory( struct mallinfo *heap_out, unsigned long long
             if (horizon_heap_traps_report && horizon_heap_traps_report( traps, sizeof(traps) ))
                 log_line( "%s", traps );
         }
+        /* And whether contexts handed out with exceptions came back with the
+         * vector registers they went with (horizon.c, [XMMGUARD]). */
+        {
+            extern int horizon_xmmguard_report( char *line, size_t size ) __attribute__((weak));
+            char guard[200];
+
+            if (horizon_xmmguard_report && horizon_xmmguard_report( guard, sizeof(guard) ))
+                log_line( "%s", guard );
+        }
     }
     if (heap_out) *heap_out = heap;
     if (free_out) *free_out = heap_free;

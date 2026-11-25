@@ -56,6 +56,7 @@ extern const void *wine_nx_kernel_enter( const void *frame );
 extern const void *wine_nx_kernel_leave( void );
 extern int wine_nx_suspend_requested( void );
 extern void horizon_contexts_from_server( CONTEXT *context, const void *server_contexts );
+extern void horizon_xmmguard_deliver( const CONTEXT *context );  /* horizon.c, [XMMGUARD] */
 extern __thread volatile int *wine_nx_stop_word;
 extern __thread const void *wine_nx_kernel_frame;
 
@@ -440,6 +441,9 @@ NTSTATUS call_user_exception_dispatcher( struct thread_data *data, EXCEPTION_REC
     resume.Sp = stack;
     resume.Pc = (ULONG_PTR)pKiUserExceptionDispatcher;
     resume.X18 = (ULONG_PTR)data->teb;
+    /* Kept as handed out: continued as it was, it comes back with its vector
+     * registers as well (horizon.c, [XMMGUARD]). */
+    horizon_xmmguard_deliver( context );
     return signal_set_full_context( &resume );
 }
 
