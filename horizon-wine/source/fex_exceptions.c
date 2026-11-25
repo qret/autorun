@@ -30,6 +30,34 @@
 #define FEX_EXCEPTION_SLOTS 256
 #define FEX_EXCEPTION_STACK 0x10000
 
+/*
+ * A slot's dump lies at the very bottom of its handler's stack: .Lsave
+ * writes the 0x338 bytes of the dump at slot->dump and the handler runs from
+ * stack_top down, with no guard page between. A handler that went 64 KB deep
+ * would write over the saved pstate and esr, then q31...q0, and the thread
+ * would go on with its vector registers spoiled and its other registers
+ * whole. The stack's last bytes above the dump
+ * hold a guard, written when the slot is made; the fault handler checks it
+ * before it restores or hands on the dump (horizon.c,
+ * horizon_check_exception_dump) and stops the thread if it is gone. A nested
+ * fault's dump lies 4 KB or more above slot->dump (.Lcapture), so the guard
+ * is the outermost dump's alone, and only that dump is checked.
+ */
+#define FEX_DUMP_SIZE        0x338
+#define FEX_DUMP_GUARD_START 0x340
+#define FEX_DUMP_GUARD_END   0x400
+#define FEX_DUMP_GUARD       0x6675617264fec0ffull
+
+_Static_assert( FEX_DUMP_GUARD_START >= FEX_DUMP_SIZE && FEX_DUMP_GUARD_END <= 0x400, "the dump's guard" );
+
+static void fex_dump_guard_fill( void *dump )
+{
+    uint64_t *word = (uint64_t *)((char *)dump + FEX_DUMP_GUARD_START);
+    uint64_t *end = (uint64_t *)((char *)dump + FEX_DUMP_GUARD_END);
+
+    for (; word < end; word++) *word = FEX_DUMP_GUARD ^ (uintptr_t)word;
+}
+
 struct fex_exception_slot
 {
     uintptr_t tls;
@@ -87,6 +115,7 @@ int wine_nx_fex_exception_attach(void)
         slot = &wine_nx_fex_exception_slots[i];
         if (__atomic_load_n( &slot->tls, __ATOMIC_RELAXED )) continue;
         if (!(slot->dump = malloc( FEX_EXCEPTION_STACK + 0x400 ))) break;
+        fex_dump_guard_fill( slot->dump );
         slot->stack_top = (char *)slot->dump + FEX_EXCEPTION_STACK + 0x400;
         if ((error = set_slot( slot )))
         {
@@ -124,6 +153,22 @@ int wine_nx_fex_exception_slot_kind(void)
 
     if (slot_key < 0 || !(slot = get_slot())) return 0;
     return __atomic_load_n( &slot_from_fex[slot - wine_nx_fex_exception_slots], __ATOMIC_RELAXED ) ? 2 : 1;
+}
+
+/* For the fault handler (horizon.c, horizon_check_exception_dump): 0 when
+ * dump is this thread's slot dump and its guard is gone, else 1 -- a nested
+ * fault's dump, another dump, a thread without a slot. */
+int wine_nx_fex_exception_dump_intact( const void *dump )
+{
+    struct fex_exception_slot *slot;
+    const uint64_t *word, *end;
+
+    if (slot_key < 0 || !(slot = get_slot()) || dump != slot->dump) return 1;
+    word = (const uint64_t *)((const char *)dump + FEX_DUMP_GUARD_START);
+    end = (const uint64_t *)((const char *)dump + FEX_DUMP_GUARD_END);
+    for (; word < end; word++)
+        if (*word != (FEX_DUMP_GUARD ^ (uintptr_t)word)) return 0;
+    return 1;
 }
 
 _Static_assert( sizeof(struct fex_exception_slot) == 24, "exception slot ABI" );
@@ -171,6 +216,7 @@ Result __wrap_threadCreate( Thread *thread, ThreadFunc entry, void *arg, void *s
         struct fex_exception_slot *slot = &wine_nx_fex_exception_slots[i];
         if (__atomic_load_n( &slot->tls, __ATOMIC_RELAXED )) continue;
         if (!(slot->dump = malloc( FEX_EXCEPTION_STACK + 0x400 ))) break;
+        fex_dump_guard_fill( slot->dump );
         slot->stack_top = (char *)slot->dump + FEX_EXCEPTION_STACK + 0x400;
         __atomic_store_n( &slot_from_fex[i], 0, __ATOMIC_RELAXED );
         __atomic_store_n( &slot->tls, UINTPTR_MAX, __ATOMIC_RELEASE );

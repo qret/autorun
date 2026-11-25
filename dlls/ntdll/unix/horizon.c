@@ -270,11 +270,55 @@ static BOOL horizon_fex_exception( const ThreadExceptionDump *dump )
     return horizon_uses_fex() && ((const unsigned int *)dump)[3] == 0xfec0;
 }
 
+/* runtime.c: says why a parked thread stopped and ends the run. */
+extern void wine_nx_native_crash( unsigned int status, unsigned long long pc, unsigned long long address,
+                                  const void *teb ) __attribute__((weak));
+extern void wine_nx_crash_park( const void *teb ) __attribute__((weak));
+extern void wine_nx_runtime_trace( const char *msg );
+/* fex_exceptions.c: whether this thread's slot dump still has its guard. */
+extern int wine_nx_fex_exception_dump_intact( const void *dump ) __attribute__((weak));
+
+/* A slot's dump lies at the bottom of its handler's stack (fex_exceptions.c,
+ * FEX_DUMP_GUARD): a handler that ran past the stack wrote over the saved
+ * registers, the vector ones first, and resuming would hand the thread
+ * garbage in them with every other register right
+ * D2). Such a dump is neither restored nor handed on: the thread says so
+ * and stops, as at a fault nobody handles. */
+static void horizon_dump_overran( const ThreadExceptionDump *dump ) __attribute__((noreturn));
+
+static void horizon_dump_overran( const ThreadExceptionDump *dump )
+{
+    struct thread_data *crashed = get_thread_data();
+    const void *teb = crashed ? crashed->teb : NULL;
+    char buf[256];
+
+    snprintf( buf, sizeof(buf), "[EXC] handler stack overran the dump at %p: its saved registers are lost "
+              "(as left: pc=0x%llx far=0x%llx esr=0x%x); stopping the thread", (const void *)dump,
+              (unsigned long long)dump->pc.x, (unsigned long long)dump->far.x, (unsigned)dump->esr );
+    wine_nx_runtime_trace( buf );
+    if (wine_nx_native_crash)
+        wine_nx_native_crash( STATUS_STACK_BUFFER_OVERRUN, (unsigned long long)dump->pc.x,
+                              (unsigned long long)dump->far.x, teb );
+    for (;;)
+    {
+        if (wine_nx_crash_park) wine_nx_crash_park( teb );
+        svcSleepThread( 1000ULL * 1000ULL * 1000ULL );
+    }
+}
+
+static void horizon_check_exception_dump( const ThreadExceptionDump *dump )
+{
+    if (((const unsigned int *)dump)[3] == 0xfec0 && wine_nx_fex_exception_dump_intact &&
+        !wine_nx_fex_exception_dump_intact( dump ))
+        horizon_dump_overran( dump );
+}
+
 static void horizon_exception_context( const ThreadExceptionDump *dump, CONTEXT *context )
 {
     const unsigned int *header = (const unsigned int *)dump;
     unsigned int i;
 
+    horizon_check_exception_dump( dump );
     memset( context, 0, sizeof(*context) );
     context->ContextFlags = CONTEXT_ARM64_FULL | CONTEXT_ARM64_X18;
     for (i = 0; i < 29; i++) context->X[i] = dump->cpu_gprs[i].x;
@@ -297,6 +341,7 @@ static void horizon_resume_exception( ThreadExceptionDump *ctx ) __attribute__((
 
 static void horizon_resume_exception( ThreadExceptionDump *ctx )
 {
+    horizon_check_exception_dump( ctx );
 #ifdef WINE_NX_SWAP_POC
     if (wine_nx_fex_continue_context && ((const unsigned int *)ctx)[3] == 0xfec0)
 #else
@@ -20328,10 +20373,7 @@ extern __thread volatile int *wine_nx_stop_word;
 extern void wine_nx_stop_end( void );
 extern const void *wine_nx_kernel_enter( const void *frame );
 extern int wine_nx_in_runtime_code( uint64_t address ) __attribute__((weak));
-/* runtime.c: says why a parked thread stopped and ends the run. */
-extern void wine_nx_native_crash( unsigned int status, unsigned long long pc, unsigned long long address,
-                                  const void *teb ) __attribute__((weak));
-extern void wine_nx_crash_park( const void *teb ) __attribute__((weak));
+/* wine_nx_native_crash and wine_nx_crash_park: above, horizon_dump_overran. */
 
 /* A thread asked to end (TerminateThread) ends at an exception only in the
  * program's code (a translated block's suspend doorbell among them). In the
