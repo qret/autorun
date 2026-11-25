@@ -19,7 +19,16 @@ the host:
    handles (STATUS_STACK_BUFFER_OVERRUN);
  - a nested fault's dump (.Lcapture: 4 KB or more above the slot's dump) and
    a dump without the slot's mark are not checked, and the nested dump's
-   lowest place lies above the guard (fex_context.S).
+   lowest place lies above the guard (fex_context.S);
+ - a guard lost after the last check (the tail of a delivery runs on the
+   handler's stack once the registers are back) is said on the next fault's
+   entry (__libnx_exception_handler, horizon_rearm_exception_dump: "[EXC]
+   handler stack ran over the dump's guard") and set again; that fault is
+   resumed whole. A loss while a fault is handled still stops the thread; a
+   nested fault's entry never sets the outer guard again; a dump not the
+   slot's and a thread without a slot are left alone
+   as well). The entry's first steps are taken from the handler itself, and every
+   resume in it (Box64's call-ret one too) goes through a check.
 Each of a few mutants must fail."""
 from pathlib import Path
 import os
@@ -109,8 +118,11 @@ __attribute__((noreturn)) void wine_nx_fex_continue_context( const CONTEXT *cont
 __attribute__((noreturn)) static void horizon_restore_exception_context( ThreadExceptionDump *ctx ) { (void)ctx; restored++; longjmp( back, 1 ); }
 __attribute__((noreturn)) static void horizon_restore_exception_context_x9( ThreadExceptionDump *ctx ) { (void)ctx; restored++; longjmp( back, 1 ); }
 static int (*wine_nx_box64_is_translated_pc)( uint64_t pc );
+#define horizon_count_fault_slot( ctx ) ((void)(ctx))
 
 HORIZON
+
+ENTRY
 
 /* What .Lsave writes: the whole dump, with its mark. */
 static void save( ThreadExceptionDump *dump, unsigned int seed )
@@ -162,6 +174,45 @@ static void stopped( const char *what )
     {
         printf( "%s: not stopped (parked %u continued %u status %#x line \"%s\")\n", what, parked, continued,
                 crash_status, trace );
+        exit( 1 );
+    }
+}
+
+/* After an entry that found the guard lost: set again, the thread going on,
+ * and the line said for the first 8 such entries, then the 16th, 32nd... */
+static unsigned int rearms;
+static void said_again( const char *how, const ThreadExceptionDump *dump )
+{
+    char want[64], count[32];
+    int said;
+
+    rearms++;
+    said = rearms <= 8 || !(rearms & (rearms - 1));
+    snprintf( want, sizeof(want), "at %p after", (const void *)dump );
+    snprintf( count, sizeof(count), "guard set again (%u)", rearms );
+    if (said ? !strstr( trace, "[EXC] handler stack ran over the dump's guard " ) || !strstr( trace, want ) ||
+               !strstr( trace, count )
+             : trace[0] != 0)
+    {
+        printf( "%s: entry %u after a lost guard: line \"%s\", %s\n", how, rearms, trace,
+                said ? "not said as it should be" : "said out of turn" );
+        exit( 1 );
+    }
+    if (parked || crash_status || !wine_nx_fex_exception_dump_intact( dump ))
+    {
+        printf( "%s: a guard lost before the fault was not set again (parked %u)\n", how, parked );
+        exit( 1 );
+    }
+}
+
+/* A fault's entry: the handler's first steps, then nothing said. */
+static void entered( ThreadExceptionDump *dump, int said )
+{
+    reset();
+    if (!setjmp( back )) handler_entry( dump );
+    if (!said && trace[0])
+    {
+        printf( "entry said \"%s\"\n", trace );
         exit( 1 );
     }
 }
@@ -232,6 +283,80 @@ static void check_slot( const char *how )
     memset( &other, 0, sizeof(other) );
     other.pc.x = 0x1234;
     assert( !resumed( &other ) && restored == 1 && !parked );
+
+    /* the guard lost after the last check, by the tail of a delivery: the
+     * next fault says so on entry, sets it again and is resumed whole */
+    bottom[0x3a0] ^= 4;
+    save( dump, 0x300 );
+    entered( dump, 1 );
+    said_again( how, dump );
+    if (!resumed( dump ) || parked || continued_with.X[3] != 0x303 ||
+        memcmp( continued_with.V, dump->fpu_gprs, sizeof(continued_with.V) ))
+    {
+        printf( "%s: the fault after a lost guard was not resumed whole (parked %u)\n", how, parked );
+        exit( 1 );
+    }
+    /* every place of the guard */
+    for (i = 0x340; i < 0x400; i += 8)
+    {
+        bottom[i + 3] ^= 0x80;
+        save( dump, 0x310 );
+        entered( dump, 1 );
+        said_again( how, dump );
+        assert( resumed( dump ) && !parked );
+    }
+    /* a whole guard: nothing said */
+    save( dump, 0x320 );
+    entered( dump, 0 );
+    assert( resumed( dump ) );
+
+    /* lost while this fault is handled: stopped, as before */
+    save( dump, 0x330 );
+    entered( dump, 0 );
+    bottom[0x3e8] ^= 1;
+    resumed( dump );
+    stopped( how );
+    bottom[0x3e8] ^= 1;
+
+    /* lost by the outer handler, then a nested fault: its entry leaves the
+     * outer guard alone, and the outer resume stops */
+    save( dump, 0x340 );
+    entered( dump, 0 );
+    bottom[0x3f0] ^= 2;
+    save( nested, 0x350 );
+    entered( nested, 0 );
+    assert( !wine_nx_fex_exception_dump_intact( dump ) );
+    assert( resumed( nested ) && continued_with.X[0] == 0x350 && !parked );
+    resumed( dump );
+    stopped( how );
+    bottom[0x3f0] ^= 2;
+
+    /* without FEX (a Box64 game): the same on entry, restored straight */
+    wine_nx_fex_active = 0;
+    bottom[0x358] ^= 8;
+    save( dump, 0x360 );
+    entered( dump, 1 );
+    said_again( how, dump );
+    assert( !resumed( dump ) && restored == 1 && !parked );
+    wine_nx_fex_active = 1;
+
+    /* a dump that is not the slot's, with the mark: nothing on entry */
+    save( &other, 0x370 );
+    entered( &other, 0 );
+    assert( wine_nx_fex_exception_dump_intact( dump ) );
+}
+
+/* A thread without a slot faults on libnx's dump: nothing on entry. */
+static void *slotless_thread( void *arg )
+{
+    static ThreadExceptionDump shared;
+
+    (void)arg;
+    assert( !get_slot() );
+    save( &shared, 0x400 );
+    entered( &shared, 0 );
+    assert( !parked && !crash_status );
+    return NULL;
 }
 
 static void creation_entry( void *arg )
@@ -281,8 +406,10 @@ int main( void )
     assert( !pthread_create( &thread.native, NULL, run, &thread ) );
     assert( !__wrap_threadClose( &thread ) );
     assert( !pthread_create( &native, NULL, fex_thread, NULL ) && !pthread_join( native, NULL ) );
+    assert( !pthread_create( &native, NULL, slotless_thread, NULL ) && !pthread_join( native, NULL ) );
     puts( "dump guard: whole dumps resumed from both kinds of slot, an overrun stops the thread, "
-          "nested and other dumps left alone" );
+          "nested and other dumps left alone; a guard lost after the last check said and set again on the "
+          "next fault's entry, never by a nested one" );
     return 0;
 }
 '''
@@ -303,6 +430,24 @@ def horizon_part(h):
     return part
 
 
+RESUMES = r'horizon_(resume_exception|exception_context|restore_exception_context\w*|check_exception_dump)\('
+
+
+def handler_entry(h):
+    # __libnx_exception_handler from wine_nx_kernel_enter up to the first
+    # line that resumes, hands on or checks the dump: the fault's entry.
+    body = function(h, 'void __libnx_exception_handler( ThreadExceptionDump *ctx )')
+    mark = '    wine_nx_kernel_enter( NULL );\n'
+    if mark not in body:
+        return None, body
+    steps = []
+    for line in body[body.index(mark) + len(mark):].splitlines(True):
+        if re.search(RESUMES, line):
+            break
+        steps.append(line)
+    return 'static void handler_entry( ThreadExceptionDump *ctx )\n{\n' + ''.join(steps) + '}\n', body
+
+
 def error(t, name):
     # The nested dump's lowest place (.Lcapture) lies above the guard.
     m = re.search(r'    sub x5, x5, #(0x[0-9a-f]+)\n    and x5, x5, #-16\n    add x6, x3, #(0x[0-9a-f]+)\n'
@@ -314,8 +459,17 @@ def error(t, name):
     allocs = re.findall(r'if \(!\(slot->dump = malloc\( FEX_EXCEPTION_STACK \+ 0x400 \)\)\) break;\n(.*)\n', t['slots'])
     if len(allocs) != 2 or any('fex_dump_guard_fill( slot->dump );' not in line for line in allocs):
         return 'a slot is made without its guard'
+    entry, body = handler_entry(t['horizon'])
+    if not entry:
+        return 'the handler has no entry steps'
+    # Every resume straight from the dump in the handler is checked first
+    # (Box64's call-ret one included), so a guard found lost on entry was
+    # lost after its registers had gone back.
+    for before in re.findall(r'\n([^\n]*)\n[^\n]*horizon_restore_exception_context(?:_x9)?\( ctx \);', body):
+        if 'horizon_check_exception_dump( ctx );' not in before:
+            return 'the handler resumes a dump unchecked: ' + before.strip()
     source = t['slots'].replace('__asm__( "mrs %0, tpidrro_el0" : "=r"(tls) );', 'tls = (uintptr_t)pthread_self();')
-    program = source + fixture.replace('HORIZON', horizon_part(t['horizon']))
+    program = source + fixture.replace('HORIZON', horizon_part(t['horizon'])).replace('ENTRY', entry)
     with tempfile.TemporaryDirectory(prefix='autorun-dump-guard-', dir=os.environ.get('TMPDIR')) as directory:
         unit = Path(directory) / 'guard.c'
         binary = Path(directory) / 'guard'
@@ -358,6 +512,24 @@ mutants = {
     'the guard on the dump': ('slots', '#define FEX_DUMP_GUARD_START 0x340', '#define FEX_DUMP_GUARD_START 0x330'),
     'the guard short of the stack': ('slots', '#define FEX_DUMP_GUARD_END   0x400', '#define FEX_DUMP_GUARD_END   0x380'),
     'a nested dump on the guard': ('context', '    add x6, x3, #0x1000\n', '    add x6, x3, #0x380\n'),
+    # a guard lost after the last check
+    'no look at the guard on entry': ('horizon', '    horizon_rearm_exception_dump( ctx );\n    horizon_count_fault_slot( ctx );\n',
+                                      '    horizon_count_fault_slot( ctx );\n'),
+    'the guard not set again': ('slots', '    fex_dump_guard_fill( slot->dump );\n    return 1;\n', '    return 1;\n'),
+    'a nested entry sets the outer guard again': (
+        'slots', '    if (wine_nx_fex_exception_dump_intact( dump )) return 0;\n'
+                 '    if (slot_key < 0 || !(slot = get_slot()) || dump != slot->dump) return 0;\n',
+        '    (void)dump;\n'
+        '    if (slot_key < 0 || !(slot = get_slot()) || wine_nx_fex_exception_dump_intact( slot->dump )) return 0;\n'),
+    'the lost guard not said': ('horizon', '              "gone back; guard set again (%u)", (const void *)dump, count );\n'
+                                '    wine_nx_runtime_trace( buf );\n',
+                                '              "gone back; guard set again (%u)", (const void *)dump, count );\n'),
+    'a lost guard stops the next fault': ('horizon', '    count = __atomic_add_fetch( &rearmed, 1, __ATOMIC_RELAXED );\n',
+                                          '    horizon_dump_overran( dump );\n'
+                                          '    count = __atomic_add_fetch( &rearmed, 1, __ATOMIC_RELAXED );\n'),
+    'Box64\'s call-ret resume unchecked': ('horizon', '            horizon_check_exception_dump( ctx );\n'
+                                           '            horizon_restore_exception_context_x9( ctx );\n',
+                                           '            horizon_restore_exception_context_x9( ctx );\n'),
 }
 caught = 0
 for i, (name, (key, old, new)) in enumerate(mutants.items()):

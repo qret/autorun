@@ -277,6 +277,8 @@ extern void wine_nx_crash_park( const void *teb ) __attribute__((weak));
 extern void wine_nx_runtime_trace( const char *msg );
 /* fex_exceptions.c: whether this thread's slot dump still has its guard. */
 extern int wine_nx_fex_exception_dump_intact( const void *dump ) __attribute__((weak));
+/* fex_exceptions.c: set the guard again when it was lost before this fault. */
+extern int wine_nx_fex_exception_dump_rearm( const void *dump ) __attribute__((weak));
 
 /* A slot's dump lies at the bottom of its handler's stack (fex_exceptions.c,
  * FEX_DUMP_GUARD): a handler that ran past the stack wrote over the saved
@@ -304,6 +306,29 @@ static void horizon_dump_overran( const ThreadExceptionDump *dump )
         if (wine_nx_crash_park) wine_nx_crash_park( teb );
         svcSleepThread( 1000ULL * 1000ULL * 1000ULL );
     }
+}
+
+/* On entry to the handler: a guard lost after the last check, when the
+ * registers had already gone back whole, is said and set again -- stopping
+ * the thread at its next fault would end a healthy game.
+ * Every resume from the dump checks it first, so only what ran after that
+ * (the tail of a delivery, on this stack) can have lost it. A nested fault's
+ * dump is not the slot's: its entry leaves the outer guard for the outer
+ * handler's own check. */
+static void horizon_rearm_exception_dump( const ThreadExceptionDump *dump )
+{
+    static unsigned int rearmed;
+    unsigned int count;
+    char buf[192];
+
+    if (((const unsigned int *)dump)[3] != 0xfec0 || !wine_nx_fex_exception_dump_rearm ||
+        !wine_nx_fex_exception_dump_rearm( dump ))
+        return;
+    count = __atomic_add_fetch( &rearmed, 1, __ATOMIC_RELAXED );
+    if (count > 8 && (count & (count - 1))) return;
+    snprintf( buf, sizeof(buf), "[EXC] handler stack ran over the dump's guard at %p after its registers had "
+              "gone back; guard set again (%u)", (const void *)dump, count );
+    wine_nx_runtime_trace( buf );
 }
 
 static void horizon_check_exception_dump( const ThreadExceptionDump *dump )
@@ -20493,6 +20518,7 @@ void __libnx_exception_handler( ThreadExceptionDump *ctx )
 
 #if defined(__aarch64__)
     wine_nx_kernel_enter( NULL );
+    horizon_rearm_exception_dump( ctx );
     horizon_count_fault_slot( ctx );
     if (horizon_locked_read_fault( ctx )) horizon_resume_exception( ctx );
 #ifdef WINE_NX_SWAP_POC
@@ -20518,6 +20544,7 @@ void __libnx_exception_handler( ThreadExceptionDump *ctx )
         if (wine_nx_box64_callret_trap( &pc ))
         {
             ctx->pc.x = pc;
+            horizon_check_exception_dump( ctx );
             horizon_restore_exception_context_x9( ctx );
         }
     }

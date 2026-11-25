@@ -171,6 +171,21 @@ int wine_nx_fex_exception_dump_intact( const void *dump )
     return 1;
 }
 
+/* For the fault handler on entry (horizon.c, __libnx_exception_handler): 1
+ * when this thread's slot dump had lost its guard before this fault, which is
+ * then set again. Such a loss came after the last check, once the registers
+ * had been handed back whole (the tail of a delivery
+ * too); only a loss while this fault is handled stops the thread. */
+int wine_nx_fex_exception_dump_rearm( const void *dump )
+{
+    struct fex_exception_slot *slot;
+
+    if (wine_nx_fex_exception_dump_intact( dump )) return 0;
+    if (slot_key < 0 || !(slot = get_slot()) || dump != slot->dump) return 0;
+    fex_dump_guard_fill( slot->dump );
+    return 1;
+}
+
 _Static_assert( sizeof(struct fex_exception_slot) == 24, "exception slot ABI" );
 
 struct exception_thread
