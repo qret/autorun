@@ -20356,24 +20356,46 @@ static void horizon_trace_program_fault( const ThreadExceptionDump *ctx, const E
  *
  * call_user_exception_dispatcher keeps each context it hands out, the last
  * HORIZON_XMMGUARD_KEPT of the thread (a fault taken while another is handled
- * comes back first); NtContinueEx shows each context it continues to
- * horizon_xmmguard_continue first. The newest kept one at the same pc and sp
- * is the one coming back; ones kept after it ended elsewhere. Its general
- * registers the same: any vector register that differs is said and put back
- * as it was handed out. Anything else changed: left alone, only counted.
+ * comes back first), and where it wrote it; NtContinueEx shows each context it
+ * continues to horizon_xmmguard_continue first. The newest kept one at the
+ * same pc and sp is the one coming back; ones kept after it ended elsewhere.
+ * Its general registers the same, any vector register that differs is said.
+ *
+ * Put back only when FEX continues the frame itself: KiUserExceptionDispatcher
+ * hands ResetToConsistentState the native context at its sp, the very address
+ * the frame was written to, and NtContinueNative gives that address back. A
+ * handler of the program comes back through the PE side's NtContinue, which
+ * continues a copy of its own (signal_arm64ec.c, arm_ctx): such a return is
+ * said and counted, never changed -- a handler may mean the registers it sets
+ * xmm-guard=log in the game's settings says it of
+ * FEX's own returns too and changes nothing; xmm-guard=0 keeps nothing.
  *
  * Which registers a return carries. A handler of the program returns an x64
  * context, which has no room for x13, x14, x23, x24, x28 and v16-v31
  * (unwind.h, context_x64_to_arm_base: zeroes), while FEX's own continue hands
  * the native context back whole. The general registers compared are those
- * both carry (not x18: the TEB is put back on the way out). v16-v31 only when
- * x13, x14, x23, x24 and x28 came back as they went and were not all zero:
- * FEX's translated code holds the guest's rsp in x23 and its state in x28. */
+ * both carry (not x18: the TEB is put back on the way out); v16-v31 only in
+ * FEX's own frame.
+ *
+ * A kept context does not wait for ever. One whose frame a later one is
+ * written over (FEX's translated code faults at the same sp each time, its
+ * emulator stack) is gone: that frame can never be continued again. So is one
+ * found coming back, whatever came of it, and the oldest when the ring is
+ * full. A stale one could only be put back through its own frame's address,
+ * which no other context is handed out at while it is kept. */
 #define HORIZON_XMMGUARD_KEPT 4
+#define HORIZON_XMMGUARD_OFF 0
+#define HORIZON_XMMGUARD_LOG 1
+#define HORIZON_XMMGUARD_RESTORE 2
+
+/* Set by the runtime for the game (xmm-guard in its settings, or
+ * no-xmm-guard.txt / xmm-guard-log.txt in its folder). */
+int horizon_xmmguard_mode = HORIZON_XMMGUARD_RESTORE;
 
 struct horizon_xmmguard_context
 {
     unsigned int pending;      /* handed out, not come back yet */
+    ULONG_PTR frame, size;     /* where call_user_exception_dispatcher wrote it */
     DWORD64 x[29], fp, lr, sp, pc;
     DWORD64 v[32][2];          /* low, high */
 };
@@ -20385,22 +20407,32 @@ enum horizon_xmmguard_count
 {
     XMMGUARD_SNAPSHOTS,        /* contexts handed out and kept */
     XMMGUARD_COMPARED,         /* came back at their pc and sp, general registers the same */
-    XMMGUARD_RESTORED,         /* of them, with vector registers put back */
+    XMMGUARD_DIFFERED,         /* of them, with other vector registers */
+    XMMGUARD_RESTORED,         /* of those, put back (FEX's own frame) */
     XMMGUARD_RESTORED_REGS,    /* the registers put back */
     XMMGUARD_CHANGED,          /* came back at their pc and sp, general registers changed */
-    XMMGUARD_ELSEWHERE,        /* never came back at their pc and sp (unwound, ended, given up) */
+    XMMGUARD_ELSEWHERE,        /* kept after one that came back: ended inside its handler */
+    XMMGUARD_EVICTED,          /* the oldest, given up for a new one */
+    XMMGUARD_OVERWRITTEN,      /* a later frame written over theirs */
     XMMGUARD_COUNTS
 };
 static unsigned int horizon_xmmguard_counts[XMMGUARD_COUNTS];
 
 static BOOL horizon_xmmguard_on(void)
 {
-    return horizon_uses_fex();
+    return horizon_xmmguard_mode != HORIZON_XMMGUARD_OFF && horizon_uses_fex();
 }
 
 static void horizon_xmmguard_count( enum horizon_xmmguard_count which, unsigned int n )
 {
     if (n) __atomic_add_fetch( &horizon_xmmguard_counts[which], n, __ATOMIC_RELAXED );
+}
+
+static void horizon_xmmguard_drop( struct horizon_xmmguard_context *kept, enum horizon_xmmguard_count why )
+{
+    kept->pending = 0;
+    horizon_xmmguard_pending--;
+    horizon_xmmguard_count( why, 1 );
 }
 
 /* The general registers an x64 context carries back (unwind.h). */
@@ -20415,41 +20447,28 @@ static BOOL horizon_xmmguard_same_gprs( const struct horizon_xmmguard_context *k
     return kept->fp == context->Fp && kept->lr == context->Lr;
 }
 
-/* How many vector registers came back: 32 from FEX's native continue, 16
- * through an x64 context. */
-static unsigned int horizon_xmmguard_vectors( const struct horizon_xmmguard_context *kept, const CONTEXT *context )
-{
-    static const unsigned char native[] = { 13, 14, 23, 24, 28 };
-    DWORD64 any = 0;
-    unsigned int i;
-
-    for (i = 0; i < ARRAY_SIZE(native); i++)
-    {
-        if (kept->x[native[i]] != context->X[native[i]]) return 16;
-        any |= kept->x[native[i]];
-    }
-    return any ? 32 : 16;
-}
-
-void horizon_xmmguard_deliver( const CONTEXT *context )
+void horizon_xmmguard_deliver( const CONTEXT *context, ULONG_PTR frame, ULONG_PTR size )
 {
     struct horizon_xmmguard_context *kept;
     unsigned int i;
 
     if (!context || !horizon_xmmguard_on()) return;
-    kept = &horizon_xmmguard_kept[horizon_xmmguard_handed++ % HORIZON_XMMGUARD_KEPT];
-    if (kept->pending)
+    /* A frame written over another kept one's: that one is gone. */
+    for (i = 0; i < HORIZON_XMMGUARD_KEPT && horizon_xmmguard_pending; i++)
     {
-        /* the oldest, given up for this one */
-        kept->pending = 0;
-        horizon_xmmguard_pending--;
-        horizon_xmmguard_count( XMMGUARD_ELSEWHERE, 1 );
+        kept = &horizon_xmmguard_kept[i];
+        if (kept->pending && kept->frame < frame + size && frame < kept->frame + kept->size)
+            horizon_xmmguard_drop( kept, XMMGUARD_OVERWRITTEN );
     }
+    kept = &horizon_xmmguard_kept[horizon_xmmguard_handed++ % HORIZON_XMMGUARD_KEPT];
+    if (kept->pending) horizon_xmmguard_drop( kept, XMMGUARD_EVICTED );
     for (i = 0; i < 29; i++) kept->x[i] = context->X[i];
     kept->fp = context->Fp;
     kept->lr = context->Lr;
     kept->sp = context->Sp;
     kept->pc = context->Pc;
+    kept->frame = frame;
+    kept->size = size;
     memcpy( kept->v, context->V, sizeof(kept->v) );
     kept->pending = 1;
     horizon_xmmguard_pending++;
@@ -20459,7 +20478,8 @@ void horizon_xmmguard_deliver( const CONTEXT *context )
 void horizon_xmmguard_continue( CONTEXT *context )
 {
     struct horizon_xmmguard_context *kept, *found = NULL;
-    unsigned int i, n, vectors, mask = 0, differed = 0, ended = 0, count;
+    unsigned int i, n, vectors, mask = 0, differed = 0, count;
+    BOOL own, restore;
     char buf[400];
     size_t len;
 
@@ -20482,21 +20502,18 @@ void horizon_xmmguard_continue( CONTEXT *context )
     for (i = 0; i < n; i++)
     {
         kept = &horizon_xmmguard_kept[(horizon_xmmguard_handed - 1 - i) % HORIZON_XMMGUARD_KEPT];
-        if (!kept->pending) continue;
-        kept->pending = 0;
-        horizon_xmmguard_pending--;
-        ended++;
+        if (kept->pending) horizon_xmmguard_drop( kept, XMMGUARD_ELSEWHERE );
     }
     found->pending = 0;
     horizon_xmmguard_pending--;
-    horizon_xmmguard_count( XMMGUARD_ELSEWHERE, ended );
     if (!horizon_xmmguard_same_gprs( found, context ))
     {
         horizon_xmmguard_count( XMMGUARD_CHANGED, 1 );
         return;
     }
     horizon_xmmguard_count( XMMGUARD_COMPARED, 1 );
-    vectors = horizon_xmmguard_vectors( found, context );
+    own = (ULONG_PTR)context == found->frame;
+    vectors = own ? 32 : 16;
     for (i = 0; i < vectors; i++)
     {
         if (!memcmp( &context->V[i], found->v[i], sizeof(found->v[i]) )) continue;
@@ -20504,22 +20521,28 @@ void horizon_xmmguard_continue( CONTEXT *context )
         differed++;
     }
     if (!mask) return;
-    count = __atomic_add_fetch( &horizon_xmmguard_counts[XMMGUARD_RESTORED], 1, __ATOMIC_RELAXED );
-    horizon_xmmguard_count( XMMGUARD_RESTORED_REGS, differed );
+    restore = own && horizon_xmmguard_mode == HORIZON_XMMGUARD_RESTORE;
+    count = __atomic_add_fetch( &horizon_xmmguard_counts[XMMGUARD_DIFFERED], 1, __ATOMIC_RELAXED );
+    if (restore)
+    {
+        horizon_xmmguard_count( XMMGUARD_RESTORED, 1 );
+        horizon_xmmguard_count( XMMGUARD_RESTORED_REGS, differed );
+    }
     if (count <= 8 || !(count & (count - 1)))
     {
-        len = snprintf( buf, sizeof(buf), "[XMMGUARD] tid=%04x pc=0x%llx sp=0x%llx restored",
+        len = snprintf( buf, sizeof(buf), "[XMMGUARD] tid=%04x pc=0x%llx sp=0x%llx %s",
                         (unsigned)HandleToULong( NtCurrentTeb()->ClientId.UniqueThread ),
-                        (unsigned long long)context->Pc, (unsigned long long)context->Sp );
+                        (unsigned long long)context->Pc, (unsigned long long)context->Sp,
+                        restore ? "restored" : own ? "left (xmm-guard=log)" : "left (a handler's copy)" );
         for (i = 0, n = 0; i < vectors && n < 3 && len < sizeof(buf); i++)
         {
             DWORD64 now[2];
 
             if (!(mask & (1u << i))) continue;
             memcpy( now, &context->V[i], sizeof(now) );
-            len += snprintf( buf + len, sizeof(buf) - len, " v%u: was %016llx%016llx would be %016llx%016llx;", i,
+            len += snprintf( buf + len, sizeof(buf) - len, " v%u: was %016llx%016llx %s %016llx%016llx;", i,
                              (unsigned long long)found->v[i][1], (unsigned long long)found->v[i][0],
-                             (unsigned long long)now[1], (unsigned long long)now[0] );
+                             restore ? "would be" : "now", (unsigned long long)now[1], (unsigned long long)now[0] );
             n++;
         }
         if (len < sizeof(buf))
@@ -20527,21 +20550,24 @@ void horizon_xmmguard_continue( CONTEXT *context )
                       count );
         wine_nx_runtime_trace( buf );
     }
+    if (!restore) return;
     for (i = 0; i < vectors; i++)
         if (mask & (1u << i)) memcpy( &context->V[i], found->v[i], sizeof(found->v[i]) );
 }
 
 /* The [XMMGUARD] counts, every ten seconds beside [MEMMAP] and when the
- * program ends; 0 without FEX. */
+ * program ends; 0 without FEX or with xmm-guard=0. */
 int horizon_xmmguard_report( char *line, size_t size )
 {
     unsigned int c[XMMGUARD_COUNTS], i;
 
     if (!size || !horizon_xmmguard_on()) return 0;
     for (i = 0; i < XMMGUARD_COUNTS; i++) c[i] = __atomic_load_n( &horizon_xmmguard_counts[i], __ATOMIC_RELAXED );
-    snprintf( line, size, "[XMMGUARD] snapshots=%u compared=%u restored=%u restored_regs=%u changed=%u elsewhere=%u",
-              c[XMMGUARD_SNAPSHOTS], c[XMMGUARD_COMPARED], c[XMMGUARD_RESTORED], c[XMMGUARD_RESTORED_REGS],
-              c[XMMGUARD_CHANGED], c[XMMGUARD_ELSEWHERE] );
+    snprintf( line, size, "[XMMGUARD] snapshots=%u compared=%u differed=%u restored=%u restored_regs=%u changed=%u "
+              "elsewhere=%u evicted=%u overwritten=%u",
+              c[XMMGUARD_SNAPSHOTS], c[XMMGUARD_COMPARED], c[XMMGUARD_DIFFERED], c[XMMGUARD_RESTORED],
+              c[XMMGUARD_RESTORED_REGS], c[XMMGUARD_CHANGED], c[XMMGUARD_ELSEWHERE], c[XMMGUARD_EVICTED],
+              c[XMMGUARD_OVERWRITTEN] );
     return 1;
 }
 #endif

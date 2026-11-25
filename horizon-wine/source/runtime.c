@@ -863,6 +863,12 @@ static int runtime_lock_boost;
  * folder: with Standard sync every change of an object wakes every waiting
  * server thread again (horizon.c, horizon_sync_targeted_wakes). */
 static int runtime_targeted_wakes;
+/* xmm-guard in the game's settings -- on unless 0 (off) or log (said, never
+ * put back) -- or no-xmm-guard.txt / xmm-guard-log.txt in its folder: whether
+ * [XMMGUARD] compares the vector registers of contexts continued after a
+ * fault, and puts back those FEX's own continue lost (horizon.c,
+ * horizon_xmmguard_mode: 0 off, 1 log, 2 put back). */
+static int runtime_xmm_guard;
 /* NVK's command buffers and upload streams CPU-cached (nvk-cached-commands in
  * the program's settings, on unless turned off): mesa-switch reads
  * NVK_SWITCH_CPU_WRITE_MEM_UNCACHED each time a Vulkan device is made
@@ -2129,7 +2135,7 @@ static void runtime_report_memory( struct mallinfo *heap_out, unsigned long long
          * vector registers they went with (horizon.c, [XMMGUARD]). */
         {
             extern int horizon_xmmguard_report( char *line, size_t size ) __attribute__((weak));
-            char guard[200];
+            char guard[256];
 
             if (horizon_xmmguard_report && horizon_xmmguard_report( guard, sizeof(guard) ))
                 log_line( "%s", guard );
@@ -6717,6 +6723,7 @@ int main( int argc, char **argv )
         runtime_thread_spread = 1;
         runtime_lock_boost = 1;
         runtime_targeted_wakes = 1;
+        runtime_xmm_guard = 2;
         runtime_nvk_cached = 1;
         runtime_locale_setting[0] = 0;
         horizon_fast_sync_enabled = 0;
@@ -6761,6 +6768,13 @@ int main( int argc, char **argv )
             runtime_nvk_cached = settings.nvk_cached_commands;
             if (!launcher_kv_get( &kv, "locale", runtime_locale_setting, sizeof(runtime_locale_setting) ))
                 runtime_locale_setting[0] = 0;
+            {
+                char guard[8];
+
+                if (launcher_kv_get( &kv, "xmm-guard", guard, sizeof(guard) ))
+                    runtime_xmm_guard = !strcasecmp( guard, "log" ) ? 1 :
+                                        !strcmp( guard, "0" ) || !strcasecmp( guard, "off" ) ? 0 : 2;
+            }
             if (settings.verbose >= 0) wine_nx_runtime_verbose = settings.verbose;
             if (settings.profile >= 0) runtime_profile = settings.profile;
             if (settings.framebuffer >= 0) wine_nx_compositor_mode = !settings.framebuffer;
@@ -6951,6 +6965,25 @@ int main( int argc, char **argv )
 
         if (length > 0 && (size_t)length < sizeof(marker) && !access( marker, F_OK )) runtime_targeted_wakes = 0;
     }
+    /* [XMMGUARD] for one game: no-xmm-guard.txt in its folder turns it off,
+     * xmm-guard-log.txt leaves it saying only. */
+    if (runtime_xmm_guard)
+    {
+        static const char *const names[] = { "no-xmm-guard.txt", "xmm-guard-log.txt" };
+        const char *slash = strrchr( target, '/' );
+        char marker[520];
+        int i, length;
+
+        for (i = 0; slash && i < 2; i++)
+        {
+            length = snprintf( marker, sizeof(marker), "%.*s%s", (int)(slash + 1 - target), target, names[i] );
+            if (length > 0 && (size_t)length < sizeof(marker) && !access( marker, F_OK ))
+            {
+                runtime_xmm_guard = i;
+                break;
+            }
+        }
+    }
 
     /* Before the game makes its Vulkan device; the launcher's, made before
      * this, kept the driver's own choice. */
@@ -7024,6 +7057,21 @@ int main( int argc, char **argv )
                                        "targeted-wakes=0 or no-targeted-wakes.txt turns it off"
                                      : "off: every change wakes every waiting server thread "
                                        "(targeted-wakes=0 or no-targeted-wakes.txt)" );
+    /* Only now, for the game, as well. */
+    {
+        extern int horizon_xmmguard_mode __attribute__((weak));
+
+        if (&horizon_xmmguard_mode) horizon_xmmguard_mode = runtime_xmm_guard;
+        log_line( "[INIT] vector registers after a fault (xmm-guard): %s",
+                  !&horizon_xmmguard_mode || !runtime_fex ? "not watched: only with FEX" :
+                  runtime_xmm_guard == 2 ? "put back: a context FEX continues as it was handed out gets back the "
+                                           "vector registers it went with; a handler's are only said; "
+                                           "xmm-guard=log or xmm-guard-log.txt only says, xmm-guard=0 or "
+                                           "no-xmm-guard.txt turns it off" :
+                  runtime_xmm_guard == 1 ? "log: vector registers lost while a fault was handled are said, "
+                                           "never put back (xmm-guard=log or xmm-guard-log.txt)" :
+                                           "off (xmm-guard=0 or no-xmm-guard.txt)" );
+    }
     log_line( "[SDCACHE] %s", sd_cache ? "sdmc reads cached: 128 KB chunks, 8 per file, 32 to 192 MB in all"
                                       : "no sdmc device; reads are not cached" );
     if (wine_nx_lazy_file_views)
