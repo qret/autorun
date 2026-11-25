@@ -1337,6 +1337,181 @@ static void DECLSPEC_NOINLINE heap_owner_free( const struct block *block, const 
     __atomic_or_fetch( &owner->flags, HEAP_OWNER_FREED, __ATOMIC_RELEASE );
 }
 
+/* HEAPTRAP xmm6. Mewgenics' mesh builder keeps its
+ * arrays' growth factor, the double 1.5, in xmm6 through its loops and grows
+ * an array to its capacity times xmm6 with realloc. Traps saw arrays
+ * "grown" to the size they had (alloc 0x50, then realloc 0x50) and an earlier build asked
+ * for tens of GB: the factor in xmm6 was wrong, and nothing told where it
+ * went wrong. A realloc by the game's code to no more than the block holds,
+ * or to past 256 MB, is looked at here. x64 code calls RtlReAllocateHeap
+ * through an entry thunk, which saves q6-q15 whole on the stack below its
+ * frame record (stp q6, q7, [sp, #-0xb0]! ... add x29, sp, #0xa0): those are
+ * the x64 caller's xmm6-xmm15 as they were at the call, and what it gets back.
+ * The thunk is known by its code, word by word as clang emits it, before the
+ * return address into it: "blr x9", and above that its prologue; without it
+ * nothing below is read, and the first such realloc says the trap is blind
+ * (the rest are only counted: [HEAPTRAP] xmm6 seen against framed). Beside
+ * them, FEX's State.xmm[6], where FEX last put the guest's xmm6 when
+ * translated code left the JIT (a compile, a helper, a syscall, an
+ * exception): the thread's CpuStateFrame is EmulatorData[0] of its CPU area,
+ * and State.xmm is laid out as SSE on a host without SVE256, as the Switch is
+ * (HEAP_TRAP_FEX_XMM6, which tests/check_heap_traps.py checks against FEX's
+ * CoreState.h).
+ *
+ * Reading the line: q6 not 1.5 in the thunk means xmm6 was wrong in the x64
+ * code before the call; FEX's state xmm6 the same wrong value means it came
+ * back so from FEX's thread state; 1.5 in q6 at a realloc that did not grow
+ * means the factor was not what the multiply read. q8-q15 are their low
+ * halves: the kernel zeroes q0-q7 and q16-q31 when it switches a thread in a
+ * system call, never q8-q15, and Mewgenics keeps 1/255
+ * in xmm13 and 2^63 in xmm14 there.
+ *
+ * Lines are counted by the game's site (the caller of its realloc, from
+ * heap_owner_stack): the first four of each, then the 8th, the 16th...; a
+ * site not in the table shares one count, said 16 times, then at 32, 64...
+ * Nothing is allocated and no lock taken: the sites lie in a table of their
+ * own, taken by a compare and swap. */
+#if defined(__arm64ec__) || defined(WINE_NX_HEAP_TRAP_XMM6)
+#define HEAP_TRAP_XMM6
+#define HEAP_TRAP_XMM6_HUGE   ((SIZE_T)256 << 20)
+#define HEAP_TRAP_XMM6_SITES  64
+#define HEAP_TRAP_FEX_XMM6    0x220   /* offsetof(CpuStateFrame, State.xmm.sse.data[6]) */
+#define HEAP_TRAP_THUNK_Q6    0xa0    /* the thunk's q6 lies this far below its frame record */
+
+static struct { LONG site, count; } heap_trap_xmm6_sites[HEAP_TRAP_XMM6_SITES];
+static LONG heap_trap_xmm6_other, heap_trap_xmm6_blind;
+
+/* Whether ret, a return address, follows the call of an entry thunk. */
+static BOOL heap_trap_entry_thunk( const DWORD *ret )
+{
+    static const DWORD prologue[] =
+    {
+        0xadba9fe6, /* stp q6, q7, [sp, #-0xb0]! */
+        0xad0127e8, /* stp q8, q9, [sp, #0x20] */
+        0xad022fea, /* stp q10, q11, [sp, #0x40] */
+        0xad0337ec, /* stp q12, q13, [sp, #0x60] */
+        0xad043fee, /* stp q14, q15, [sp, #0x80] */
+        0xa90a7bfd, /* stp x29, x30, [sp, #0xa0] */
+        0x910283fd, /* add x29, sp, #0xa0 */
+    };
+    unsigned int k;
+
+    if (!ret || ((ULONG_PTR)ret & 3) || ret[-1] != 0xd63f0120 /* blr x9 */) return FALSE;
+    /* a few moves of the arguments may lie between the prologue and the call */
+    for (k = 1; k <= 4; k++)
+        if (!memcmp( ret - k - ARRAY_SIZE(prologue), prologue, sizeof(prologue) )) return TRUE;
+    return FALSE;
+}
+
+/* This site's count when its line is to be said, else 0. */
+static unsigned int heap_trap_xmm6_said( unsigned int site )
+{
+    unsigned int i, count;
+    LONG now;
+
+    for (i = 0; site && i < HEAP_TRAP_XMM6_SITES; i++)
+    {
+        if (!(now = __atomic_load_n( &heap_trap_xmm6_sites[i].site, __ATOMIC_ACQUIRE )) &&
+            __sync_bool_compare_and_swap( &heap_trap_xmm6_sites[i].site, 0, (LONG)site ))
+        {
+            __atomic_add_fetch( &wine_nx_heap_traps.xmm6_sites, 1, __ATOMIC_RELAXED );
+            now = site;
+        }
+        else if (!now) now = __atomic_load_n( &heap_trap_xmm6_sites[i].site, __ATOMIC_ACQUIRE );
+        if ((unsigned int)now != site) continue;
+        count = __atomic_add_fetch( &heap_trap_xmm6_sites[i].count, 1, __ATOMIC_RELAXED );
+        return count <= 4 || !(count & (count - 1)) ? count : 0;
+    }
+    count = __atomic_add_fetch( &heap_trap_xmm6_other, 1, __ATOMIC_RELAXED );
+    return (count <= 16 || !(count & (count - 1))) ? count : 0;
+}
+
+/* A double as a line reads it, nine digits (ntdll's printf has no %g). */
+static const char *heap_trap_double( ULONG64 bits, char *buffer, size_t size )
+{
+    const char *sign = (bits >> 63) ? "-" : "";
+    unsigned int exponent = (bits >> 52) & 0x7ff;
+    ULONG64 digits;
+    double value;
+    char *end;
+    int e10 = 0;
+
+    if (exponent == 0x7ff)
+    {
+        snprintf( buffer, size, "%s%s", sign, (bits << 12) ? "nan" : "inf" );
+        return buffer;
+    }
+    if (!(bits << 1))
+    {
+        snprintf( buffer, size, "%s0", sign );
+        return buffer;
+    }
+    memcpy( &value, &bits, sizeof(value) );
+    if (value < 0) value = -value;
+    while (value >= 10) { value /= 10; e10++; }
+    while (value < 1) { value *= 10; e10--; }
+    digits = (ULONG64)(value * 100000000.0 + 0.5);
+    if (digits >= 1000000000) { digits /= 10; e10++; }
+    snprintf( buffer, size, "%s%u.%08u", sign, (unsigned int)(digits / 100000000), (unsigned int)(digits % 100000000) );
+    /* 1.50000000 reads as 1.5 */
+    end = buffer + strlen( buffer );
+    while (end[-1] == '0') *--end = 0;
+    if (end[-1] == '.') *--end = 0;
+    if (e10) snprintf( end, size - (end - buffer), "e%d", e10 );
+    return buffer;
+}
+
+/* RtlReAllocateHeap's caller, when it is the game's x64 code: what xmm6 was. */
+static void DECLSPEC_NOINLINE heap_trap_xmm6( const void *fp, const void *ptr, SIZE_T old_size, SIZE_T size )
+{
+    const NT_TIB *tib = &NtCurrentTeb()->Tib;
+    const char *low = NtCurrentTeb()->DeallocationStack ? NtCurrentTeb()->DeallocationStack : tib->StackLimit;
+    const char *high = tib->StackBase, *frame = fp, *thunk;
+    const char *kind = size > HEAP_TRAP_XMM6_HUGE ? "past 256 MB" : "no growth";
+    const CHPE_V2_CPU_AREA_INFO *area;
+    const ULONG64 *q, *state = NULL;
+    unsigned int at[HEAP_OWNER_DEPTH], count, i;
+    char where[64], q6[32], q7[32], s6[32], rest[8 * 17 + 1], fex[96];
+
+    if (!heap_trap_frame_ok( frame, low, high )) return;
+    thunk = ((const char * const *)frame)[0];
+    if (thunk <= frame || !heap_trap_frame_ok( thunk, low, high ) ||
+        heap_trap_exe_offset( ((const void * const *)thunk)[1] ) < 0)
+        return;
+    __atomic_add_fetch( &wine_nx_heap_traps.xmm6_seen, 1, __ATOMIC_RELAXED );
+    if (!heap_trap_entry_thunk( ((const DWORD * const *)frame)[1] ) ||
+        (ULONG_PTR)(thunk - low) < HEAP_TRAP_THUNK_Q6)
+    {
+        /* Said once: the trap is blind here, and [HEAPTRAP] counts the rest. */
+        if (!__sync_bool_compare_and_swap( &heap_trap_xmm6_blind, 0, 1 )) return;
+        TRAP( "HEAPTRAP xmm6 realloc %p %#llx -> %#llx (%s) by %s: no entry thunk below (ret0 %p); the game's "
+              "reallocs are counted, not said\n", ptr, (unsigned long long)old_size, (unsigned long long)size, kind,
+              heap_trap_where( ((const void * const *)thunk)[1], where, sizeof(where) ),
+              ((const void * const *)frame)[1] );
+        return;
+    }
+    __atomic_add_fetch( &wine_nx_heap_traps.xmm6_framed, 1, __ATOMIC_RELAXED );
+    heap_owner_stack( fp, at );
+    if (!(count = heap_trap_xmm6_said( at[1] ? at[1] : at[0] ))) return;
+    heap_traps_site( at, where, sizeof(where) );
+    q = (const ULONG64 *)(thunk - HEAP_TRAP_THUNK_Q6);  /* q6 low, q6 high, q7 low, ... q15 high */
+    for (i = 0; i < 8; i++)
+        snprintf( rest + 17 * i, sizeof(rest) - 17 * i, "%016llx%s", (unsigned long long)q[4 + 2 * i],
+                  i < 7 ? " " : "" );
+    if ((area = NtCurrentTeb()->ChpeV2CpuAreaInfo) && area->EmulatorData[0] &&
+        !((ULONG_PTR)area->EmulatorData[0] % 64))
+        state = (const ULONG64 *)((const char *)area->EmulatorData[0] + HEAP_TRAP_FEX_XMM6);
+    if (state)
+        snprintf( fex, sizeof(fex), "%s [%016llx %016llx]", heap_trap_double( state[0], s6, sizeof(s6) ),
+                  (unsigned long long)state[1], (unsigned long long)state[0] );
+    else snprintf( fex, sizeof(fex), "-" );
+    TRAP( "HEAPTRAP xmm6 #%u realloc %p %#llx -> %#llx (%s) at %s: q6=%s [%016llx %016llx] q7=%s [%016llx %016llx] "
+          "q8-q15 low %s; FEX state xmm6=%s\n", count, ptr, (unsigned long long)old_size, (unsigned long long)size,
+          kind, where, heap_trap_double( q[0], q6, sizeof(q6) ), (unsigned long long)q[1], (unsigned long long)q[0],
+          heap_trap_double( q[2], q7, sizeof(q7) ), (unsigned long long)q[3], (unsigned long long)q[2], rest, fex );
+}
+#endif
+
 /* Who called RtlFreeHeap, looked at for all of the first frees and then for
  * one in HEAP_TRAP_LOOK_EVERY: how many came from the game's image, and once,
  * the first of them (the self-test: it shows the frame walk points into the
@@ -3450,7 +3625,7 @@ void *WINAPI RtlReAllocateHeap( HANDLE handle, ULONG flags, void *ptr, SIZE_T si
 {
     /* HEAPTRAP: this frame's record leads to who reallocates */
     const void *fp = __builtin_frame_address( 0 );
-    SIZE_T block_size, old_size;
+    SIZE_T block_size, old_size = 0;
     struct block *block;
     struct heap *heap;
     ULONG heap_flags;
@@ -3482,6 +3657,10 @@ void *WINAPI RtlReAllocateHeap( HANDLE handle, ULONG flags, void *ptr, SIZE_T si
         }
     }
     else if (heap == heap_owner_heap) heap_owner_realloc( block, block, size, fp );
+#ifdef HEAP_TRAP_XMM6
+    /* HEAPTRAP xmm6: the game's array grown to no more than it holds, or to past 256 MB */
+    if (size <= old_size || size > HEAP_TRAP_XMM6_HUGE) heap_trap_xmm6( fp, ptr, old_size, size );
+#endif
 
     TRACE( "handle %p, flags %#lx, ptr %p, size %#Ix, return %p, status %#lx.\n", handle, flags, ptr, size, ret, status );
     heap_set_status( heap, flags, status );

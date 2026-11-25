@@ -21,6 +21,11 @@
  * owners: who allocated and grew each block of the process heap), and the
  * blocks and searches the traps left alone rather than write through a bad
  * link. A version 1 ntdll.dll's counts are said as before.
+ *
+ * Version 3 adds HEAPTRAP xmm6's counts at the end (heap.c: the game's
+ * reallocations that did not grow or asked for past 256 MB, with the x64
+ * caller's xmm6 as its entry thunk kept it). Versions 1 and 2 are said as
+ * before.
  */
 
 #ifndef __WINE_HORIZON_HEAP_TRAPS_H
@@ -28,7 +33,7 @@
 
 #include <stdio.h>
 
-#define HEAP_TRAPS_VERSION 2
+#define HEAP_TRAPS_VERSION 3
 #define HEAP_TRAPS_REASONS 8
 #define HEAP_TRAPS_SITE_DEPTH 3
 
@@ -66,6 +71,10 @@ struct heap_traps
     unsigned int cross_site[HEAP_TRAPS_SITE_DEPTH]; /* that site: the game's return addresses, offsets + 1 */
     unsigned int threads_most;     /* the most threads that reallocated arrays at one site */
     unsigned int threads_site[HEAP_TRAPS_SITE_DEPTH]; /* that site */
+    /* version 3 */
+    unsigned int xmm6_seen;        /* the game's reallocs to no more than the block held, or past 256 MB */
+    unsigned int xmm6_framed;      /* of them said with the entry thunk's q6 (the others: no thunk below) */
+    unsigned int xmm6_sites;       /* the game's sites in HEAPTRAP xmm6's table */
 };
 
 /* A site as the game's return addresses, its own first: exe+0x..<exe+0x... */
@@ -143,6 +152,11 @@ static inline int heap_traps_format( const struct heap_traps *traps, char *line,
                          __atomic_load_n( &traps->cross_most, __ATOMIC_RELAXED ), cross,
                          __atomic_load_n( &traps->threads_most, __ATOMIC_RELAXED ), threads );
     }
+    if ((unsigned int)len >= size || traps->version < 3) return (unsigned int)len >= size ? (int)size - 1 : len;
+    len += snprintf( line + len, size - len, "; xmm6: seen=%u framed=%u sites=%u",
+                     __atomic_load_n( &traps->xmm6_seen, __ATOMIC_RELAXED ),
+                     __atomic_load_n( &traps->xmm6_framed, __ATOMIC_RELAXED ),
+                     __atomic_load_n( &traps->xmm6_sites, __ATOMIC_RELAXED ) );
     return (unsigned int)len >= size ? (int)size - 1 : len;
 }
 

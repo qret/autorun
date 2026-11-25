@@ -35,9 +35,20 @@ before it), when another thread grows an array (cross), and when a block in
 use is handed out again; the [HEAPTRAP] line counts them, with the site that
 most threads reallocated at.
 
+HEAPTRAP xmm6. The game's realloc to no more than the
+block holds, or to past 256 MB, says the x64 caller's xmm6-xmm15 as the
+ARM64EC entry thunk saved them below its frame record, and FEX's State.xmm[6]
+from the thread's CPU area. Here a thunk's frame is laid out by hand on the
+stack, with the thunk's code as clang emits it (heap.o's entry thunks); the
+lines come by the game's site (four, then 8, 16...), a frame that is no thunk
+is said once, and the [HEAPTRAP] line counts them. With FEX's source
+(WINE_NX_FEX_DIR, or the toolchains' fex-2609), State.xmm[6]'s offset is
+checked against its CoreState.h.
+
 Then each of a few mutants of that code must fail the same test."""
 from pathlib import Path
 import os
+import re
 import subprocess
 import sys
 import tempfile
@@ -291,6 +302,7 @@ PIMAGE_NT_HEADERS WINAPI RtlImageNtHeader( HMODULE module )
     return module == test_peb.ImageBaseAddress ? &test_nt : NULL;
 }
 
+#define WINE_NX_HEAP_TRAP_XMM6
 REGION
 
 NTSTATUS WINAPI RtlSetHeapInformation( HANDLE handle, HEAP_INFORMATION_CLASS info_class, void *info, SIZE_T size )
@@ -322,6 +334,17 @@ static GAME BOOLEAN game_free_again( HANDLE heap, void *ptr )
 /* The game's allocations and reallocations, each on a thread of its own
  * (HEAPTRAP owners): the lines it makes say that thread. */
 static void *volatile game_result;
+/* HEAPTRAP xmm6: return addresses of the game's, one in its realloc site after
+ * a call, and its caller's after the call of that site. */
+static const void *volatile xmm6_inner, *volatile xmm6_outer;
+static volatile int xmm6_calls;
+static GAME void xmm6_call( void ) { xmm6_inner = __builtin_return_address( 0 ); }
+static GAME void xmm6_site( void )
+{
+    xmm6_outer = __builtin_return_address( 0 );
+    xmm6_call();
+    xmm6_calls++;  /* not a tail call */
+}
 static void on_thread( unsigned int tid ) { test_teb.ClientId.UniqueThread = (HANDLE)(ULONG_PTR)tid; }
 static GAME void *game_alloc( HANDLE heap, SIZE_T size, unsigned int tid )
 {
@@ -520,6 +543,128 @@ int GAME main( void )
         unsigned int at[HEAP_OWNER_DEPTH] = { 1 };
         heap_owner_stack( frames, at );
         assert( !at[0] );
+    }
+
+    /* HEAPTRAP xmm6 on frames laid out by hand: RtlReAllocateHeap's frame
+     * record, below it the entry thunk's saved q6-q15 and its frame record,
+     * the x64 stack above. Before any heap is used: the game's first free
+     * must come later. */
+    {
+        static const DWORD thunk[] = { 0xadba9fe6, 0xad0127e8, 0xad022fea, 0xad0337ec, 0xad043fee, 0xa90a7bfd,
+                                       0x910283fd, 0xd63f0120, 0xd503201f };
+        static const DWORD moved[] = { 0xadba9fe6, 0xad0127e8, 0xad022fea, 0xad0337ec, 0xad043fee, 0xa90a7bfd,
+                                       0x910283fd, 0xa9421488, 0xaa0803e4, 0xd63f0120, 0xd503201f };
+        static const DWORD other[] = { 0xd503201f, 0xd503201f, 0xd503201f, 0xd503201f, 0xd503201f, 0xd503201f,
+                                       0xd503201f, 0xd503201f, 0xd503201f, 0xd503201f, 0xd503201f, 0xd63f0120,
+                                       0xd503201f };
+        static ULONG64 state[0x400 / 8 + 8] __attribute__((aligned(64)));
+        CHPE_V2_CPU_AREA_INFO area = { 0 };
+        ULONG64 stack[64] __attribute__((aligned(16)));
+        char buffer[48], expect[512];
+        double minus = -2.5e9;
+        ULONG64 bits, seen, framed;
+        unsigned int k;
+
+        xmm6_site();
+        assert( xmm6_calls == 1 && xmm6_inner && xmm6_outer );
+#define XMM6_T 32
+#define XMM6_FRAME( ret0, ret1, outer ) do { \
+            memset( stack, 0, sizeof(stack) ); \
+            stack[0] = (ULONG_PTR)&stack[XMM6_T]; stack[1] = (ULONG_PTR)(ret0); \
+            stack[XMM6_T - 20] = 0x3ff8000000000000ull;                     /* q6 = 1.5 */ \
+            memcpy( &stack[XMM6_T - 18], &minus, sizeof(minus) );           /* q7 */ \
+            stack[XMM6_T - 17] = 7; \
+            for (k = 0; k < 8; k++) stack[XMM6_T - 16 + 2 * k] = 0x1008 + k; /* q8-q15 low */ \
+            stack[XMM6_T + 1] = (ULONG_PTR)(ret1); stack[XMM6_T + 2] = (ULONG_PTR)(ret1); \
+            stack[XMM6_T + 3] = (ULONG_PTR)(outer); } while (0)
+
+        /* doubles as the line says them */
+        assert( !strcmp( heap_trap_double( 0x3ff8000000000000ull, buffer, sizeof(buffer) ), "1.5" ) );
+        assert( !strcmp( heap_trap_double( 0, buffer, sizeof(buffer) ), "0" ) );
+        assert( !strcmp( heap_trap_double( 0x8000000000000000ull, buffer, sizeof(buffer) ), "-0" ) );
+        memcpy( &bits, &minus, sizeof(bits) );
+        assert( !strcmp( heap_trap_double( bits, buffer, sizeof(buffer) ), "-2.5e9" ) );
+        assert( !strcmp( heap_trap_double( 0x3f70101010101010ull, buffer, sizeof(buffer) ), "3.92156863e-3" ) );
+        assert( !strcmp( heap_trap_double( 0x43e0000000000000ull, buffer, sizeof(buffer) ), "9.22337204e18" ) );
+        assert( !strcmp( heap_trap_double( 0x7ff8000000000000ull, buffer, sizeof(buffer) ), "nan" ) );
+        assert( !strcmp( heap_trap_double( 0xfff0000000000000ull, buffer, sizeof(buffer) ), "-inf" ) );
+        assert( !strcmp( heap_trap_double( 1, buffer, sizeof(buffer) ), "4.94065646e-324" ) );
+        assert( !strcmp( heap_trap_double( 0x0000000140a2fe76ull, buffer, sizeof(buffer) ), "2.65777234e-314" ) );
+
+        /* not the game's caller: nothing */
+        begin();
+        XMM6_FRAME( &thunk[8], heap_trap_xmm6, xmm6_outer );
+        heap_trap_xmm6( stack, (void *)0x1234, 0x50, 0x50 );
+        assert( !wine_nx_heap_traps.xmm6_seen && !traps( "HEAPTRAP" ) );
+
+        /* the game's, without a thunk: said once, then counted */
+        XMM6_FRAME( &thunk[3], xmm6_inner, xmm6_outer );
+        heap_trap_xmm6( stack, (void *)0x1234, 0x50, 0x50 );
+        say( fmt( "0038:err:heap:heap_trap_xmm6 HEAPTRAP xmm6 realloc 0x1234 0x50 -> 0x50 (no growth) by %s: "
+                  "no entry thunk below (ret0 %p); the game's reallocs are counted, not said\n",
+                  exe( xmm6_inner ), &thunk[3] ) );
+        XMM6_FRAME( &other[12], xmm6_inner, xmm6_outer );  /* blr x9, no prologue */
+        heap_trap_xmm6( stack, (void *)0x1234, 0x50, 0x50 );
+        assert( traps( "HEAPTRAP xmm6" ) == 1 );
+        assert( wine_nx_heap_traps.xmm6_seen == 2 && !wine_nx_heap_traps.xmm6_framed );
+
+        /* through a thunk: q6, q7 as doubles and whole, q8-q15's low halves,
+         * FEX's State.xmm[6] */
+        test_teb.ChpeV2CpuAreaInfo = &area;
+        area.EmulatorData[0] = state;
+        state[0x220 / 8] = 0x3ff8000000000000ull;
+        state[0x220 / 8 + 1] = 0x77;
+        begin();
+        XMM6_FRAME( &thunk[8], xmm6_inner, xmm6_outer );
+        heap_trap_xmm6( stack, (void *)0x1234, 0x50, 0x50 );
+        snprintf( expect, sizeof(expect), "0038:err:heap:heap_trap_xmm6 HEAPTRAP xmm6 #1 realloc 0x1234 0x50 -> 0x50 "
+                  "(no growth) at %s<%s: q6=1.5 [0000000000000000 3ff8000000000000] q7=-2.5e9 [0000000000000007 "
+                  "%016llx] q8-q15 low 0000000000001008 0000000000001009 000000000000100a 000000000000100b "
+                  "000000000000100c 000000000000100d 000000000000100e 000000000000100f; FEX state xmm6=1.5 "
+                  "[0000000000000077 3ff8000000000000]\n", exe( xmm6_inner ), exe( xmm6_outer ),
+                  (unsigned long long)bits );
+        say( expect );
+        assert( wine_nx_heap_traps.xmm6_framed == 1 && wine_nx_heap_traps.xmm6_sites == 1 );
+        /* a thunk with moves between its prologue and its call; past 256 MB;
+         * the first four of a site, then the 8th */
+        XMM6_FRAME( &moved[10], xmm6_inner, xmm6_outer );
+        heap_trap_xmm6( stack, (void *)0x1234, 0x50, 0x10000001 );
+        say( "HEAPTRAP xmm6 #2 realloc 0x1234 0x50 -> 0x10000001 (past 256 MB) at " );
+        XMM6_FRAME( &thunk[8], xmm6_inner, xmm6_outer );
+        for (k = 3; k <= 9; k++) heap_trap_xmm6( stack, (void *)0x1234, 0x50, 0x50 );
+        assert( traps( "HEAPTRAP xmm6 #3 " ) == 1 && traps( "HEAPTRAP xmm6 #4 " ) == 1 && traps( "HEAPTRAP xmm6 #8 " ) == 1 );
+        assert( !traps( "HEAPTRAP xmm6 #5 " ) && !traps( "HEAPTRAP xmm6 #6 " ) && !traps( "HEAPTRAP xmm6 #7 " ) &&
+                !traps( "HEAPTRAP xmm6 #9 " ) );
+        /* another site (its caller unknown: the realloc's own), on its own count */
+        begin();
+        XMM6_FRAME( &thunk[8], xmm6_inner, 0 );
+        heap_trap_xmm6( stack, (void *)0x5678, 0x8, 0x8 );
+        say( fmt( "HEAPTRAP xmm6 #1 realloc 0x5678 0x8 -> 0x8 (no growth) at %s: q6=1.5", exe( xmm6_inner ) ) );
+        assert( wine_nx_heap_traps.xmm6_sites == 2 );
+        /* FEX's state not where it should be: not read */
+        area.EmulatorData[0] = (char *)state + 8;
+        heap_trap_xmm6( stack, (void *)0x5678, 0x8, 0x8 );
+        say( "HEAPTRAP xmm6 #2 realloc 0x5678 0x8 -> 0x8 (no growth) at " );
+        say( "; FEX state xmm6=-\n" );
+        test_teb.ChpeV2CpuAreaInfo = NULL;
+        heap_trap_xmm6( stack, (void *)0x5678, 0x8, 0x8 );
+        say( "HEAPTRAP xmm6 #3 realloc 0x5678 0x8 -> 0x8 (no growth) at " );
+        /* a thunk whose saved registers would lie below the stack: not read */
+        seen = wine_nx_heap_traps.xmm6_seen;
+        framed = wine_nx_heap_traps.xmm6_framed;
+        XMM6_FRAME( &thunk[8], xmm6_inner, 0 );
+        stack[XMM6_T - 4] = (ULONG_PTR)&stack[XMM6_T];
+        stack[XMM6_T - 3] = (ULONG_PTR)&thunk[8];
+        {
+            void *was = test_teb.DeallocationStack;
+
+            test_teb.DeallocationStack = &stack[XMM6_T - 6];
+            heap_trap_xmm6( &stack[XMM6_T - 4], (void *)0x5678, 0x8, 0x8 );
+            test_teb.DeallocationStack = was;
+        }
+        assert( wine_nx_heap_traps.xmm6_seen == seen + 1 && wine_nx_heap_traps.xmm6_framed == framed );
+        assert( wine_nx_heap_traps.xmm6_framed == 12 );
+#undef XMM6_FRAME
     }
 
     /* The process heap, without the flags: the game's first free, the
@@ -955,6 +1100,24 @@ int GAME main( void )
     assert( wine_nx_heap_traps.cross == 4 && wine_nx_heap_traps.threads_most == 2 &&
             wine_nx_heap_traps.cross_most == 2 );
 
+    /* HEAPTRAP xmm6 through RtlReAllocateHeap: the game's realloc that does
+     * not grow, or asks past 256 MB, is looked at; one that grows is not.
+     * The host has no entry thunk: counted, not said (said once above). */
+    {
+        unsigned int seen = wine_nx_heap_traps.xmm6_seen, said = wine_nx_heap_traps.lines;
+
+        x = game_alloc( h1, 0x50, 0x38 );
+        x = game_realloc( h1, x, 0x50, 0x38 );
+        assert( x && wine_nx_heap_traps.xmm6_seen == seen + 1 );
+        x = game_realloc( h1, x, 0x20, 0x38 );
+        assert( x && wine_nx_heap_traps.xmm6_seen == seen + 2 );
+        x = game_realloc( h1, x, 0x78, 0x38 );
+        assert( x && wine_nx_heap_traps.xmm6_seen == seen + 2 );
+        assert( !game_realloc( h1, x, ~(SIZE_T)0 - 0x10, 0x38 ) && wine_nx_heap_traps.xmm6_seen == seen + 3 );
+        assert( wine_nx_heap_traps.lines == said && wine_nx_heap_traps.xmm6_framed == 12 );
+        assert( game_free( h1, x ) );
+    }
+
     /* The runtime's line says them. */
     assert( heap_traps_format( &wine_nx_heap_traps, line, sizeof(line) ) == (int)strlen( line ) );
     if (!strstr( line, fmt( "; left alone: leaked=%u lists_cut=%u; owners=%u (lost=0 again=1 sites=%u); "
@@ -966,6 +1129,15 @@ int GAME main( void )
         fprintf( stderr, "the [HEAPTRAP] line: %s\n", line );
         exit( 1 );
     }
+    if (!strstr( line, fmt( "; xmm6: seen=%u framed=12 sites=2", wine_nx_heap_traps.xmm6_seen ) ))
+    {
+        fprintf( stderr, "the [HEAPTRAP] line: %s\n", line );
+        exit( 1 );
+    }
+    /* an ntdll.dll of version 2 has no xmm6 counts */
+    wine_nx_heap_traps.version = 2;
+    assert( heap_traps_format( &wine_nx_heap_traps, line, sizeof(line) ) == (int)strlen( line ) );
+    assert( strstr( line, "owners=" ) && !strstr( line, "xmm6" ) );
     /* an ntdll.dll of version 1 is said as before */
     wine_nx_heap_traps.version = 1;
     assert( heap_traps_format( &wine_nx_heap_traps, line, sizeof(line) ) == (int)strlen( line ) );
@@ -977,7 +1149,7 @@ int GAME main( void )
     puts( "heap traps: frame walk, self-test, armed at the 4096th free, counts and the [HEAPTRAP] line, "
           "lines with the heap channel off, double free (free, in the ring, two owners), bad pointer, "
           "line limit, LFH (not free, foreign group, bit free), ring exit (written, header), tail, unlink, "
-          "random use passed" );
+          "random use, HEAPTRAP xmm6 passed" );
     return 0;
 }
 '''
@@ -1083,6 +1255,31 @@ mutants = [
      'frame >= low && frame < high &&\n           (ULONG_PTR)(high - frame) >= 2 * sizeof(void *);',
      'frame >= low && frame + 2 * sizeof(void *) <= high;'),
     ('a cross-thread realloc is not counted at its site','    if (!cross) return;\n    crossed =', '    return;\n    crossed ='),
+    # HEAPTRAP xmm6
+    ('the realloc does not look at xmm6',
+     '    if (size <= old_size || size > HEAP_TRAP_XMM6_HUGE) heap_trap_xmm6( fp, ptr, old_size, size );\n', ''),
+    ('a realloc that shrinks is not looked at', 'if (size <= old_size || size > HEAP_TRAP_XMM6_HUGE)',
+     'if (size == old_size || size > HEAP_TRAP_XMM6_HUGE)'),
+    ('a realloc past 256 MB is not looked at', '    const char *kind = size > HEAP_TRAP_XMM6_HUGE ? "past 256 MB" : "no growth";',
+     '    const char *kind = size > HEAP_TRAP_XMM6_HUGE ? "past 256 MB" : "no growth";\n'
+     '    if (size > HEAP_TRAP_XMM6_HUGE) return;'),
+    ('a caller not the game\'s taken', '        heap_trap_exe_offset( ((const void * const *)thunk)[1] ) < 0)\n        return;',
+     '        0)\n        return;'),
+    ('any return address taken for a thunk\'s', 'ret[-1] != 0xd63f0120 /* blr x9 */) return FALSE;',
+     '0) return FALSE;'),
+    ('a thunk without its prologue', 'if (!memcmp( ret - k - ARRAY_SIZE(prologue), prologue, sizeof(prologue) )) return TRUE;',
+     'return TRUE;'),
+    ('no moves between the prologue and the call', 'for (k = 1; k <= 4; k++)', 'for (k = 1; k <= 1; k++)'),
+    ('q6 read off its place', '#define HEAP_TRAP_THUNK_Q6    0xa0', '#define HEAP_TRAP_THUNK_Q6    0x90'),
+    ('saved registers below the stack read', '        (ULONG_PTR)(thunk - low) < HEAP_TRAP_THUNK_Q6)', '        0)'),
+    ('no thunk said every time', '        if (!__sync_bool_compare_and_swap( &heap_trap_xmm6_blind, 0, 1 )) return;\n', ''),
+    ('every xmm6 line said', '        return count <= 4 || !(count & (count - 1)) ? count : 0;', '        return count;'),
+    ('one count for every site', '    for (i = 0; site && i < HEAP_TRAP_XMM6_SITES; i++)', '    for (i = 0; 0 && i < HEAP_TRAP_XMM6_SITES; i++)'),
+    ('the site is the realloc\'s own', 'heap_trap_xmm6_said( at[1] ? at[1] : at[0] )', 'heap_trap_xmm6_said( at[0] )'),
+    ('FEX\'s state read off its place', '#define HEAP_TRAP_FEX_XMM6    0x220', '#define HEAP_TRAP_FEX_XMM6    0x230'),
+    ('FEX\'s state read unaligned', '        !((ULONG_PTR)area->EmulatorData[0] % 64))', '        1)'),
+    ('the double loses its exponent', '    if (e10) snprintf( end, size - (end - buffer), "e%d", e10 );', ''),
+    ('a framed realloc not counted', '    __atomic_add_fetch( &wine_nx_heap_traps.xmm6_framed, 1, __ATOMIC_RELAXED );\n', ''),
 ]
 
 # ...and of the runtime's line (unix/horizon_heap_traps.h)
@@ -1091,12 +1288,43 @@ header_mutants = [
      '__atomic_load_n( &traps->frees, __ATOMIC_RELAXED ),', '__atomic_load_n( &traps->looked, __ATOMIC_RELAXED ),'),
     ('the line leaves out the traps that fired', '        if (count) len += snprintf(', '        if (0) len += snprintf('),
     ('the line runs past its buffer', '    return (unsigned int)len >= size ? (int)size - 1 : len;', '    return len;'),
-    ('the line leaves out the owners', 'traps->version < 2) return', 'traps->version < 3) return'),
+    ('the line leaves out the owners', 'traps->version < 2) return', 'traps->version < 4) return'),
     ('a version 1 ntdll.dll is said with counts it has not', 'if ((unsigned int)len >= size || traps->version < 2)',
      'if ((unsigned int)len >= size)'),
     ('a site is said from its last return address', '"%sexe+%#x", i ? "<" : "", site[i] - 1', '"%sexe+%#x", i ? "<" : "", site[0] - 1'),
+    ('the line leaves out xmm6', '    len += snprintf( line + len, size - len, "; xmm6: seen=%u framed=%u sites=%u",',
+     '    if (0) len += snprintf( line + len, size - len, "; xmm6: seen=%u framed=%u sites=%u",'),
+    ('a version 2 ntdll.dll is said with xmm6 counts', '|| traps->version < 3) return', ') return'),
 ]
 
+
+
+def fex_state_offset():
+    """HEAP_TRAP_FEX_XMM6 against FEX's CoreState.h: State.xmm[6] in the SSE
+    layout of a host without SVE256, State first in CpuStateFrame, the frame
+    aligned to 64 (heap.c checks that before it reads)."""
+    source = Path(os.environ.get('WINE_NX_FEX_DIR', root / 'horizon-wine/toolchains/fex-2609'))
+    if not (source / 'FEXCore/include/FEXCore/Core/CoreState.h').exists():
+        print(f'FEX state offset: skipped, no FEX source at {source} (set WINE_NX_FEX_DIR)')
+        return
+    offset = re.search(r'#define HEAP_TRAP_FEX_XMM6 +(0x[0-9a-f]+)', heap).group(1)
+    program = '#include <cstddef>\n#include <FEXCore/Core/CoreState.h>\n' \
+        'using FEXCore::Core::CpuStateFrame;\n' \
+        f'static_assert(offsetof(CpuStateFrame, State.xmm.sse.data[6]) == {offset}, "State.xmm[6]");\n' \
+        'static_assert(offsetof(CpuStateFrame, State) == 0 && alignof(CpuStateFrame) == 64, "the frame");\n' \
+        'int main() { return 0; }\n'
+    with tempfile.TemporaryDirectory() as temp:
+        unit = Path(temp) / 'state.cpp'
+        unit.write_text(program)
+        built = subprocess.run([os.environ.get('CXX', 'clang++'), '-std=c++20', '-fsyntax-only', '-DFMT_HEADER_ONLY',
+                                f'-I{source / "FEXCore/include"}', f'-I{source / "FEXHeaderUtils"}',
+                                f'-I{source / "External/fmt/include"}', str(unit)], capture_output=True, text=True)
+    if built.returncode:
+        sys.exit('FAIL: HEAP_TRAP_FEX_XMM6 is not State.xmm[6] in FEX\'s CpuStateFrame:\n' + built.stderr[-1500:])
+    print(f'FEX state offset: State.xmm.sse.data[6] at {offset} in CpuStateFrame ({source})')
+
+
+fex_state_offset()
 compiler = os.environ.get('CC', 'clang')
 with tempfile.TemporaryDirectory() as temp:
     temp = Path(temp)
