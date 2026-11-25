@@ -1175,6 +1175,9 @@ int GAME main( void )
         x = game_realloc( h1, x, 0x78, 0x38 );
         assert( x && wine_nx_heap_traps.xmm6_seen == seen + 2 );
         assert( !game_realloc( h1, x, ~(SIZE_T)0 - 0x10, 0x38 ) && wine_nx_heap_traps.xmm6_seen == seen + 3 );
+        /* ...and through RtlAllocateHeap (a run: the game's reserve asked
+         * 6.6 GB that way): past 256 MB is looked at, granted or not */
+        assert( !game_alloc( h1, ~(SIZE_T)0 - 0x10, 0x38 ) && wine_nx_heap_traps.xmm6_seen == seen + 4 );
         assert( wine_nx_heap_traps.lines == said && wine_nx_heap_traps.xmm6_framed == 12 );
         assert( game_free( h1, x ) );
     }
@@ -1319,6 +1322,8 @@ mutants = [
     # HEAPTRAP xmm6
     ('the realloc does not look at xmm6',
      '    if (size <= old_size || size > HEAP_TRAP_XMM6_HUGE) heap_trap_xmm6( fp, ptr, old_size, size );\n', ''),
+    ('an allocation past 256 MB does not look at xmm6',
+     '    if (size > HEAP_TRAP_XMM6_HUGE) heap_trap_xmm6( fp, NULL, 0, size );\n', ''),
     ('a realloc that shrinks is not looked at', 'if (size <= old_size || size > HEAP_TRAP_XMM6_HUGE)',
      'if (size == old_size || size > HEAP_TRAP_XMM6_HUGE)'),
     ('a realloc past 256 MB is not looked at', '    const char *kind = size > HEAP_TRAP_XMM6_HUGE ? "past 256 MB" : "no growth";',

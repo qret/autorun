@@ -1481,7 +1481,10 @@ static const ULONG64 *heap_trap_fex_xmm6( void )
     return (const ULONG64 *)(frame + HEAP_TRAP_FEX_XMM6);
 }
 
-/* RtlReAllocateHeap's caller, when it is the game's x64 code: what xmm6 was. */
+/* RtlReAllocateHeap's caller, or RtlAllocateHeap's (ptr NULL), when it is the
+ * game's x64 code: what xmm6 was. The allocation is there for the game's
+ * reserve, which frees its array and allocates anew: a run asked 6.6 GB
+ * that way (a garbage growth factor) and the realloc trap saw nothing. */
 static void DECLSPEC_NOINLINE heap_trap_xmm6( const void *fp, const void *ptr, SIZE_T old_size, SIZE_T size )
 {
     const NT_TIB *tib = &NtCurrentTeb()->Tib;
@@ -1490,8 +1493,11 @@ static void DECLSPEC_NOINLINE heap_trap_xmm6( const void *fp, const void *ptr, S
     const char *kind = size > HEAP_TRAP_XMM6_HUGE ? "past 256 MB" : "no growth";
     const ULONG64 *q, *state;
     unsigned int at[HEAP_OWNER_DEPTH], count, i;
-    char where[64], q6[32], q7[32], s6[32], rest[8 * 17 + 1], fex[96];
+    char where[64], q6[32], q7[32], s6[32], rest[8 * 17 + 1], fex[96], what[64];
 
+    if (ptr) snprintf( what, sizeof(what), "realloc %p %#llx -> %#llx", ptr, (unsigned long long)old_size,
+                       (unsigned long long)size );
+    else snprintf( what, sizeof(what), "alloc %#llx", (unsigned long long)size );
     if (!heap_trap_frame_ok( frame, low, high )) return;
     thunk = ((const char * const *)frame)[0];
     if (thunk <= frame || !heap_trap_frame_ok( thunk, low, high ) ||
@@ -1503,8 +1509,8 @@ static void DECLSPEC_NOINLINE heap_trap_xmm6( const void *fp, const void *ptr, S
     {
         /* Said once: the trap is blind here, and [HEAPTRAP] counts the rest. */
         if (!__sync_bool_compare_and_swap( &heap_trap_xmm6_blind, 0, 1 )) return;
-        TRAP( "HEAPTRAP xmm6 realloc %p %#llx -> %#llx (%s) by %s: no entry thunk below (ret0 %p); the game's "
-              "reallocs are counted, not said\n", ptr, (unsigned long long)old_size, (unsigned long long)size, kind,
+        TRAP( "HEAPTRAP xmm6 %s (%s) by %s: no entry thunk below (ret0 %p); the game's "
+              "reallocs are counted, not said\n", what, kind,
               heap_trap_where( ((const void * const *)thunk)[1], where, sizeof(where) ),
               ((const void * const *)frame)[1] );
         return;
@@ -1521,9 +1527,8 @@ static void DECLSPEC_NOINLINE heap_trap_xmm6( const void *fp, const void *ptr, S
         snprintf( fex, sizeof(fex), "%s [%016llx %016llx]", heap_trap_double( state[0], s6, sizeof(s6) ),
                   (unsigned long long)state[1], (unsigned long long)state[0] );
     else snprintf( fex, sizeof(fex), "-" );
-    TRAP( "HEAPTRAP xmm6 #%u realloc %p %#llx -> %#llx (%s) at %s: q6=%s [%016llx %016llx] q7=%s [%016llx %016llx] "
-          "q8-q15 low %s; FEX state xmm6=%s\n", count, ptr, (unsigned long long)old_size, (unsigned long long)size,
-          kind, where, heap_trap_double( q[0], q6, sizeof(q6) ), (unsigned long long)q[1], (unsigned long long)q[0],
+    TRAP( "HEAPTRAP xmm6 #%u %s (%s) at %s: q6=%s [%016llx %016llx] q7=%s [%016llx %016llx] "
+          "q8-q15 low %s; FEX state xmm6=%s\n", count, what, kind, where, heap_trap_double( q[0], q6, sizeof(q6) ), (unsigned long long)q[1], (unsigned long long)q[0],
           heap_trap_double( q[2], q7, sizeof(q7) ), (unsigned long long)q[3], (unsigned long long)q[2], rest, fex );
 }
 #endif
@@ -3458,6 +3463,10 @@ void *WINAPI DECLSPEC_HOTPATCH RtlAllocateHeap( HANDLE handle, ULONG flags, SIZE
 
     if (!status) valgrind_notify_alloc( ptr, size, flags & HEAP_ZERO_MEMORY );
     if (!status && heap == heap_owner_heap) heap_owner_alloc( ptr, size, fp );
+#ifdef HEAP_TRAP_XMM6
+    /* HEAPTRAP xmm6: the game's allocation past 256 MB, granted or not */
+    if (size > HEAP_TRAP_XMM6_HUGE) heap_trap_xmm6( fp, NULL, 0, size );
+#endif
 
     TRACE( "handle %p, flags %#lx, size %#Ix, return %p, status %#lx.\n", handle, flags, size, ptr, status );
     heap_set_status( heap, flags, status );
