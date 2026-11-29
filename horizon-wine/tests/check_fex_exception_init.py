@@ -8,7 +8,10 @@ horizon_wine = Path(__file__).resolve().parents[1]
 source_dir = Path(os.environ.get('WINE_NX_FEX_DIR', horizon_wine / 'toolchains/fex-2609'))
 source = (source_dir / 'Source/Windows/WOW64/Module.cpp').read_text()
 start = source.index('bool BTCpuResetToConsistentStateImpl(')
-end = source.index('    if (Context::HandleSuspendInterrupt', start)
+# The access violation's first checks end where FEX-2609 looks for its suspend
+# interrupt; FEX-2611 (suspend through CHPEv2) goes on to the JIT guard page.
+end = min(source.find(marker, start) % (len(source) + 1)
+          for marker in ('    if (Context::HandleSuspendInterrupt', '    if (FEX::Windows::JITGuardPage::HandleJITGuardPage'))
 entry = source[start:end] + '    return false;\n  }\n  return false;\n}\n'
 fixture = r'''
 #include <FEXCore/Utils/SHMStats.h>
