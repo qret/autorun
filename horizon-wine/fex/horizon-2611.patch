@@ -22,6 +22,10 @@ FEX-2609 patch, all under FEX_HORIZON:
   could not stop or find, and waits for the suspend as FEX-2611 does.
 - ThreadTerm on ARM64EC asks CONTEXT_CONTROL, as FEX-2611 does, and still
   resumes the thread when that fails.
+- 3DNow! stays out of CPUID, as in FEX-2609 under Windows (FEX-2611 offers it
+  again, f79de3c): FEX-2609 kept it out for games with native d3dx9 DLLs that
+  rendered a black screen (Fallout: New Vegas), and a new CPUID bit for every
+  32-bit game is not part of the move to FEX-2611.
 Ours (Autorun), from the authors' patch. MIT, as the files it changes.
 
 diff --git a/CMakeLists.txt b/CMakeLists.txt
@@ -1137,6 +1141,26 @@ index af59a6e..2c48d14 100644
    return Result;
  }
  
+diff --git a/Source/Common/HostFeatures.cpp b/Source/Common/HostFeatures.cpp
+index 52322bc..d3e87b5 100644
+--- a/Source/Common/HostFeatures.cpp
++++ b/Source/Common/HostFeatures.cpp
+@@ -545,7 +545,15 @@ void FetchHostFeatures(FEX::CPUFeatures& Features, FEXCore::HostFeatures& HostFe
+   }
+ #endif
+ 
++#ifdef FEX_HORIZON
++  // FEX-2609 kept 3DNow! out of CPUID under Windows: some games with native
++  // d3dx9 DLLs (Fallout: New Vegas, old EA games) rendered a black screen.
++  // FEX-2611 offers it again as fixed (f79de3c); Horizon keeps FEX-2609's
++  // CPUID until a console check says otherwise.
++  HostFeatures.Supports3DNow = false;
++#else
+   HostFeatures.Supports3DNow = true;
++#endif
+   HostFeatures.ProcessFeatures.SupportsAVX = true;
+   HostFeatures.SupportsAES256 = HostFeatures.SupportsAVX() && HostFeatures.SupportsAES;
+   HostFeatures.SupportsPreserveAllABI = FEX_HAS_PRESERVE_ALL_ATTR;
 diff --git a/Source/Windows/ARM64EC/Module.cpp b/Source/Windows/ARM64EC/Module.cpp
 index 167ae27..7105d70 100644
 --- a/Source/Windows/ARM64EC/Module.cpp

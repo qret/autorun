@@ -144,6 +144,8 @@ TMPDIR="$build" python3 "$root/horizon-wine/tests/check_file_pages.py"
 TMPDIR="$build" python3 "$root/horizon-wine/tests/check_cmem.py"
 TMPDIR="$build" python3 "$root/horizon-wine/tests/check_cmem_locks.py"
 TMPDIR="$build" python3 "$root/horizon-wine/tests/check_fex_state_kept.py"
+# Our FEX-2611 builds: no preserve_all, no 3DNow! in CPUID, as FEX-2609
+TMPDIR="$build" python3 "$root/horizon-wine/tests/check_fex_build_options.py"
 TMPDIR="$build" python3 "$root/horizon-wine/tests/check_memory_report.py"
 TMPDIR="$build" python3 "$root/horizon-wine/tests/check_dxvk_state_cache.py"
 python3 "$root/horizon-wine/tests/check_open_fs_result.py"

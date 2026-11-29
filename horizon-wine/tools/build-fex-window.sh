@@ -111,12 +111,19 @@ done
 source_dir="$(CDPATH= cd -- "$source_dir" && pwd)"
 [ "$source_only" = 0 ] || { echo "$source_dir"; exit 0; }
 
+# HAS_CLANG_PRESERVE_ALL=FALSE: FEX-2609 never used clang's preserve_all under
+# MinGW ("Ignoring broken clang::preserve_all support"); FEX-2611 does from
+# clang 22.1 on (ours is), and then builds without asynchronous unwind tables.
+# With it the JIT would call its helpers keeping the guest's registers live in
+# host registers instead of spilling them to the thread state, a scheme Horizon
+# has not run. Set, the check is skipped: FEX-2609's calls and .pdata.
 cmake -S "$source_dir" -B "$build" -G Ninja \
     -DCMAKE_TOOLCHAIN_FILE="$source_dir/Data/CMake/toolchain_mingw.cmake" \
     -DMINGW_TRIPLE="$triple" -DCMAKE_BUILD_TYPE=Release \
     -DOVERRIDE_VERSION=FEX-2611.1 -DOVERRIDE_HASH="$revision" \
     -DENABLE_LTO=OFF -DBUILD_TESTING=OFF -DBUILD_FEXCONFIG=OFF \
     -DENABLE_JEMALLOC_GLIBC_ALLOC=OFF -DENABLE_OFFLINE_TELEMETRY=OFF -DTUNE_CPU=none \
+    -DHAS_CLANG_PRESERVE_ALL=FALSE \
     -DFEX_HORIZON=ON -DFEX_HORIZON_ABI_DIR="$horizon_wine/fex" >/dev/null
 cmake --build "$build" --target "$target" -j "${WINE_NX_JOBS:-4}"
 cp "$build/Bin/$built" "$build/$name"
