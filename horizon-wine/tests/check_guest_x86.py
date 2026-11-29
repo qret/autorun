@@ -10,9 +10,10 @@ a newer CPU area, going back into translated code while read, a state that
 does not hold; Box64's CPU area; the calls before return addresses; the
 stack scan. Each of a few mutants must fail it. The sources must read the
 thread while it is paused and name the addresses after it runs again, and
-[DIALOG] must say who showed the box. When FEX-2609's sources are unpacked
-(horizon-wine/toolchains/fex-2609*, or WINE_NX_FEX_DIR), the slots, control
-bits and CPUState layout the header assumes are checked against them.
+[DIALOG] must say who showed the box. When FEX's sources are unpacked
+(horizon-wine/toolchains/fex-2611* and fex-2609*, or WINE_NX_FEX_DIR), the
+slots, the control bits (FEX-2609) or the CHPEv2 area (FEX-2611) and the
+CPUState layout the header assumes are checked against each.
 
 The scratch folders are left in a new temporary directory, named at the end."""
 from pathlib import Path
@@ -76,20 +77,36 @@ assert 'extern size_t wine_nx_guest_x86_here( const void *teb, char *buf, size_t
 
 # FEX's side, against its sources when they are there.
 candidates = [Path(os.environ['WINE_NX_FEX_DIR'])] if os.environ.get('WINE_NX_FEX_DIR') else []
-candidates += sorted((root / 'horizon-wine/toolchains').glob('fex-2609*'))
-candidates += sorted((Path.home() / 'autorun/horizon-wine/toolchains').glob('fex-2609*'))
-fex = next((path for path in candidates if (path / 'Source/Windows/WOW64/Module.cpp').exists()), None)
-if fex:
+for version in ('fex-2611*', 'fex-2609*'):
+    found = [path for path in sorted((root / 'horizon-wine/toolchains').glob(version)) +
+             sorted((Path.home() / 'autorun/horizon-wine/toolchains').glob(version))
+             if (path / 'Source/Windows/WOW64/Module.cpp').exists()]
+    candidates += found[:1]
+checked = []
+for fex in (path for path in candidates if (path / 'Source/Windows/WOW64/Module.cpp').exists()):
     module = (fex / 'Source/Windows/WOW64/Module.cpp').read_text()
     assert 'THREAD_STATE = WOW64_TLS_MAX_NUMBER - 3,' in module
     assert 'CONTROL_WORD = WOW64_TLS_MAX_NUMBER - 2,' in module
-    assert re.search(r'IN_JIT \{1U << 0\}', module) and re.search(r'WOW_CPU_AREA_DIRTY \{1U << 2\}', module)
-    assert '#define WOW64_TLS_MAX_NUMBER 19' in (fex / 'Source/Windows/include/winternl.h').read_text()
-    # rip and the continuation's esp are set before IN_JIT is cleared at a gate.
+    winternl = (fex / 'Source/Windows/include/winternl.h').read_text()
+    assert '#define WOW64_TLS_MAX_NUMBER 19' in winternl
     sys = module[module.index('static void HandleSyscallImpl'):]
     sys = sys[:sys.index('void HandleSyscall(')]
+    if 'namespace ControlBits' in module:
+        # FEX-2609: the control word
+        assert re.search(r'IN_JIT \{1U << 0\}', module) and re.search(r'WOW_CPU_AREA_DIRTY \{1U << 2\}', module)
+        unlock = 'Context::UnlockJITContext(TLS);'
+    else:
+        # FEX-2611: InSimulation, the first byte of the CHPEv2 area at the 64-bit
+        # TEB's ChpeV2CpuAreaInfo (0x1788), set on entry and cleared at a gate
+        assert 'CHPE_V2_CPU_AREA_INFO*& CpuArea() const {' in module
+        assert 'return reinterpret_cast<__TEB*>(TEB)->ChpeV2CpuAreaInfo;' in module
+        assert 'TLS.CpuArea()->InSimulation = -1;' in module and 'CpuArea->InSimulation = 0;' in module
+        assert re.search(r'BOOLEAN InSimulation; +/\* 000 \*/', winternl)
+        assert re.search(r'CHPE_V2_CPU_AREA_INFO\* ChpeV2CpuAreaInfo; /\* +/1788 \*/', winternl)
+        unlock = 'Context::UnlockJITContext();'
+    # rip and the continuation's esp are set before the gate says so.
     for gate in sys.split('} else if')[0:2]:
-        assert gate.index('Frame->State.rip = ReturnRIP;') < gate.index('Context::UnlockJITContext(TLS);'), gate
+        assert gate.index('Frame->State.rip = ReturnRIP;') < gate.index(unlock), gate
     core = (fex / 'FEXCore/include/FEXCore/Core/CoreState.h').read_text()
     state = core[core.index('struct alignas(64) CPUState {'):]
     state = state[state.index('// Cacheline: 0'):]
@@ -101,7 +118,8 @@ if fex:
     first = [line.strip() for line in body.splitlines()[1:] if line.strip() and not line.strip().startswith('//')][0]
     assert first == 'FEXCore::Core::CpuStateFrame* const CurrentFrame = &BaseFrameState;', first
     print(f'FEX layout matches {fex}')
-else:
+    checked.append(fex)
+if not checked:
     print('FEX sources not unpacked here: its layout not checked')
 
 
@@ -130,8 +148,13 @@ mutants = {
     'eip from the wrong field': ('#define NX_PROF_I386_EIP        0xb8', '#define NX_PROF_I386_EIP        0xbc'),
     'any machine taken': ('    if ((mem->read32( cpu ) >> 16) != NX_PROF_MACHINE_I386) return NX_PROF_X86_UNKNOWN;\n', ''),
     'a frame outside its state': ('frame <= thread || frame - thread >= NX_PROF_FEX_THREAD_SPAN || ', ''),
+    'FEX-2611\'s area ignored': ('        if (mem->readable( teb + NX_PROF_TEB_CHPE, 8 )) chpe = mem->read64( teb + NX_PROF_TEB_CHPE );\n',
+                                 ''),
+    'InSimulation not read': ('    if (chpe) return (mem->read32( chpe ) & 0xff)', '    if (0 && chpe) return (mem->read32( chpe ) & 0xff)'),
+    'the wrong CHPEv2 field': ('(mem->read32( chpe ) & 0xff)', '(mem->read32( chpe ) & 0xff00)'),
+    'the area taken unread': ('        if (chpe && ((chpe & 7) || !mem->readable( chpe, 4 ))) return NX_PROF_X86_UNKNOWN;\n', ''),
     'the control word not read again': (
-        'return mem->read32( teb + NX_PROF_TEB_FEX_CONTROL ) == control ? NX_PROF_X86_FEX : NX_PROF_X86_UNKNOWN;',
+        'return nx_prof_fex_control( teb, chpe, mem ) == control ? NX_PROF_X86_FEX : NX_PROF_X86_UNKNOWN;',
         'return NX_PROF_X86_FEX;'),
     'call rel32 one byte off': ('if (code[3] == 0xe8) return 1;', 'if (code[2] == 0xe8) return 1;'),
     'jumps taken for calls': ('if ((rm & 0xf8) == 0xd0) return 1;', 'if ((rm & 0xc0) == 0xc0) return 1;'),

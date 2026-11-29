@@ -1,7 +1,8 @@
 /* Host test for where a WoW64 thread's x86 code stands (source/thread_profile.h:
  * nx_prof_guest_x86, nx_prof_x86_after_call, nx_prof_x86_scan). The layouts
- * are written with literal offsets -- Wine's TEB and I386_CONTEXT, FEX-2609's
- * TLS slots and CPUState -- so a wrong constant in the header fails here. */
+ * are written with literal offsets -- Wine's TEB and I386_CONTEXT, FEX's TLS
+ * slots and CPUState, FEX-2611's CHPEv2 CPU area -- so a wrong constant in
+ * the header fails here. */
 #include <assert.h>
 #include <stdio.h>
 #include <string.h>
@@ -14,6 +15,7 @@
 #define CPU    0x12000u   /* WOW64_CPURESERVED: Flags, Machine, then I386_CONTEXT */
 #define STATE  0x14000u   /* FEX's InternalThreadState */
 #define FRAME  0x14100u   /* its CpuStateFrame */
+#define CHPE   0x13000u   /* FEX-2611's CHPE_V2_CPU_AREA_INFO: InSimulation first */
 static unsigned char memory[0x10000];
 static int flip_control;
 static unsigned int control_reads;
@@ -40,6 +42,7 @@ static uint32_t read32( uint64_t address )
     memcpy( &value, memory + (address - BASE), 4 );
     /* FEX going back into translated code while the state is read. */
     if (address == TEB + 0x1508 && flip_control && ++control_reads > 1) value |= 1;
+    if (address == CHPE && flip_control && ++control_reads > 1) value |= 0xff;
     return value;
 }
 
@@ -119,6 +122,27 @@ int main(void)
     put64( STATE, STATE );
     assert( nx_prof_guest_x86( TEB, &mem, &regs ) == NX_PROF_X86_UNKNOWN );
     put64( TEB + 0x1500, 0x90000000ull );
+    assert( nx_prof_guest_x86( TEB, &mem, &regs ) == NX_PROF_X86_UNKNOWN );
+
+    /* FEX-2611: no control word; InSimulation of its CHPEv2 area (TEB 0x1788)
+     * says translated code, and at a gate its state is exact. */
+    reset( 0x14c );
+    fex( 1 );                                /* a stale control word is not read */
+    put64( TEB + 0x1788, CHPE );
+    memset( &regs, 0, sizeof(regs) );
+    assert( nx_prof_guest_x86( TEB, &mem, &regs ) == NX_PROF_X86_FEX );
+    assert( regs.eip == 0x004a1b2c && regs.esp == 0x0018e000 && regs.ebp == 0x0018e040 );
+    put32( CHPE, 0xff );                     /* InSimulation = -1 */
+    assert( nx_prof_guest_x86( TEB, &mem, &regs ) == NX_PROF_X86_IN_JIT );
+    put32( CHPE, 0x100 );                    /* InSyscallCallback alone */
+    assert( nx_prof_guest_x86( TEB, &mem, &regs ) == NX_PROF_X86_FEX );
+    put32( CHPE, 0 );
+    flip_control = 1;                        /* back into translated code while read */
+    assert( nx_prof_guest_x86( TEB, &mem, &regs ) == NX_PROF_X86_UNKNOWN );
+    flip_control = 0;
+    put64( TEB + 0x1788, 0x90000000ull );    /* an area that is not there */
+    assert( nx_prof_guest_x86( TEB, &mem, &regs ) == NX_PROF_X86_UNKNOWN );
+    put64( TEB + 0x1788, CHPE + 4 );         /* nor one out of line */
     assert( nx_prof_guest_x86( TEB, &mem, &regs ) == NX_PROF_X86_UNKNOWN );
 
     /* Not a 32-bit WoW64 thread: a 64-bit one's CPU area, none, no TEB. */

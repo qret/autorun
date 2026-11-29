@@ -260,8 +260,14 @@ static inline unsigned int nx_prof_x86_frames_moved( uint32_t esp, uint32_t ebp,
  * HandleSyscallImpl sets rip and esp to the continuation before it clears
  * IN_JIT, as Box64 does. The frame's CPUState has rip at 24 and the 16
  * general registers from 32, esp the fourth and ebp the fifth. As Carafe
- * reads them (its patches 0122-0124). runtime.c checks the TEB offsets and
- * the I386_CONTEXT fields against Wine's headers;
+ * reads them (its patches 0122-0124). FEX-2611 (our builds) keeps no control
+ * word: it gives each thread a CHPEv2 CPU area (the 64-bit TEB's
+ * ChpeV2CpuAreaInfo), whose InSimulation is set while translated code runs
+ * and cleared at a gate, after HandleSyscallImpl has set rip and esp and
+ * written the context to the CPU area as well; the area's first byte is
+ * read as the control word's IN_JIT, and neither copy is the older. The
+ * DLL repository's FEX-2609 leaves ChpeV2CpuAreaInfo empty. runtime.c checks
+ * the TEB offsets and the I386_CONTEXT fields against Wine's headers;
  * tests/check_guest_x86.py checks the FEX ones against FEX's sources when the
  * toolchain is unpacked. */
 #define NX_PROF_CPU_MACHINE     2
@@ -269,6 +275,7 @@ static inline unsigned int nx_prof_x86_frames_moved( uint32_t esp, uint32_t ebp,
 #define NX_PROF_I386_EIP        0xb8
 #define NX_PROF_TEB_FEX_THREAD  0x1500
 #define NX_PROF_TEB_FEX_CONTROL 0x1508
+#define NX_PROF_TEB_CHPE        0x1788
 #define NX_PROF_FEX_IN_JIT      1u
 #define NX_PROF_FEX_AREA_DIRTY  4u
 #define NX_PROF_FEX_THREAD_SPAN 0x10000
@@ -299,10 +306,18 @@ struct nx_prof_x86_regs
     uint32_t eip, esp, ebp;
 };
 
+/* FEX's control word: FEX-2609's own, or IN_JIT from FEX-2611's InSimulation
+ * (chpe the thread's CHPEv2 CPU area, 0 for none). */
+static inline uint32_t nx_prof_fex_control( uint64_t teb, uint64_t chpe, const struct nx_prof_memory *mem )
+{
+    if (chpe) return (mem->read32( chpe ) & 0xff) ? NX_PROF_FEX_IN_JIT : 0;
+    return mem->read32( teb + NX_PROF_TEB_FEX_CONTROL );
+}
+
 static inline enum nx_prof_x86_where nx_prof_guest_x86( uint64_t teb, const struct nx_prof_memory *mem,
                                                         struct nx_prof_x86_regs *regs )
 {
-    uint64_t cpu, context, thread, frame;
+    uint64_t cpu, context, thread, frame, chpe = 0;
     uint32_t control;
 
     if (!teb || !mem->readable( teb + NX_PROF_TEB_CPU_AREA, 8 )) return NX_PROF_X86_UNKNOWN;
@@ -313,7 +328,9 @@ static inline enum nx_prof_x86_where nx_prof_guest_x86( uint64_t teb, const stru
     context = cpu + NX_PROF_CPU_CONTEXT;
     if (mem->readable( teb + NX_PROF_TEB_FEX_THREAD, 16 ) && (thread = mem->read64( teb + NX_PROF_TEB_FEX_THREAD )))
     {
-        control = mem->read32( teb + NX_PROF_TEB_FEX_CONTROL );
+        if (mem->readable( teb + NX_PROF_TEB_CHPE, 8 )) chpe = mem->read64( teb + NX_PROF_TEB_CHPE );
+        if (chpe && ((chpe & 7) || !mem->readable( chpe, 4 ))) return NX_PROF_X86_UNKNOWN;
+        control = nx_prof_fex_control( teb, chpe, mem );
         if (control & NX_PROF_FEX_IN_JIT) return NX_PROF_X86_IN_JIT;
         if (!(control & NX_PROF_FEX_AREA_DIRTY))
         {
@@ -326,7 +343,7 @@ static inline enum nx_prof_x86_where nx_prof_guest_x86( uint64_t teb, const stru
             regs->esp = (uint32_t)mem->read64( frame + NX_PROF_FEX_GREGS + NX_PROF_FEX_REG_ESP * 8 );
             regs->ebp = (uint32_t)mem->read64( frame + NX_PROF_FEX_GREGS + NX_PROF_FEX_REG_EBP * 8 );
             /* Back into translated code while it was read: none of it holds. */
-            return mem->read32( teb + NX_PROF_TEB_FEX_CONTROL ) == control ? NX_PROF_X86_FEX : NX_PROF_X86_UNKNOWN;
+            return nx_prof_fex_control( teb, chpe, mem ) == control ? NX_PROF_X86_FEX : NX_PROF_X86_UNKNOWN;
         }
         regs->eip = mem->read32( context + NX_PROF_I386_EIP );
         regs->esp = mem->read32( context + NX_PROF_I386_ESP );

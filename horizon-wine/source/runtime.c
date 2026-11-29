@@ -101,6 +101,9 @@ C_ASSERT( IMAGE_FILE_MACHINE_I386 == NX_PROF_MACHINE_I386 );
 /* FEX's slots, counted down from the last (thread_profile.h). */
 C_ASSERT( FIELD_OFFSET( TEB, TlsSlots[WOW64_TLS_MAX_NUMBER - 3] ) == NX_PROF_TEB_FEX_THREAD );
 C_ASSERT( FIELD_OFFSET( TEB, TlsSlots[WOW64_TLS_MAX_NUMBER - 2] ) == NX_PROF_TEB_FEX_CONTROL );
+/* FEX-2611's CHPEv2 area, InSimulation its first byte. */
+C_ASSERT( FIELD_OFFSET( TEB, ChpeV2CpuAreaInfo ) == NX_PROF_TEB_CHPE );
+C_ASSERT( FIELD_OFFSET( CHPE_V2_CPU_AREA_INFO, InSimulation ) == 0 );
 
 u32 __nx_applet_type = AppletType_Application;
 size_t __nx_heap_size = 256 * 1024 * 1024;
