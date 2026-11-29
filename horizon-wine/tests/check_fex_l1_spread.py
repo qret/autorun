@@ -2,9 +2,10 @@
 """fex/l1-lookup-spreads-aligned-targets.patch (Carafe FEX 0005, behind the
 option L1SpreadAligned): the JIT L1 lookup cache slot is (RIP ^ (RIP >> 4)).
 
-The slot is computed in three places that must agree: the C++ lookup,
-insertion and invalidation (LookupCache::L1Slot), and the JIT's lookup
-(BranchOps.cpp ExitFunction) and insertion (the dispatcher), which work on
+The slot is computed in places that must agree: the C++ lookup,
+insertion and invalidation (LookupCache::L1Slot), and the JIT's lookups
+(BranchOps.cpp ExitFunction; FEX-2611's dispatcher after a system call,
+ThreadDispatchSyscallHandler) and insertion (the dispatcher), which work on
 the slot's byte offset, RIP ^ (RIP << 4) under the pre-shifted L1Mask. An
 entry put in one slot and invalidated in another would run freed code. On the
 host: the patch's L1Slot against the JIT's instruction forms for every mask
@@ -54,8 +55,9 @@ def jit_forms(patch, path, rip):
     """The spread and plain instruction sequences of one L1 site, checked
     against the forms the model below computes."""
     text = re.sub(r'\s+', ' ', '\n'.join(hunk(patch, path)))
-    m = re.search(r'if \((?:CTX->Config\.L1SpreadAligned|L1SpreadAligned\(\))\) \{(.*?)\} else \{(.*?)\}', text)
-    assert m, path
+    sites = re.finditer(r'if \((?:CTX->Config\.L1SpreadAligned|L1SpreadAligned\(\))\) \{(.*?)\} else \{(.*?)\}', text)
+    m = next((site for site in sites if f'TMP1, {rip}, {rip},' in site.group(1)), None)
+    assert m, (path, rip)
     head, plain = m.group(1), m.group(2)
     want = [f'eor(ARMEmitter::Size::i64Bit, TMP1, {rip}, {rip}, ARMEmitter::ShiftType::LSL, {ENTRY_SHIFT});',
             'ldr(TMP2, STATE, offsetof(FEXCore::Core::CpuStateFrame, State.L1Mask));',
@@ -171,6 +173,7 @@ def check(patch, script, opts, name):
     expr = l1slot_expression(patch)
     jit_forms(patch, 'FEXCore/Source/Interface/Core/JIT/BranchOps.cpp', 'RipReg')
     jit_forms(patch, 'FEXCore/Source/Interface/Core/Dispatcher/Dispatcher.cpp', 'RipReg.R()')
+    jit_forms(patch, 'FEXCore/Source/Interface/Core/Dispatcher/Dispatcher.cpp', 'TMP3')
     # The C++ sites: lookup, invalidation and insertion through L1Slot.
     added = '\n'.join(line for line in hunk(patch, 'FEXCore/Source/Interface/Core/LookupCache.h'))
     assert added.count('reinterpret_cast<LookupCacheEntry*>(L1Pointer)[L1Slot(Address)];') == 2
@@ -217,14 +220,15 @@ def applied_stack(source):
     fixes = re.findall(r'\$horizon_wine/fex/([\w-]+)\.patch', build_script.split('if [ "$fork" = 1 ]', 1)[0])
     fork = build_script.split('if [ "$fork" = 1 ]; then', 1)[1].split('else', 1)[0]
     listed = re.search(r'for patch in ([^;]+); do', fork).group(1).replace('\\\n', ' ').split()
-    for name in ['horizon', *fixes, *listed]:
+    first = re.search(r'patches="\$horizon_wine/fex/([\w-]+)\.patch \$fixes"', fork).group(1)
+    for name in [first, *fixes, *listed]:
         subprocess.run(['git', '-C', str(clone), 'apply', str(horizon_wine / 'fex' / f'{name}.patch')], check=True)
     cache = (clone / 'FEXCore/Source/Interface/Core/LookupCache.h').read_text()
     assert 'L1PointerMask]' not in cache and cache.count('[L1Slot(') == 3
-    for path in ('FEXCore/Source/Interface/Core/JIT/BranchOps.cpp',
-                 'FEXCore/Source/Interface/Core/Dispatcher/Dispatcher.cpp'):
+    for path, sites in (('FEXCore/Source/Interface/Core/JIT/BranchOps.cpp', 1),
+                        ('FEXCore/Source/Interface/Core/Dispatcher/Dispatcher.cpp', 2)):
         text = (clone / path).read_text()
-        assert text.count('State.L1Pointer') == 2 and 'L1SpreadAligned' in text, path
+        assert text.count('State.L1Pointer') == 2 * sites and 'L1SpreadAligned' in text, path
     return listed
 
 
@@ -237,6 +241,8 @@ mutants = {
     'plain slot in C++': (patch, 'Address ^ (Address >> 4)', 'Address'),
     'other shift in C++': (patch, 'Address ^ (Address >> 4)', 'Address ^ (Address >> 3)'),
     'JIT eor by 3': (patch, f'RipReg, RipReg, ARMEmitter::ShiftType::LSL, {ENTRY_SHIFT}', 'RipReg, RipReg, ARMEmitter::ShiftType::LSL, 3'),
+    'syscall lookup eor by 3': (patch, f'TMP1, TMP3, TMP3, ARMEmitter::ShiftType::LSL, {ENTRY_SHIFT}',
+                                'TMP1, TMP3, TMP3, ARMEmitter::ShiftType::LSL, 3'),
     'JIT and without eor': (patch, 'and_(ARMEmitter::Size::i64Bit, TMP2, TMP2, TMP1);',
                             'and_(ARMEmitter::Size::i64Bit, TMP2, TMP2, RipReg);'),
     'invalidation by plain slot': (patch, '+    auto& L1Entry = reinterpret_cast<LookupCacheEntry*>(L1Pointer)[L1Slot(Address)];\n     if (L1Entry.GuestCode == Address) {\n       L1Entry.GuestCode = 0;',
@@ -283,4 +289,4 @@ for name, (old, new) in {
 source = os.environ.get('WINE_NX_FEX_SOURCE')
 if source:
     print('fork stack applied:', ' '.join(applied_stack(source)))
-print(f'L1 spread: slot agreed in C++ and both JIT sites, no stale hit, {failed} mutants failed; scratch {work}')
+print(f'L1 spread: slot agreed in C++ and the JIT\'s three sites, no stale hit, {failed} mutants failed; scratch {work}')

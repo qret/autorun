@@ -3,9 +3,9 @@ return. A 32-bit game reaches the bridge through a call (ntdll's stubs,
 __wine_unix_call for each Vulkan command) and goes on at the return address
 that call left, without a RET, so the call-return stack kept the call's
 entry and every later RET of the outer frames popped the entry of the frame
-below it and missed. The exit now looks at the top of the call-return
-stack: when it holds the return address, it pops it and returns to its host
-code; otherwise it leaves the stack alone and takes the lookup as before.
+below it and missed. After the call, when the top of the call-return stack
+holds the new RIP, it is popped and its host code returned to; otherwise the
+stack is left alone and the lookup goes on as before.
 Carafe measured Carbon's main thread at 24 million misses per report before,
 20 thousand after, and its driving at 46-56 fps before, 53-59 after.
 On by default here: Carafe turns it on in its runtime for every program, and
@@ -13,13 +13,18 @@ our runtime passes only the FEX options it lists.
 From carafe-nx/carafe runtime/patches/fex/0017-fex-bridge-leaves-as-a-return.patch
 (Aleksandr Semenenko, Deskri), MIT, as the files it changes; adapted: on by
 default, and the option's entries sit after X87ReducedPrecision, since
-FEX-2609 has no Carafe 0011 and 0016 to put them after.
+FEX's own list has no Carafe 0011 and 0016 to put them after. Rewritten for
+FEX-2611.1: a system call no longer ends its block with an ExitFunction
+(FEX-2609's SyscallOp) but goes to the dispatcher's
+ThreadDispatchSyscallHandler, which looks the new RIP up in L1 itself; the
+check sits there, before that lookup, for a 32-bit WoW64 guest, and needs no
+branch hint of its own.
 
 diff --git a/FEXCore/Source/Interface/Config/Config.json.in b/FEXCore/Source/Interface/Config/Config.json.in
-index 136aa1c..2ef2114 100644
+index 602b2a5..673e850 100644
 --- a/FEXCore/Source/Interface/Config/Config.json.in
 +++ b/FEXCore/Source/Interface/Config/Config.json.in
-@@ -604,6 +604,16 @@
+@@ -671,6 +671,16 @@
            "Emulates X87 floating point using 64-bit precision. This reduces emulation accuracy and may result in rendering bugs."
          ]
        },
@@ -36,76 +41,42 @@ index 136aa1c..2ef2114 100644
        "StallProcess": {
          "Type": "bool",
          "Default": "false",
-diff --git a/FEXCore/Source/Interface/Core/JIT/BranchOps.cpp b/FEXCore/Source/Interface/Core/JIT/BranchOps.cpp
-index cf4b624..894933e 100644
---- a/FEXCore/Source/Interface/Core/JIT/BranchOps.cpp
-+++ b/FEXCore/Source/Interface/Core/JIT/BranchOps.cpp
-@@ -194,6 +194,16 @@ DEF_OP(ExitFunction) {
-     ARMEmitter::ForwardLabel SkipFullLookup;
-     auto RipReg = GetReg(Op->NewRIP);
+diff --git a/FEXCore/Source/Interface/Core/Dispatcher/Dispatcher.cpp b/FEXCore/Source/Interface/Core/Dispatcher/Dispatcher.cpp
+index 0ecb961..2b2df6f 100644
+--- a/FEXCore/Source/Interface/Core/Dispatcher/Dispatcher.cpp
++++ b/FEXCore/Source/Interface/Core/Dispatcher/Dispatcher.cpp
+@@ -574,6 +574,22 @@ void Dispatcher::EmitDispatcher() {
+     // We can safely claim we are no longer in a syscall
+     str(ARMEmitter::XReg::zr, STATE, offsetof(FEXCore::Core::CpuStateFrame, InSyscallInfo));
  
-+    if (Op->Hint == IR::BranchHint::BridgeReturn) {
++    if (BridgeReturn() && !CTX->Config.Is64BitMode &&
++        CTX->HostFeatures.ProcessFeatures.HostType == FEXCore::HostFeatures::HostTypeEnum::Wow64) {
++      // BridgeReturn: a WoW64 game reaches the system-call and unix-call bridge
++      // through a call and goes on at that call's return address (the new RIP)
++      // without a RET. When the call-return stack's top holds that address, pop
++      // it and return to its host code, as a RET would.
 +      ARMEmitter::ForwardLabel NotOnTop;
++      ldr(TMP3, STATE_PTR(CpuStateFrame, State.rip));
 +      ldp<ARMEmitter::IndexType::OFFSET>(TMP1, TMP2, REG_CALLRET_SP, 0);
-+      sub(TMP1, TMP1, RipReg.X());
++      sub(TMP1, TMP1, TMP3);
 +      (void)cbnz(ARMEmitter::Size::i64Bit, TMP1, &NotOnTop);
 +      add(ARMEmitter::Size::i64Bit, REG_CALLRET_SP, REG_CALLRET_SP, 0x10);
 +      ret(TMP2);
 +      (void)Bind(&NotOnTop);
 +    }
 +
-     if (Op->Hint == IR::BranchHint::Return) {
-       // First try to pop from the call-ret stack, otherwise follow the normal path (but ending in a ret)
-       ldp<ARMEmitter::IndexType::POST>(TMP1, TMP2, REG_CALLRET_SP, 0x10);
-diff --git a/FEXCore/Source/Interface/Core/OpcodeDispatcher.cpp b/FEXCore/Source/Interface/Core/OpcodeDispatcher.cpp
-index cab9484..afa77af 100644
---- a/FEXCore/Source/Interface/Core/OpcodeDispatcher.cpp
-+++ b/FEXCore/Source/Interface/Core/OpcodeDispatcher.cpp
-@@ -63,7 +63,9 @@ void OpDispatchBuilder::SyscallOp(OpcodeArgs, bool IsSyscallInst) {
-   if (Op->TableInfo->Flags & X86Tables::InstFlags::FLAGS_BLOCK_END) {
-     // RIP could have been updated after coming back from the Syscall.
-     NewRIP = _LoadContextGPR(GPRSize, offsetof(FEXCore::Core::CPUState, rip));
--    ExitFunction(NewRIP);
-+    const bool Bridge = BridgeReturnMode() && !IsSyscallInst && !Is64BitMode
-+                     && CTX->HostFeatures.HostType == FEXCore::HostFeatures::HostTypeEnum::Wow64;
-+    ExitFunction(NewRIP, Bridge ? BranchHint::BridgeReturn : BranchHint::None);
-   }
- }
+     {
+       // L1 lookup after syscall. Mirrors the implementation in `ExitFunction`.
+       // Most syscall instructions just return to the following RIP, so it is highly likely to be in the L1 in tight loops.
+diff --git a/FEXCore/Source/Interface/Core/Dispatcher/Dispatcher.h b/FEXCore/Source/Interface/Core/Dispatcher/Dispatcher.h
+index 6f460fc..7be501e 100644
+--- a/FEXCore/Source/Interface/Core/Dispatcher/Dispatcher.h
++++ b/FEXCore/Source/Interface/Core/Dispatcher/Dispatcher.h
+@@ -141,6 +141,7 @@ private:
+   void EmitF64FPREM1();
  
-diff --git a/FEXCore/Source/Interface/Core/OpcodeDispatcher.h b/FEXCore/Source/Interface/Core/OpcodeDispatcher.h
-index ff5c389..2fc074a 100644
---- a/FEXCore/Source/Interface/Core/OpcodeDispatcher.h
-+++ b/FEXCore/Source/Interface/Core/OpcodeDispatcher.h
-@@ -1307,6 +1307,7 @@ protected:
- 
- private:
-   FEX_CONFIG_OPT(ReducedPrecisionMode, X87REDUCEDPRECISION);
-+  FEX_CONFIG_OPT(BridgeReturnMode, BRIDGERETURN);
- 
-   struct JumpTargetInfo {
-     Ref BlockEntry;
-diff --git a/FEXCore/Source/Interface/IR/IR.h b/FEXCore/Source/Interface/IR/IR.h
-index 5d41dbf..d58d0a6 100644
---- a/FEXCore/Source/Interface/IR/IR.h
-+++ b/FEXCore/Source/Interface/IR/IR.h
-@@ -523,7 +523,7 @@ enum class ShiftType : uint8_t {
-   ROR,
+   FEX_CONFIG_OPT(DisableL2Cache, DISABLEL2CACHE);
++  FEX_CONFIG_OPT(BridgeReturn, BRIDGERETURN);
  };
  
--enum class BranchHint : uint8_t { None = 0, Call, Return, CheckTF };
-+enum class BranchHint : uint8_t { None = 0, Call, Return, CheckTF, BridgeReturn };
- 
- 
- // Converts a size stored as an integer in to an OpSize enum.
-diff --git a/FEXCore/Source/Interface/IR/IRDumper.cpp b/FEXCore/Source/Interface/IR/IRDumper.cpp
-index 32f49da..8fb203b 100644
---- a/FEXCore/Source/Interface/IR/IRDumper.cpp
-+++ b/FEXCore/Source/Interface/IR/IRDumper.cpp
-@@ -343,6 +343,7 @@ static void PrintArg(fextl::ostringstream* out, const IRListView*, BranchHint Ar
-     case BranchHint::Call: return "Call";
-     case BranchHint::Return: return "Return";
-     case BranchHint::CheckTF: return "CheckTF";
-+    case BranchHint::BridgeReturn: return "BridgeReturn";
-     }
-     return "<Unknown Branch Hint>";
-   }();
+ } // namespace FEXCore::CPU

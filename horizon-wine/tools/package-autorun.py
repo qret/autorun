@@ -396,7 +396,7 @@ else:
     # The one Windows module of Autorun's own: its WoW64 FEX for fixed-low games
     # in the alias window (tools/build-fex-window.sh), under its own name beside
     # the DLL repository's libwow64fex.dll. Without it such games use Box64.
-    fex_window = horizon_wine / 'toolchains/build-fex-2609-window/libwow64fex-window.dll'
+    fex_window = horizon_wine / 'toolchains/build-fex-2611-window/libwow64fex-window.dll'
     if fex_window.is_file():
         (stage / 'drive_c/windows/system32').mkdir(parents=True, exist_ok=True)
         shutil.copy2(fex_window, stage / 'drive_c/windows/system32' / fex_window.name)
@@ -406,7 +406,7 @@ else:
         print(f'{fex_window.name} not built; fixed-low games in the alias window will use Box64')
     # The same FEX for the other 32-bit games (tools/build-fex-window.sh --fork),
     # under its own name too; without it they use the DLL repository's FEX.
-    fex_fork = horizon_wine / 'toolchains/build-fex-2609-fork/libwow64fex-fork.dll'
+    fex_fork = horizon_wine / 'toolchains/build-fex-2611-fork/libwow64fex-fork.dll'
     if fex_fork.is_file():
         (stage / 'drive_c/windows/system32').mkdir(parents=True, exist_ok=True)
         shutil.copy2(fex_fork, stage / 'drive_c/windows/system32' / fex_fork.name)
@@ -417,7 +417,7 @@ else:
     # Its ARM64EC build for 64-bit games (tools/build-fex-window.sh --arm64ec),
     # under its own name beside the DLL repository's libarm64ecfex.dll; without
     # it they use that one.
-    fex_arm64ec = horizon_wine / 'toolchains/build-fex-2609-arm64ec/libarm64ecfex-fork.dll'
+    fex_arm64ec = horizon_wine / 'toolchains/build-fex-2611-arm64ec/libarm64ecfex-fork.dll'
     if fex_arm64ec.is_file():
         (stage / 'drive_c/windows/system32').mkdir(parents=True, exist_ok=True)
         shutil.copy2(fex_arm64ec, stage / 'drive_c/windows/system32' / fex_arm64ec.name)

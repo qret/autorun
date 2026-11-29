@@ -18,11 +18,15 @@ From carafe-nx/carafe runtime/patches/fex/0005-fex-l1-lookup-spreads-aligned-tar
 (Aleksandr Semenenko, c1d59a79), MIT, as the files it changes; adapted: the
 slot behind the option L1SpreadAligned.
 
+Adapted to FEX-2611.1: its dispatcher looks the new RIP up in L1 after each
+system call as well (ThreadDispatchSyscallHandler), which takes the same
+slot; the option sits at the end of the context's list.
+
 diff --git a/FEXCore/Source/Interface/Config/Config.json.in b/FEXCore/Source/Interface/Config/Config.json.in
-index 2ef2114..2d00970 100644
+index 673e850..ce36b66 100644
 --- a/FEXCore/Source/Interface/Config/Config.json.in
 +++ b/FEXCore/Source/Interface/Config/Config.json.in
-@@ -292,6 +292,15 @@
+@@ -350,6 +350,15 @@
            "Can potentially introduce more stutters."
          ]
        },
@@ -39,19 +43,19 @@ index 2ef2114..2d00970 100644
          "Type": "uint64",
          "Default": "250",
 diff --git a/FEXCore/Source/Interface/Context/Context.h b/FEXCore/Source/Interface/Context/Context.h
-index ffabdbd..f216692 100644
+index 9b91055..bd9189e 100644
 --- a/FEXCore/Source/Interface/Context/Context.h
 +++ b/FEXCore/Source/Interface/Context/Context.h
-@@ -371,6 +371,7 @@ public:
-     FEX_CONFIG_OPT(SmallTSCScale, SMALLTSCSCALE);
+@@ -372,6 +372,7 @@ public:
      FEX_CONFIG_OPT(StrictInProcessSplitLocks, STRICTINPROCESSSPLITLOCKS);
      FEX_CONFIG_OPT(MonoHacks, MONOHACKS);
+     FEX_CONFIG_OPT(JITFeatures, JITFEATURES);
 +    FEX_CONFIG_OPT(L1SpreadAligned, L1SPREADALIGNED);
    } Config;
  
-   FEXCore::Utils::WritePriorityMutex::Mutex CodeInvalidationMutex {};
+   bool SoftwareRNGEnabled() const {
 diff --git a/FEXCore/Source/Interface/Core/Dispatcher/Dispatcher.cpp b/FEXCore/Source/Interface/Core/Dispatcher/Dispatcher.cpp
-index 38cf000..b471dec 100644
+index 2b2df6f..b95116e 100644
 --- a/FEXCore/Source/Interface/Core/Dispatcher/Dispatcher.cpp
 +++ b/FEXCore/Source/Interface/Core/Dispatcher/Dispatcher.cpp
 @@ -229,11 +229,21 @@ void Dispatcher::EmitDispatcher() {
@@ -78,23 +82,45 @@ index 38cf000..b471dec 100644
          add(TMP1, TMP1, TMP2);
  
          stp<ARMEmitter::IndexType::OFFSET>(TMP4, RipReg, TMP1);
+@@ -594,11 +604,19 @@ void Dispatcher::EmitDispatcher() {
+       // L1 lookup after syscall. Mirrors the implementation in `ExitFunction`.
+       // Most syscall instructions just return to the following RIP, so it is highly likely to be in the L1 in tight loops.
+       ldr(TMP3, STATE_PTR(CpuStateFrame, State.rip));
+-      ldp<ARMEmitter::IndexType::OFFSET>(TMP1, TMP2, STATE, offsetof(FEXCore::Core::CpuStateFrame, State.L1Pointer));
+ 
+       // Calculate (tmp1 + ((ripreg & L1_ENTRIES_MASK) << 4)) for the address
+       // L1Mask is pre-shifted.
+-      and_(ARMEmitter::Size::i64Bit, TMP2, TMP2, TMP3, ARMEmitter::ShiftType::LSL, FEXCore::ilog2(sizeof(LookupCache::LookupCacheEntry)));
++      // With L1SpreadAligned the slot is (RIP ^ (RIP >> 4)), as LookupCache::L1Slot.
++      if (L1SpreadAligned()) {
++        eor(ARMEmitter::Size::i64Bit, TMP1, TMP3, TMP3, ARMEmitter::ShiftType::LSL, FEXCore::ilog2(sizeof(LookupCache::LookupCacheEntry)));
++        ldr(TMP2, STATE, offsetof(FEXCore::Core::CpuStateFrame, State.L1Mask));
++        and_(ARMEmitter::Size::i64Bit, TMP2, TMP2, TMP1);
++        ldr(TMP1, STATE, offsetof(FEXCore::Core::CpuStateFrame, State.L1Pointer));
++      } else {
++        ldp<ARMEmitter::IndexType::OFFSET>(TMP1, TMP2, STATE, offsetof(FEXCore::Core::CpuStateFrame, State.L1Pointer));
++        and_(ARMEmitter::Size::i64Bit, TMP2, TMP2, TMP3, ARMEmitter::ShiftType::LSL, FEXCore::ilog2(sizeof(LookupCache::LookupCacheEntry)));
++      }
+       add(TMP1, TMP1, TMP2);
+ 
+       ldp<ARMEmitter::IndexType::OFFSET>(TMP2, TMP1, TMP1, 0);
 diff --git a/FEXCore/Source/Interface/Core/Dispatcher/Dispatcher.h b/FEXCore/Source/Interface/Core/Dispatcher/Dispatcher.h
-index b0f3d7a..3468657 100644
+index 7be501e..86ae22f 100644
 --- a/FEXCore/Source/Interface/Core/Dispatcher/Dispatcher.h
 +++ b/FEXCore/Source/Interface/Core/Dispatcher/Dispatcher.h
 @@ -142,6 +142,7 @@ private:
-   void EmitF64FPREM1();
  
    FEX_CONFIG_OPT(DisableL2Cache, DISABLEL2CACHE);
+   FEX_CONFIG_OPT(BridgeReturn, BRIDGERETURN);
 +  FEX_CONFIG_OPT(L1SpreadAligned, L1SPREADALIGNED);
  };
  
  } // namespace FEXCore::CPU
 diff --git a/FEXCore/Source/Interface/Core/JIT/BranchOps.cpp b/FEXCore/Source/Interface/Core/JIT/BranchOps.cpp
-index 894933e..22843d8 100644
+index 22cd676..d4233d1 100644
 --- a/FEXCore/Source/Interface/Core/JIT/BranchOps.cpp
 +++ b/FEXCore/Source/Interface/Core/JIT/BranchOps.cpp
-@@ -212,11 +212,19 @@ DEF_OP(ExitFunction) {
+@@ -203,11 +203,19 @@ DEF_OP(ExitFunction) {
      }
  
      // L1 Cache

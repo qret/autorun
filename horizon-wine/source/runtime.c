@@ -7197,9 +7197,9 @@ int main( int argc, char **argv )
 #endif
     }
     log_line( "[CPU] %s", target_machine == IMAGE_FILE_MACHINE_ARM64 ? "Native ARM64" :
-                         runtime_fex_window ? "FEX-2609, alias window build" :
-                         runtime_fex_fork ? "FEX-2609, fork build (" RUNTIME_FEX_FORK_DLL ")" :
-                         runtime_fex_arm64ec_fork ? "FEX-2609, fork build (" RUNTIME_FEX_ARM64EC_FORK_DLL ")" :
+                         runtime_fex_window ? "FEX-2611.1, alias window build" :
+                         runtime_fex_fork ? "FEX-2611.1, fork build (" RUNTIME_FEX_FORK_DLL ")" :
+                         runtime_fex_arm64ec_fork ? "FEX-2611.1, fork build (" RUNTIME_FEX_ARM64EC_FORK_DLL ")" :
                          runtime_fex ? "FEX-2609" : "Box64" );
     runtime_fork_dlls_prepare( runtime_fork_dlls && runtime_fork_game, runtime_fex_window || runtime_fex_fork,
                                target_machine );

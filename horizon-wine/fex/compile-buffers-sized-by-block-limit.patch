@@ -5,11 +5,17 @@ megabytes, at least 1 MB and at most 8 MB. Every compiling thread took
 24 MB of a 32-bit game's 4 GB; at Carafe 23 such threads held 552 MB and a
 132 MB reservation could no longer be placed.
 From carafe-nx/carafe runtime/patches/fex/0003-fex-compile-buffers-sized-by-the-block-limit.patch
-(Aleksandr Semenenko, Deskri), unchanged. MIT, as the files it changes.
+(Aleksandr Semenenko, Deskri), unchanged but for one line of context.
+MIT, as the files it changes.
 
+Adapted to FEX-2611.1: the constructor's context reads
+HostFeatures.SupportsAVX() and SupportsSVE256(), now functions.
+
+diff --git a/FEXCore/Source/Interface/Core/Frontend.cpp b/FEXCore/Source/Interface/Core/Frontend.cpp
+index 2bd728f..aed750e 100644
 --- a/FEXCore/Source/Interface/Core/Frontend.cpp
 +++ b/FEXCore/Source/Interface/Core/Frontend.cpp
-@@ -69,7 +69,8 @@
+@@ -70,7 +70,8 @@ static uint32_t MapVEXToReg(uint8_t vvvv, bool HasXMM) {
  Decoder::Decoder(FEXCore::Core::InternalThreadState* Thread)
    : Thread {Thread}
    , CTX {static_cast<FEXCore::Context::ContextImpl*>(Thread->CTX)}
@@ -19,7 +25,7 @@ From carafe-nx/carafe runtime/patches/fex/0003-fex-compile-buffers-sized-by-the-
  
    FEX_CONFIG_OPT(ReducedPrecision, X87REDUCEDPRECISION);
    if (ReducedPrecision) {
-@@ -1623,7 +1624,7 @@
+@@ -1715,7 +1716,7 @@ void Decoder::DecodeLoop(const uint8_t* _InstStream, uint64_t GuestSizePause) {
        }
  
        // Check if we need to end the entire multiblock
@@ -28,9 +34,11 @@ From carafe-nx/carafe runtime/patches/fex/0003-fex-compile-buffers-sized-by-the-
        if (FinalInstruction) {
          break;
        }
+diff --git a/FEXCore/Source/Interface/Core/Frontend.h b/FEXCore/Source/Interface/Core/Frontend.h
+index cbcdd38..3a83e9c 100644
 --- a/FEXCore/Source/Interface/Core/Frontend.h
 +++ b/FEXCore/Source/Interface/Core/Frontend.h
-@@ -131,6 +131,13 @@
+@@ -138,6 +138,13 @@ private:
    void DecodeREXIfValid(int8_t ExpectedOffset = -1);
  
    static constexpr size_t DefaultDecodedBufferSize = 0x10000;
@@ -44,9 +52,11 @@ From carafe-nx/carafe runtime/patches/fex/0003-fex-compile-buffers-sized-by-the-
    FEXCore::X86Tables::DecodedInst* DecodedBuffer {};
    Utils::PoolBufferWithTimedRetirement<FEXCore::X86Tables::DecodedInst*, 5000, 500> PoolObject;
    size_t DecodedSize {};
+diff --git a/FEXCore/Source/Interface/Core/OpcodeDispatcher.cpp b/FEXCore/Source/Interface/Core/OpcodeDispatcher.cpp
+index 30d8996..6cae8c5 100644
 --- a/FEXCore/Source/Interface/Core/OpcodeDispatcher.cpp
 +++ b/FEXCore/Source/Interface/Core/OpcodeDispatcher.cpp
-@@ -4598,7 +4598,7 @@
+@@ -4768,7 +4768,7 @@ void OpDispatchBuilder::StoreResult(RegClass Class, X86Tables::DecodedOp Op, Ref
  }
  
  OpDispatchBuilder::OpDispatchBuilder(FEXCore::Context::ContextImpl* ctx, FEXCore::Core::InternalThreadState* Thread)
@@ -54,10 +64,12 @@ From carafe-nx/carafe runtime/patches/fex/0003-fex-compile-buffers-sized-by-the-
 +  : IREmitter {ctx->OpDispatcherAllocator, ctx->HostFeatures.SupportsTSOImm9 != 0, ListSizeForBlock(ctx->Config.MaxInstPerBlock)}
    , CTX {ctx}
    , Thread {Thread} {
-   if (CTX->HostFeatures.SupportsAVX && CTX->HostFeatures.SupportsSVE256) {
+   if (CTX->HostFeatures.SupportsAVX() && CTX->HostFeatures.SupportsSVE256()) {
+diff --git a/FEXCore/Source/Interface/IR/IREmitter.h b/FEXCore/Source/Interface/IR/IREmitter.h
+index 711ab54..b7dd185 100644
 --- a/FEXCore/Source/Interface/IR/IREmitter.h
 +++ b/FEXCore/Source/Interface/IR/IREmitter.h
-@@ -19,8 +19,16 @@
+@@ -19,8 +19,16 @@ namespace FEXCore::IR {
  
  class IREmitter {
  public:

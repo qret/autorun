@@ -1,3 +1,5 @@
+#include "fex_host_type.h"
+#include <FEXCore/Config/Config.h>
 #include "Interface/Core/LookupCache.h"
 #include "Interface/Core/SharedCodeBufferManager.h"
 #include <FEXCore/Utils/AllocatorHooks.h>
@@ -55,6 +57,9 @@ static void check_buffer(FEXCore::CPU::CodeBuffer& buffer, size_t size) {
 
 int main() {
   LogMan::Throw::InstallHandler([](const char* message) { fprintf(stderr, "%s\n", message); std::abort(); });
+  // FEX-2611's SharedCodeBufferManager reads the JIT naming options.
+  FEXCore::Config::Initialize();
+  FEXCore::Config::Load();
   FEXCore::Allocator::mmap = map_memory;
   FEXCore::Allocator::munmap = unmap_memory;
   for (bool fail_with_null : {false, true}) {
@@ -63,7 +68,8 @@ int main() {
       limit = available;
       requests.clear();
       {
-        FEXCore::CPU::CodeBuffer buffer(64 * MiB);
+        std::optional<FEXCore::CPU::CodeBuffer> holder;
+        auto& buffer = fex_test_code_buffer(holder, 64 * MiB);
         std::vector<size_t> expected;
         for (size_t size = 64 * MiB; size >= available; size /= 2) expected.push_back(size);
         check(requests == expected, "wrong retry sequence");
@@ -100,7 +106,8 @@ int main() {
         if (level == LogMan::ASSERT)
           _exit(requests == std::vector<size_t> {64 * MiB, 32 * MiB, 16 * MiB} ? 0 : 2);
       });
-      FEXCore::CPU::CodeBuffer buffer(64 * MiB);
+      std::optional<FEXCore::CPU::CodeBuffer> holder;
+      fex_test_code_buffer(holder, 64 * MiB);
       _exit(3);
     }
     int status;

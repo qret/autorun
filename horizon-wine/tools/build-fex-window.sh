@@ -1,15 +1,17 @@
 #!/bin/sh
-# Our WoW64 FEX for fixed-low 32-bit games in the alias window: the revision and
-# Horizon patch the DLL repository builds libwow64fex.dll from
-# (horizon-dlls/tools/build-fex.sh), plus fex/alias-window.patch. It is shipped
+# Our WoW64 FEX for fixed-low 32-bit games in the alias window: FEX-2611.1 with
+# the Horizon patch the DLL repository builds its FEX-2609 libwow64fex.dll
+# with (horizon-dlls/tools/build-fex.sh, fex/horizon.patch), carried over to
+# FEX-2611.1 (fex/horizon-2611.patch), plus fex/alias-window.patch. It is shipped
 # in the Autorun package under its own name, libwow64fex-window.dll, so the
 # DLL repository's libwow64fex.dll stays exactly what it is; the runtime loads
 # ours only for a game in the window (runtime.c, runtime_fex_window).
 # --fork builds the same FEX without the window, libwow64fex-fork.dll, for
 # the other 32-bit games (runtime.c, runtime_fex_fork), in a checkout and
 # build folder of its own. Both carry Carafe's FEX fixes the fork takes:
-# fex/thread-state-in-virtual-memory.patch (SuspendThread of a 32-bit thread
-# in translated code, with the fork's wow64.dll),
+# fex/thread-state-in-virtual-memory.patch (FEX-2609: SuspendThread of a
+# 32-bit thread in translated code, with the fork's wow64.dll; FEX-2611
+# suspends through CHPEv2, and the state stays in the runtime's pages),
 # fex/locked-instructions-are-full-barriers.patch (lost wakeups on the A57) and
 # fex/invalidation-skips-memory-without-code.patch (a ReadFile, a free or a
 # flush of memory that holds no translated code takes no invalidation lock:
@@ -28,12 +30,11 @@
 # window build takes only the three above.
 # --arm64ec builds the ARM64EC FEX for 64-bit games, libarm64ecfex-fork.dll
 # (runtime.c, runtime_fex_arm64ec_fork), from the fork's checkout and patches
-# (Carafe builds only the WoW64 one; this is ours). The DLL
-# repository's libarm64ecfex.dll has horizon.patch alone, so no barrier after
+# (Carafe builds only the WoW64 one; this is ours). The DLL repository's
+# libarm64ecfex.dll is FEX-2609 with horizon.patch alone, so no barrier after
 # locked instructions (Styx: its rendering thread reads a stale pointer at
-# TSO=0). Two of the fork's patches do nothing for ARM64EC: only WoW64
-# suspends a thread through its thread state, and BridgeReturn is for 32-bit
-# code under WoW64. They are kept so that both modules are of one source.
+# TSO=0). BridgeReturn does nothing for ARM64EC (it is for 32-bit code under
+# WoW64); it is kept so that both modules are of one source.
 #   WINE_NX_LLVM_MINGW=... sh horizon-wine/tools/build-fex-window.sh [--fork|--arm64ec] [--source-only]
 # --source-only prepares the patched checkout and stops: the FEXCore tests are
 # built from it, so they test the source the module is built from.
@@ -45,13 +46,14 @@ arm64ec=0
 source_only=0
 [ "${1:-}" != --source-only ] || source_only=1
 horizon_wine="$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)"
-revision=395b132f346b1a45def246d10c52245edba1ef02
+# FEX-2611.1 (the tag's object is 37d37a76; this is the commit it names)
+revision=4f9c1f1e36443d22d7655477e34f51b95b685bf1
 fixes="$horizon_wine/fex/thread-state-in-virtual-memory.patch $horizon_wine/fex/locked-instructions-are-full-barriers.patch"
 fixes="$fixes $horizon_wine/fex/invalidation-skips-memory-without-code.patch"
 if [ "$fork" = 1 ]; then
-    source_dir="${WINE_NX_FEX_FORK_DIR:-$horizon_wine/toolchains/fex-2609-fork}"
-    build="${WINE_NX_FEX_FORK_BUILD_DIR:-$horizon_wine/toolchains/build-fex-2609-fork}"
-    patches="$horizon_wine/fex/horizon.patch $fixes"
+    source_dir="${WINE_NX_FEX_FORK_DIR:-$horizon_wine/toolchains/fex-2611-fork}"
+    build="${WINE_NX_FEX_FORK_BUILD_DIR:-$horizon_wine/toolchains/build-fex-2611-fork}"
+    patches="$horizon_wine/fex/horizon-2611.patch $fixes"
     for patch in restarted-compile-drops-stale-rip-entries \
         smaller-call-return-stack compile-buffers-sized-by-block-limit bridge-leaves-as-a-return \
         l1-lookup-spreads-aligned-targets; do
@@ -61,14 +63,14 @@ if [ "$fork" = 1 ]; then
     name=libwow64fex-fork.dll
     triple=aarch64-w64-mingw32 target=wow64fex built=libwow64fex.dll
     if [ "$arm64ec" = 1 ]; then
-        build="${WINE_NX_FEX_ARM64EC_BUILD_DIR:-$horizon_wine/toolchains/build-fex-2609-arm64ec}"
+        build="${WINE_NX_FEX_ARM64EC_BUILD_DIR:-$horizon_wine/toolchains/build-fex-2611-arm64ec}"
         name=libarm64ecfex-fork.dll
         triple=arm64ec-w64-mingw32 target=arm64ecfex built=libarm64ecfex.dll
     fi
 else
-    source_dir="${WINE_NX_FEX_WINDOW_DIR:-$horizon_wine/toolchains/fex-2609-window}"
-    build="${WINE_NX_FEX_WINDOW_BUILD_DIR:-$horizon_wine/toolchains/build-fex-2609-window}"
-    patches="$horizon_wine/fex/horizon.patch $horizon_wine/fex/alias-window.patch $fixes"
+    source_dir="${WINE_NX_FEX_WINDOW_DIR:-$horizon_wine/toolchains/fex-2611-window}"
+    build="${WINE_NX_FEX_WINDOW_BUILD_DIR:-$horizon_wine/toolchains/build-fex-2611-window}"
+    patches="$horizon_wine/fex/horizon-2611.patch $horizon_wine/fex/alias-window.patch $fixes"
     name=libwow64fex-window.dll
     triple=aarch64-w64-mingw32 target=wow64fex built=libwow64fex.dll
 fi
@@ -112,7 +114,7 @@ source_dir="$(CDPATH= cd -- "$source_dir" && pwd)"
 cmake -S "$source_dir" -B "$build" -G Ninja \
     -DCMAKE_TOOLCHAIN_FILE="$source_dir/Data/CMake/toolchain_mingw.cmake" \
     -DMINGW_TRIPLE="$triple" -DCMAKE_BUILD_TYPE=Release \
-    -DOVERRIDE_VERSION=FEX-2609 -DOVERRIDE_HASH="$revision" \
+    -DOVERRIDE_VERSION=FEX-2611.1 -DOVERRIDE_HASH="$revision" \
     -DENABLE_LTO=OFF -DBUILD_TESTING=OFF -DBUILD_FEXCONFIG=OFF \
     -DENABLE_JEMALLOC_GLIBC_ALLOC=OFF -DENABLE_OFFLINE_TELEMETRY=OFF -DTUNE_CPU=none \
     -DFEX_HORIZON=ON -DFEX_HORIZON_ABI_DIR="$horizon_wine/fex" >/dev/null

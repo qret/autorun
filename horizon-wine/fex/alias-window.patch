@@ -1,8 +1,8 @@
 diff --git a/FEXCore/Source/CMakeLists.txt b/FEXCore/Source/CMakeLists.txt
-index 00b4356..aa9b7f7 100644
+index 9eaaee1..155c4ea 100644
 --- a/FEXCore/Source/CMakeLists.txt
 +++ b/FEXCore/Source/CMakeLists.txt
-@@ -64,6 +64,7 @@ set(SRCS
+@@ -65,6 +65,7 @@ set(SRCS
    Interface/IR/PassManager.cpp
    Interface/IR/Passes/IRDumperPass.cpp
    Interface/IR/Passes/IRValidation.cpp
@@ -11,10 +11,10 @@ index 00b4356..aa9b7f7 100644
    Interface/IR/Passes/RegisterAllocationPass.cpp
    Interface/IR/Passes/x87StackOptimizationPass.cpp
 diff --git a/FEXCore/Source/Interface/Core/Core.cpp b/FEXCore/Source/Interface/Core/Core.cpp
-index 2f1284d..678f56b 100644
+index a0b9819..a2280a4 100644
 --- a/FEXCore/Source/Interface/Core/Core.cpp
 +++ b/FEXCore/Source/Interface/Core/Core.cpp
-@@ -38,6 +38,11 @@ $end_info$
+@@ -39,6 +39,11 @@ $end_info$
  #include <FEXCore/Core/CoreState.h>
  #include <FEXCore/Core/SignalDelegator.h>
  #include <FEXCore/Core/Thunks.h>
@@ -26,7 +26,7 @@ index 2f1284d..678f56b 100644
  #include <FEXCore/Core/X86Enums.h>
  #include <FEXCore/Debug/InternalThreadState.h>
  #include <FEXCore/HLE/SyscallHandler.h>
-@@ -649,7 +654,12 @@ ContextImpl::GenerateIR(FEXCore::Core::InternalThreadState* Thread, uint64_t Gue
+@@ -652,7 +657,12 @@ ContextImpl::GenerateIR(FEXCore::Core::InternalThreadState* Thread, uint64_t Gue
          }
  
          if (Config.SMCChecks == FEXCore::Config::CONFIG_SMC_FULL || Block.ForceFullSMCDetection) {
@@ -38,12 +38,12 @@ index 2f1284d..678f56b 100644
 +#endif
            auto InstAddressReg = Thread->OpDispatcher->_EntrypointOffset(GPRSize, InstAddress - GuestRIP);
  
-           auto crc32 = [](const uint8_t* Ptr, size_t Size) -> uint32_t {
+           auto Value = FEXCore::Utils::crc32(ExistingCodePtr, DecodedInfo->InstSize);
 diff --git a/FEXCore/Source/Interface/Core/Frontend.cpp b/FEXCore/Source/Interface/Core/Frontend.cpp
-index 3ba7435..b58f9ce 100644
+index 2bd728f..65d2ecc 100644
 --- a/FEXCore/Source/Interface/Core/Frontend.cpp
 +++ b/FEXCore/Source/Interface/Core/Frontend.cpp
-@@ -23,6 +23,11 @@ $end_info$
+@@ -24,6 +24,11 @@ $end_info$
  #include <FEXCore/Utils/Telemetry.h>
  #include <FEXCore/Utils/TypeDefines.h>
  #include <FEXCore/Debug/InternalThreadState.h>
@@ -55,7 +55,7 @@ index 3ba7435..b58f9ce 100644
  #include <FEXCore/fextl/set.h>
  
  namespace FEXCore::Frontend {
-@@ -1385,6 +1390,17 @@ const Decoder::DecodeStream Decoder::AdjustAddrForSpecialRegion(const uint8_t* _
+@@ -1396,6 +1401,17 @@ const Decoder::DecodeStream Decoder::AdjustAddrForSpecialRegion(const uint8_t* _
      };
    }
  
@@ -74,7 +74,7 @@ index 3ba7435..b58f9ce 100644
      .InstStream = _InstStream - EntryPoint + RIP,
      .AdjustedInstStream = _InstStream - EntryPoint + RIP,
 diff --git a/FEXCore/Source/Interface/IR/PassManager.cpp b/FEXCore/Source/Interface/IR/PassManager.cpp
-index 5d3bcec..c3b9522 100644
+index 5d3bcec..0e7371f 100644
 --- a/FEXCore/Source/Interface/IR/PassManager.cpp
 +++ b/FEXCore/Source/Interface/IR/PassManager.cpp
 @@ -16,6 +16,11 @@ $end_info$
@@ -107,7 +107,7 @@ index 5d3bcec..c3b9522 100644
  
  #if defined(ASSERTIONS_ENABLED) && ASSERTIONS_ENABLED
 diff --git a/FEXCore/Source/Interface/IR/Passes.h b/FEXCore/Source/Interface/IR/Passes.h
-index 213967a..98da4b5 100644
+index 213967a..615b56d 100644
 --- a/FEXCore/Source/Interface/IR/Passes.h
 +++ b/FEXCore/Source/Interface/IR/Passes.h
 @@ -11,6 +11,7 @@ struct HostFeatures;
@@ -120,7 +120,7 @@ index 213967a..98da4b5 100644
  fextl::unique_ptr<Pass> CreateX87StackOptimizationPass(const HostFeatures&, OpSize GPROpSize);
 diff --git a/FEXCore/Source/Interface/IR/Passes/AliasWindowPass.cpp b/FEXCore/Source/Interface/IR/Passes/AliasWindowPass.cpp
 new file mode 100644
-index 0000000..4a8d08e
+index 0000000..6de5f33
 --- /dev/null
 +++ b/FEXCore/Source/Interface/IR/Passes/AliasWindowPass.cpp
 @@ -0,0 +1,214 @@
@@ -339,7 +339,7 @@ index 0000000..4a8d08e
 +}
 +} // namespace FEXCore::IR
 diff --git a/Source/Windows/WOW64/Module.cpp b/Source/Windows/WOW64/Module.cpp
-index 05e14a0..8765137 100644
+index 2ef02a3..eb1f441 100644
 --- a/Source/Windows/WOW64/Module.cpp
 +++ b/Source/Windows/WOW64/Module.cpp
 @@ -9,6 +9,10 @@ $end_info$
@@ -353,7 +353,7 @@ index 05e14a0..8765137 100644
  #include <FEXCore/Core/X86Enums.h>
  #include <FEXCore/Core/SignalDelegator.h>
  #include <FEXCore/Core/Context.h>
-@@ -180,6 +184,14 @@ bool IsAddressInJit(uint64_t Address) {
+@@ -184,6 +188,14 @@ bool IsAddressInJit(uint64_t Address) {
  }
  
  void HandleImageMap(uint64_t Address, bool MainImage = false) {
@@ -368,7 +368,7 @@ index 05e14a0..8765137 100644
    fextl::string ModulePath = FEX::Windows::GetSectionFilePath(Address);
    fextl::string ModuleName = fextl::string {FEX::Windows::BaseName(ModulePath)};
    InvalidationTracker->HandleImageMap(ModuleName, Address);
-@@ -910,6 +922,15 @@ bool BTCpuResetToConsistentStateImpl(EXCEPTION_POINTERS* Ptrs) {
+@@ -816,6 +828,15 @@ bool BTCpuResetToConsistentStateImpl(EXCEPTION_POINTERS* Ptrs) {
      Thread && Thread->ThreadStats ? &Thread->ThreadStats->AccumulatedSignalTime : nullptr);
  
    if (Exception->ExceptionCode == EXCEPTION_ACCESS_VIOLATION) {

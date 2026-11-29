@@ -6,6 +6,11 @@ a WoW64 thread running translated code; on the runtime's heap that call
 fails, and with it SuspendThread of every 32-bit thread in JIT code.
 From carafe-nx/carafe runtime/patches/fex/0023-fex-thread-state-in-virtual-memory.patch
 (Deskri), unchanged. MIT, as the file it changes.
+On FEX-2611.1 WoW64 suspends through CHPEv2 (its suspend doorbell) and the
+interrupt page is gdbserver's alone, so that reason is gone. Kept: the
+thread state stays where the FEX-2609 builds had it, in pages the runtime
+knows, which fex/thread-state-never-compressed.patch keeps out of
+compressed memory; FEX's heap would put it in the runtime's own instead.
 
 --- a/FEXCore/Source/Interface/Core/Core.cpp
 +++ b/FEXCore/Source/Interface/Core/Core.cpp

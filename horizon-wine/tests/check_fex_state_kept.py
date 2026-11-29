@@ -319,7 +319,8 @@ def applied_stack(source):
     fixes = re.findall(r'\$horizon_wine/fex/([\w-]+)\.patch', build.split('if [ "$fork" = 1 ]', 1)[0])
     fork = build.split('if [ "$fork" = 1 ]; then', 1)[1].split('\nelse\n', 1)[0]
     listed = re.search(r'for patch in ([^;]+); do', fork).group(1).replace('\\\n', ' ').split()
-    for name in ['horizon', *fixes, *listed, 'thread-state-never-compressed']:
+    first = re.search(r'patches="\$horizon_wine/fex/([\w-]+)\.patch \$fixes"', fork).group(1)
+    for name in [first, *fixes, *listed, 'thread-state-never-compressed']:
         subprocess.run(['git', '-C', str(clone), 'apply', str(horizon_wine / 'fex' / f'{name}.patch')], check=True)
     resets = 0
     for path in list(clone.glob('FEXCore/Source/**/*.cpp')) + list(clone.glob('FEXCore/Source/**/*.h')) + \

@@ -1,3 +1,4 @@
+#include "fex_host_type.h"
 #include "Interface/Core/LookupCache.h"
 #include <FEXCore/Core/SignalDelegator.h>
 #include <FEXCore/Debug/InternalThreadState.h>
@@ -89,7 +90,7 @@ int main(int argc, char** argv) {
   LogMan::Throw::InstallHandler([](const char* message) { fprintf(stderr, "%s\n", message); std::abort(); });
   FEXCore::HostFeatures features {};
   features.DCacheLineLog2 = 4;
-  features.HostType = FEXCore::HostFeatures::HostTypeEnum::Wow64;
+  fex_test_host_wow64(features);
   features.CPUMIDRs.assign(4, 0x411fd071);
   Syscalls syscalls;
   FEXCore::SignalDelegator signals;

@@ -5,6 +5,7 @@
 //   fex_window window    every case runs and checks its results
 //   fex_window none      no window: the first guest access must fault at its
 //                        low address, which shows the cases do reach the window
+#include "fex_host_type.h"
 #include <FEXCore/Config/Config.h>
 #include <FEXCore/Core/Context.h>
 #include <FEXCore/Core/HostFeatures.h>
@@ -112,7 +113,7 @@ int main(int argc, char** argv) {
   FEXCore::Config::Set(FEXCore::Config::CONFIG_TSOENABLED, "1");
   FEXCore::HostFeatures features {};
   features.DCacheLineLog2 = 4;
-  features.HostType = FEXCore::HostFeatures::HostTypeEnum::Wow64;
+  fex_test_host_wow64(features);
   features.CPUMIDRs.assign(4, 0x411fd071);
   auto owner = FEXCore::Context::Context::CreateNewContext(features);
   auto* context = owner.get();

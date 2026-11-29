@@ -78,7 +78,7 @@ assert '{ "libarm64ecfex-fork.dll", wine_nx_fex_unix_funcs },' in virtual
 assert '#define RUNTIME_FEX_ARM64EC_FORK_DLL "libarm64ecfex-fork.dll"' in runtime
 assert main.index('runtime_fex_arm64ec_fork = runtime_choose_fex_arm64ec_fork( target_machine );') < \
     main.index('(runtime_fex_arm64ec_fork ? WINE_SYSTEM_DIR "/" RUNTIME_FEX_ARM64EC_FORK_DLL :') < \
-    main.index('runtime_fex_arm64ec_fork ? "FEX-2609, fork build (" RUNTIME_FEX_ARM64EC_FORK_DLL ")" :') < \
+    main.index('runtime_fex_arm64ec_fork ? "FEX-2611.1, fork build (" RUNTIME_FEX_ARM64EC_FORK_DLL ")" :') < \
     main.index('status = runtime_prepare_arm64ec();')
 arm64ec = function(runtime, 'static NTSTATUS runtime_prepare_arm64ec')
 assert arm64ec.index('wine_nx_load_apiset_dll();') < arm64ec.index("/* The fork's build of ntdll.dll") < \
