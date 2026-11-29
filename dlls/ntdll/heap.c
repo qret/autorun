@@ -1379,7 +1379,8 @@ static void DECLSPEC_NOINLINE heap_owner_free( const struct block *block, const 
 #define HEAP_TRAP_XMM6_HUGE   ((SIZE_T)256 << 20)
 #define HEAP_TRAP_XMM6_SITES  64
 #define HEAP_TRAP_FEX_XMM6    0x220   /* offsetof(CpuStateFrame, State.xmm.sse.data[6]) */
-#define HEAP_TRAP_FEX_THREAD  0x5e0   /* offsetof(CpuStateFrame, Thread) */
+#define HEAP_TRAP_FEX_THREAD  0x528   /* offsetof(CpuStateFrame, Thread), FEX-2611.1: our builds */
+#define HEAP_TRAP_FEX_THREAD_2609 0x5e0 /* the same in FEX-2609: the DLL repository's FEX */
 #define HEAP_TRAP_FEX_SPAN    0x10000 /* the frame lies this near its InternalThreadState */
 #define HEAP_TRAP_THUNK_Q6    0xa0    /* the thunk's q6 lies this far below its frame record */
 
@@ -1477,7 +1478,12 @@ static const ULONG64 *heap_trap_fex_xmm6( void )
     if (!area || !(frame = area->EmulatorData[0]) || !(thread = area->EmulatorData[1])) return NULL;
     /* unsigned: a frame below the thread is as far as one past its span */
     if (((ULONG_PTR)frame % 64) || (ULONG_PTR)(frame - thread) >= HEAP_TRAP_FEX_SPAN) return NULL;
-    if (*(const char * const *)(frame + HEAP_TRAP_FEX_THREAD) != thread) return NULL;
+    /* State.xmm lies where it did; the back pointer moved in FEX-2611 (its
+     * CPUState lost private_gdt and gained the debug registers), and a 64-bit
+     * game runs either FEX: ours, or the DLL repository's (runtime.c,
+     * runtime_choose_fex_arm64ec_fork). */
+    if (*(const char * const *)(frame + HEAP_TRAP_FEX_THREAD) != thread &&
+        *(const char * const *)(frame + HEAP_TRAP_FEX_THREAD_2609) != thread) return NULL;
     return (const ULONG64 *)(frame + HEAP_TRAP_FEX_XMM6);
 }
 

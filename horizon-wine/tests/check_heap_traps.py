@@ -43,9 +43,11 @@ EmulatorData[0] inside and pointing back to the InternalThreadState in [1]
 (Box64 leaves [1] empty: "-"). Here a thunk's frame is laid out by hand on the
 stack, with the thunk's code as clang emits it (heap.o's entry thunks); the
 lines come by the game's site (four, then 8, 16...), a frame that is no thunk
-is said once, and the [HEAPTRAP] line counts them. With FEX's source
-(WINE_NX_FEX_DIR, or the toolchains' fex-2609), State.xmm[6]'s offset is
-checked against its CoreState.h.
+is said once, and the [HEAPTRAP] line counts them; the frame's back pointer
+is taken where FEX-2611.1 (our builds) and FEX-2609 (the DLL repository's)
+keep it. With FEX's sources (WINE_NX_FEX_DIR or the toolchains' fex-2611-fork
+for FEX-2611.1, WINE_NX_FEX_2609_DIR or fex-2609 for FEX-2609), State.xmm[6]'s
+offset and the back pointer's are checked against their CoreState.h.
 
 Then each of a few mutants of that code must fail the same test."""
 from pathlib import Path
@@ -683,10 +685,17 @@ int GAME main( void )
             area.EmulatorData[0] = box64_thread;
             area.EmulatorData[1] = NULL;
             XMM6_FEX( "-" );
-            /* FEX's pair: read */
+            /* FEX's pair: read, FEX-2609's back pointer (0x5e0) or FEX-2611's (0x528) */
             area.EmulatorData[0] = state;
             area.EmulatorData[1] = fex_thread;
             XMM6_FEX( "1.5 [0000000000000077 3ff8000000000000]" );
+            state[0x5e0 / 8] = 0;
+            state[0x528 / 8] = (ULONG_PTR)fex_thread;
+            XMM6_FEX( "1.5 [0000000000000077 3ff8000000000000]" );
+            state[0x528 / 8] = (ULONG_PTR)box64_thread;
+            XMM6_FEX( "-" );
+            state[0x528 / 8] = 0;
+            state[0x5e0 / 8] = (ULONG_PTR)fex_thread;
             /* a frame that does not point back to the thread in [1] */
             state[0x5e0 / 8] = (ULONG_PTR)box64_thread;
             XMM6_FEX( "-" );
@@ -1349,8 +1358,14 @@ mutants = [
      '!(frame = area->EmulatorData[0])) return NULL;\n'
      '    if (!(thread = area->EmulatorData[1])) return (const ULONG64 *)(frame + HEAP_TRAP_FEX_XMM6);'),
     ('FEX\'s back pointer not compared',
-     '    if (*(const char * const *)(frame + HEAP_TRAP_FEX_THREAD) != thread) return NULL;\n', ''),
-    ('FEX\'s back pointer read off its place', '#define HEAP_TRAP_FEX_THREAD  0x5e0', '#define HEAP_TRAP_FEX_THREAD  0x5e8'),
+     '    if (*(const char * const *)(frame + HEAP_TRAP_FEX_THREAD) != thread &&\n'
+     '        *(const char * const *)(frame + HEAP_TRAP_FEX_THREAD_2609) != thread) return NULL;\n', ''),
+    ('FEX-2609\'s back pointer alone', '    if (*(const char * const *)(frame + HEAP_TRAP_FEX_THREAD) != thread &&\n'
+     '        *(const char', '    if (*(const char'),
+    ('FEX-2611\'s back pointer alone', ' != thread &&\n        *(const char * const *)(frame + HEAP_TRAP_FEX_THREAD_2609) != thread)',
+     ' != thread)'),
+    ('FEX\'s back pointer read off its place', '#define HEAP_TRAP_FEX_THREAD  0x528', '#define HEAP_TRAP_FEX_THREAD  0x530'),
+    ('FEX-2609\'s back pointer read off its place', '#define HEAP_TRAP_FEX_THREAD_2609 0x5e0', '#define HEAP_TRAP_FEX_THREAD_2609 0x5e8'),
     ('a frame far from its thread taken', ' || (ULONG_PTR)(frame - thread) >= HEAP_TRAP_FEX_SPAN) return NULL;',
      ') return NULL;'),
     ('the double loses its exponent', '    if (e10) snprintf( end, size - (end - buffer), "e%d", e10 );', ''),
@@ -1374,16 +1389,16 @@ header_mutants = [
 
 
 
-def fex_state_offset():
+def fex_state_offset(source, variable, thread_define):
     """HEAP_TRAP_FEX_XMM6 against FEX's CoreState.h: State.xmm[6] in the SSE
     layout of a host without SVE256, State first in CpuStateFrame, the frame
-    aligned to 64 (heap.c checks that before it reads)."""
-    source = Path(os.environ.get('WINE_NX_FEX_DIR', root / 'horizon-wine/toolchains/fex-2609'))
+    aligned to 64 (heap.c checks that before it reads); the frame's back
+    pointer at thread_define."""
     if not (source / 'FEXCore/include/FEXCore/Core/CoreState.h').exists():
-        print(f'FEX state offset: skipped, no FEX source at {source} (set WINE_NX_FEX_DIR)')
+        print(f'FEX state offset ({thread_define}): skipped, no FEX source at {source} (set {variable})')
         return
     offset = re.search(r'#define HEAP_TRAP_FEX_XMM6 +(0x[0-9a-f]+)', heap).group(1)
-    thread = re.search(r'#define HEAP_TRAP_FEX_THREAD +(0x[0-9a-f]+)', heap).group(1)
+    thread = re.search(r'#define ' + thread_define + r' +(0x[0-9a-f]+)', heap).group(1)
     span = re.search(r'#define HEAP_TRAP_FEX_SPAN +(0x[0-9a-f]+)', heap).group(1)
     # FEX's CPU area: the frame in [0], its thread in [1] (ARM64EC/Module.cpp);
     # the frame the thread's own, pointing back to it (Core.cpp, CreateThread).
@@ -1412,11 +1427,14 @@ def fex_state_offset():
                                 f'-I{source / "External/fmt/include"}', str(unit)], capture_output=True, text=True)
     if built.returncode:
         sys.exit('FAIL: HEAP_TRAP_FEX_XMM6 is not State.xmm[6] in FEX\'s CpuStateFrame:\n' + built.stderr[-1500:])
-    print(f'FEX state offset: State.xmm.sse.data[6] at {offset}, Thread at {thread} in CpuStateFrame, '
-          f'the frame within {span} of its InternalThreadState ({source})')
+    print(f'FEX state offset: State.xmm.sse.data[6] at {offset}, Thread at {thread} ({thread_define}) in '
+          f'CpuStateFrame, the frame within {span} of its InternalThreadState ({source})')
 
 
-fex_state_offset()
+fex_state_offset(Path(os.environ.get('WINE_NX_FEX_DIR', root / 'horizon-wine/toolchains/fex-2611-fork')),
+                 'WINE_NX_FEX_DIR', 'HEAP_TRAP_FEX_THREAD')
+fex_state_offset(Path(os.environ.get('WINE_NX_FEX_2609_DIR', root / 'horizon-wine/toolchains/fex-2609')),
+                 'WINE_NX_FEX_2609_DIR', 'HEAP_TRAP_FEX_THREAD_2609')
 compiler = os.environ.get('CC', 'clang')
 with tempfile.TemporaryDirectory() as temp:
     temp = Path(temp)
