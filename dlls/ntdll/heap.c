@@ -1537,6 +1537,142 @@ static void DECLSPEC_NOINLINE heap_trap_xmm6( const void *fp, const void *ptr, S
           "q8-q15 low %s; FEX state xmm6=%s\n", count, what, kind, where, heap_trap_double( q[0], q6, sizeof(q6) ), (unsigned long long)q[1], (unsigned long long)q[0],
           heap_trap_double( q[2], q7, sizeof(q7) ), (unsigned long long)q[3], (unsigned long long)q[2], rest, fex );
 }
+
+/* HEAPTRAP xmm6 cure.
+ * The runtime fixes Mewgenics' image in memory so that its arrays grow by
+ * (3x) >> 1, not by the 1.5 it keeps in xmm6, xmm8, xmm9 or xmm13
+ * (dlls/ntdll/unix/horizon_game_fix.h). The register is still loaded and
+ * still crosses each call into the heap in the entry thunk's frame, so that
+ * is where a lost 1.5 can still be seen: at each allocation, reallocation and
+ * free from the 25 calls that follow the fixed multiplies, the thunk's copy
+ * of that one register is compared with 1.5, and a line says when it is not
+ * -- with the fix in, a crash it spared; without it, what the multiply read.
+ * Nothing is written back: the frame is the game's. Lines come by site as
+ * HEAPTRAP xmm6's do (four, then 8, 16...). Only the build the fix is for is
+ * looked at; for any other image one compare a call. */
+struct heap_trap_cure_site
+{
+    unsigned int ret;   /* the return address of the game's call to realloc or free, an offset in its image */
+    unsigned int reg;   /* the xmm register holding 1.5 there */
+};
+
+static const struct heap_trap_cure_site heap_trap_cure_sites[] =
+{
+    /* 0x140a2f900, meshes, its first branch: xmm6 */
+    { 0xa2fb70, 6 }, { 0xa2fbe8, 6 }, { 0xa2fd60, 6 }, { 0xa2fd89, 6 },
+    { 0xa2fe76, 6 }, { 0xa2ff82, 6 }, { 0xa2ff99, 6 }, { 0xa3000a, 6 },
+    /* its second branch: xmm13 */
+    { 0xa304c1, 13 }, { 0xa3053a, 13 }, { 0xa306a5, 13 }, { 0xa306c1, 13 },
+    { 0xa30938, 13 }, { 0xa30950, 13 }, { 0xa309bc, 13 },
+    /* 0x140a57720: xmm6 */
+    { 0xa57853, 6 },
+    /* 0x140a57a50: xmm9 */
+    { 0xa57b19, 9 }, { 0xa57d1c, 9 }, { 0xa580ec, 9 }, { 0xa5819d, 9 },
+    /* 0x140b7ea60: xmm8 */
+    { 0xb7eba8, 8 }, { 0xb7ec2e, 8 }, { 0xb7ecd6, 8 }, { 0xb7ed82, 8 }, { 0xb7ee4d, 8 },
+};
+
+#define HEAP_TRAP_CURE_STAMP   0x6a9c51e5  /* Mewgenics.exe's TimeDateStamp, as horizon_game_fix.h's */
+#define HEAP_TRAP_CURE_SIZE    0x1574000   /* and its SizeOfImage */
+#define HEAP_TRAP_CURE_FIXED   0xa2fb45    /* "lea r14, [rax + rax*2]" here once the fix is in */
+#define HEAP_TRAP_ONE_AND_HALF 0x3ff8000000000000ull
+
+enum heap_trap_cure_api { HEAP_TRAP_CURE_ALLOC, HEAP_TRAP_CURE_REALLOC, HEAP_TRAP_CURE_FREE };
+
+static LONG heap_trap_cure_counts[ARRAY_SIZE(heap_trap_cure_sites)];
+static LONG heap_trap_cure_image;  /* 0 not looked yet, 1 not the build, 2 the build as its file, 3 fixed */
+
+/* Whether the game's image is the build the cure's sites are for, and fixed. */
+static int heap_trap_cure_game( void )
+{
+    int state = __atomic_load_n( &heap_trap_cure_image, __ATOMIC_RELAXED );
+    const IMAGE_NT_HEADERS *nt;
+    const char *base;
+
+    if (state) return state;
+    if (!(base = (const char *)NtCurrentTeb()->Peb->ImageBaseAddress) || !(nt = RtlImageNtHeader( (HMODULE)base )))
+        return 0;  /* asked again later */
+    if (nt->FileHeader.TimeDateStamp != HEAP_TRAP_CURE_STAMP || nt->OptionalHeader.SizeOfImage != HEAP_TRAP_CURE_SIZE)
+        state = 1;
+    else state = memcmp( base + HEAP_TRAP_CURE_FIXED, "\x4c\x8d\x34\x40", 4 ) ? 2 : 3;
+    __atomic_store_n( &heap_trap_cure_image, state, __ATOMIC_RELAXED );
+    return state;
+}
+
+/* The thunk's saved low half of xmm<reg> (6, 8, 9 or 13): q holds q6 low,
+ * q6 high, q7 low, ... q15 high. */
+static inline ULONG64 heap_trap_cure_low( const ULONG64 *q, unsigned int reg )
+{
+    return reg < 8 ? q[2 * (reg - 6)] : q[4 + 2 * (reg - 8)];
+}
+
+/* The site among the game's return addresses at (offsets + 1), or -1. */
+static int heap_trap_cure_find( const unsigned int at[HEAP_OWNER_DEPTH], const struct heap_trap_cure_site *sites,
+                                unsigned int count )
+{
+    unsigned int i, k;
+
+    for (k = 0; k < HEAP_OWNER_DEPTH && at[k]; k++)
+        for (i = 0; i < count; i++)
+            if (at[k] == sites[i].ret + 1) return i;
+    return -1;
+}
+
+static void DECLSPEC_NOINLINE heap_trap_cure_at( const void *fp, enum heap_trap_cure_api api, const void *ptr,
+                                                 SIZE_T old_size, SIZE_T size, BOOL fixed,
+                                                 const struct heap_trap_cure_site *sites, unsigned int count,
+                                                 LONG *counts )
+{
+    const NT_TIB *tib = &NtCurrentTeb()->Tib;
+    const char *low = NtCurrentTeb()->DeallocationStack ? NtCurrentTeb()->DeallocationStack : tib->StackLimit;
+    const char *high = tib->StackBase, *frame = fp, *thunk;
+    unsigned int at[HEAP_OWNER_DEPTH], said, reg;
+    char where[64], what[64], value[32];
+    const ULONG64 *q;
+    ULONG64 bits;
+    int site;
+
+    /* the x64 caller's entry thunk right below this frame, as HEAPTRAP xmm6
+     * reads it; RtlReAllocateHeap's own free of the old block has none */
+    if (!heap_trap_frame_ok( frame, low, high )) return;
+    thunk = ((const char * const *)frame)[0];
+    if (thunk <= frame || !heap_trap_frame_ok( thunk, low, high ) ||
+        heap_trap_exe_offset( ((const void * const *)thunk)[1] ) < 0 ||
+        !heap_trap_entry_thunk( ((const DWORD * const *)frame)[1] ) || (ULONG_PTR)(thunk - low) < HEAP_TRAP_THUNK_Q6)
+        return;
+    q = (const ULONG64 *)(thunk - HEAP_TRAP_THUNK_Q6);
+    /* the walk to the game's site only when one of the four is not 1.5 */
+    if (heap_trap_cure_low( q, 6 ) == HEAP_TRAP_ONE_AND_HALF && heap_trap_cure_low( q, 8 ) == HEAP_TRAP_ONE_AND_HALF &&
+        heap_trap_cure_low( q, 9 ) == HEAP_TRAP_ONE_AND_HALF && heap_trap_cure_low( q, 13 ) == HEAP_TRAP_ONE_AND_HALF)
+        return;
+    heap_owner_stack( fp, at );
+    if ((site = heap_trap_cure_find( at, sites, count )) < 0) return;
+    reg = sites[site].reg;
+    if ((bits = heap_trap_cure_low( q, reg )) == HEAP_TRAP_ONE_AND_HALF) return;
+    said = __atomic_add_fetch( &counts[site], 1, __ATOMIC_RELAXED );
+    if (said > 4 && (said & (said - 1))) return;
+    if (api == HEAP_TRAP_CURE_FREE) snprintf( what, sizeof(what), "free %p", ptr );
+    else if (api == HEAP_TRAP_CURE_REALLOC)
+        snprintf( what, sizeof(what), "realloc %p %#llx -> %#llx", ptr, (unsigned long long)old_size,
+                  (unsigned long long)size );
+    else snprintf( what, sizeof(what), "alloc %#llx", (unsigned long long)size );
+    heap_traps_site( at, where, sizeof(where) );
+    TRAP( "HEAPTRAP xmm6 cure #%u %s at %s (site exe+%#x): xmm%u=%s [%016llx %016llx], not 1.5; %s\n", said, what,
+          where, sites[site].ret, reg, heap_trap_double( bits, value, sizeof(value) ),
+          (unsigned long long)q[reg < 8 ? 2 * (reg - 6) + 1 : 5 + 2 * (reg - 8)], (unsigned long long)bits,
+          fixed ? "the fix counts in integers there: spared" : "no fix in this image: the multiply read it" );
+}
+
+/* At each of the heap's calls from x64: for the fixed build only. */
+static inline void heap_trap_cure( const void *fp, enum heap_trap_cure_api api, const void *ptr, SIZE_T old_size,
+                                   SIZE_T size )
+{
+    int game = heap_trap_cure_game();
+
+    if (game < 2) return;
+    heap_trap_cure_at( fp, api, ptr, old_size, size, game == 3, heap_trap_cure_sites,
+                       ARRAY_SIZE(heap_trap_cure_sites), heap_trap_cure_counts );
+}
 #endif
 
 /* Who called RtlFreeHeap, looked at for all of the first frees and then for
@@ -3472,6 +3608,8 @@ void *WINAPI DECLSPEC_HOTPATCH RtlAllocateHeap( HANDLE handle, ULONG flags, SIZE
 #ifdef HEAP_TRAP_XMM6
     /* HEAPTRAP xmm6: the game's allocation past 256 MB, granted or not */
     if (size > HEAP_TRAP_XMM6_HUGE) heap_trap_xmm6( fp, NULL, 0, size );
+    /* HEAPTRAP xmm6 cure: the fixed build's growth factor at its own calls */
+    heap_trap_cure( fp, HEAP_TRAP_CURE_ALLOC, NULL, 0, size );
 #endif
 
     TRACE( "handle %p, flags %#lx, size %#Ix, return %p, status %#lx.\n", handle, flags, size, ptr, status );
@@ -3496,6 +3634,10 @@ BOOLEAN WINAPI DECLSPEC_HOTPATCH RtlFreeHeap( HANDLE handle, ULONG flags, void *
     if (!ptr) return TRUE;
 
     valgrind_notify_free( ptr );
+#ifdef HEAP_TRAP_XMM6
+    /* HEAPTRAP xmm6 cure: a reserve frees the array it is about to grow */
+    heap_trap_cure( fp, HEAP_TRAP_CURE_FREE, ptr, 0, 0 );
+#endif
     /* HEAPTRAP: counted, who frees looked at, the traps said to be in */
     nth = __atomic_load_n( &wine_nx_heap_traps.frees, __ATOMIC_RELAXED ) + 1;
     __atomic_store_n( &wine_nx_heap_traps.frees, nth, __ATOMIC_RELAXED );
@@ -3691,6 +3833,7 @@ void *WINAPI RtlReAllocateHeap( HANDLE handle, ULONG flags, void *ptr, SIZE_T si
 #ifdef HEAP_TRAP_XMM6
     /* HEAPTRAP xmm6: the game's array grown to no more than it holds, or to past 256 MB */
     if (size <= old_size || size > HEAP_TRAP_XMM6_HUGE) heap_trap_xmm6( fp, ptr, old_size, size );
+    heap_trap_cure( fp, HEAP_TRAP_CURE_REALLOC, ptr, old_size, size );
 #endif
 
     TRACE( "handle %p, flags %#lx, ptr %p, size %#Ix, return %p, status %#lx.\n", handle, flags, ptr, size, ret, status );

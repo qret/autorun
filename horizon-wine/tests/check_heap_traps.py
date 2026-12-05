@@ -734,6 +734,74 @@ int GAME main( void )
         }
         assert( wine_nx_heap_traps.xmm6_seen == seen + 1 && wine_nx_heap_traps.xmm6_framed == framed );
         assert( wine_nx_heap_traps.xmm6_framed == 12 );
+
+        /* HEAPTRAP xmm6 cure: the fixed build's sites, here a table of the
+         * test's game code -- one site not this call's (xmm9), one at the
+         * outer return address (xmm6). q8-q15 low are not 1.5 in the frame,
+         * so every call walks to the site. Nothing is written to the frame. */
+        {
+            struct heap_trap_cure_site sites[2];
+            LONG counts[2] = { 0 };
+            const ULONG64 *q6 = &stack[XMM6_T - 20], *q9 = &stack[XMM6_T - 14];
+
+            sites[0].ret = (unsigned int)((const char *)xmm6_inner - __start_game_text) + 0x40;
+            sites[0].reg = 9;
+            sites[1].ret = (unsigned int)((const char *)xmm6_outer - __start_game_text);
+            sites[1].reg = 6;
+            /* not the build here: never looked at */
+            assert( heap_trap_cure_game() == 1 && heap_trap_cure_image == 1 );
+            begin();
+            /* 1.5 where the site keeps it: nothing */
+            XMM6_FRAME( &thunk[8], xmm6_inner, xmm6_outer );
+            heap_trap_cure_at( stack, HEAP_TRAP_CURE_REALLOC, (void *)0x1234, 0x50, 0x78, TRUE, sites, 2, counts );
+            assert( !traps( "HEAPTRAP" ) && !counts[0] && !counts[1] );
+            /* lost: said, the fix's way, and left as it was */
+            stack[XMM6_T - 20] = 0;
+            heap_trap_cure_at( stack, HEAP_TRAP_CURE_REALLOC, (void *)0x1234, 0x50, 0x78, TRUE, sites, 2, counts );
+            say( fmt( "0038:err:heap:heap_trap_cure_at HEAPTRAP xmm6 cure #1 realloc 0x1234 0x50 -> 0x78 at %s<%s "
+                      "(site %s): xmm6=0 [0000000000000000 0000000000000000], not 1.5; the fix counts in integers "
+                      "there: spared\n", exe( xmm6_inner ), exe( xmm6_outer ), exe( xmm6_outer ) ) );
+            assert( !*q6 && counts[1] == 1 );
+            /* garbage, an allocation and frees, without the fix; the first four, then the 8th */
+            stack[XMM6_T - 20] = 0x41ed9a63b4000000ull;
+            heap_trap_cure_at( stack, HEAP_TRAP_CURE_ALLOC, NULL, 0, 0x700ad3458, FALSE, sites, 2, counts );
+            say( "HEAPTRAP xmm6 cure #2 alloc 0x700ad3458 at " );
+            say( "): xmm6=3.97325866e9 [0000000000000000 41ed9a63b4000000], not 1.5; no fix in this image: the "
+                 "multiply read it\n" );
+            for (k = 3; k <= 9; k++)
+                heap_trap_cure_at( stack, HEAP_TRAP_CURE_FREE, (void *)0x5678, 0, 0, FALSE, sites, 2, counts );
+            say( "HEAPTRAP xmm6 cure #3 free 0x5678 at " );
+            assert( traps( "HEAPTRAP xmm6 cure #4 " ) == 1 && traps( "HEAPTRAP xmm6 cure #8 " ) == 1 );
+            assert( !traps( "HEAPTRAP xmm6 cure #5 " ) && !traps( "HEAPTRAP xmm6 cure #9 " ) );
+            assert( counts[1] == 9 && !counts[0] && *q6 == 0x41ed9a63b4000000ull );
+            /* the register of the site: xmm9, its low half */
+            sites[1].reg = 9;
+            counts[1] = 0;
+            begin();
+            heap_trap_cure_at( stack, HEAP_TRAP_CURE_FREE, (void *)0x5678, 0, 0, TRUE, sites, 2, counts );
+            say( "): xmm9=" );
+            say( " [0000000000000000 0000000000001009], not 1.5; the fix counts" );
+            stack[XMM6_T - 14] = 0x3ff8000000000000ull;
+            heap_trap_cure_at( stack, HEAP_TRAP_CURE_FREE, (void *)0x5678, 0, 0, TRUE, sites, 2, counts );
+            assert( traps( "HEAPTRAP" ) == 1 && *q9 == 0x3ff8000000000000ull );
+            /* no entry thunk right below (RtlReAllocateHeap's own free): nothing */
+            sites[1].reg = 6;
+            begin();
+            XMM6_FRAME( &other[12], xmm6_inner, xmm6_outer );
+            stack[XMM6_T - 20] = 0;
+            heap_trap_cure_at( stack, HEAP_TRAP_CURE_FREE, (void *)0x5678, 0, 0, TRUE, sites, 2, counts );
+            assert( !traps( "HEAPTRAP" ) );
+            /* the real table: its sites lie in the build's code, not this one's */
+            XMM6_FRAME( &thunk[8], xmm6_inner, xmm6_outer );
+            stack[XMM6_T - 20] = 0;
+            heap_trap_cure_at( stack, HEAP_TRAP_CURE_FREE, (void *)0x5678, 0, 0, TRUE, heap_trap_cure_sites,
+                               ARRAY_SIZE(heap_trap_cure_sites), heap_trap_cure_counts );
+            assert( !traps( "HEAPTRAP" ) );
+            assert( ARRAY_SIZE(heap_trap_cure_sites) == 25 );
+            for (k = 0; k < ARRAY_SIZE(heap_trap_cure_sites); k++)
+                assert( heap_trap_cure_sites[k].reg == 6 || heap_trap_cure_sites[k].reg == 8 ||
+                        heap_trap_cure_sites[k].reg == 9 || heap_trap_cure_sites[k].reg == 13 );
+        }
 #undef XMM6_FRAME
     }
 
@@ -1370,6 +1438,19 @@ mutants = [
      ') return NULL;'),
     ('the double loses its exponent', '    if (e10) snprintf( end, size - (end - buffer), "e%d", e10 );', ''),
     ('a framed realloc not counted', '    __atomic_add_fetch( &wine_nx_heap_traps.xmm6_framed, 1, __ATOMIC_RELAXED );\n', ''),
+    # HEAPTRAP xmm6 cure: a sensor, never a hand in the game's frame
+    ('the cure writes 1.5 back', '    said = __atomic_add_fetch( &counts[site], 1, __ATOMIC_RELAXED );\n',
+     '    ((ULONG64 *)q)[reg < 8 ? 2 * (reg - 6) : 4 + 2 * (reg - 8)] = HEAP_TRAP_ONE_AND_HALF;\n'
+     '    said = __atomic_add_fetch( &counts[site], 1, __ATOMIC_RELAXED );\n'),
+    ('the cure takes any call for a site', '            if (at[k] == sites[i].ret + 1) return i;', '            return i;'),
+    ('the cure reads the high half', '    return reg < 8 ? q[2 * (reg - 6)] : q[4 + 2 * (reg - 8)];',
+     '    return reg < 8 ? q[2 * (reg - 6)] : q[5 + 2 * (reg - 8)];'),
+    ('the cure without the entry thunk below',
+     '        !heap_trap_entry_thunk( ((const DWORD * const *)frame)[1] ) || (ULONG_PTR)(thunk - low) < HEAP_TRAP_THUNK_Q6)',
+     '        (ULONG_PTR)(thunk - low) < HEAP_TRAP_THUNK_Q6)'),
+    ('the cure says every line', '    if (said > 4 && (said & (said - 1))) return;\n', ''),
+    ('the cure says 1.5 lost where it is not', '    if ((bits = heap_trap_cure_low( q, reg )) == HEAP_TRAP_ONE_AND_HALF) return;\n',
+     '    bits = heap_trap_cure_low( q, reg );\n'),
 ]
 
 # ...and of the runtime's line (unix/horizon_heap_traps.h)
