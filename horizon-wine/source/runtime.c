@@ -60,6 +60,7 @@ void wine_nx_runtime_trace( const char *msg );
 #include "dxvk_options.h"
 #include "input_profile.h"
 #include "sdl_hints.h"
+#include "early_log.h"
 #include "config_json.h"
 #include "pointer_cursor.h"
 #include "compositor.h"
@@ -212,6 +213,8 @@ static FILE *log_file;
  * with it, so a program's own log is a file of its own, which only the next
  * run of that same program writes over. */
 static FILE *game_log_file;
+/* What is said before it opens, written into it then (early_log.h). */
+static struct early_log runtime_early_log;
 
 struct runtime_module
 {
@@ -638,6 +641,7 @@ static void log_line( const char *fmt, ... )
             fwrite( line, 1, len, game_log_file );
             if (!log_flusher_running || log_line_is_urgent( line )) fflush( game_log_file );
         }
+        else early_log_keep( &runtime_early_log, line, len );
         pthread_mutex_unlock( &log_mutex );
     }
     if (on_main && strncmp( line, "[SYSCALL]", 9 )) consoleUpdate( NULL );
@@ -653,7 +657,6 @@ static void open_game_log( const char *target )
 {
     char path[512], name[128];
     const char *base = strrchr( target, '/' );
-    FILE *sofar;
     size_t i, len;
 
     if (!log_file) return;
@@ -678,19 +681,10 @@ static void open_game_log( const char *target )
 
     pthread_mutex_lock( &log_mutex );
     fflush( log_file );
-    if ((game_log_file = fopen( path, "w" )))
-    {
-        /* What was said before this point, so the file stands on its own. */
-        if ((sofar = fopen( RUNTIME_LOGS "/autorun_runtime.log", "r" )))
-        {
-            char chunk[4096];
-            size_t got;
-
-            while ((got = fread( chunk, 1, sizeof(chunk), sofar )) > 0) fwrite( chunk, 1, got, game_log_file );
-            fclose( sofar );
-        }
-        fflush( game_log_file );
-    }
+    game_log_file = fopen( path, "w" );
+    /* What was said before this point, so the file stands on its own. */
+    early_log_write( &runtime_early_log, game_log_file );
+    if (game_log_file) fflush( game_log_file );
     pthread_mutex_unlock( &log_mutex );
     log_line( "[LOG] this run is kept in %s", path );
 }

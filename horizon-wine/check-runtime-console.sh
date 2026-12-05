@@ -53,6 +53,7 @@ flags="-std=gnu11 -Wall -Wextra -Werror -fsanitize=address,undefined -fno-omit-f
 python3 "$root/horizon-wine/tests/check_cdrom.py"
 python3 "$root/horizon-wine/tests/check_list_touch.py"
 TMPDIR="$build" python3 "$root/horizon-wine/tests/check_sdl_hints.py"
+TMPDIR="$build" python3 "$root/horizon-wine/tests/check_early_log.py"
 TMPDIR="$build" python3 "$root/horizon-wine/tests/check_hid_gamepad.py"
 TMPDIR="$build" python3 "$root/horizon-wine/tests/check_screen_map.py"
 TMPDIR="$build" python3 "$root/horizon-wine/tests/check_startup_show.py"
