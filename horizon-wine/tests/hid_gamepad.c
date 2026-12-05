@@ -45,9 +45,14 @@ int wine_nx_xinput_presented( void )
     return test_presented;
 }
 
+static char test_trace[400];
+static unsigned int test_traces;
+
 void wine_nx_runtime_trace( const char *message )
 {
     printf( "trace: %s\n", message );
+    snprintf( test_trace, sizeof(test_trace), "%s", message );
+    test_traces++;
 }
 
 void wine_nx_device_reports( void )
@@ -309,7 +314,7 @@ int main( void )
     struct test_device ig, xi, ig2;
     unsigned short name[200];
     unsigned char out[256];
-    unsigned int size, status, reads, i;
+    unsigned int size, status, reads, traces, i;
     ULONG count;
 
     /* Keyboard and mouse: no gamepad, nothing written, nothing opens. */
@@ -441,6 +446,72 @@ int main( void )
     assert( read_report( &xi ) == STATUS_SUCCESS && value( &xi, HID_USAGE_PAGE_GENERIC, HID_USAGE_GENERIC_X, 1 ) == -500 );
     assert( read_report( &xi ) == STATUS_PENDING );
     puts( "queues: oldest report dropped, resized as hidclass.sys passed" );
+
+    /* Raw input is not given the pad: win32u then leaves it out of
+     * GetRawInputDeviceList, and the ask is counted. */
+    assert( wine_nx_hid_ioctl( ig.file, IOCTL_HID_GET_WINE_RAWINPUT_HANDLE, NULL, 0, out, sizeof(out), &size ) ==
+            STATUS_NOT_SUPPORTED && !size );
+
+    /* The counts every 10 s: the first tick starts them, the next before
+     * 10 s writes nothing, then everything so far is written once. */
+    wine_nx_pad_stats_tick( 1000 );
+    traces = test_traces;
+    wine_nx_pad_stats_tick( 10999 );
+    assert( test_traces == traces );
+    wine_nx_pad_stats_tick( 11000 );
+    assert( test_traces == traces + 1 && strstr( test_trace, "[PAD] last 10 s:" ) );
+    assert( strstr( test_trace, "raw input asked for it 1 times" ) );
+    /* Nothing counted: no line. */
+    wine_nx_pad_stats_tick( 21000 );
+    assert( test_traces == traces + 1 );
+    /* Five reads by XInput, two of them with a new button: A, then B added
+     * to A; holding A again or letting go is no press. A read of the HID
+     * device and an open are counted beside them. */
+    wine_nx_pad_note_read( 0 );
+    wine_nx_pad_note_read( XINPUT_GAMEPAD_A );
+    wine_nx_pad_note_read( XINPUT_GAMEPAD_A );
+    wine_nx_pad_note_read( XINPUT_GAMEPAD_A | XINPUT_GAMEPAD_B );
+    wine_nx_pad_note_read( 0 );
+    /* Two questions whether the pad is there, counted apart. */
+    wine_nx_pad_note_ask();
+    wine_nx_pad_note_ask();
+    set_pad( XINPUT_GAMEPAD_X, 0, 0, 0, 0, 0, 0 );
+    wine_nx_hid_poll();
+    assert( read_report( &ig ) == STATUS_SUCCESS );
+    wine_nx_pad_stats_tick( 31000 );
+    assert( test_traces == traces + 2 );
+    assert( !strcmp( test_trace, "[PAD] last 10 s: XInput player 1 read 5 times, 2 new presses, asked for 2 times; "
+                                 "HID gamepad opened 0 times, 1 reports read; raw input asked for it 0 times "
+                                 "(not given)" ) );
+    /* After 30 lines, one a minute: 28 more, each with a press, make 30. */
+    for (i = 0; i < 28; i++)
+    {
+        wine_nx_pad_note_read( 0 );
+        wine_nx_pad_note_read( XINPUT_GAMEPAD_A );
+        wine_nx_pad_stats_tick( 41000 + i * 10000ull );
+    }
+    assert( test_traces == traces + 30 );
+    traces = test_traces;
+    wine_nx_pad_note_read( 0 );
+    wine_nx_pad_note_read( XINPUT_GAMEPAD_B );
+    wine_nx_pad_stats_tick( 341000 );
+    assert( test_traces == traces );
+    wine_nx_pad_stats_tick( 371000 );
+    assert( test_traces == traces + 1 &&
+            strstr( test_trace, "[PAD] last 60 s: XInput player 1 read 2 times, 1 new presses" ) );
+    /* Only polling, as a game whose pad works: three lines, then none. */
+    for (i = 0; i < 5; i++)
+    {
+        wine_nx_pad_note_read( 0 );
+        wine_nx_pad_note_ask();
+        wine_nx_pad_stats_tick( 431000 + i * 60000ull );
+    }
+    assert( test_traces == traces + 4 && strstr( test_trace, "read 1 times, 0 new presses, asked for 1 times" ) );
+    /* A press is written again. */
+    wine_nx_pad_note_read( XINPUT_GAMEPAD_A );
+    wine_nx_pad_stats_tick( 731000 );
+    assert( test_traces == traces + 5 && strstr( test_trace, "1 new presses" ) );
+    puts( "counts: XInput reads and presses, HID opens and reads, raw input asks every 10 s passed" );
 
     /* A short read fails; a second open has its own queue. */
     assert( wine_nx_hid_read( ig.file, out, ig.caps.InputReportByteLength - 1, &size ) == STATUS_INVALID_BUFFER_SIZE );

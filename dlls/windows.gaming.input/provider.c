@@ -780,11 +780,20 @@ void provider_create( const WCHAR *device_path )
                                    (void **)&dinput, NULL ))) return;
     hr = IDirectInput8_CreateDevice( dinput, &guid, &dinput_device, NULL );
     IDirectInput8_Release( dinput );
-    if (FAILED(hr)) return;
+    if (FAILED(hr))
+    {
+        /* DirectInput finds the runtime's pad by this path only on its HID
+         * path (dlls/dinput/joystick_nx.c says which it took). */
+        MESSAGE( "[WGI] no controller of %s: DirectInput has no such device, hr %#lx\n",
+                 debugstr_w( device_path ), hr );
+        return;
+    }
 
     if (FAILED(hr = IDirectInputDevice8_SetCooperativeLevel( dinput_device, 0, DISCL_BACKGROUND | DISCL_NONEXCLUSIVE ))) goto done;
     if (FAILED(hr = IDirectInputDevice8_SetDataFormat( dinput_device, format ))) goto done;
     if (FAILED(hr = IDirectInputDevice8_Acquire( dinput_device ))) goto done;
+    /* For the log: a controller made (above, why none was). */
+    MESSAGE( "[WGI] a controller is made of %s\n", debugstr_w( device_path ) );
 
     if (!(impl = calloc( 1, sizeof(*impl) ))) goto done;
     impl->IWineGameControllerProvider_iface.lpVtbl = &wine_provider_vtbl;

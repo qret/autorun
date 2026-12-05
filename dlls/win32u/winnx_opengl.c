@@ -136,6 +136,33 @@ static void nx_log( const char *format, ... )
     wine_nx_runtime_trace( buffer );
 }
 
+/* Whether a window's drawable on the screen needs a framebuffer of its own
+ * (opengl.c, framebuffer_surface_create). The screen's EGL surface is the
+ * whole screen whatever the window's size, so a game whose window is smaller
+ * or larger than the screen drew its client-sized picture into a corner of
+ * it, or past its edge (Mewgenics' 480x360 window). In a
+ * framebuffer of the client's size the picture is what the game expects, and
+ * opengl.c scales it onto the screen with its proportions kept, where the
+ * touch screen finds it (screen_map.h). */
+BOOL wine_nx_gl_needs_framebuffer( struct opengl_drawable *base )
+{
+    EGLint width = 0, height = 0;
+
+    if (base->funcs != &nx_drawable_funcs || !impl_from_opengl_drawable( base )->screen || !base->surface)
+        return FALSE;
+    if (!funcs->p_eglQuerySurface( egl->display, base->surface, EGL_WIDTH, &width ) ||
+        !funcs->p_eglQuerySurface( egl->display, base->surface, EGL_HEIGHT, &height ))
+        return FALSE;
+    return base->virtual_size.cx != width || base->virtual_size.cy != height;
+}
+
+/* Whether a drawable is the screen's surface, not a hidden window's pbuffer:
+ * only a frame shown on the screen moves the touch (opengl.c). */
+BOOL wine_nx_gl_is_screen( struct opengl_drawable *base )
+{
+    return base->funcs == &nx_drawable_funcs && impl_from_opengl_drawable( base )->screen;
+}
+
 /* The EGL config of a pixel format, as win32u's egldrv chooses it for pbuffers. */
 static EGLConfig nx_config_for_format( int format )
 {

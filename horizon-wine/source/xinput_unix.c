@@ -93,16 +93,26 @@ int wine_nx_xinput_player( XINPUT_GAMEPAD *gamepad )
     return params.connected;
 }
 
+extern void wine_nx_pad_note_read( unsigned int buttons ) __attribute__((weak));
+extern void wine_nx_pad_note_ask( void ) __attribute__((weak));
+
 /* Once each: the game's first read of player 1, and the first press that
  * reaches it, so a game that does not answer the pad shows whether it reads
  * the pad at all. */
-static void nx_xinput_note( const struct nx_xinput_state_params *params )
+static void nx_xinput_note( const struct nx_xinput_state_params *params, int ask )
 {
     extern void wine_nx_runtime_trace( const char *msg );
     static int read_noted, press_noted;
     char message[128];
 
     if (params->index) return;
+    /* Counted for the line every 10 s (hid_gamepad.c): a question whether the
+     * pad is there apart from a read of its state, which alone hands presses. */
+    if (ask)
+    {
+        if (wine_nx_pad_note_ask) wine_nx_pad_note_ask();
+    }
+    else if (wine_nx_pad_note_read) wine_nx_pad_note_read( params->connected ? params->state.Gamepad.wButtons : 0 );
     if (!__atomic_exchange_n( &read_noted, 1, __ATOMIC_RELAXED ))
     {
         snprintf( message, sizeof(message), "[XINPUT] the game reads player 1: %s",
@@ -111,8 +121,8 @@ static void nx_xinput_note( const struct nx_xinput_state_params *params )
                                                                     : "no pad" );
         wine_nx_runtime_trace( message );
     }
-    if (params->connected && params->state.Gamepad.wButtons && !__atomic_load_n( &press_noted, __ATOMIC_RELAXED ) &&
-        !__atomic_exchange_n( &press_noted, 1, __ATOMIC_RELAXED ))
+    if (!ask && params->connected && params->state.Gamepad.wButtons &&
+        !__atomic_load_n( &press_noted, __ATOMIC_RELAXED ) && !__atomic_exchange_n( &press_noted, 1, __ATOMIC_RELAXED ))
     {
         snprintf( message, sizeof(message), "[XINPUT] the first press reaches the game: buttons %#x",
                   params->state.Gamepad.wButtons );
@@ -124,8 +134,11 @@ static NTSTATUS nx_xinput_get_state_unix( void *args )
 {
     struct nx_xinput_state_params *params = args;
 
+    int ask = !!(params->index & NX_XINPUT_ASK_ONLY);
+
+    params->index &= ~NX_XINPUT_ASK_ONLY;
     nx_xinput_read( params );
-    nx_xinput_note( params );
+    nx_xinput_note( params, ask );
     return STATUS_SUCCESS;
 }
 

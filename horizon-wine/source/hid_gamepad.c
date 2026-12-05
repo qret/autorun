@@ -196,6 +196,33 @@ static int hid_ready, hid_failed, hid_announced;
 static const char *hid_failure = "";
 static XINPUT_GAMEPAD last_pad;
 
+/* How the pad reaches the program, counted and written every 10 s while
+ * anything happens (wine_nx_pad_stats_tick). The marks written once ("reads
+ * player 1", "the first press") cannot tell a program that polls the pad but
+ * never sees a press from one that stopped asking: Mewgenics' SDL 3 asked
+ * XInput for the pad at its start and then read it through none of the paths
+ * here. A game that only polls, as every Unity game
+ * with a pad does, gets three lines for it and then lines only with presses
+ * or HID and raw input traffic. */
+enum
+{
+    PAD_XINPUT_READS,    /* XInputGetState of player 1 by the program */
+    PAD_XINPUT_ASKS,     /* XInputGetCapabilities and the like: is the pad there */
+    PAD_XINPUT_PRESSES,  /* reads that brought a button not held at the last one */
+    PAD_HID_OPENS,
+    PAD_HID_READS,       /* reports handed to a read */
+    PAD_RAWINPUT_ASKS,   /* win32u asking for the raw input handle of a device */
+    PAD_STAT_COUNT
+};
+#define PAD_STATS_FIRST_MS 10000ull
+#define PAD_STATS_LATER_MS 60000ull
+#define PAD_STATS_FIRST_LINES 30
+#define PAD_STATS_POLL_LINES 3
+
+static unsigned int pad_stats[PAD_STAT_COUNT];
+static unsigned int pad_stats_buttons, pad_stats_lines, pad_stats_poll_lines;
+static unsigned long long pad_stats_since, pad_stats_due;
+
 static void report( const char *format, ... ) __attribute__((format(printf, 1, 2)));
 
 /* What hidparse.sys's main.c, built into the runtime, allocates with. */
@@ -548,6 +575,7 @@ void *wine_nx_hid_open( const unsigned short *name, unsigned int bytes )
                 device->opened = 1;
                 first = device->name;
             }
+            pad_stats[PAD_HID_OPENS]++;
             break;
         }
     }
@@ -691,6 +719,17 @@ unsigned int wine_nx_hid_ioctl( void *opened, unsigned int code, const unsigned 
          * report id in its first byte, in out. */
         status = input_report( file, out, out_max, out, out_max, out_size );
         break;
+    case IOCTL_HID_GET_WINE_RAWINPUT_HANDLE:
+        /* win32u lists a HID device for raw input only with this handle
+         * (dlls/win32u/rawinput.c, add_device), and Wine's hidclass.sys then
+         * sends each report as WM_INPUT. Nothing here sends those, so the pad
+         * stays out of GetRawInputDeviceList: a program that took it from
+         * there would wait for reports that never come. SDL 2 and 3 do
+         * exactly that when they find it, and leave XInput alone;
+         * runtime.c turns their raw input off instead. */
+        pad_stats[PAD_RAWINPUT_ASKS]++;
+        status = STATUS_NOT_SUPPORTED;
+        break;
     case IOCTL_HID_GET_FEATURE:
     case IOCTL_HID_SET_FEATURE:
     case IOCTL_HID_SET_OUTPUT_REPORT:
@@ -724,6 +763,7 @@ unsigned int wine_nx_hid_read( void *opened, unsigned char *out, unsigned int ou
         status = STATUS_SUCCESS;
         first = !file->device->read;
         file->device->read = 1;
+        pad_stats[PAD_HID_READS]++;
     }
     pthread_mutex_unlock( &hid_lock );
     if (first) report( "[HID] the program reads reports of the gamepad %s", file->device->name );
@@ -907,4 +947,65 @@ void wine_nx_hid_poll( void )
     }
     pthread_mutex_unlock( &hid_lock );
     if (changed && wine_nx_device_reports) wine_nx_device_reports();
+}
+
+/* A read of player 1 by the program through XInput (xinput_unix.c): counted,
+ * and a press when it holds a button the last read did not. */
+void wine_nx_pad_note_read( unsigned int buttons )
+{
+    pthread_mutex_lock( &hid_lock );
+    pad_stats[PAD_XINPUT_READS]++;
+    if (buttons & ~pad_stats_buttons) pad_stats[PAD_XINPUT_PRESSES]++;
+    pad_stats_buttons = buttons;
+    pthread_mutex_unlock( &hid_lock );
+}
+
+void wine_nx_pad_note_ask( void )
+{
+    pthread_mutex_lock( &hid_lock );
+    pad_stats[PAD_XINPUT_ASKS]++;
+    pthread_mutex_unlock( &hid_lock );
+}
+
+/* Called with the poll (runtime.c) and a clock in milliseconds. The first
+ * call starts the count; then every 10 s, after 30 lines every minute, the
+ * counts are written and started again. A stretch with nothing counted
+ * writes nothing, so a game that does not touch the pad leaves no lines, and
+ * one with only polling writes its first three. */
+void wine_nx_pad_stats_tick( unsigned long long now_ms )
+{
+    unsigned int counts[PAD_STAT_COUNT], seconds = 0, i;
+    int any = 0, polling;
+    char message[320];
+
+    pthread_mutex_lock( &hid_lock );
+    if (!pad_stats_due)
+    {
+        pad_stats_since = now_ms;
+        pad_stats_due = now_ms + PAD_STATS_FIRST_MS;
+        pthread_mutex_unlock( &hid_lock );
+        return;
+    }
+    if (now_ms < pad_stats_due)
+    {
+        pthread_mutex_unlock( &hid_lock );
+        return;
+    }
+    memcpy( counts, pad_stats, sizeof(counts) );
+    memset( pad_stats, 0, sizeof(pad_stats) );
+    polling = !counts[PAD_XINPUT_PRESSES] && !counts[PAD_HID_OPENS] && !counts[PAD_HID_READS] &&
+              !counts[PAD_RAWINPUT_ASKS];
+    for (i = 0; i < PAD_STAT_COUNT; i++) if (counts[i]) any = 1;
+    if (any && polling) any = pad_stats_poll_lines++ < PAD_STATS_POLL_LINES;
+    else if (any) pad_stats_lines++;
+    seconds = (unsigned int)((now_ms - pad_stats_since + 500) / 1000);
+    pad_stats_since = now_ms;
+    pad_stats_due = now_ms + (pad_stats_lines < PAD_STATS_FIRST_LINES ? PAD_STATS_FIRST_MS : PAD_STATS_LATER_MS);
+    pthread_mutex_unlock( &hid_lock );
+    if (!any) return;
+    snprintf( message, sizeof(message), "[PAD] last %u s: XInput player 1 read %u times, %u new presses, "
+              "asked for %u times; HID gamepad opened %u times, %u reports read; raw input asked for it %u times "
+              "(not given)", seconds, counts[PAD_XINPUT_READS], counts[PAD_XINPUT_PRESSES],
+              counts[PAD_XINPUT_ASKS], counts[PAD_HID_OPENS], counts[PAD_HID_READS], counts[PAD_RAWINPUT_ASKS] );
+    wine_nx_runtime_trace( message );
 }

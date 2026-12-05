@@ -59,6 +59,7 @@ void wine_nx_runtime_trace( const char *msg );
 #include "games/profiles.h"
 #include "dxvk_options.h"
 #include "input_profile.h"
+#include "sdl_hints.h"
 #include "config_json.h"
 #include "pointer_cursor.h"
 #include "compositor.h"
@@ -872,6 +873,12 @@ static int runtime_targeted_wakes;
  * fault, and puts back those FEX's own continue lost (horizon.c,
  * horizon_xmmguard_mode: 0 off, 1 log, 2 put back). */
 static int runtime_xmm_guard;
+/* screen-fit=1 in the game's settings, or screen-fit.txt in its folder: a
+ * window of another size than the screen is drawn over it with its
+ * proportions kept and the touch follows (screen_map.h). Off by default, as
+ * It was drawn so: what Mewgenics shows now is not settled. */
+static int runtime_screen_fit;
+static const char *runtime_screen_fit_from = "default";
 /* game-fix=0 in the game's settings, or game-fix-off.txt in its folder: a
  * known game's image is left as its file has it (dlls/ntdll/unix/
  * horizon_game_fix.h, virtual.c: Mewgenics' growth factor counted in
@@ -1266,6 +1273,7 @@ void wine_nx_native_crash( unsigned int status, unsigned long long pc, unsigned 
 void wine_nx_crash_park( const void *teb );
 void wine_nx_request_quit( const char *why );
 extern void wine_nx_hid_poll( void ) __attribute__((weak));
+extern void wine_nx_pad_stats_tick( unsigned long long now_ms ) __attribute__((weak));
 
 
 int wine_nx_pointer_poll( int *x, int *y, unsigned int *buttons )
@@ -1375,6 +1383,8 @@ int wine_nx_pointer_poll( int *x, int *y, unsigned int *buttons )
     /* The HID gamepad sends a report when the pad changed (hid_gamepad.c);
      * from carafe-nx/carafe runtime/patches/autorun/0131 (Deskri). */
     if (wine_nx_hid_poll) wine_nx_hid_poll();
+    /* Every 10 s, what reached the program through XInput and HID. */
+    if (wine_nx_pad_stats_tick) wine_nx_pad_stats_tick( armTicksToNs( now ) / 1000000ull );
     if (leave) wine_nx_request_quit( "+ and - held" );
     wine_nx_cursor_move( *x, *y );
     return moved;
@@ -6732,6 +6742,8 @@ int main( int argc, char **argv )
         runtime_lock_boost = 1;
         runtime_targeted_wakes = 1;
         runtime_xmm_guard = 2;
+        runtime_screen_fit = 0;
+        runtime_screen_fit_from = "default";
         runtime_game_fix = 1;
         runtime_nvk_cached = 1;
         runtime_locale_setting[0] = 0;
@@ -6777,6 +6789,15 @@ int main( int argc, char **argv )
             runtime_nvk_cached = settings.nvk_cached_commands;
             if (!launcher_kv_get( &kv, "locale", runtime_locale_setting, sizeof(runtime_locale_setting) ))
                 runtime_locale_setting[0] = 0;
+            {
+                char fit[8];
+
+                if (launcher_kv_get( &kv, "screen-fit", fit, sizeof(fit) ))
+                {
+                    runtime_screen_fit = !strcmp( fit, "1" ) || !strcasecmp( fit, "on" );
+                    runtime_screen_fit_from = "screen-fit in the game's settings";
+                }
+            }
             {
                 char guard[8];
 
@@ -7020,6 +7041,29 @@ int main( int argc, char **argv )
     setenv( "NOUVEAU_HORIZON_BO_CACHE_MB", "32", 0 );
     log_line( "[NVK] freed GPU buffers kept for reuse: %s MB (NOUVEAU_HORIZON_BO_CACHE_MB)",
               getenv( "NOUVEAU_HORIZON_BO_CACHE_MB" ) );
+    /* Read by win32u (winnx_drv.c, wine_nx_screen_fit), as vulkan.c reads
+     * WINE_FULLSCREEN_INTEGER_SCALING. */
+    {
+        char marker[520];
+        const char *slash = strrchr( target, '/' );
+        int length = slash ? snprintf( marker, sizeof(marker), "%.*sscreen-fit.txt",
+                                       (int)(slash + 1 - target), target ) : -1;
+
+        if (length > 0 && (size_t)length < sizeof(marker) && !access( marker, F_OK ))
+        {
+            runtime_screen_fit = 1;
+            runtime_screen_fit_from = "screen-fit.txt";
+        }
+        setenv( "WINE_NX_SCREEN_FIT", runtime_screen_fit ? "1" : "0", 1 );
+        log_line( "[NXINPUT] screen-fit: %s (%s)", runtime_screen_fit ? "on" : "off", runtime_screen_fit_from );
+    }
+    /* Before Wine starts, which copies them into the program's environment:
+     * an SDL game reads the pad through XInput (sdl_hints.h). */
+    if (runtime_set_sdl_hints())
+        log_line( "[SDL] SDL_JOYSTICK_RAWINPUT=%s: an SDL game reads the pad through XInput",
+                  getenv( "SDL_JOYSTICK_RAWINPUT" ) );
+    else
+        log_line( "[SDL] SDL_JOYSTICK_RAWINPUT=%s kept from the environment", getenv( "SDL_JOYSTICK_RAWINPUT" ) );
     /* Before Wine starts: the console's language, unless the game's settings
      * name a locale. */
     {

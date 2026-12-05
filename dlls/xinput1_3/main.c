@@ -130,7 +130,7 @@ static BOOL nx_backend;
 
 static DWORD nx_get_state(DWORD index, XINPUT_STATE *state)
 {
-    struct nx_xinput_state_params params = {index};
+    struct nx_xinput_state_params params = {state ? index : index | NX_XINPUT_ASK_ONLY};
 
     if (index >= XUSER_MAX_COUNT) return ERROR_BAD_ARGUMENTS;
     if (WINE_UNIX_CALL(nx_xinput_get_state, &params) || !params.connected) return ERROR_DEVICE_NOT_CONNECTED;

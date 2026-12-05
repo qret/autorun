@@ -18,6 +18,10 @@ enum nx_xinput_funcs
     nx_xinput_funcs_count
 };
 
+/* In index: the program asked whether the pad is there (capabilities,
+ * battery), not for its state; counted apart in the runtime's log line. */
+#define NX_XINPUT_ASK_ONLY 0x80000000u
+
 /* No pointers, so the 32-bit module and the runtime share the layout. */
 struct nx_xinput_state_params
 {

@@ -58,6 +58,11 @@ static pthread_mutex_t present_lock = PTHREAD_MUTEX_INITIALIZER;
 #include "../../horizon-wine/source/osk.h"
 #include "../../horizon-wine/source/pointer_cursor.h"
 extern int wine_nx_cursor_state( int *x, int *y, int *width, int *height );
+/* winnx_drv.c: where the window's picture is on the screen, for the touch. */
+extern void wine_nx_screen_map_set( HWND hwnd, const void *owner, unsigned int width, unsigned int height,
+                                    unsigned int host_width, unsigned int host_height, int integer,
+                                    int whole );
+extern void wine_nx_screen_map_forget( const void *owner );
 #endif
 
 /* The Upscaling setting a scaled swapchain is made with: 0 bilinear, 1 FSR 1.0
@@ -3588,6 +3593,17 @@ static VkResult win32u_vkCreateSwapchainKHR( VkDevice client_device, const VkSwa
         swapchain->lsfg = wine_nx_lsfg_create( instance->host.instance, physical_device->host.physical_device,
                                              device->host.device, host_swapchain, &create_info_host );
 #endif
+#ifdef __SWITCH__
+    /* A scaled swapchain fills the screen wherever its window is on the
+     * desktop: with screen-fit on, the touch goes into that window
+     * (horizon-wine/source/screen_map.h) as the blit places the picture. One
+     * of the screen's own size keeps the touch as it was. */
+    if (swapchain->fshack_dpi)
+        wine_nx_screen_map_set( surface->hwnd, swapchain, swapchain->extents.width, swapchain->extents.height,
+                                swapchain->host_extents.width, swapchain->host_extents.height,
+                                !swapchain->fsr && fs_hack_is_integer(),
+                                swapchain->fsr || fs_hack_is_integer() );
+#endif
     *ret = swapchain->obj.client.swapchain;
     return VK_SUCCESS;
 }
@@ -3604,6 +3620,9 @@ void win32u_vkDestroySwapchainKHR( VkDevice client_device, VkSwapchainKHR client
 
 #ifdef WINE_NX_LSFG
     wine_nx_lsfg_destroy( swapchain->lsfg );
+#endif
+#ifdef __SWITCH__
+    wine_nx_screen_map_forget( swapchain );
 #endif
     if (swapchain->fshack_dpi)
     {
