@@ -3,20 +3,24 @@
  *
  * (a) The arithmetic: for every 32-bit x the multiply the game does,
  * cvttsd2si(cvtsi2sd(x) * 1.5), and its unsigned reserve give (3x) >> 1.
- * (b) The table: each replacement is run by a small interpreter of the few
- * instructions it is made of, on x at the edges and at random, other
- * registers random, and must leave the destination as the game's multiply
- * would and nothing else changed (eax 0 after a reserve, xmm0 0), ending
- * exactly at the end of its place, never at an int3. The block of 4 x 1.0f
- * must write the frame as the original did, from the constant the table
- * checks. (c) Applying it: on an image of the build's size, all 22 places or
- * none -- one byte changed anywhere, another TimeDateStamp or SizeOfImage,
- * the switch off, a view too short -- and nothing outside the places
- * touched. (d) With the game's file (WINE_NX_MEWGENICS_EXE, or the usual
- * place), its sections laid out as the loader maps them: applied, no
- * relocation inside a place. */
+ * (b) The table: every place's original bytes and its replacement are run by
+ * a small interpreter of the instructions they are made of, from the same
+ * state: x at the edges and at random in every general register (all below
+ * 2^32, as the generator proves), the multiplier 1.5, the reserve's 2^63,
+ * the rest random. Both must leave at the place's end, never at an int3, with
+ * every general register and xmm1-xmm15 the same; xmm0, dead after a growth
+ * (proven by the generator), is 0 after a replacement that keeps the xorps and
+ * untouched after one that has none; the block of 4 x 1.0f must leave the
+ * frame and xmm0 as the original. Every earlier place is still in the table.
+ * (c) Applying it: on an image of the build's size, all places or none -- one
+ * byte changed in any place, another TimeDateStamp or SizeOfImage, the switch
+ * off, a view too short -- and nothing outside the places touched.
+ * (d) With the game's file (WINE_NX_MEWGENICS_EXE, or the usual place), its
+ * sections laid out as the loader maps them: applied, N/N, no relocation
+ * inside a place. */
 #define _GNU_SOURCE
 #include <assert.h>
+#include <math.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -24,8 +28,13 @@
 #include "horizon_game_fix.h"
 
 static const struct horizon_game_fix *fix = &horizon_game_fixes[0];
-static const unsigned char two63[8] = { 0, 0, 0, 0, 0, 0, 0xe0, 0x43 };  /* the double 2^63 */
-#define TWO63_RVA 0x1140068  /* where the game keeps it: a reserve still loads it */
+static int quick;
+
+static const struct horizon_game_fix_pattern *pattern_of( unsigned int i )
+{
+    assert( fix->places[i].pattern < fix->pattern_count );
+    return &fix->patterns[fix->places[i].pattern];
+}
 
 /* ---- (a) the arithmetic ---- */
 
@@ -58,9 +67,7 @@ static uint64_t grow_fixed( uint64_t x ) { return (x * 3) >> 1; }
 
 static void test_arithmetic( void )
 {
-    /* WINE_NX_GAME_FIX_QUICK=1 (the mutants): one x in 65521 */
-    const char *quick = getenv( "WINE_NX_GAME_FIX_QUICK" );
-    uint64_t x, step = quick && quick[0] == '1' ? 65521 : 1;
+    uint64_t x, step = quick ? 65521 : 1;
 
     for (x = 0; x <= UINT32_MAX; x += step)
         if (grow_game( x ) != grow_fixed( x ) || reserve_game( x ) != grow_fixed( x ))
@@ -79,86 +86,272 @@ static void test_arithmetic( void )
 
 /* ---- (b) the table, run ---- */
 
+#define FRAME 0x10000   /* rbp in the runs: memory at [rbp - 128, rbp + 128) is the frame */
+
 struct cpu
 {
     uint64_t r[16];
-    uint64_t xmm0[2], xmm9[2];
-    unsigned char *image;       /* rip-relative loads read here */
-    unsigned char *frame;       /* rbp */
+    uint64_t x[16][2];          /* xmm: low, high */
+    int cf, zf, sf, of, pf;
+    const unsigned char *image; /* the code and the rip-relative reads */
+    unsigned char frame[256];
+    int mul_src, cmp_src;       /* the registers mulsd and comisd read, -1 if none */
 };
 
+static double dbl( uint64_t v ) { double d; memcpy( &d, &v, 8 ); return d; }
+static uint64_t bits( double d ) { uint64_t v; memcpy( &v, &d, 8 ); return v; }
+static int parity( uint64_t v ) { return !__builtin_parity( (unsigned int)(v & 0xff) ); }
+
+static void logic( struct cpu *cpu, uint64_t res, int wide )
+{
+    if (!wide) res = (uint32_t)res;
+    cpu->zf = !res;
+    cpu->sf = (int)(res >> (wide ? 63 : 31)) & 1;
+    cpu->pf = parity( res );
+    cpu->cf = cpu->of = 0;
+}
+
+static unsigned char *frame_at( struct cpu *cpu, uint64_t addr, unsigned int size )
+{
+    if (addr < FRAME - 128 || addr + size > FRAME + 128) return NULL;
+    return cpu->frame + (addr - (FRAME - 128));
+}
+
 /* Runs the bytes at image + rva until they leave [rva, rva + size): the
- * offset left at, or -1 for an instruction it does not know or an int3. */
+ * offset left at, or -1 for an instruction it does not know, an int3, or a
+ * memory access outside the frame and the image's rip-relative constants. */
 static long run( struct cpu *cpu, unsigned int rva, unsigned int size )
 {
     unsigned int ip = rva, steps = 0;
 
+    cpu->mul_src = cpu->cmp_src = -1;
     while (ip >= rva && ip < rva + size && steps++ < 64)
     {
-        const unsigned char *c = cpu->image + ip;
+        const unsigned char *c = cpu->image + ip, *start = c;
+        int p66 = 0, pf2 = 0, w, rr = 0, rx = 0, rb = 0, op, mod = 3, reg = 0, rm = 0, rip_rel = 0, len;
         unsigned int rex = 0;
+        int64_t disp = 0, imm = 0;
+        uint64_t addr = 0;
 
-        if ((c[0] & 0xf0) == 0x40) rex = *c++;
-        if (!rex && c[0] == 0x0f && c[1] == 0x57 && c[2] == 0xc0)  /* xorps xmm0, xmm0 */
+        for (;; c++)
         {
-            cpu->xmm0[0] = cpu->xmm0[1] = 0;
-            ip += 3;
+            if (*c == 0x66) p66 = 1;
+            else if (*c == 0xf2) pf2 = 1;
+            else break;
         }
-        else if ((rex & 0xf8) == 0x48 && c[0] == 0x8d && (c[1] & 0xc7) == 0x04 && (c[2] & 0x07) != 5)
+        if ((*c & 0xf0) == 0x40) rex = *c++;
+        w = !!(rex & 8);
+        rr = rex & 4 ? 8 : 0;
+        rx = rex & 2 ? 8 : 0;
+        rb = rex & 1 ? 8 : 0;
+        op = *c++;
+        if (op == 0x0f) op = 0x100 | *c++;
+        switch (op)
         {
-            /* lea r64, [base + index*scale] */
-            unsigned int d = ((c[1] >> 3) & 7) | (rex & 4 ? 8 : 0);
-            unsigned int index = ((c[2] >> 3) & 7) | (rex & 2 ? 8 : 0), base = (c[2] & 7) | (rex & 1 ? 8 : 0);
+        case 0x01: case 0x03: case 0x09: case 0x0b: case 0x31: case 0x33: case 0x83: case 0x85: case 0x89:
+        case 0x8b: case 0x8d: case 0xc7: case 0xd1: case 0x11f: case 0x110: case 0x128: case 0x129: case 0x12a:
+        case 0x12c: case 0x12f: case 0x157: case 0x158: case 0x159: case 0x15c: case 0x1d6:
+        {
+            int base = -1, index = -1, scale = 0;
 
-            if (index == 4) return -1;
-            cpu->r[d] = cpu->r[base] + (cpu->r[index] << (c[2] >> 6));
-            ip += 4;
+            mod = *c >> 6;
+            reg = ((*c >> 3) & 7) | rr;
+            rm = (*c & 7) | rb;
+            c++;
+            if (mod != 3)
+            {
+                if ((rm & 7) == 4)
+                {
+                    scale = *c >> 6;
+                    index = ((*c >> 3) & 7) | rx;
+                    base = (*c & 7) | rb;
+                    c++;
+                    if (index == 4) index = -1;
+                    if (mod == 0 && (base & 7) == 5) base = -1, mod = 2 | 4;  /* disp32, no base */
+                }
+                else if (mod == 0 && (rm & 7) == 5) rip_rel = 1;
+                else base = rm;
+                if ((mod & 3) == 1) disp = (int8_t)*c++;
+                else if ((mod & 3) == 2 || rip_rel)
+                {
+                    int32_t d;
+                    memcpy( &d, c, 4 );
+                    disp = d;
+                    c += 4;
+                }
+                mod &= 3;
+                if (!rip_rel)
+                    addr = (base >= 0 ? cpu->r[base] : 0) + (index >= 0 ? cpu->r[index] << scale : 0) + disp;
+            }
+            break;
         }
-        else if ((rex & 0xfe) == 0x48 && c[0] == 0xd1 && (c[1] & 0xf8) == 0xe8)  /* shr r64, 1 */
-        {
-            cpu->r[(c[1] & 7) | (rex & 1 ? 8 : 0)] >>= 1;
-            ip += 3;
         }
-        else if (!rex && c[0] == 0x33 && c[1] == 0xc0)  /* xor eax, eax */
+        if (op == 0x83) imm = (int8_t)*c++;
+        else if (op == 0xc7) { int32_t i32; memcpy( &i32, c, 4 ); imm = i32; c += 4; }
+        else if (op >= 0xb8 && op <= 0xbf)
         {
-            cpu->r[0] = 0;
-            ip += 2;
+            if (w) { memcpy( &imm, c, 8 ); c += 8; }
+            else { uint32_t u; memcpy( &u, c, 4 ); imm = u; c += 4; }
         }
-        else if (!rex && c[0] == 0xeb) ip += 2 + (signed char)c[1];  /* jmp rel8 */
-        else if (!rex && c[0] == 0x0f && c[1] == 0x1f && c[2] == 0x80 && !memcmp( c + 3, "\0\0\0\0", 4 )) ip += 7;
-        else if (!rex && c[0] == 0x0f && c[1] == 0x1f && c[2] == 0x84 && !memcmp( c + 3, "\0\0\0\0\0", 5 )) ip += 8;
-        else if (!rex && c[0] == 0x66 && c[1] == 0x90) ip += 2;  /* nop */
-        else if (!rex && c[0] == 0x0f && c[1] == 0x28 && c[2] == 0x05)  /* movaps xmm0, [rip + d32] */
-        {
-            int32_t d;
+        else if (op == 0xeb || op == 0x72 || op == 0x73 || op == 0x78) imm = (int8_t)*c++;
+        len = (int)(c - start);
+        if (rip_rel) addr = ip + len + disp;
 
-            memcpy( &d, c + 3, 4 );
-            if ((ip + 7 + d) & 15) return -1;
-            memcpy( cpu->xmm0, cpu->image + ip + 7 + d, 16 );
-            ip += 7;
-        }
-        else if (!rex && c[0] == 0x0f && c[1] == 0x29 && c[2] == 0x45)  /* movaps [rbp + d8], xmm0 */
+        switch (op)
         {
-            if ((uintptr_t)(cpu->frame + (signed char)c[3]) & 15) return -1;
-            memcpy( cpu->frame + (signed char)c[3], cpu->xmm0, 16 );
-            ip += 4;
-        }
-        else if (!rex && c[0] == 0x66 && c[1] == 0x0f && c[2] == 0xd6 && c[3] == 0x45)  /* movq [rbp + d8], xmm0 */
+        case 0x90: break;                                       /* nop */
+        case 0x11f: if (reg & 7) return -1; break;              /* nop r/m */
+        case 0xcc: return -1;                                   /* int3: never reached */
+        case 0xeb: ip += len + (long)imm; continue;
+        case 0x72: ip += len + (cpu->cf ? (long)imm : 0); continue;
+        case 0x73: ip += len + (!cpu->cf ? (long)imm : 0); continue;
+        case 0x78: ip += len + (cpu->sf ? (long)imm : 0); continue;
+        case 0x157:                                             /* xorps */
+            if (mod != 3 || p66 || pf2) return -1;
+            cpu->x[reg][0] ^= cpu->x[rm][0];
+            cpu->x[reg][1] ^= cpu->x[rm][1];
+            break;
+        case 0x12a:                                             /* cvtsi2sd xmm, r64 */
+            if (!pf2 || !w || mod != 3) return -1;
+            cpu->x[reg][0] = bits( (double)(int64_t)cpu->r[rm] );
+            break;
+        case 0x12c:                                             /* cvttsd2si r64, xmm */
         {
-            memcpy( cpu->frame + (signed char)c[4], cpu->xmm0, 8 );
-            ip += 5;
+            double d;
+            if (!pf2 || !w || mod != 3) return -1;
+            d = dbl( cpu->x[rm][0] );
+            cpu->r[reg] = d >= -9223372036854775808.0 && d < 9223372036854775808.0 ? (uint64_t)(int64_t)d
+                                                                                  : UINT64_C(1) << 63;
+            break;
         }
-        else if (!rex && c[0] == 0xf2 && c[1] == 0x44 && c[2] == 0x0f && c[3] == 0x10 && c[4] == 0x0d)
+        case 0x158: case 0x159: case 0x15c:                     /* addsd, mulsd, subsd */
         {
-            /* movsd xmm9, [rip + d32] */
-            int32_t d;
-
-            memcpy( &d, c + 5, 4 );
-            memcpy( cpu->xmm9, cpu->image + ip + 9 + d, 8 );
-            cpu->xmm9[1] = 0;
-            ip += 9;
+            double a, b;
+            if (!pf2 || mod != 3) return -1;
+            a = dbl( cpu->x[reg][0] );
+            b = dbl( cpu->x[rm][0] );
+            if (op == 0x159) cpu->mul_src = rm;
+            cpu->x[reg][0] = bits( op == 0x158 ? a + b : op == 0x159 ? a * b : a - b );
+            break;
         }
-        else return -1;  /* int3 and anything else */
+        case 0x12f:                                             /* comisd */
+        {
+            double a, b;
+            if (!p66 || mod != 3) return -1;
+            a = dbl( cpu->x[reg][0] );
+            b = dbl( cpu->x[rm][0] );
+            cpu->cmp_src = rm;
+            cpu->of = cpu->sf = 0;
+            if (isnan( a ) || isnan( b )) cpu->zf = cpu->pf = cpu->cf = 1;
+            else { cpu->zf = a == b; cpu->cf = a < b; cpu->pf = 0; }
+            break;
+        }
+        case 0x110:                                             /* movsd xmm, [rip + d] */
+            if (!pf2 || !rip_rel) return -1;
+            memcpy( &cpu->x[reg][0], cpu->image + addr, 8 );
+            cpu->x[reg][1] = 0;
+            break;
+        case 0x128:                                             /* movaps xmm, [rip + d] */
+            if (p66 || pf2 || !rip_rel || (addr & 15)) return -1;
+            memcpy( cpu->x[reg], cpu->image + addr, 16 );
+            break;
+        case 0x129:                                             /* movaps [frame], xmm */
+        {
+            unsigned char *m = frame_at( cpu, addr, 16 );
+            if (p66 || pf2 || mod == 3 || rip_rel || !m || (addr & 15)) return -1;
+            memcpy( m, cpu->x[reg], 16 );
+            break;
+        }
+        case 0x1d6:                                             /* movq [frame], xmm */
+        {
+            unsigned char *m = frame_at( cpu, addr, 8 );
+            if (!p66 || mod == 3 || rip_rel || !m) return -1;
+            memcpy( m, cpu->x[reg], 8 );
+            break;
+        }
+        case 0xc7:                                              /* mov dword [frame], imm32 */
+        {
+            unsigned char *m = frame_at( cpu, addr, 4 );
+            uint32_t v = (uint32_t)imm;
+            if (w || mod == 3 || rip_rel || (reg & 7) || !m) return -1;
+            memcpy( m, &v, 4 );
+            break;
+        }
+        case 0x85:                                              /* test r, r */
+            if (mod != 3) return -1;
+            logic( cpu, cpu->r[rm] & cpu->r[reg], w );
+            break;
+        case 0x8b: case 0x89:                                   /* mov r, r */
+        {
+            int d = op == 0x8b ? reg : rm, s = op == 0x8b ? rm : reg;
+            if (mod != 3) return -1;
+            cpu->r[d] = w ? cpu->r[s] : (uint32_t)cpu->r[s];
+            break;
+        }
+        case 0x0b: case 0x09: case 0x33: case 0x31: case 0x03: case 0x01:  /* or, xor, add r, r */
+        {
+            int d = op & 2 ? reg : rm, s = op & 2 ? rm : reg;
+            uint64_t a = cpu->r[d], b = cpu->r[s], res;
+            if (mod != 3) return -1;
+            if (op == 0x03 || op == 0x01)
+            {
+                res = a + b;
+                if (!w)
+                {
+                    cpu->cf = (uint32_t)res < (uint32_t)a;
+                    cpu->of = (int)(((~((uint32_t)a ^ (uint32_t)b) & ((uint32_t)a ^ (uint32_t)res)) >> 31) & 1);
+                }
+                else
+                {
+                    cpu->cf = res < a;
+                    cpu->of = (int)(((~(a ^ b) & (a ^ res)) >> 63) & 1);
+                }
+                if (!w) res = (uint32_t)res;
+                cpu->zf = !res;
+                cpu->sf = (int)(res >> (w ? 63 : 31)) & 1;
+                cpu->pf = parity( res );
+            }
+            else
+            {
+                res = op == 0x0b || op == 0x09 ? a | b : a ^ b;
+                logic( cpu, res, w );
+                if (!w) res = (uint32_t)res;
+            }
+            cpu->r[d] = res;
+            break;
+        }
+        case 0x83:                                              /* and r, imm8 */
+        {
+            uint64_t res;
+            if (mod != 3 || (reg & 7) != 4) return -1;
+            res = cpu->r[rm] & (uint64_t)imm;
+            logic( cpu, res, w );
+            cpu->r[rm] = w ? res : (uint32_t)res;
+            break;
+        }
+        case 0xd1:                                              /* shr r, 1 */
+        {
+            uint64_t a = w ? cpu->r[rm] : (uint32_t)cpu->r[rm];
+            if (mod != 3 || (reg & 7) != 5) return -1;
+            cpu->r[rm] = a >> 1;
+            logic( cpu, a >> 1, w );
+            cpu->cf = (int)(a & 1);
+            cpu->of = (int)(a >> (w ? 63 : 31)) & 1;
+            break;
+        }
+        case 0x8d:                                              /* lea r64, [base + index*scale + disp] */
+            if (!w || mod == 3 || rip_rel) return -1;
+            cpu->r[reg] = addr;
+            break;
+        default:
+            if (op >= 0xb8 && op <= 0xbf)                      /* mov r, imm */
+            {
+                cpu->r[(op & 7) | rb] = (uint64_t)imm;
+                break;
+            }
+            return -1;
+        }
+        ip += len;
     }
     return ip;
 }
@@ -168,122 +361,134 @@ static uint64_t rand64( void )
     return ((uint64_t)rand() << 42) ^ ((uint64_t)rand() << 21) ^ (uint64_t)rand();
 }
 
-/* The registers of a growth's place, from its original bytes: the source of
- * cvtsi2sd, the destination of cvttsd2si, the multiplier's xmm register. */
-static void place_registers( const struct horizon_game_fix_place *place, unsigned int *src, unsigned int *dst,
-                             unsigned int *xmm )
+/* the places fixed by hand: still fixed */
+static const unsigned int old_sites[] =
 {
-    const unsigned char *b = (const unsigned char *)place->before, *t = b + place->size;
+    0xa2fb42, 0xa2fbba, 0xa2fd0a, 0xa2fe45, 0xa2ff23, 0xa2ffe0, 0xa30492, 0xa3050b, 0xa30644, 0xa308cf, 0xa30991,
+    0xa5782d, 0xa57aef, 0xa57ceb, 0xa580bd, 0xa58176, 0xb7eb7a, 0xb7ec05, 0xb7ecad, 0xb7ed59, 0xb7ee24, 0xb7ef7b,
+};
 
-    if (place->size <= 18)
-    {
-        /* 0f 57 c0 | f2 48 0f 2a /r | f2 [41] 0f 59 /r | f2 REX 0f 2c /r */
-        assert( !memcmp( b, "\x0f\x57\xc0\xf2\x48\x0f\x2a", 7 ) && (b[7] & 0xf8) == 0xc0 );
-        *src = b[7] & 7;
-        *xmm = place->size == 18 ? 8 + (b[12] & 7) : b[11] & 7;
-    }
-    else
-    {
-        /* the reserve: test rcx, rcx; js; cvtsi2sd xmm0, rcx ... cvttsd2si d, xmm0; add d, rax */
-        assert( !memcmp( b, "\x0f\x57\xc0\x48\x85\xc9\x78\x07\xf2\x48\x0f\x2a\xc1", 13 ) );
-        *src = 1;
-        *xmm = memmem( b, place->size, "\xf2\x0f\x59\xc6", 4 ) ? 6 : 13;
-        assert( *xmm == 6 || memmem( b, place->size, "\xf2\x41\x0f\x59\xc5", 5 ) );
-        assert( t[-2] == 0x03 && (t[-1] & 0xc7) == 0xc0 );
-        t -= 3;
-    }
-    assert( t[-5] == 0xf2 && (t[-4] & 0xfb) == 0x48 && t[-3] == 0x0f && t[-2] == 0x2c && (t[-1] & 0xc7) == 0xc0 );
-    *dst = ((t[-1] >> 3) & 7) | (t[-4] & 4 ? 8 : 0);
+static unsigned int patched_count( void )
+{
+    unsigned int i, n = 0;
+    for (i = 0; i < fix->count; i++) n += !!pattern_of( i )->after;
+    return n;
 }
 
 static void test_table( void )
 {
     static const uint64_t edges[] = { 0, 1, 2, 3, 4, 5, 0x7fffffff, 0x80000000, 0xaaaaaaaa, 0xfffffffe, 0xffffffff };
-    const unsigned int count = sizeof(edges) / sizeof(edges[0]) + 2000;
-    unsigned int i, k, grows = 0, reserves = 0, data = 0;
-    unsigned char *image = calloc( 1, fix->size_of_image );
+    const unsigned int n_edges = sizeof(edges) / sizeof(edges[0]), count = n_edges + (quick ? 40 : 1000);
+    unsigned int i, k, grows = 0, reserves = 0, data = 0, checks = 0;
+    unsigned char *orig = calloc( 1, fix->size_of_image ), *fixed = calloc( 1, fix->size_of_image );
+    static const float ones[4] = { 1, 1, 1, 1 };
 
-    assert( image );
+    assert( orig && fixed );
     for (i = 0; i < fix->count; i++)
     {
-        const struct horizon_game_fix_place *place = &fix->places[i];
+        const struct horizon_game_fix_pattern *pattern = pattern_of( i );
+        unsigned int rva = fix->places[i].rva;
 
-        assert( place->size && place->after_size <= place->size && place->rva + place->size <= fix->size_of_image );
+        assert( pattern->size && pattern->after_size <= pattern->size && rva + pattern->size <= fix->size_of_image );
         /* in order, none over another */
-        assert( i + 1 == fix->count || place->rva + place->size <= place[1].rva );
-        memcpy( image + place->rva, place->before, place->size );
+        assert( i + 1 == fix->count || rva + pattern->size <= fix->places[i + 1].rva );
+        memcpy( orig + rva, pattern->before, pattern->size );
+        memcpy( fixed + rva, pattern->before, pattern->size );
+        if (!pattern->after) continue;
+        memcpy( fixed + rva, pattern->after, pattern->after_size );
+        memset( fixed + rva + pattern->after_size, 0xcc, pattern->size - pattern->after_size );
     }
-    memcpy( image + TWO63_RVA, two63, sizeof(two63) );
+    for (i = 0; i < sizeof(old_sites) / sizeof(old_sites[0]); i++)
+    {
+        for (k = 0; k < fix->count; k++) if (fix->places[k].rva == old_sites[i]) break;
+        assert( k < fix->count && pattern_of( k )->after );
+    }
     for (i = 0; i < fix->count; i++)
     {
-        const struct horizon_game_fix_place *place = &fix->places[i];
-        unsigned int src, dst, xmm;
+        const struct horizon_game_fix_pattern *pattern = pattern_of( i );
+        unsigned int rva = fix->places[i].rva, r;
+        struct cpu dry, a, b, start;
+        int mul, cmp;
 
-        if (!place->after) continue;
-        memcpy( image + place->rva, place->after, place->after_size );
-        memset( image + place->rva + place->after_size, 0xcc, place->size - place->after_size );
-        if (place->before[0] == '\xc7')
+        if (!pattern->after)
         {
-            /* the frame: [rbp-24] two 1.0f, [rbp-16] 0, [rbp] xmm6 = 4 x 1.0f, [rbp+16] 0 */
-            static const float ones[4] = { 1, 1, 1, 1 };
-            unsigned char frame_buffer[128] __attribute__((aligned(16)));
-            struct cpu cpu;
-            float half[2];
-
-            memset( &cpu, 0, sizeof(cpu) );
-            memset( frame_buffer, 0x5a, sizeof(frame_buffer) );
-            cpu.image = image;
-            cpu.frame = frame_buffer + 64;
-            cpu.xmm0[0] = cpu.xmm0[1] = 0x1234;
-            assert( run( &cpu, place->rva, place->size ) == place->rva + place->size );
-            memcpy( half, cpu.frame - 24, 8 );
-            assert( half[0] == 1 && half[1] == 1 );
-            for (k = 0; k < 16; k++) assert( !cpu.frame[-16 + (int)k] && !cpu.frame[16 + k] );
-            assert( !memcmp( cpu.frame, ones, 16 ) );
-            assert( !cpu.xmm0[0] && !cpu.xmm0[1] );
-            assert( cpu.frame[-25] == 0x5a && cpu.frame[32] == 0x5a );
-            data++;
+            checks++;
             continue;
         }
-        place_registers( place, &src, &dst, &xmm );
-        assert( xmm == 6 || xmm == 8 || xmm == 9 || xmm == 13 );
+        /* the registers it reads as constants: the multiplier, the reserve's 2^63 */
+        memset( &dry, 0, sizeof(dry) );
+        dry.image = orig;
+        dry.r[5] = FRAME;
+        if (run( &dry, rva, pattern->size ) != rva + pattern->size)
+        {
+            printf( "exe+%#x: the original does not run to its end\n", rva );
+            abort();
+        }
+        mul = dry.mul_src;
+        cmp = dry.cmp_src;
+        if (mul < 0) data++;
+        else if (cmp < 0) grows++;
+        else reserves++;
         for (k = 0; k < count; k++)
         {
-            uint64_t x = k < count - 2000 ? edges[k] : rand64() & 0xffffffff;
-            struct cpu cpu, was;
-            unsigned int r;
-
-            memset( &cpu, 0, sizeof(cpu) );
-            for (r = 0; r < 16; r++) cpu.r[r] = rand64();
-            cpu.r[src] = x;
-            cpu.xmm0[0] = cpu.xmm0[1] = rand64();
-            cpu.image = image;
-            was = cpu;
-            if (run( &cpu, place->rva, place->size ) != place->rva + place->size)
+            memset( &start, 0, sizeof(start) );
+            for (r = 0; r < 16; r++)
             {
-                printf( "exe+%#x: does not end at its end\n", place->rva );
-                abort();
+                start.r[r] = k < n_edges ? edges[k] : rand64() & 0xffffffff;
+                start.x[r][0] = rand64();
+                start.x[r][1] = rand64();
             }
-            if (cpu.r[dst] != (place->size <= 18 ? grow_game( x ) : reserve_game( x )))
+            start.r[5] = FRAME;
+            if (mul >= 0) start.x[mul][0] = bits( 1.5 );
+            if (cmp >= 0) start.x[cmp][0] = bits( 9223372036854775808.0 );
+            if (mul < 0) memcpy( start.x[6], ones, 16 );
+            memset( start.frame, 0x5a, sizeof(start.frame) );
+            a = b = start;
+            a.image = orig;
+            b.image = fixed;
+            if (run( &a, rva, pattern->size ) != rva + pattern->size ||
+                run( &b, rva, pattern->size ) != rva + pattern->size)
             {
-                printf( "exe+%#x: x=%#llx gives %#llx\n", place->rva, (unsigned long long)x,
-                        (unsigned long long)cpu.r[dst] );
+                printf( "exe+%#x: does not end at its end\n", rva );
                 abort();
             }
             for (r = 0; r < 16; r++)
-                if (r != dst && !(r == 0 && place->size > 18)) assert( cpu.r[r] == was.r[r] );
-            if (place->size > 18) assert( !cpu.r[0] );  /* eax = 0, as the reserve left it */
-            assert( !cpu.xmm0[0] && !cpu.xmm0[1] );
-            /* the load the reserve keeps: xmm9 = 2^63 as before */
-            if (memmem( place->before, place->size, "\xf2\x44\x0f\x10\x0d", 5 ))
-                assert( !memcmp( cpu.xmm9, two63, 8 ) );
+                if (a.r[r] != b.r[r] || (r && memcmp( a.x[r], b.x[r], 16 )))
+                {
+                    printf( "exe+%#x: %s%u differs, x=%#llx: %#llx, fixed %#llx\n", rva, r < 16 && a.r[r] != b.r[r] ?
+                            "r" : "xmm", r, (unsigned long long)start.r[0],
+                            (unsigned long long)(a.r[r] != b.r[r] ? a.r[r] : a.x[r][0]),
+                            (unsigned long long)(a.r[r] != b.r[r] ? b.r[r] : b.x[r][0]) );
+                    abort();
+                }
+            if (mul < 0)
+                assert( !memcmp( a.frame, b.frame, sizeof(a.frame) ) && !memcmp( a.x[0], b.x[0], 16 ) );
+            else if ((unsigned char)pattern->after[0] == 0x0f && pattern->after[1] == 0x57)
+                assert( !b.x[0][0] && !b.x[0][1] );
+            else
+                assert( !memcmp( b.x[0], start.x[0], 16 ) );
+            /* every register x: the original's result is the game's formula in C, so the interpreter's doubles
+             * are not what makes both agree */
+            if (mul >= 0 && k < n_edges && edges[k] >= 2)
+            {
+                /* the count is x, or rbp's FRAME when the game counts in rbp */
+                uint64_t (*game)( uint64_t ) = cmp < 0 ? grow_game : reserve_game;
+                for (r = 0; r < 16; r++)
+                    if (a.r[r] != start.r[r] && (a.r[r] == game( edges[k] ) || a.r[r] == game( FRAME ))) break;
+                if (r == 16)
+                {
+                    printf( "exe+%#x: x=%#llx, no register holds the game's formula\n", rva,
+                            (unsigned long long)edges[k] );
+                    abort();
+                }
+            }
         }
-        if (place->size <= 18) grows++;
-        else reserves++;
     }
-    assert( grows == 17 && reserves == 4 && data == 1 );
-    free( image );
-    printf( "table: 17 growths, 4 reserves and the block of 4 x 1.0f run as the game's code\n" );
+    assert( grows + reserves + data == patched_count() && data == 1 && reserves >= 4 && grows >= 17 );
+    free( orig );
+    free( fixed );
+    printf( "table: %u growths, %u reserves, the block of 4 x 1.0f and %u constants: original and fix run the same "
+            "on %u counts each\n", grows, reserves, checks, count );
 }
 
 /* ---- (c) applying it ---- */
@@ -298,7 +503,7 @@ static void make_image( void )
 
     srand( 7 );
     for (i = 0; i < fix->size_of_image; i++) image[i] = (unsigned char)rand();
-    for (i = 0; i < fix->count; i++) memcpy( image + fix->places[i].rva, fix->places[i].before, fix->places[i].size );
+    for (i = 0; i < fix->count; i++) memcpy( image + fix->places[i].rva, pattern_of( i )->before, pattern_of( i )->size );
     memcpy( model, image, fix->size_of_image );
 }
 
@@ -312,37 +517,40 @@ static void untouched( void ) { assert( !memcmp( image, model, fix->size_of_imag
 
 static void test_apply( void )
 {
-    unsigned int i, changed = 0;
+    unsigned int i, p, changed = 0, n = patched_count(), last = fix->places[fix->count - 1].rva;
+    unsigned char *owner;
+    char expect[128];
     int result;
 
     image = malloc( fix->size_of_image );
     model = malloc( fix->size_of_image );
-    assert( image && model );
+    owner = calloc( 1, fix->size_of_image );
+    assert( image && model && owner );
 
-    /* the build: all 22, and outside them nothing */
+    /* the build: all, and outside them nothing */
     make_image();
     result = apply( "Mewgenics.exe", 0x6a9c51e5, 0x1574000, 0, fix->size_of_image );
     printf( "%s\n", line );
     assert( result == HORIZON_GAME_FIX_APPLIED );
-    assert( !strncmp( line, "[GAMEFIX] Mewgenics: 22/22 places patched", 41 ) );
-    for (i = 0; i < fix->size_of_image; i++)
+    snprintf( expect, sizeof(expect), "[GAMEFIX] Mewgenics: %u/%u places patched", n, n );
+    assert( !strncmp( line, expect, strlen( expect ) ) );
+    for (p = 0; p < fix->count; p++)
+        if (pattern_of( p )->after) memset( owner + fix->places[p].rva, 1, pattern_of( p )->size );
+    for (p = 0; p < fix->count; p++)
     {
-        unsigned int p;
+        const struct horizon_game_fix_pattern *pattern = pattern_of( p );
+        unsigned int rva = fix->places[p].rva;
 
-        for (p = 0; p < fix->count; p++)
-            if (fix->places[p].after && i >= fix->places[p].rva && i < fix->places[p].rva + fix->places[p].size) break;
-        if (p == fix->count) assert( image[i] == model[i] );
-        else
+        if (!pattern->after) continue;
+        for (i = 0; i < pattern->size; i++)
         {
-            const struct horizon_game_fix_place *place = &fix->places[p];
-            unsigned int at = i - place->rva;
-            unsigned char want = at < place->after_size ? (unsigned char)place->after[at] : 0xcc;
-
-            assert( image[i] == want );
-            changed += image[i] != model[i];
+            unsigned char want = i < pattern->after_size ? (unsigned char)pattern->after[i] : 0xcc;
+            assert( image[rva + i] == want );
+            changed += image[rva + i] != model[rva + i];
         }
     }
-    assert( changed > 22 * 6 );
+    for (i = 0; i < fix->size_of_image; i++) if (!owner[i]) assert( image[i] == model[i] );
+    assert( changed > n * 3 );
 
     /* the name does not matter, the build does: renamed, still fixed */
     make_image();
@@ -350,29 +558,30 @@ static void test_apply( void )
     assert( memcmp( image, model, fix->size_of_image ) );
 
     /* one byte of any place changed, its first or its last: not one place fixed */
-    for (i = 0; i < fix->count; i++)
+    make_image();
+    for (i = 0; i < fix->count; i += quick ? 13 : 1)
     {
-        const struct horizon_game_fix_place *place = &fix->places[i];
-        unsigned int at[2] = { 0, place->size - 1 }, k;
+        const struct horizon_game_fix_pattern *pattern = pattern_of( i );
+        unsigned int at[2] = { 0, pattern->size - 1 }, k;
 
         for (k = 0; k < 2; k++)
         {
-            char expect[128];
+            unsigned int byte = fix->places[i].rva + at[k];
 
-            make_image();
-            image[place->rva + at[k]] ^= 0x01;
-            model[place->rva + at[k]] ^= 0x01;
+            image[byte] ^= 0x01;
+            model[byte] ^= 0x01;
             assert( apply( "Mewgenics.exe", 0x6a9c51e5, 0x1574000, 0, fix->size_of_image ) == HORIZON_GAME_FIX_REFUSED );
-            untouched();
             snprintf( expect, sizeof(expect), "[GAMEFIX] Mewgenics: not applied: exe+%#x is not what the fix expects",
-                      place->rva );
+                      fix->places[i].rva );
             assert( !strncmp( line, expect, strlen( expect ) ) );
+            untouched();
+            image[byte] ^= 0x01;
+            model[byte] ^= 0x01;
         }
     }
     printf( "%s\n", line );
 
     /* another build: by its name it is said, by anything else nothing */
-    make_image();
     assert( apply( "Mewgenics.exe", 0x6a9c51e6, 0x1574000, 0, fix->size_of_image ) == HORIZON_GAME_FIX_REFUSED );
     untouched();
     printf( "%s\n", line );
@@ -391,12 +600,13 @@ static void test_apply( void )
     printf( "%s\n", line );
     assert( strstr( line, "[GAMEFIX] Mewgenics: not applied: turned off" ) );
 
-    /* a view too short for the last places: nothing read past it, nothing fixed */
-    assert( apply( "Mewgenics.exe", 0x6a9c51e5, 0x1574000, 0, 0xb7ef90 ) == HORIZON_GAME_FIX_REFUSED );
+    /* a view too short for the last place: nothing read past it, nothing fixed */
+    assert( apply( "Mewgenics.exe", 0x6a9c51e5, 0x1574000, 0, last + 1 ) == HORIZON_GAME_FIX_REFUSED );
     untouched();
 
     free( image );
     free( model );
+    free( owner );
     printf( "apply: all or nothing, by the build, off by the switch\n" );
 }
 
@@ -406,7 +616,8 @@ static void test_file( void )
 {
     const char *path = getenv( "WINE_NX_MEWGENICS_EXE" );
     unsigned char *file, *mapped, *copy;
-    unsigned int pe, sections, optional, i, stamp, size, reloc_rva, reloc_size, relocs = 0;
+    unsigned int pe, sections, optional, i, stamp, size, reloc_rva, reloc_size, relocs = 0, n = patched_count();
+    char expect[128];
     FILE *f;
     long length;
 
@@ -459,7 +670,7 @@ static void test_file( void )
             if (!(entry >> 12)) continue;
             relocs++;
             for (p = 0; p < fix->count; p++)
-                assert( at + 8 <= fix->places[p].rva || at >= fix->places[p].rva + fix->places[p].size );
+                assert( at + 8 <= fix->places[p].rva || at >= fix->places[p].rva + pattern_of( p )->size );
         }
         i += block;
     }
@@ -468,15 +679,16 @@ static void test_file( void )
     assert( horizon_game_fix_apply( mapped, size, "Mewgenics.exe", stamp, size, 0, line, sizeof(line) ) ==
             HORIZON_GAME_FIX_APPLIED );
     printf( "the game's file: %s\n", line );
+    snprintf( expect, sizeof(expect), "[GAMEFIX] Mewgenics: %u/%u places patched", n, n );
+    assert( !strncmp( line, expect, strlen( expect ) ) );
     for (i = 0; i < fix->count; i++)
-        if (fix->places[i].after)
+        if (pattern_of( i )->after)
         {
-            memcpy( copy + fix->places[i].rva, fix->places[i].after, fix->places[i].after_size );
-            memset( copy + fix->places[i].rva + fix->places[i].after_size, 0xcc,
-                    fix->places[i].size - fix->places[i].after_size );
+            memcpy( copy + fix->places[i].rva, pattern_of( i )->after, pattern_of( i )->after_size );
+            memset( copy + fix->places[i].rva + pattern_of( i )->after_size, 0xcc,
+                    pattern_of( i )->size - pattern_of( i )->after_size );
         }
     assert( !memcmp( copy, mapped, size ) );
-    assert( !memcmp( mapped + TWO63_RVA, two63, sizeof(two63) ) );
     printf( "the game's file: %u relocations, none in a place\n", relocs );
     free( file );
     free( mapped );
@@ -485,6 +697,9 @@ static void test_file( void )
 
 int main( void )
 {
+    const char *q = getenv( "WINE_NX_GAME_FIX_QUICK" );
+
+    quick = q && q[0] == '1';
     test_arithmetic();
     test_table();
     test_apply();

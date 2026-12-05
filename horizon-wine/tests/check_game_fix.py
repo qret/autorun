@@ -1,17 +1,20 @@
 #!/usr/bin/env python3
 """Game fixes in memory (dlls/ntdll/unix/horizon_game_fix.h,
-Mewgenics' growth factor
-counted in integers in its image after it is mapped, not read from an xmm
-register FEX loses now and then.
+Mewgenics'
+growth factor counted in integers in its image after it is mapped, not read
+from an xmm register FEX loses now and then -- at every place the generator
+(scripts/mewgenics-gamefix-table.py) proves the same.
 
 Builds horizon-wine/tests/game_fix.c against the header, then against
 mutants of it, each of which must fail: the fix applied in part, to another
-build, with a wrong instruction, past the view, or with the switch off. And
+build, with a wrong instruction, at a wrong place, past the view, or with the
+switch off. And
 where it is called: virtual.c's map_image_into_view after the relocations,
 before the protections; the runtime's switch (game-fix=0, game-fix-off.txt)
 set before the game's image is mapped."""
 from pathlib import Path
 import os
+import re
 import subprocess
 import tempfile
 
@@ -84,13 +87,18 @@ result = run('original', header, quick=False)
 print(result.stdout, end='')
 assert result.returncode == 0, result.stdout + result.stderr
 
+first = re.search(r'\{ (0x[0-9a-f]+), (\d+) \},', header)          # the first place of the table
+ones = re.search(r'\{ 0x1140a00, (\d+) \},', header)                # the 4 x 1.0f, checked only
+grow = '"\\x0f\\x57\\xc0\\x48\\x8d\\x34\\x40\\x48\\xd1\\xee\\x0f\\x1f\\x80\\x00\\x00\\x00\\x00" ),'  # rsi = rax * 1.5
+reserve = '\\x33\\xc0\\xeb\\x3a" ),'                                  # the end of a reserve's head: xor eax, eax; jmp
+assert first and ones and grow in header and reserve in header   # the mutants change the first of each
 mutants = {
     # each place fixed as it is checked: a build that differs in one place is fixed in the others
     'not all or nothing': (
-        '            if (place->rva > size || place->size > size - place->rva ||\n'
-        '                memcmp( base + place->rva, place->before, place->size ))\n            {',
-        '            if (place->rva > size || place->size > size - place->rva ||\n'
-        '                memcmp( base + place->rva, place->before, place->size )) continue;\n            if (0)\n            {'),
+        '            if (!pattern || place->rva > size || pattern->size > size - place->rva ||\n'
+        '                memcmp( base + place->rva, pattern->before, pattern->size ))\n            {',
+        '            if (!pattern || place->rva > size || pattern->size > size - place->rva ||\n'
+        '                memcmp( base + place->rva, pattern->before, pattern->size )) continue;\n            if (0)\n            {'),
     # any image whose bytes match is taken for the build
     'no build check': ('        int known = time_date_stamp == fix->time_date_stamp && size_of_image == fix->size_of_image;',
                        '        int known = 1;'),
@@ -98,24 +106,28 @@ mutants = {
                              '        int known = time_date_stamp == fix->time_date_stamp;'),
     # the switch ignored
     'no switch': ('        if (off)\n', '        if (off && 0)\n'),
-    # lea r14, [rax + rax*4]: a wrong factor
-    'wrong replacement: scale': ('"\\x0f\\x57\\xc0\\x4c\\x8d\\x34\\x40\\x49\\xd1\\xee\\x0f\\x1f\\x80\\x00\\x00\\x00\\x00" ),',
-                                 '"\\x0f\\x57\\xc0\\x4c\\x8d\\x34\\x80\\x49\\xd1\\xee\\x0f\\x1f\\x80\\x00\\x00\\x00\\x00" ),'),
-    # shr r14 written as shr rsi: the destination left as it was
-    'wrong replacement: register': ('"\\x0f\\x57\\xc0\\x4c\\x8d\\x34\\x40\\x49\\xd1\\xee\\x0f\\x1f\\x80\\x00\\x00\\x00\\x00" ),',
-                                    '"\\x0f\\x57\\xc0\\x4c\\x8d\\x34\\x40\\x48\\xd1\\xee\\x0f\\x1f\\x80\\x00\\x00\\x00\\x00" ),'),
+    # lea rsi, [rax + rax*4]: a wrong factor
+    'wrong replacement: scale': (grow, grow.replace('\\x34\\x40', '\\x34\\x80')),
+    # shr rsi written as shr rdi: the destination left as it was, another changed
+    'wrong replacement: register': (grow, grow.replace('\\xd1\\xee', '\\xd1\\xef')),
+    # xor ecx, ecx in the nops: a register the original keeps
+    'wrong replacement: clobbers': (grow, grow.replace('\\x0f\\x1f\\x80\\x00\\x00\\x00\\x00', '\\x31\\xc9\\x0f\\x1f\\x40\\x00\\x90')),
     # a reserve's jmp one byte short: into its own int3s
-    'wrong replacement: jump': ('"\\x0f\\x57\\xc0\\x4c\\x8d\\x34\\x49\\x49\\xd1\\xee\\x33\\xc0\\xeb\\x3a" ),',
-                                '"\\x0f\\x57\\xc0\\x4c\\x8d\\x34\\x49\\x49\\xd1\\xee\\x33\\xc0\\xeb\\x39" ),'),
-    # the constant the block of 4 x 1.0f reads not checked
-    'constant not checked': ('    GAME_FIX_CHECK( 0x1140a00, ', '    GAME_FIX_CHECK( 0x1140a10, '),
+    'wrong replacement: jump': (reserve, reserve.replace('\\xeb\\x3a', '\\xeb\\x39')),
+    # a reserve without its xor eax, eax: rax left as it came, the game adds it
+    'wrong replacement: no eax = 0': (reserve, reserve.replace('\\x33\\xc0', '\\x90\\x90')),
+    # the constant the block of 4 x 1.0f reads not checked (and not in the image the test runs)
+    'constant not checked': (ones.group(0), ones.group(0).replace('0x1140a00', '0x1140a10')),
+    # a place one byte off, or with another place's pattern: the game's file does not take it
+    'place moved': (first.group(0), '{ %#x, %s },' % (int(first.group(1), 16) + 1, first.group(2))),
+    'place with another pattern': (first.group(0), '{ %s, %d },' % (first.group(1), int(first.group(2)) + 1)),
+    'pattern out of the table': (first.group(0), '{ %s, 9999 },' % first.group(1)),
     # the rest of a place left as it was, not int3
-    'no int3 fill': ('            memset( base + place->rva + place->after_size, 0xcc, place->size - place->after_size );\n', ''),
+    'no int3 fill': ('            memset( at + pattern->after_size, 0xcc, pattern->size - pattern->after_size );\n', ''),
     # a place past the view read and written
-    'no view check': ('            if (place->rva > size || place->size > size - place->rva ||\n                memcmp(',
-                      '            if ((void)size,\n                memcmp('),
+    'no view check': ('            if (!pattern || place->rva > size || pattern->size > size - place->rva ||\n                memcmp(',
+                      '            if (!pattern || ((void)size, 0) ||\n                memcmp('),
 }
-
 failed = []
 for name, (old, new) in mutants.items():
     assert header.count(old) >= 1, name

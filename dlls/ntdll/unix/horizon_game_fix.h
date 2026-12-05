@@ -1,34 +1,40 @@
 /*
- * Game fixes in memory: a few
- * instructions of a known game's image changed after it is mapped and
- * relocated, before its protections are set and before any of its code has
- * run (virtual.c, map_image_into_view). The file on the card is never
- * touched; FEX translates the changed code from the start, so nothing it
- * cached has to go.
+ * Game fixes in memory
+ * instructions of a known game's image changed
+ * after it is mapped and relocated, before its protections are set and before
+ * any of its code has run (virtual.c, map_image_into_view). The file on the
+ * card is never touched; FEX translates the changed code from the start, so
+ * nothing it cached has to go.
  *
  * Mewgenics grows its arrays to the capacity times 1.5, a double it loads
- * into a callee-saved xmm register once before its loops (xmm6, xmm8, xmm9 or
- * xmm13) and multiplies by at each growth: cvtsi2sd, mulsd, cvttsd2si. Under
- * FEX that register comes back now and then as 0 or garbage (the
- * cause still unknown): an array "grown" to 2 that the game then writes past,
- * or a reserve of gigabytes. The capacity is a 32-bit count, zero-extended,
- * so 1.5x is exact in a double and far below 2^63, and trunc(1.5x) is
- * (3x) >> 1 for every such x: lea d, [s + s*2]; shr d, 1 gives the same
- * 64-bit result bit for bit without reading the register at all. The
- * reserves' unsigned conversion (test, js, the 2^63 compare) never takes its
- * other paths for such an x, so the whole block becomes the same two
- * instructions, eax = 0 as it left it, and a jmp past the rest. One block
- * writes 4 x 1.0f kept in xmm6 into an object; it takes them from .rdata now.
- * What follows each place writes the flags before it reads them, nothing
- * jumps into a place, no relocation lies in one.
+ * into a callee-saved xmm register once before its loops and multiplies by at
+ * each growth: cvtsi2sd, mulsd, cvttsd2si. Under FEX that register comes back
+ * now and then as 0 or garbage (the cause still unknown): an array
+ * "grown" to 2 that the game then writes past, or a reserve of gigabytes.
+ * Where the count is a 32-bit value, zero-extended, 1.5x is exact in a double
+ * and far below 2^63, and trunc(1.5x) is (3x) >> 1 for every such x:
+ * lea d, [s + s*2]; shr d, 1 gives the same 64-bit result bit for bit
+ * without reading the register at all. The reserves' unsigned conversion
+ * (test, js, the 2^63 compare) never takes its other paths for such an x, so
+ * the whole block becomes the same two instructions, eax = 0 as it left it,
+ * and a jmp past the rest. One block writes 4 x 1.0f kept in xmm6 into an
+ * object; it takes them from .rdata now.
+ *
+ * The first version fixed the 22 places of the four functions seen crashing; the next every one
+ * of the game's places of that shape that a program proves the same
+ * (scripts/mewgenics-gamefix-table.py, which writes the table below): the
+ * multiplier holds 1.5 on every path to it, the count is below 2^32 on every
+ * path, nothing jumps into a place, no relocation lies in one, no place is in
+ * a prolog or in a function that can resume after a catch, and after each
+ * place the flags and xmm0, the only state the replacement leaves different,
+ * are written before anything reads them. Places where one of these is not
+ * proven are left as they are (the program's report says why). Each place is
+ * an rva and a pattern: the bytes it holds and the bytes it gets.
  *
  * All or nothing: the image must have the build's TimeDateStamp and
  * SizeOfImage, and every place, and every byte checked only, must hold what
  * the table says it held, or not one byte is changed and the log says why.
- * The places are relative to the image's base, wherever it was mapped. The
- * table was made from the game's file with each place's pattern, registers,
- * jump targets and relocations checked, and the changed copy read back by a
- * disassembler.
+ * The places are relative to the image's base, wherever it was mapped.
  */
 
 #ifndef __WINE_HORIZON_GAME_FIX_H
@@ -38,128 +44,515 @@
 #include <string.h>
 #include <strings.h>
 
-struct horizon_game_fix_place
+struct horizon_game_fix_pattern
 {
-    unsigned int rva;           /* from the image's base */
     unsigned int size;          /* bytes checked */
     unsigned int after_size;    /* bytes written; the rest of the place becomes int3, never reached */
     const char  *before;
     const char  *after;         /* NULL: checked only */
 };
 
-#define GAME_FIX_PLACE( rva, before, after ) { rva, sizeof(before) - 1, sizeof(after) - 1, before, after }
-#define GAME_FIX_CHECK( rva, before ) { rva, sizeof(before) - 1, 0, before, NULL }
+struct horizon_game_fix_place
+{
+    unsigned int rva;           /* from the image's base */
+    unsigned int pattern;       /* in the fix's patterns */
+};
 
-/* Mewgenics.exe, SHA-256 4127cd6a...77ea: in 0x140a2f900 (meshes, both
- * branches), 0x140a57720, 0x140a57a50 and 0x140b7ea60 */
+#define GAME_FIX_PATTERN( before, after ) { sizeof(before) - 1, sizeof(after) - 1, before, after }
+#define GAME_FIX_CHECK( before ) { sizeof(before) - 1, 0, before, NULL }
+
+/* Mewgenics.exe: every growth by an xmm register proven the same in integers,
+ * the block of 4 x 1.0f, and the constant it reads, checked only */
+/* BEGIN generated by scripts/mewgenics-gamefix-table.py from Mewgenics.exe (TimeDateStamp 0x6a9c51e5,
+ * SHA-256 4127cd6a792ae528bca6f65a8873dd61789591937d87656c2b586a5e30eb77ea): 1013 places, 105 patterns; do not edit */
+static const struct horizon_game_fix_pattern horizon_game_fix_mewgenics_patterns[] =
+{
+    /* 0: grow: rsi = rax * 1.5 (xmm6); 113 places */
+    GAME_FIX_PATTERN( "\x0f\x57\xc0\xf2\x48\x0f\x2a\xc0\xf2\x0f\x59\xc6\xf2\x48\x0f\x2c\xf0",
+                      "\x0f\x57\xc0\x48\x8d\x34\x40\x48\xd1\xee\x0f\x1f\x80\x00\x00\x00\x00" ),
+    /* 1: grow: rdx = rax * 1.5 (xmm6); 71 places */
+    GAME_FIX_PATTERN( "\x0f\x57\xc0\xf2\x48\x0f\x2a\xc0\xf2\x0f\x59\xc6\xf2\x48\x0f\x2c\xd0",
+                      "\x0f\x57\xc0\x48\x8d\x14\x40\x48\xd1\xea\x0f\x1f\x80\x00\x00\x00\x00" ),
+    /* 2: grow: rbx = rax * 1.5 (xmm9); 14 places */
+    GAME_FIX_PATTERN( "\x0f\x57\xc0\xf2\x48\x0f\x2a\xc0\xf2\x41\x0f\x59\xc1\xf2\x48\x0f\x2c\xd8",
+                      "\x0f\x57\xc0\x48\x8d\x1c\x40\x48\xd1\xeb\x0f\x1f\x84\x00\x00\x00\x00\x00" ),
+    /* 3: grow: rbx = rax * 1.5 (xmm6); 99 places */
+    GAME_FIX_PATTERN( "\x0f\x57\xc0\xf2\x48\x0f\x2a\xc0\xf2\x0f\x59\xc6\xf2\x48\x0f\x2c\xd8",
+                      "\x0f\x57\xc0\x48\x8d\x1c\x40\x48\xd1\xeb\x0f\x1f\x80\x00\x00\x00\x00" ),
+    /* 4: grow: r14 = rax * 1.5 (xmm6); 52 places */
+    GAME_FIX_PATTERN( "\x0f\x57\xc0\xf2\x48\x0f\x2a\xc0\xf2\x0f\x59\xc6\xf2\x4c\x0f\x2c\xf0",
+                      "\x0f\x57\xc0\x4c\x8d\x34\x40\x49\xd1\xee\x0f\x1f\x80\x00\x00\x00\x00" ),
+    /* 5: grow: rdi = rax * 1.5 (xmm6); 182 places */
+    GAME_FIX_PATTERN( "\x0f\x57\xc0\xf2\x48\x0f\x2a\xc0\xf2\x0f\x59\xc6\xf2\x48\x0f\x2c\xf8",
+                      "\x0f\x57\xc0\x48\x8d\x3c\x40\x48\xd1\xef\x0f\x1f\x80\x00\x00\x00\x00" ),
+    /* 6: grow: r15 = rax * 1.5 (xmm6); 21 places */
+    GAME_FIX_PATTERN( "\x0f\x57\xc0\xf2\x48\x0f\x2a\xc0\xf2\x0f\x59\xc6\xf2\x4c\x0f\x2c\xf8",
+                      "\x0f\x57\xc0\x4c\x8d\x3c\x40\x49\xd1\xef\x0f\x1f\x80\x00\x00\x00\x00" ),
+    /* 7: grow: rdx = rcx * 1.5 (xmm6); 50 places */
+    GAME_FIX_PATTERN( "\x0f\x57\xc0\xf2\x48\x0f\x2a\xc1\xf2\x0f\x59\xc6\xf2\x48\x0f\x2c\xd0",
+                      "\x0f\x57\xc0\x48\x8d\x14\x49\x48\xd1\xea\x0f\x1f\x80\x00\x00\x00\x00" ),
+    /* 8: grow: rdx = rcx * 1.5 (xmm8); 3 places */
+    GAME_FIX_PATTERN( "\x0f\x57\xc0\xf2\x48\x0f\x2a\xc1\xf2\x41\x0f\x59\xc0\xf2\x48\x0f\x2c\xd0",
+                      "\x0f\x57\xc0\x48\x8d\x14\x49\x48\xd1\xea\x0f\x1f\x84\x00\x00\x00\x00\x00" ),
+    /* 9: grow: r14 = rax * 1.5 (xmm10); 2 places */
+    GAME_FIX_PATTERN( "\x0f\x57\xc0\xf2\x48\x0f\x2a\xc0\xf2\x41\x0f\x59\xc2\xf2\x4c\x0f\x2c\xf0",
+                      "\x0f\x57\xc0\x4c\x8d\x34\x40\x49\xd1\xee\x0f\x1f\x84\x00\x00\x00\x00\x00" ),
+    /* 10: grow: r15 = rax * 1.5 (xmm10); 1 place */
+    GAME_FIX_PATTERN( "\x0f\x57\xc0\xf2\x48\x0f\x2a\xc0\xf2\x41\x0f\x59\xc2\xf2\x4c\x0f\x2c\xf8",
+                      "\x0f\x57\xc0\x4c\x8d\x3c\x40\x49\xd1\xef\x0f\x1f\x84\x00\x00\x00\x00\x00" ),
+    /* 11: grow: rdx = rcx * 1.5 (xmm9); 1 place */
+    GAME_FIX_PATTERN( "\x0f\x57\xc0\xf2\x48\x0f\x2a\xc1\x49\x8b\xce\xf2\x41\x0f\x59\xc1\xf2\x48\x0f\x2c\xd0",
+                      "\x0f\x57\xc0\x48\x8d\x14\x49\x48\xd1\xea\x49\x8b\xce\x0f\x1f\x84\x00\x00\x00\x00\x00" ),
+    /* 12: grow: rdx = rax * 1.5 (xmm6); 42 places */
+    GAME_FIX_PATTERN( "\xf2\x48\x0f\x2a\xc0\xf2\x0f\x59\xc6\xf2\x48\x0f\x2c\xd0",
+                      "\x48\x8d\x14\x40\x48\xd1\xea\x0f\x1f\x80\x00\x00\x00\x00" ),
+    /* 13: grow: rdx = rcx * 1.5 (xmm6); 1 place */
+    GAME_FIX_PATTERN( "\xf2\x48\x0f\x2a\xc1\x48\x8b\xcf\xf2\x0f\x59\xc6\xf2\x48\x0f\x2c\xd0",
+                      "\x48\x8d\x14\x49\x48\xd1\xea\x48\x8b\xcf\x0f\x1f\x80\x00\x00\x00\x00" ),
+    /* 14: grow: rax = rax * 1.5 (xmm6); 5 places */
+    GAME_FIX_PATTERN( "\x0f\x57\xc0\xf2\x48\x0f\x2a\xc0\xf2\x0f\x59\xc6\xf2\x48\x0f\x2c\xc0",
+                      "\x0f\x57\xc0\x48\x8d\x04\x40\x48\xd1\xe8\x0f\x1f\x80\x00\x00\x00\x00" ),
+    /* 15: grow: rsi = rcx * 1.5 (xmm6); 4 places */
+    GAME_FIX_PATTERN( "\x0f\x57\xc0\xf2\x48\x0f\x2a\xc1\xf2\x0f\x59\xc6\xf2\x48\x0f\x2c\xf0",
+                      "\x0f\x57\xc0\x48\x8d\x34\x49\x48\xd1\xee\x0f\x1f\x80\x00\x00\x00\x00" ),
+    /* 16: grow: rdi = rax * 1.5 (xmm8); 31 places */
+    GAME_FIX_PATTERN( "\x0f\x57\xc0\xf2\x48\x0f\x2a\xc0\xf2\x41\x0f\x59\xc0\xf2\x48\x0f\x2c\xf8",
+                      "\x0f\x57\xc0\x48\x8d\x3c\x40\x48\xd1\xef\x0f\x1f\x84\x00\x00\x00\x00\x00" ),
+    /* 17: grow: rdi = rcx * 1.5 (xmm6); 23 places */
+    GAME_FIX_PATTERN( "\x0f\x57\xc0\xf2\x48\x0f\x2a\xc1\xf2\x0f\x59\xc6\xf2\x48\x0f\x2c\xf8",
+                      "\x0f\x57\xc0\x48\x8d\x3c\x49\x48\xd1\xef\x0f\x1f\x80\x00\x00\x00\x00" ),
+    /* 18: grow: rbx = rax * 1.5 (xmm10); 7 places */
+    GAME_FIX_PATTERN( "\x0f\x57\xc0\xf2\x48\x0f\x2a\xc0\xf2\x41\x0f\x59\xc2\xf2\x48\x0f\x2c\xd8",
+                      "\x0f\x57\xc0\x48\x8d\x1c\x40\x48\xd1\xeb\x0f\x1f\x84\x00\x00\x00\x00\x00" ),
+    /* 19: grow: r15 = rax * 1.5 (xmm7); 1 place */
+    GAME_FIX_PATTERN( "\x0f\x57\xc0\xf2\x48\x0f\x2a\xc0\xf2\x0f\x59\xc7\xf2\x4c\x0f\x2c\xf8",
+                      "\x0f\x57\xc0\x4c\x8d\x3c\x40\x49\xd1\xef\x0f\x1f\x80\x00\x00\x00\x00" ),
+    /* 20: grow: r14 = rax * 1.5 (xmm12); 2 places */
+    GAME_FIX_PATTERN( "\x0f\x57\xc0\xf2\x48\x0f\x2a\xc0\xf2\x41\x0f\x59\xc4\xf2\x4c\x0f\x2c\xf0",
+                      "\x0f\x57\xc0\x4c\x8d\x34\x40\x49\xd1\xee\x0f\x1f\x84\x00\x00\x00\x00\x00" ),
+    /* 21: grow: r12 = rax * 1.5 (xmm6); 10 places */
+    GAME_FIX_PATTERN( "\x0f\x57\xc0\xf2\x48\x0f\x2a\xc0\xf2\x0f\x59\xc6\xf2\x4c\x0f\x2c\xe0",
+                      "\x0f\x57\xc0\x4c\x8d\x24\x40\x49\xd1\xec\x0f\x1f\x80\x00\x00\x00\x00" ),
+    /* 22: grow: rdx = rax * 1.5 (xmm7); 2 places */
+    GAME_FIX_PATTERN( "\x0f\x57\xc0\xf2\x48\x0f\x2a\xc0\xf2\x0f\x59\xc7\xf2\x48\x0f\x2c\xd0",
+                      "\x0f\x57\xc0\x48\x8d\x14\x40\x48\xd1\xea\x0f\x1f\x80\x00\x00\x00\x00" ),
+    /* 23: grow: r13 = rax * 1.5 (xmm6); 6 places */
+    GAME_FIX_PATTERN( "\x0f\x57\xc0\xf2\x48\x0f\x2a\xc0\xf2\x0f\x59\xc6\xf2\x4c\x0f\x2c\xe8",
+                      "\x0f\x57\xc0\x4c\x8d\x2c\x40\x49\xd1\xed\x0f\x1f\x80\x00\x00\x00\x00" ),
+    /* 24: grow: rdi = rax * 1.5 (xmm7); 5 places */
+    GAME_FIX_PATTERN( "\x0f\x57\xc0\xf2\x48\x0f\x2a\xc0\xf2\x0f\x59\xc7\xf2\x48\x0f\x2c\xf8",
+                      "\x0f\x57\xc0\x48\x8d\x3c\x40\x48\xd1\xef\x0f\x1f\x80\x00\x00\x00\x00" ),
+    /* 25: grow: rdx = r9 * 1.5 (xmm6); 1 place */
+    GAME_FIX_PATTERN( "\xf2\x49\x0f\x2a\xc1\xf2\x0f\x59\xc6\xf2\x48\x0f\x2c\xd0",
+                      "\x4b\x8d\x14\x49\x48\xd1\xea\x0f\x1f\x80\x00\x00\x00\x00" ),
+    /* 26: grow: rdx = r8 * 1.5 (xmm6); 1 place */
+    GAME_FIX_PATTERN( "\xf2\x49\x0f\x2a\xc0\xf2\x0f\x59\xc6\xf2\x48\x0f\x2c\xd0",
+                      "\x4b\x8d\x14\x40\x48\xd1\xea\x0f\x1f\x80\x00\x00\x00\x00" ),
+    /* 27: grow: rdx = rax * 1.5 (xmm6); 7 places */
+    GAME_FIX_PATTERN( "\x0f\x57\xc0\xf2\x48\x0f\x2a\xc0\xb8\x02\x00\x00\x00\xf2\x0f\x59\xc6\xf2\x48\x0f\x2c\xd0",
+                      "\x0f\x57\xc0\x48\x8d\x14\x40\x48\xd1\xea\xb8\x02\x00\x00\x00\x0f\x1f\x80\x00\x00\x00\x00" ),
+    /* 28: grow: rdx = rcx * 1.5 (xmm6); 1 place */
+    GAME_FIX_PATTERN( "\x0f\x57\xc0\xf2\x48\x0f\x2a\xc1\x48\x8b\xce\xf2\x0f\x59\xc6\xf2\x48\x0f\x2c\xd0",
+                      "\x0f\x57\xc0\x48\x8d\x14\x49\x48\xd1\xea\x48\x8b\xce\x0f\x1f\x80\x00\x00\x00\x00" ),
+    /* 29: grow: rdx = rdx * 1.5 (xmm6); 1 place */
+    GAME_FIX_PATTERN( "\xf2\x48\x0f\x2a\xc2\xf2\x0f\x59\xc6\xf2\x48\x0f\x2c\xd0",
+                      "\x48\x8d\x14\x52\x48\xd1\xea\x0f\x1f\x80\x00\x00\x00\x00" ),
+    /* 30: grow: rdx = r9 * 1.5 (xmm6); 2 places */
+    GAME_FIX_PATTERN( "\x0f\x57\xc0\xf2\x49\x0f\x2a\xc1\xf2\x0f\x59\xc6\xf2\x48\x0f\x2c\xd0",
+                      "\x0f\x57\xc0\x4b\x8d\x14\x49\x48\xd1\xea\x0f\x1f\x80\x00\x00\x00\x00" ),
+    /* 31: grow: rbp = rax * 1.5 (xmm6); 56 places */
+    GAME_FIX_PATTERN( "\x0f\x57\xc0\xf2\x48\x0f\x2a\xc0\xf2\x0f\x59\xc6\xf2\x48\x0f\x2c\xe8",
+                      "\x0f\x57\xc0\x48\x8d\x2c\x40\x48\xd1\xed\x0f\x1f\x80\x00\x00\x00\x00" ),
+    /* 32: grow: rbx = rcx * 1.5 (xmm6); 29 places */
+    GAME_FIX_PATTERN( "\x0f\x57\xc0\xf2\x48\x0f\x2a\xc1\xf2\x0f\x59\xc6\xf2\x48\x0f\x2c\xd8",
+                      "\x0f\x57\xc0\x48\x8d\x1c\x49\x48\xd1\xeb\x0f\x1f\x80\x00\x00\x00\x00" ),
+    /* 33: grow: rax = rcx * 1.5 (xmm10); 2 places */
+    GAME_FIX_PATTERN( "\x0f\x57\xc0\xf2\x48\x0f\x2a\xc1\xf2\x41\x0f\x59\xc2\xf2\x48\x0f\x2c\xc0",
+                      "\x0f\x57\xc0\x48\x8d\x04\x49\x48\xd1\xe8\x0f\x1f\x84\x00\x00\x00\x00\x00" ),
+    /* 34: grow: rax = rax * 1.5 (xmm10); 2 places */
+    GAME_FIX_PATTERN( "\x0f\x57\xc0\xf2\x48\x0f\x2a\xc0\xf2\x41\x0f\x59\xc2\xf2\x48\x0f\x2c\xc0",
+                      "\x0f\x57\xc0\x48\x8d\x04\x40\x48\xd1\xe8\x0f\x1f\x84\x00\x00\x00\x00\x00" ),
+    /* 35: grow: rdx = rcx * 1.5 (xmm6); 8 places */
+    GAME_FIX_PATTERN( "\x0f\x57\xc0\xf2\x48\x0f\x2a\xc1\x48\x8b\xcb\xf2\x0f\x59\xc6\xf2\x48\x0f\x2c\xd0",
+                      "\x0f\x57\xc0\x48\x8d\x14\x49\x48\xd1\xea\x48\x8b\xcb\x0f\x1f\x80\x00\x00\x00\x00" ),
+    /* 36: grow: rdx = r14 * 1.5 (xmm11); 1 place */
+    GAME_FIX_PATTERN( "\x0f\x57\xc0\xf2\x49\x0f\x2a\xc6\xf2\x41\x0f\x59\xc3\xf2\x48\x0f\x2c\xd0",
+                      "\x0f\x57\xc0\x4b\x8d\x14\x76\x48\xd1\xea\x0f\x1f\x84\x00\x00\x00\x00\x00" ),
+    /* 37: grow: r12 = rax * 1.5 (xmm10); 1 place */
+    GAME_FIX_PATTERN( "\x0f\x57\xc0\xf2\x48\x0f\x2a\xc0\xf2\x41\x0f\x59\xc2\xf2\x4c\x0f\x2c\xe0",
+                      "\x0f\x57\xc0\x4c\x8d\x24\x40\x49\xd1\xec\x0f\x1f\x84\x00\x00\x00\x00\x00" ),
+    /* 38: grow: rbx = rax * 1.5 (xmm12); 3 places */
+    GAME_FIX_PATTERN( "\x0f\x57\xc0\xf2\x48\x0f\x2a\xc0\xf2\x41\x0f\x59\xc4\xf2\x48\x0f\x2c\xd8",
+                      "\x0f\x57\xc0\x48\x8d\x1c\x40\x48\xd1\xeb\x0f\x1f\x84\x00\x00\x00\x00\x00" ),
+    /* 39: grow: rsi = rax * 1.5 (xmm12); 1 place */
+    GAME_FIX_PATTERN( "\x0f\x57\xc0\xf2\x48\x0f\x2a\xc0\xf2\x41\x0f\x59\xc4\xf2\x48\x0f\x2c\xf0",
+                      "\x0f\x57\xc0\x48\x8d\x34\x40\x48\xd1\xee\x0f\x1f\x84\x00\x00\x00\x00\x00" ),
+    /* 40: grow: r15 = rax * 1.5 (xmm8); 1 place */
+    GAME_FIX_PATTERN( "\x0f\x57\xc0\xf2\x48\x0f\x2a\xc0\xf2\x41\x0f\x59\xc0\xf2\x4c\x0f\x2c\xf8",
+                      "\x0f\x57\xc0\x4c\x8d\x3c\x40\x49\xd1\xef\x0f\x1f\x84\x00\x00\x00\x00\x00" ),
+    /* 41: grow: rdx = rax * 1.5 (xmm8); 10 places */
+    GAME_FIX_PATTERN( "\x0f\x57\xc0\xf2\x48\x0f\x2a\xc0\xf2\x41\x0f\x59\xc0\xf2\x48\x0f\x2c\xd0",
+                      "\x0f\x57\xc0\x48\x8d\x14\x40\x48\xd1\xea\x0f\x1f\x84\x00\x00\x00\x00\x00" ),
+    /* 42: grow: rdx = r14 * 1.5 (xmm8); 1 place */
+    GAME_FIX_PATTERN( "\x0f\x57\xc0\xf2\x49\x0f\x2a\xc6\xf2\x41\x0f\x59\xc0\xf2\x48\x0f\x2c\xd0",
+                      "\x0f\x57\xc0\x4b\x8d\x14\x76\x48\xd1\xea\x0f\x1f\x84\x00\x00\x00\x00\x00" ),
+    /* 43: grow: rdx = r12 * 1.5 (xmm8); 1 place */
+    GAME_FIX_PATTERN( "\x0f\x57\xc0\xf2\x49\x0f\x2a\xc4\xf2\x41\x0f\x59\xc0\xf2\x48\x0f\x2c\xd0",
+                      "\x0f\x57\xc0\x4b\x8d\x14\x64\x48\xd1\xea\x0f\x1f\x84\x00\x00\x00\x00\x00" ),
+    /* 44: grow: rdx = r9 * 1.5 (xmm8); 1 place */
+    GAME_FIX_PATTERN( "\x0f\x57\xc0\xf2\x49\x0f\x2a\xc1\xf2\x41\x0f\x59\xc0\xf2\x48\x0f\x2c\xd0",
+                      "\x0f\x57\xc0\x4b\x8d\x14\x49\x48\xd1\xea\x0f\x1f\x84\x00\x00\x00\x00\x00" ),
+    /* 45: grow: rdx = rcx * 1.5 (xmm13); 3 places */
+    GAME_FIX_PATTERN( "\x0f\x57\xc0\xf2\x48\x0f\x2a\xc1\xf2\x41\x0f\x59\xc5\xf2\x48\x0f\x2c\xd0",
+                      "\x0f\x57\xc0\x48\x8d\x14\x49\x48\xd1\xea\x0f\x1f\x84\x00\x00\x00\x00\x00" ),
+    /* 46: grow: rdx = rcx * 1.5 (xmm7); 3 places */
+    GAME_FIX_PATTERN( "\x0f\x57\xc0\xf2\x48\x0f\x2a\xc1\xf2\x0f\x59\xc7\xf2\x48\x0f\x2c\xd0",
+                      "\x0f\x57\xc0\x48\x8d\x14\x49\x48\xd1\xea\x0f\x1f\x80\x00\x00\x00\x00" ),
+    /* 47: grow: rdx = rcx * 1.5 (xmm6); 2 places */
+    GAME_FIX_PATTERN( "\x0f\x57\xc0\xf2\x48\x0f\x2a\xc1\x48\x8b\xcf\xf2\x0f\x59\xc6\xf2\x48\x0f\x2c\xd0",
+                      "\x0f\x57\xc0\x48\x8d\x14\x49\x48\xd1\xea\x48\x8b\xcf\x0f\x1f\x80\x00\x00\x00\x00" ),
+    /* 48: grow: rdi = rax * 1.5 (xmm13); 3 places */
+    GAME_FIX_PATTERN( "\x0f\x57\xc0\xf2\x48\x0f\x2a\xc0\xf2\x41\x0f\x59\xc5\xf2\x48\x0f\x2c\xf8",
+                      "\x0f\x57\xc0\x48\x8d\x3c\x40\x48\xd1\xef\x0f\x1f\x84\x00\x00\x00\x00\x00" ),
+    /* 49: grow: r14 = rax * 1.5 (xmm13); 4 places */
+    GAME_FIX_PATTERN( "\x0f\x57\xc0\xf2\x48\x0f\x2a\xc0\xf2\x41\x0f\x59\xc5\xf2\x4c\x0f\x2c\xf0",
+                      "\x0f\x57\xc0\x4c\x8d\x34\x40\x49\xd1\xee\x0f\x1f\x84\x00\x00\x00\x00\x00" ),
+    /* 50: grow: rbx = rax * 1.5 (xmm13); 3 places */
+    GAME_FIX_PATTERN( "\x0f\x57\xc0\xf2\x48\x0f\x2a\xc0\xf2\x41\x0f\x59\xc5\xf2\x48\x0f\x2c\xd8",
+                      "\x0f\x57\xc0\x48\x8d\x1c\x40\x48\xd1\xeb\x0f\x1f\x84\x00\x00\x00\x00\x00" ),
+    /* 51: grow: rsi = rax * 1.5 (xmm13); 4 places */
+    GAME_FIX_PATTERN( "\x0f\x57\xc0\xf2\x48\x0f\x2a\xc0\xf2\x41\x0f\x59\xc5\xf2\x48\x0f\x2c\xf0",
+                      "\x0f\x57\xc0\x48\x8d\x34\x40\x48\xd1\xee\x0f\x1f\x84\x00\x00\x00\x00\x00" ),
+    /* 52: grow: rdx = rax * 1.5 (xmm9); 9 places */
+    GAME_FIX_PATTERN( "\x0f\x57\xc0\xf2\x48\x0f\x2a\xc0\xf2\x41\x0f\x59\xc1\xf2\x48\x0f\x2c\xd0",
+                      "\x0f\x57\xc0\x48\x8d\x14\x40\x48\xd1\xea\x0f\x1f\x84\x00\x00\x00\x00\x00" ),
+    /* 53: grow: rdx = rdx * 1.5 (xmm9); 1 place */
+    GAME_FIX_PATTERN( "\x0f\x57\xc0\xf2\x48\x0f\x2a\xc2\xf2\x41\x0f\x59\xc1\xf2\x48\x0f\x2c\xd0",
+                      "\x0f\x57\xc0\x48\x8d\x14\x52\x48\xd1\xea\x0f\x1f\x84\x00\x00\x00\x00\x00" ),
+    /* 54: grow: rdx = rcx * 1.5 (xmm9); 1 place */
+    GAME_FIX_PATTERN( "\x0f\x57\xc0\xf2\x48\x0f\x2a\xc1\x48\x8b\xce\xf2\x41\x0f\x59\xc1\xf2\x48\x0f\x2c\xd0",
+                      "\x0f\x57\xc0\x48\x8d\x14\x49\x48\xd1\xea\x48\x8b\xce\x0f\x1f\x84\x00\x00\x00\x00\x00" ),
+    /* 55: grow: rsi = rax * 1.5 (xmm8); 1 place */
+    GAME_FIX_PATTERN( "\x0f\x57\xc0\xf2\x48\x0f\x2a\xc0\xf2\x41\x0f\x59\xc0\xf2\x48\x0f\x2c\xf0",
+                      "\x0f\x57\xc0\x48\x8d\x34\x40\x48\xd1\xee\x0f\x1f\x84\x00\x00\x00\x00\x00" ),
+    /* 56: grow: rdx = rcx * 1.5 (xmm13); 1 place */
+    GAME_FIX_PATTERN( "\x0f\x57\xc0\xf2\x48\x0f\x2a\xc1\x48\x8b\xcf\xf2\x41\x0f\x59\xc5\xf2\x48\x0f\x2c\xd0",
+                      "\x0f\x57\xc0\x48\x8d\x14\x49\x48\xd1\xea\x48\x8b\xcf\x0f\x1f\x84\x00\x00\x00\x00\x00" ),
+    /* 57: grow: rdx = rax * 1.5 (xmm13); 2 places */
+    GAME_FIX_PATTERN( "\x0f\x57\xc0\xf2\x48\x0f\x2a\xc0\xf2\x41\x0f\x59\xc5\xf2\x48\x0f\x2c\xd0",
+                      "\x0f\x57\xc0\x48\x8d\x14\x40\x48\xd1\xea\x0f\x1f\x84\x00\x00\x00\x00\x00" ),
+    /* 58: grow: rbx = rax * 1.5 (xmm8); 8 places */
+    GAME_FIX_PATTERN( "\x0f\x57\xc0\xf2\x48\x0f\x2a\xc0\xf2\x41\x0f\x59\xc0\xf2\x48\x0f\x2c\xd8",
+                      "\x0f\x57\xc0\x48\x8d\x1c\x40\x48\xd1\xeb\x0f\x1f\x84\x00\x00\x00\x00\x00" ),
+    /* 59: grow: r15 = rax * 1.5 (xmm9); 2 places */
+    GAME_FIX_PATTERN( "\x0f\x57\xc0\xf2\x48\x0f\x2a\xc0\xf2\x41\x0f\x59\xc1\xf2\x4c\x0f\x2c\xf8",
+                      "\x0f\x57\xc0\x4c\x8d\x3c\x40\x49\xd1\xef\x0f\x1f\x84\x00\x00\x00\x00\x00" ),
+    /* 60: grow: rdx = r14 * 1.5 (xmm6); 1 place */
+    GAME_FIX_PATTERN( "\x0f\x57\xc0\xf2\x49\x0f\x2a\xc6\xf2\x0f\x59\xc6\xf2\x48\x0f\x2c\xd0",
+                      "\x0f\x57\xc0\x4b\x8d\x14\x76\x48\xd1\xea\x0f\x1f\x80\x00\x00\x00\x00" ),
+    /* 61: grow: rax = rax * 1.5 (xmm8); 2 places */
+    GAME_FIX_PATTERN( "\x0f\x57\xc0\xf2\x48\x0f\x2a\xc0\xf2\x41\x0f\x59\xc0\xf2\x48\x0f\x2c\xc0",
+                      "\x0f\x57\xc0\x48\x8d\x04\x40\x48\xd1\xe8\x0f\x1f\x84\x00\x00\x00\x00\x00" ),
+    /* 62: grow: rdi = rax * 1.5 (xmm9); 3 places */
+    GAME_FIX_PATTERN( "\x0f\x57\xc0\xf2\x48\x0f\x2a\xc0\xf2\x41\x0f\x59\xc1\xf2\x48\x0f\x2c\xf8",
+                      "\x0f\x57\xc0\x48\x8d\x3c\x40\x48\xd1\xef\x0f\x1f\x84\x00\x00\x00\x00\x00" ),
+    /* 63: grow: r15 = rdx * 1.5 (xmm6); 1 place */
+    GAME_FIX_PATTERN( "\x0f\x57\xc0\xf2\x48\x0f\x2a\xc2\xf2\x0f\x59\xc6\xf2\x4c\x0f\x2c\xf8",
+                      "\x0f\x57\xc0\x4c\x8d\x3c\x52\x49\xd1\xef\x0f\x1f\x80\x00\x00\x00\x00" ),
+    /* 64: grow: rax = rax * 1.5 (xmm6); 7 places */
+    GAME_FIX_PATTERN( "\xf2\x48\x0f\x2a\xc0\xf2\x0f\x59\xc6\xf2\x48\x0f\x2c\xc0",
+                      "\x48\x8d\x04\x40\x48\xd1\xe8\x0f\x1f\x80\x00\x00\x00\x00" ),
+    /* 65: grow: rax = rax * 1.5 (xmm9); 2 places */
+    GAME_FIX_PATTERN( "\x0f\x57\xc0\xf2\x48\x0f\x2a\xc0\xf2\x41\x0f\x59\xc1\xf2\x48\x0f\x2c\xc0",
+                      "\x0f\x57\xc0\x48\x8d\x04\x40\x48\xd1\xe8\x0f\x1f\x84\x00\x00\x00\x00\x00" ),
+    /* 66: grow: rdx = rcx * 1.5 (xmm10); 1 place */
+    GAME_FIX_PATTERN( "\x0f\x57\xc0\xf2\x48\x0f\x2a\xc1\xf2\x41\x0f\x59\xc2\xf2\x48\x0f\x2c\xd0",
+                      "\x0f\x57\xc0\x48\x8d\x14\x49\x48\xd1\xea\x0f\x1f\x84\x00\x00\x00\x00\x00" ),
+    /* 67: grow: rdx = rdx * 1.5 (xmm10); 1 place */
+    GAME_FIX_PATTERN( "\x0f\x57\xc0\xf2\x48\x0f\x2a\xc2\xf2\x41\x0f\x59\xc2\xf2\x48\x0f\x2c\xd0",
+                      "\x0f\x57\xc0\x48\x8d\x14\x52\x48\xd1\xea\x0f\x1f\x84\x00\x00\x00\x00\x00" ),
+    /* 68: grow: rdx = rax * 1.5 (xmm10); 2 places */
+    GAME_FIX_PATTERN( "\x0f\x57\xc0\xf2\x48\x0f\x2a\xc0\xf2\x41\x0f\x59\xc2\xf2\x48\x0f\x2c\xd0",
+                      "\x0f\x57\xc0\x48\x8d\x14\x40\x48\xd1\xea\x0f\x1f\x84\x00\x00\x00\x00\x00" ),
+    /* 69: grow: rbx = rax * 1.5 (xmm6); 3 places */
+    GAME_FIX_PATTERN( "\xf2\x48\x0f\x2a\xc0\xf2\x0f\x59\xc6\xf2\x48\x0f\x2c\xd8",
+                      "\x48\x8d\x1c\x40\x48\xd1\xeb\x0f\x1f\x80\x00\x00\x00\x00" ),
+    /* 70: grow: r14 = rdx * 1.5 (xmm6); 1 place */
+    GAME_FIX_PATTERN( "\x0f\x57\xc0\xf2\x48\x0f\x2a\xc2\xf2\x0f\x59\xc6\xf2\x4c\x0f\x2c\xf0",
+                      "\x0f\x57\xc0\x4c\x8d\x34\x52\x49\xd1\xee\x0f\x1f\x80\x00\x00\x00\x00" ),
+    /* 71: grow: rsi = rdx * 1.5 (xmm6); 1 place */
+    GAME_FIX_PATTERN( "\x0f\x57\xc0\xf2\x48\x0f\x2a\xc2\xf2\x0f\x59\xc6\xf2\x48\x0f\x2c\xf0",
+                      "\x0f\x57\xc0\x48\x8d\x34\x52\x48\xd1\xee\x0f\x1f\x80\x00\x00\x00\x00" ),
+    /* 72: grow: rbx = rax * 1.5 (xmm11); 1 place */
+    GAME_FIX_PATTERN( "\x0f\x57\xc0\xf2\x48\x0f\x2a\xc0\xf2\x41\x0f\x59\xc3\xf2\x48\x0f\x2c\xd8",
+                      "\x0f\x57\xc0\x48\x8d\x1c\x40\x48\xd1\xeb\x0f\x1f\x84\x00\x00\x00\x00\x00" ),
+    /* 73: grow: rbx = rax * 1.5 (xmm7); 6 places */
+    GAME_FIX_PATTERN( "\x0f\x57\xc0\xf2\x48\x0f\x2a\xc0\xf2\x0f\x59\xc7\xf2\x48\x0f\x2c\xd8",
+                      "\x0f\x57\xc0\x48\x8d\x1c\x40\x48\xd1\xeb\x0f\x1f\x80\x00\x00\x00\x00" ),
+    /* 74: grow: rsi = rcx * 1.5 (xmm8); 2 places */
+    GAME_FIX_PATTERN( "\x0f\x57\xc0\xf2\x48\x0f\x2a\xc1\xf2\x41\x0f\x59\xc0\xf2\x48\x0f\x2c\xf0",
+                      "\x0f\x57\xc0\x48\x8d\x34\x49\x48\xd1\xee\x0f\x1f\x84\x00\x00\x00\x00\x00" ),
+    /* 75: grow: rdx = rax * 1.5 (xmm8); 2 places */
+    GAME_FIX_PATTERN( "\xf2\x48\x0f\x2a\xc0\xf2\x41\x0f\x59\xc0\xf2\x48\x0f\x2c\xd0",
+                      "\x48\x8d\x14\x40\x48\xd1\xea\x0f\x1f\x84\x00\x00\x00\x00\x00" ),
+    /* 76: grow: rsi = rcx * 1.5 (xmm7); 2 places */
+    GAME_FIX_PATTERN( "\x0f\x57\xc0\xf2\x48\x0f\x2a\xc1\xf2\x0f\x59\xc7\xf2\x48\x0f\x2c\xf0",
+                      "\x0f\x57\xc0\x48\x8d\x34\x49\x48\xd1\xee\x0f\x1f\x80\x00\x00\x00\x00" ),
+    /* 77: grow: r14 = rax * 1.5 (xmm9); 1 place */
+    GAME_FIX_PATTERN( "\x0f\x57\xc0\xf2\x48\x0f\x2a\xc0\xf2\x41\x0f\x59\xc1\xf2\x4c\x0f\x2c\xf0",
+                      "\x0f\x57\xc0\x4c\x8d\x34\x40\x49\xd1\xee\x0f\x1f\x84\x00\x00\x00\x00\x00" ),
+    /* 78: grow: rax = rcx * 1.5 (xmm6); 1 place */
+    GAME_FIX_PATTERN( "\x0f\x57\xc0\xf2\x48\x0f\x2a\xc1\xf2\x0f\x59\xc6\xf2\x48\x0f\x2c\xc0",
+                      "\x0f\x57\xc0\x48\x8d\x04\x49\x48\xd1\xe8\x0f\x1f\x80\x00\x00\x00\x00" ),
+    /* 79: grow: rsi = rax * 1.5 (xmm9); 2 places */
+    GAME_FIX_PATTERN( "\x0f\x57\xc0\xf2\x48\x0f\x2a\xc0\xf2\x41\x0f\x59\xc1\xf2\x48\x0f\x2c\xf0",
+                      "\x0f\x57\xc0\x48\x8d\x34\x40\x48\xd1\xee\x0f\x1f\x84\x00\x00\x00\x00\x00" ),
+    /* 80: grow: r13 = rax * 1.5 (xmm9); 1 place */
+    GAME_FIX_PATTERN( "\x0f\x57\xc0\xf2\x48\x0f\x2a\xc0\xf2\x41\x0f\x59\xc1\xf2\x4c\x0f\x2c\xe8",
+                      "\x0f\x57\xc0\x4c\x8d\x2c\x40\x49\xd1\xed\x0f\x1f\x84\x00\x00\x00\x00\x00" ),
+    /* 81: grow: rcx = rcx * 1.5 (xmm6); 2 places */
+    GAME_FIX_PATTERN( "\x0f\x57\xc0\xf2\x48\x0f\x2a\xc1\xf2\x0f\x59\xc6\xf2\x48\x0f\x2c\xc8",
+                      "\x0f\x57\xc0\x48\x8d\x0c\x49\x48\xd1\xe9\x0f\x1f\x80\x00\x00\x00\x00" ),
+    /* 82: grow: r15 = rcx * 1.5 (xmm6); 4 places */
+    GAME_FIX_PATTERN( "\x0f\x57\xc0\xf2\x48\x0f\x2a\xc1\xf2\x0f\x59\xc6\xf2\x4c\x0f\x2c\xf8",
+                      "\x0f\x57\xc0\x4c\x8d\x3c\x49\x49\xd1\xef\x0f\x1f\x80\x00\x00\x00\x00" ),
+    /* 83: grow: rcx = rcx * 1.5 (xmm6); 4 places */
+    GAME_FIX_PATTERN( "\xf2\x48\x0f\x2a\xc1\xf2\x0f\x59\xc6\xf2\x48\x0f\x2c\xc8",
+                      "\x48\x8d\x0c\x49\x48\xd1\xe9\x0f\x1f\x80\x00\x00\x00\x00" ),
+    /* 84: grow: rdx = rdx * 1.5 (xmm6); 1 place */
+    GAME_FIX_PATTERN( "\x0f\x57\xc0\xf2\x48\x0f\x2a\xc2\xf2\x0f\x59\xc6\xf2\x48\x0f\x2c\xd0",
+                      "\x0f\x57\xc0\x48\x8d\x14\x52\x48\xd1\xea\x0f\x1f\x80\x00\x00\x00\x00" ),
+    /* 85: grow: rbp = rcx * 1.5 (xmm7); 1 place */
+    GAME_FIX_PATTERN( "\x0f\x57\xc0\xf2\x48\x0f\x2a\xc1\xf2\x0f\x59\xc7\xf2\x48\x0f\x2c\xe8",
+                      "\x0f\x57\xc0\x48\x8d\x2c\x49\x48\xd1\xed\x0f\x1f\x80\x00\x00\x00\x00" ),
+    /* 86: grow: rsi = rax * 1.5 (xmm7); 3 places */
+    GAME_FIX_PATTERN( "\x0f\x57\xc0\xf2\x48\x0f\x2a\xc0\xf2\x0f\x59\xc7\xf2\x48\x0f\x2c\xf0",
+                      "\x0f\x57\xc0\x48\x8d\x34\x40\x48\xd1\xee\x0f\x1f\x80\x00\x00\x00\x00" ),
+    /* 87: grow: rdx = r8 * 1.5 (xmm6); 1 place */
+    GAME_FIX_PATTERN( "\xf2\x49\x0f\x2a\xc0\xb8\x02\x00\x00\x00\xf2\x0f\x59\xc6\xf2\x48\x0f\x2c\xd0",
+                      "\xb8\x02\x00\x00\x00\x4b\x8d\x14\x40\x48\xd1\xea\x0f\x1f\x80\x00\x00\x00\x00" ),
+    /* 88: grow: rdx = rax * 1.5 (xmm6); 1 place */
+    GAME_FIX_PATTERN( "\xf2\x48\x0f\x2a\xc0\xb8\x02\x00\x00\x00\xf2\x0f\x59\xc6\xf2\x48\x0f\x2c\xd0",
+                      "\x48\x8d\x14\x40\x48\xd1\xea\xb8\x02\x00\x00\x00\x0f\x1f\x80\x00\x00\x00\x00" ),
+    /* 89: grow: rdx = rax * 1.5 (xmm11); 8 places */
+    GAME_FIX_PATTERN( "\x0f\x57\xc0\xf2\x48\x0f\x2a\xc0\xf2\x41\x0f\x59\xc3\xf2\x48\x0f\x2c\xd0",
+                      "\x0f\x57\xc0\x48\x8d\x14\x40\x48\xd1\xea\x0f\x1f\x84\x00\x00\x00\x00\x00" ),
+    /* 90: grow: rdx = rcx * 1.5 (xmm6); 1 place */
+    GAME_FIX_PATTERN( "\xf2\x48\x0f\x2a\xc1\x48\x8b\xce\xf2\x0f\x59\xc6\xf2\x48\x0f\x2c\xd0",
+                      "\x48\x8d\x14\x49\x48\xd1\xea\x48\x8b\xce\x0f\x1f\x80\x00\x00\x00\x00" ),
+    /* 91: grow: r15 = rax * 1.5 (xmm6); 1 place */
+    GAME_FIX_PATTERN( "\xf2\x48\x0f\x2a\xc0\xf2\x0f\x59\xc6\xf2\x4c\x0f\x2c\xf8",
+                      "\x4c\x8d\x3c\x40\x49\xd1\xef\x0f\x1f\x80\x00\x00\x00\x00" ),
+    /* 92: grow: rsi = rax * 1.5 (xmm15); 1 place */
+    GAME_FIX_PATTERN( "\x0f\x57\xc0\xf2\x48\x0f\x2a\xc0\xf2\x41\x0f\x59\xc7\xf2\x48\x0f\x2c\xf0",
+                      "\x0f\x57\xc0\x48\x8d\x34\x40\x48\xd1\xee\x0f\x1f\x84\x00\x00\x00\x00\x00" ),
+    /* 93: grow: rbx = rax * 1.5 (xmm15); 3 places */
+    GAME_FIX_PATTERN( "\x0f\x57\xc0\xf2\x48\x0f\x2a\xc0\xf2\x41\x0f\x59\xc7\xf2\x48\x0f\x2c\xd8",
+                      "\x0f\x57\xc0\x48\x8d\x1c\x40\x48\xd1\xeb\x0f\x1f\x84\x00\x00\x00\x00\x00" ),
+    /* 94: reserve: r14 = rcx * 1.5 (xmm6), unsigned; 1 place */
+    GAME_FIX_PATTERN( "\x0f\x57\xc0\x48\x85\xc9\x78\x07\xf2\x48\x0f\x2a\xc1\xeb\x15\x48\x8b\xc1\x48\xd1\xe8\x83\xe1\x01\x48\x0b\xc1\xf2\x48\x0f\x2a\xc0\xf2\x0f\x58\xc0\xf2\x0f\x59\xc6\x33\xc0\x66\x41\x0f\x2f\xc6\x72\x0f\xf2\x41\x0f\x5c\xc6\x66\x41\x0f\x2f\xc6\x73\x03\x49\x8b\xc6\xf2\x4c\x0f\x2c\xf0\x4c\x03\xf0",
+                      "\x0f\x57\xc0\x4c\x8d\x34\x49\x49\xd1\xee\x33\xc0\xeb\x3a" ),
+    /* 95: reserve: rdi = rcx * 1.5 (xmm6), unsigned; 1 place */
+    GAME_FIX_PATTERN( "\x0f\x57\xc0\x48\x85\xc9\x78\x07\xf2\x48\x0f\x2a\xc1\xeb\x15\x48\x8b\xc1\x48\xd1\xe8\x83\xe1\x01\x48\x0b\xc1\xf2\x48\x0f\x2a\xc0\xf2\x0f\x58\xc0\xf2\x0f\x59\xc6\x33\xc0\x66\x41\x0f\x2f\xc6\x72\x19\xf2\x41\x0f\x5c\xc6\x66\x41\x0f\x2f\xc6\x73\x0d\x48\xb9\x00\x00\x00\x00\x00\x00\x00\x80\x48\x8b\xc1\xf2\x48\x0f\x2c\xf8\x48\x03\xf8",
+                      "\x0f\x57\xc0\x48\x8d\x3c\x49\x48\xd1\xef\x33\xc0\xeb\x44" ),
+    /* 96: reserve: r14 = rcx * 1.5 (xmm13), unsigned; 1 place */
+    GAME_FIX_PATTERN( "\x0f\x57\xc0\x48\x85\xc9\x78\x07\xf2\x48\x0f\x2a\xc1\xeb\x15\x48\x8b\xc1\x48\xd1\xe8\x83\xe1\x01\x48\x0b\xc1\xf2\x48\x0f\x2a\xc0\xf2\x0f\x58\xc0\xf2\x41\x0f\x59\xc5\x33\xc0\x66\x41\x0f\x2f\xc1\x72\x19\xf2\x41\x0f\x5c\xc1\x66\x41\x0f\x2f\xc1\x73\x0d\x48\xb9\x00\x00\x00\x00\x00\x00\x00\x80\x48\x8b\xc1\xf2\x4c\x0f\x2c\xf0\x4c\x03\xf0",
+                      "\x0f\x57\xc0\x4c\x8d\x34\x49\x49\xd1\xee\x33\xc0\xeb\x45" ),
+    /* 97: reserve: rdi = rcx * 1.5 (xmm13), unsigned, keeps a load; 1 place */
+    GAME_FIX_PATTERN( "\x0f\x57\xc0\x48\x85\xc9\x78\x07\xf2\x48\x0f\x2a\xc1\xeb\x15\x48\x8b\xc1\x48\xd1\xe8\x83\xe1\x01\x48\x0b\xc1\xf2\x48\x0f\x2a\xc0\xf2\x0f\x58\xc0\xf2\x41\x0f\x59\xc5\x33\xc0\xf2\x44\x0f\x10\x0d\x65\xf7\x70\x00\x66\x41\x0f\x2f\xc1\x72\x19\xf2\x41\x0f\x5c\xc1\x66\x41\x0f\x2f\xc1\x73\x0d\x48\xb9\x00\x00\x00\x00\x00\x00\x00\x80\x48\x8b\xc1\xf2\x48\x0f\x2c\xf8\x48\x03\xf8",
+                      "\x0f\x57\xc0\x48\x8d\x3c\x49\x48\xd1\xef\x33\xc0\xeb\x1d\xcc\xcc\xcc\xcc\xcc\xcc\xcc\xcc\xcc\xcc\xcc\xcc\xcc\xcc\xcc\xcc\xcc\xcc\xcc\xcc\xcc\xcc\xcc\xcc\xcc\xcc\xcc\xcc\xcc\xf2\x44\x0f\x10\x0d\x65\xf7\x70\x00\xeb\x26" ),
+    /* 98: grow: r15 = rcx * 1.5 (xmm9); 1 place */
+    GAME_FIX_PATTERN( "\x0f\x57\xc0\xf2\x48\x0f\x2a\xc1\xf2\x41\x0f\x59\xc1\xf2\x4c\x0f\x2c\xf8",
+                      "\x0f\x57\xc0\x4c\x8d\x3c\x49\x49\xd1\xef\x0f\x1f\x84\x00\x00\x00\x00\x00" ),
+    /* 99: grow: r12 = rax * 1.5 (xmm9); 1 place */
+    GAME_FIX_PATTERN( "\x0f\x57\xc0\xf2\x48\x0f\x2a\xc0\xf2\x41\x0f\x59\xc1\xf2\x4c\x0f\x2c\xe0",
+                      "\x0f\x57\xc0\x4c\x8d\x24\x40\x49\xd1\xec\x0f\x1f\x84\x00\x00\x00\x00\x00" ),
+    /* 100: grow: r12 = rax * 1.5 (xmm8); 1 place */
+    GAME_FIX_PATTERN( "\x0f\x57\xc0\xf2\x48\x0f\x2a\xc0\xf2\x41\x0f\x59\xc0\xf2\x4c\x0f\x2c\xe0",
+                      "\x0f\x57\xc0\x4c\x8d\x24\x40\x49\xd1\xec\x0f\x1f\x84\x00\x00\x00\x00\x00" ),
+    /* 101: grow: r14 = rax * 1.5 (xmm8); 4 places */
+    GAME_FIX_PATTERN( "\x0f\x57\xc0\xf2\x48\x0f\x2a\xc0\xf2\x41\x0f\x59\xc0\xf2\x4c\x0f\x2c\xf0",
+                      "\x0f\x57\xc0\x4c\x8d\x34\x40\x49\xd1\xee\x0f\x1f\x84\x00\x00\x00\x00\x00" ),
+    /* 102: data: [rbp] = 4 x 1.0f from .rdata, not xmm6; 1 place */
+    GAME_FIX_PATTERN( "\xc7\x45\xe8\x00\x00\x80\x3f\xc7\x45\xec\x00\x00\x80\x3f\x0f\x57\xc0\x0f\x29\x45\xf0\x0f\x29\x75\x00\x0f\x29\x45\x10",
+                      "\x0f\x28\x05\x7e\x1a\x5c\x00\x0f\x29\x45\x00\x66\x0f\xd6\x45\xe8\x0f\x57\xc0\x0f\x29\x45\xf0\x0f\x29\x45\x10\x66\x90" ),
+    /* 103: checked only: a constant read by exe+0xa308cf; 1 place */
+    GAME_FIX_CHECK( "\x00\x00\x00\x00\x00\x00\xe0\x43" ),
+    /* 104: checked only: a constant read by exe+0xb7ef7b; 1 place */
+    GAME_FIX_CHECK( "\x00\x00\x80\x3f\x00\x00\x80\x3f\x00\x00\x80\x3f\x00\x00\x80\x3f" ),
+};
+
 static const struct horizon_game_fix_place horizon_game_fix_mewgenics[] =
 {
-    /* 0xa2fb42: grow: r14 = rax * 1.5 (xmm6) */
-    GAME_FIX_PLACE( 0xa2fb42,
-        "\x0f\x57\xc0\xf2\x48\x0f\x2a\xc0\xf2\x0f\x59\xc6\xf2\x4c\x0f\x2c\xf0",
-        "\x0f\x57\xc0\x4c\x8d\x34\x40\x49\xd1\xee\x0f\x1f\x80\x00\x00\x00\x00" ),
-    /* 0xa2fbba: grow: r14 = rax * 1.5 (xmm6) */
-    GAME_FIX_PLACE( 0xa2fbba,
-        "\x0f\x57\xc0\xf2\x48\x0f\x2a\xc0\xf2\x0f\x59\xc6\xf2\x4c\x0f\x2c\xf0",
-        "\x0f\x57\xc0\x4c\x8d\x34\x40\x49\xd1\xee\x0f\x1f\x80\x00\x00\x00\x00" ),
-    /* 0xa2fd0a: reserve: r14 = rcx * 1.5 (xmm6), unsigned */
-    GAME_FIX_PLACE( 0xa2fd0a,
-        "\x0f\x57\xc0\x48\x85\xc9\x78\x07\xf2\x48\x0f\x2a\xc1\xeb\x15\x48\x8b\xc1\x48\xd1\xe8\x83\xe1\x01"
-        "\x48\x0b\xc1\xf2\x48\x0f\x2a\xc0\xf2\x0f\x58\xc0\xf2\x0f\x59\xc6\x33\xc0\x66\x41\x0f\x2f\xc6\x72"
-        "\x0f\xf2\x41\x0f\x5c\xc6\x66\x41\x0f\x2f\xc6\x73\x03\x49\x8b\xc6\xf2\x4c\x0f\x2c\xf0\x4c\x03\xf0",
-        "\x0f\x57\xc0\x4c\x8d\x34\x49\x49\xd1\xee\x33\xc0\xeb\x3a" ),
-    /* 0xa2fe45: grow: r14 = rax * 1.5 (xmm6) */
-    GAME_FIX_PLACE( 0xa2fe45,
-        "\x0f\x57\xc0\xf2\x48\x0f\x2a\xc0\xf2\x0f\x59\xc6\xf2\x4c\x0f\x2c\xf0",
-        "\x0f\x57\xc0\x4c\x8d\x34\x40\x49\xd1\xee\x0f\x1f\x80\x00\x00\x00\x00" ),
-    /* 0xa2ff23: reserve: rdi = rcx * 1.5 (xmm6), unsigned */
-    GAME_FIX_PLACE( 0xa2ff23,
-        "\x0f\x57\xc0\x48\x85\xc9\x78\x07\xf2\x48\x0f\x2a\xc1\xeb\x15\x48\x8b\xc1\x48\xd1\xe8\x83\xe1\x01"
-        "\x48\x0b\xc1\xf2\x48\x0f\x2a\xc0\xf2\x0f\x58\xc0\xf2\x0f\x59\xc6\x33\xc0\x66\x41\x0f\x2f\xc6\x72"
-        "\x19\xf2\x41\x0f\x5c\xc6\x66\x41\x0f\x2f\xc6\x73\x0d\x48\xb9\x00\x00\x00\x00\x00\x00\x00\x80\x48"
-        "\x8b\xc1\xf2\x48\x0f\x2c\xf8\x48\x03\xf8",
-        "\x0f\x57\xc0\x48\x8d\x3c\x49\x48\xd1\xef\x33\xc0\xeb\x44" ),
-    /* 0xa2ffe0: grow: rdi = rax * 1.5 (xmm6) */
-    GAME_FIX_PLACE( 0xa2ffe0,
-        "\x0f\x57\xc0\xf2\x48\x0f\x2a\xc0\xf2\x0f\x59\xc6\xf2\x48\x0f\x2c\xf8",
-        "\x0f\x57\xc0\x48\x8d\x3c\x40\x48\xd1\xef\x0f\x1f\x80\x00\x00\x00\x00" ),
-    /* 0xa30492: grow: r14 = rax * 1.5 (xmm13) */
-    GAME_FIX_PLACE( 0xa30492,
-        "\x0f\x57\xc0\xf2\x48\x0f\x2a\xc0\xf2\x41\x0f\x59\xc5\xf2\x4c\x0f\x2c\xf0",
-        "\x0f\x57\xc0\x4c\x8d\x34\x40\x49\xd1\xee\x0f\x1f\x84\x00\x00\x00\x00\x00" ),
-    /* 0xa3050b: grow: r14 = rax * 1.5 (xmm13) */
-    GAME_FIX_PLACE( 0xa3050b,
-        "\x0f\x57\xc0\xf2\x48\x0f\x2a\xc0\xf2\x41\x0f\x59\xc5\xf2\x4c\x0f\x2c\xf0",
-        "\x0f\x57\xc0\x4c\x8d\x34\x40\x49\xd1\xee\x0f\x1f\x84\x00\x00\x00\x00\x00" ),
-    /* 0xa30644: reserve: r14 = rcx * 1.5 (xmm13), unsigned */
-    GAME_FIX_PLACE( 0xa30644,
-        "\x0f\x57\xc0\x48\x85\xc9\x78\x07\xf2\x48\x0f\x2a\xc1\xeb\x15\x48\x8b\xc1\x48\xd1\xe8\x83\xe1\x01"
-        "\x48\x0b\xc1\xf2\x48\x0f\x2a\xc0\xf2\x0f\x58\xc0\xf2\x41\x0f\x59\xc5\x33\xc0\x66\x41\x0f\x2f\xc1"
-        "\x72\x19\xf2\x41\x0f\x5c\xc1\x66\x41\x0f\x2f\xc1\x73\x0d\x48\xb9\x00\x00\x00\x00\x00\x00\x00\x80"
-        "\x48\x8b\xc1\xf2\x4c\x0f\x2c\xf0\x4c\x03\xf0",
-        "\x0f\x57\xc0\x4c\x8d\x34\x49\x49\xd1\xee\x33\xc0\xeb\x45" ),
-    /* 0xa308cf: reserve: rdi = rcx * 1.5 (xmm13), unsigned */
-    GAME_FIX_PLACE( 0xa308cf,
-        "\x0f\x57\xc0\x48\x85\xc9\x78\x07\xf2\x48\x0f\x2a\xc1\xeb\x15\x48\x8b\xc1\x48\xd1\xe8\x83\xe1\x01"
-        "\x48\x0b\xc1\xf2\x48\x0f\x2a\xc0\xf2\x0f\x58\xc0\xf2\x41\x0f\x59\xc5\x33\xc0\xf2\x44\x0f\x10\x0d"
-        "\x65\xf7\x70\x00\x66\x41\x0f\x2f\xc1\x72\x19\xf2\x41\x0f\x5c\xc1\x66\x41\x0f\x2f\xc1\x73\x0d\x48"
-        "\xb9\x00\x00\x00\x00\x00\x00\x00\x80\x48\x8b\xc1\xf2\x48\x0f\x2c\xf8\x48\x03\xf8",
-        "\x0f\x57\xc0\x48\x8d\x3c\x49\x48\xd1\xef\x33\xc0\xeb\x1d\xcc\xcc\xcc\xcc\xcc\xcc\xcc\xcc\xcc\xcc"
-        "\xcc\xcc\xcc\xcc\xcc\xcc\xcc\xcc\xcc\xcc\xcc\xcc\xcc\xcc\xcc\xcc\xcc\xcc\xcc\xf2\x44\x0f\x10\x0d"
-        "\x65\xf7\x70\x00\xeb\x26" ),
-    /* 0xa30991: grow: rdi = rax * 1.5 (xmm13) */
-    GAME_FIX_PLACE( 0xa30991,
-        "\x0f\x57\xc0\xf2\x48\x0f\x2a\xc0\xf2\x41\x0f\x59\xc5\xf2\x48\x0f\x2c\xf8",
-        "\x0f\x57\xc0\x48\x8d\x3c\x40\x48\xd1\xef\x0f\x1f\x84\x00\x00\x00\x00\x00" ),
-    /* 0xa5782d: grow: rbx = rax * 1.5 (xmm6) */
-    GAME_FIX_PLACE( 0xa5782d,
-        "\x0f\x57\xc0\xf2\x48\x0f\x2a\xc0\xf2\x0f\x59\xc6\xf2\x48\x0f\x2c\xd8",
-        "\x0f\x57\xc0\x48\x8d\x1c\x40\x48\xd1\xeb\x0f\x1f\x80\x00\x00\x00\x00" ),
-    /* 0xa57aef: grow: rbx = rax * 1.5 (xmm9) */
-    GAME_FIX_PLACE( 0xa57aef,
-        "\x0f\x57\xc0\xf2\x48\x0f\x2a\xc0\xf2\x41\x0f\x59\xc1\xf2\x48\x0f\x2c\xd8",
-        "\x0f\x57\xc0\x48\x8d\x1c\x40\x48\xd1\xeb\x0f\x1f\x84\x00\x00\x00\x00\x00" ),
-    /* 0xa57ceb: grow: r15 = rcx * 1.5 (xmm9) */
-    GAME_FIX_PLACE( 0xa57ceb,
-        "\x0f\x57\xc0\xf2\x48\x0f\x2a\xc1\xf2\x41\x0f\x59\xc1\xf2\x4c\x0f\x2c\xf8",
-        "\x0f\x57\xc0\x4c\x8d\x3c\x49\x49\xd1\xef\x0f\x1f\x84\x00\x00\x00\x00\x00" ),
-    /* 0xa580bd: grow: r12 = rax * 1.5 (xmm9) */
-    GAME_FIX_PLACE( 0xa580bd,
-        "\x0f\x57\xc0\xf2\x48\x0f\x2a\xc0\xf2\x41\x0f\x59\xc1\xf2\x4c\x0f\x2c\xe0",
-        "\x0f\x57\xc0\x4c\x8d\x24\x40\x49\xd1\xec\x0f\x1f\x84\x00\x00\x00\x00\x00" ),
-    /* 0xa58176: grow: rbx = rax * 1.5 (xmm9) */
-    GAME_FIX_PLACE( 0xa58176,
-        "\x0f\x57\xc0\xf2\x48\x0f\x2a\xc0\xf2\x41\x0f\x59\xc1\xf2\x48\x0f\x2c\xd8",
-        "\x0f\x57\xc0\x48\x8d\x1c\x40\x48\xd1\xeb\x0f\x1f\x84\x00\x00\x00\x00\x00" ),
-    /* 0xb7eb7a: grow: r12 = rax * 1.5 (xmm8) */
-    GAME_FIX_PLACE( 0xb7eb7a,
-        "\x0f\x57\xc0\xf2\x48\x0f\x2a\xc0\xf2\x41\x0f\x59\xc0\xf2\x4c\x0f\x2c\xe0",
-        "\x0f\x57\xc0\x4c\x8d\x24\x40\x49\xd1\xec\x0f\x1f\x84\x00\x00\x00\x00\x00" ),
-    /* 0xb7ec05: grow: r14 = rax * 1.5 (xmm8) */
-    GAME_FIX_PLACE( 0xb7ec05,
-        "\x0f\x57\xc0\xf2\x48\x0f\x2a\xc0\xf2\x41\x0f\x59\xc0\xf2\x4c\x0f\x2c\xf0",
-        "\x0f\x57\xc0\x4c\x8d\x34\x40\x49\xd1\xee\x0f\x1f\x84\x00\x00\x00\x00\x00" ),
-    /* 0xb7ecad: grow: r14 = rax * 1.5 (xmm8) */
-    GAME_FIX_PLACE( 0xb7ecad,
-        "\x0f\x57\xc0\xf2\x48\x0f\x2a\xc0\xf2\x41\x0f\x59\xc0\xf2\x4c\x0f\x2c\xf0",
-        "\x0f\x57\xc0\x4c\x8d\x34\x40\x49\xd1\xee\x0f\x1f\x84\x00\x00\x00\x00\x00" ),
-    /* 0xb7ed59: grow: r14 = rax * 1.5 (xmm8) */
-    GAME_FIX_PLACE( 0xb7ed59,
-        "\x0f\x57\xc0\xf2\x48\x0f\x2a\xc0\xf2\x41\x0f\x59\xc0\xf2\x4c\x0f\x2c\xf0",
-        "\x0f\x57\xc0\x4c\x8d\x34\x40\x49\xd1\xee\x0f\x1f\x84\x00\x00\x00\x00\x00" ),
-    /* 0xb7ee24: grow: r14 = rax * 1.5 (xmm8) */
-    GAME_FIX_PLACE( 0xb7ee24,
-        "\x0f\x57\xc0\xf2\x48\x0f\x2a\xc0\xf2\x41\x0f\x59\xc0\xf2\x4c\x0f\x2c\xf0",
-        "\x0f\x57\xc0\x4c\x8d\x34\x40\x49\xd1\xee\x0f\x1f\x84\x00\x00\x00\x00\x00" ),
-    /* 0xb7ef7b: data: [rbp] = 4 x 1.0f from .rdata, not xmm6 */
-    GAME_FIX_PLACE( 0xb7ef7b,
-        "\xc7\x45\xe8\x00\x00\x80\x3f\xc7\x45\xec\x00\x00\x80\x3f\x0f\x57\xc0\x0f\x29\x45\xf0\x0f\x29\x75"
-        "\x00\x0f\x29\x45\x10",
-        "\x0f\x28\x05\x7e\x1a\x5c\x00\x0f\x29\x45\x00\x66\x0f\xd6\x45\xe8\x0f\x57\xc0\x0f\x29\x45\xf0\x0f"
-        "\x29\x45\x10\x66\x90" ),
-    /* 0x1140a00: 4 x 1.0f read by 0xb7ef7b, checked only */
-    GAME_FIX_CHECK( 0x1140a00, "\x00\x00\x80\x3f\x00\x00\x80\x3f\x00\x00\x80\x3f\x00\x00\x80\x3f" ),
+    { 0x29ee0, 0 }, { 0x29f5c, 0 }, { 0x29fd6, 0 }, { 0x2a092, 0 }, { 0x2a10f, 0 }, { 0x2a187, 0 }, { 0x2a200, 0 },
+    { 0x2a27a, 0 }, { 0x2a2fa, 0 }, { 0x2a378, 0 }, { 0x2aa98, 1 }, { 0x2ac98, 1 }, { 0x340e9, 2 }, { 0x34349, 2 },
+    { 0x34655, 1 }, { 0x34760, 3 }, { 0x34917, 0 }, { 0x35c72, 4 }, { 0x35d67, 4 }, { 0x35dde, 4 }, { 0x35e59, 4 },
+    { 0x3628e, 3 }, { 0x3631f, 3 }, { 0x363c0, 3 }, { 0x3645a, 3 }, { 0x36610, 4 }, { 0x366f4, 5 }, { 0x3677e, 5 },
+    { 0x3684a, 5 }, { 0x3690c, 5 }, { 0x36997, 5 }, { 0x36a2e, 5 }, { 0x36bab, 4 }, { 0x36c23, 4 }, { 0x36c95, 4 },
+    { 0x36d5b, 4 }, { 0x36dd4, 4 }, { 0x36e48, 4 }, { 0x36f0e, 4 }, { 0x36f8a, 4 }, { 0x36ff5, 4 }, { 0x370c8, 4 },
+    { 0x37136, 4 }, { 0x371b0, 4 }, { 0x379c7, 5 }, { 0x37ae7, 5 }, { 0x37dbf, 3 }, { 0x37f6f, 6 }, { 0x38118, 3 },
+    { 0x387fd, 6 }, { 0x38972, 3 }, { 0x38c38, 6 }, { 0x38d2f, 6 }, { 0x38fa0, 6 }, { 0x390e0, 6 }, { 0x392f0, 6 },
+    { 0x39a66, 0 }, { 0x39c7e, 0 }, { 0x39fd4, 5 }, { 0x3a18d, 0 }, { 0x3a59e, 7 }, { 0x3a632, 7 }, { 0x3a7a4, 1 },
+    { 0x3a891, 1 }, { 0x3a9ee, 7 }, { 0x3aacb, 7 }, { 0x3ab5b, 7 }, { 0x3abb0, 7 }, { 0x3abfe, 7 }, { 0x3ac4d, 7 },
+    { 0x3ac9c, 7 }, { 0x3aceb, 7 }, { 0x3ad3a, 7 }, { 0x3ad89, 7 }, { 0x3ae0b, 7 }, { 0x3ae55, 7 }, { 0x3aebc, 7 },
+    { 0x3af0a, 7 }, { 0x3af9b, 7 }, { 0x3b0bb, 1 }, { 0x3b24e, 7 }, { 0x3b5a0, 1 }, { 0x3b983, 8 }, { 0x3bb87, 7 },
+    { 0x3bc2b, 7 }, { 0x3e36d, 9 }, { 0x3e595, 9 }, { 0x3e7e5, 10 }, { 0x3fae9, 1 }, { 0x3ffc2, 4 }, { 0x40325, 1 },
+    { 0x40a2f, 1 }, { 0x40f8b, 1 }, { 0x41450, 1 }, { 0x4171e, 1 }, { 0x41875, 1 }, { 0x41d13, 11 },
+    { 0x4993f, 12 }, { 0x499e1, 13 }, { 0x4cff0, 12 }, { 0x55567, 0 }, { 0x555ce, 0 }, { 0x5564a, 0 },
+    { 0x556bf, 0 }, { 0x5573f, 0 }, { 0x6f89c, 14 }, { 0x72ec1, 5 }, { 0x758d6, 15 }, { 0x7a842, 16 },
+    { 0x7a8bf, 16 }, { 0x7ac03, 16 }, { 0x7ac83, 16 }, { 0x822d7, 5 }, { 0x84b0e, 17 }, { 0x84b7c, 17 },
+    { 0x84be7, 17 }, { 0x85048, 3 }, { 0x851a3, 3 }, { 0x85a0e, 18 }, { 0x86072, 18 }, { 0x8c588, 8 },
+    { 0x8e2e7, 8 }, { 0x930a8, 4 }, { 0x93248, 4 }, { 0x936ac, 19 }, { 0x93b51, 20 }, { 0x93f5c, 6 },
+    { 0x946ab, 21 }, { 0xab0c2, 22 }, { 0xab60b, 12 }, { 0xac25a, 23 }, { 0xad8e7, 24 }, { 0xad965, 24 },
+    { 0xaf4f0, 18 }, { 0xb33d1, 5 }, { 0xbe3c0, 7 }, { 0xbe465, 7 }, { 0xbe674, 7 }, { 0xbe9e0, 7 }, { 0xbecc0, 7 },
+    { 0xbed69, 7 }, { 0xbf020, 7 }, { 0xbf200, 7 }, { 0xbf483, 7 }, { 0xc25f3, 1 }, { 0xc2933, 1 }, { 0xc80f5, 5 },
+    { 0xc815c, 5 }, { 0xc81c3, 5 }, { 0xc8227, 14 }, { 0xcab46, 25 }, { 0xcac04, 12 }, { 0xcacc2, 12 },
+    { 0xcad80, 12 }, { 0xcae3e, 12 }, { 0xcaefc, 12 }, { 0xcafba, 12 }, { 0xcb088, 12 }, { 0xcb151, 12 },
+    { 0xcb21a, 12 }, { 0xcb2e3, 12 }, { 0xcb3ac, 12 }, { 0xcb470, 12 }, { 0xcb523, 12 }, { 0xcb579, 12 },
+    { 0xcb71e, 26 }, { 0xcb786, 12 }, { 0xcb7ee, 12 }, { 0xcb856, 12 }, { 0xcb9a5, 12 }, { 0xcba1c, 12 },
+    { 0xcbb5c, 27 }, { 0xcbbe3, 27 }, { 0xcbd61, 27 }, { 0xcbde8, 27 }, { 0xcbf61, 27 }, { 0xcbfe2, 27 },
+    { 0xcc14d, 27 }, { 0xcc1cb, 12 }, { 0xcc220, 12 }, { 0xcc291, 28 }, { 0xcc38a, 12 }, { 0xcc4f9, 1 },
+    { 0xcc76c, 1 }, { 0xcd55c, 29 }, { 0xd3a76, 1 }, { 0xd3cb9, 30 }, { 0xd3f19, 30 }, { 0xeab7f, 3 },
+    { 0xead53, 31 }, { 0xfd2b0, 32 }, { 0xfd5b1, 7 }, { 0x100439, 14 }, { 0x10120f, 14 }, { 0x1094ed, 0 },
+    { 0x113889, 33 }, { 0x113b93, 33 }, { 0x113f8b, 34 }, { 0x11411b, 34 }, { 0x117d6c, 5 }, { 0x117f42, 7 },
+    { 0x118112, 3 }, { 0x118242, 3 }, { 0x1184f8, 5 }, { 0x118678, 5 }, { 0x118cc9, 12 }, { 0x118d31, 35 },
+    { 0x118d97, 35 }, { 0x125051, 5 }, { 0x1251c1, 5 }, { 0x125319, 5 }, { 0x125751, 5 }, { 0x1258a9, 5 },
+    { 0x125a11, 5 }, { 0x125cd1, 5 }, { 0x13939b, 5 }, { 0x139981, 5 }, { 0x139b21, 5 }, { 0x139d0a, 5 },
+    { 0x139eca, 5 }, { 0x13b8ee, 36 }, { 0x13c806, 37 }, { 0x13d181, 5 }, { 0x13d2f1, 5 }, { 0x13db84, 7 },
+    { 0x13dfc7, 5 }, { 0x13f15e, 38 }, { 0x13f3f4, 38 }, { 0x13f523, 39 }, { 0x13f6ae, 20 }, { 0x14844d, 4 },
+    { 0x159cbb, 15 }, { 0x159d76, 17 }, { 0x159e3e, 17 }, { 0x159f06, 17 }, { 0x159fce, 17 }, { 0x15a096, 17 },
+    { 0x15a15e, 17 }, { 0x15ce00, 40 }, { 0x15d4b1, 5 }, { 0x16167a, 5 }, { 0x162791, 0 }, { 0x162e31, 0 },
+    { 0x16bf84, 3 }, { 0x16bfdd, 3 }, { 0x16c036, 3 }, { 0x16c08f, 3 }, { 0x16c0e8, 3 }, { 0x16c141, 3 },
+    { 0x1712af, 1 }, { 0x1713b6, 7 }, { 0x171fff, 1 }, { 0x17210a, 1 }, { 0x172931, 5 }, { 0x17c422, 4 },
+    { 0x17e462, 12 }, { 0x1808f2, 41 }, { 0x180c63, 41 }, { 0x180d98, 41 }, { 0x180ec8, 41 }, { 0x181499, 42 },
+    { 0x1815b0, 43 }, { 0x1816ff, 41 }, { 0x18178c, 41 }, { 0x181a61, 44 }, { 0x18f4d9, 5 }, { 0x196fe9, 0 },
+    { 0x19704d, 0 }, { 0x1970c2, 0 }, { 0x197142, 0 }, { 0x1a5fb2, 3 }, { 0x1b1f27, 0 }, { 0x1b1f8b, 0 },
+    { 0x1b2000, 0 }, { 0x1b2080, 0 }, { 0x1b7cd8, 3 }, { 0x1ba75f, 3 }, { 0x1baac6, 7 }, { 0x1cf461, 4 },
+    { 0x1cf54f, 1 }, { 0x1d9502, 0 }, { 0x1e2856, 0 }, { 0x1e2e3a, 17 }, { 0x1ea220, 45 }, { 0x1ed77b, 45 },
+    { 0x1ef590, 1 }, { 0x1f2938, 12 }, { 0x1fda03, 46 }, { 0x1fda60, 46 }, { 0x1fdff0, 47 }, { 0x1fe121, 7 },
+    { 0x200556, 5 }, { 0x20652c, 5 }, { 0x208f32, 48 }, { 0x20b3aa, 3 }, { 0x20b5c3, 0 }, { 0x20b65f, 0 },
+    { 0x20ba57, 0 }, { 0x20c9ab, 32 }, { 0x20cc2b, 32 }, { 0x20d87b, 32 }, { 0x2104db, 12 }, { 0x210750, 6 },
+    { 0x21090a, 3 }, { 0x210989, 3 }, { 0x210b73, 6 }, { 0x210d2b, 3 }, { 0x210da8, 3 }, { 0x211505, 4 },
+    { 0x21161e, 4 }, { 0x211935, 49 }, { 0x211d88, 50 }, { 0x212218, 50 }, { 0x21248b, 51 }, { 0x2124f1, 49 },
+    { 0x213fb4, 4 }, { 0x21bc1c, 3 }, { 0x220173, 52 }, { 0x220207, 52 }, { 0x22029b, 52 }, { 0x220340, 52 },
+    { 0x2204e1, 52 }, { 0x2206f2, 53 }, { 0x220d51, 2 }, { 0x2228db, 46 }, { 0x227b08, 32 }, { 0x227b5f, 3 },
+    { 0x227bcc, 32 }, { 0x227c20, 3 }, { 0x227c77, 3 }, { 0x227cd5, 32 }, { 0x227d3e, 3 }, { 0x23212e, 3 },
+    { 0x236e30, 0 }, { 0x246e03, 6 }, { 0x25ed28, 21 }, { 0x2600ab, 1 }, { 0x26084a, 54 }, { 0x261a79, 5 },
+    { 0x262c92, 5 }, { 0x26788f, 6 }, { 0x269b05, 55 }, { 0x26a245, 56 }, { 0x26a523, 57 }, { 0x26a627, 45 },
+    { 0x26ab7c, 41 }, { 0x26ac76, 41 }, { 0x26aec4, 58 }, { 0x26de5b, 1 }, { 0x271115, 12 }, { 0x2711ca, 5 },
+    { 0x271469, 5 }, { 0x273561, 5 }, { 0x2736d1, 5 }, { 0x273841, 5 }, { 0x27b6d0, 12 }, { 0x2877f9, 59 },
+    { 0x289802, 5 }, { 0x28b9b1, 60 }, { 0x28bbf2, 7 }, { 0x28bd30, 1 }, { 0x28be68, 7 }, { 0x295957, 3 },
+    { 0x295a9d, 3 }, { 0x2963de, 3 }, { 0x296523, 0 }, { 0x2966e3, 3 }, { 0x296831, 3 }, { 0x2a1a64, 6 },
+    { 0x2a1bd0, 1 }, { 0x2a1c55, 3 }, { 0x2a6809, 5 }, { 0x2bb719, 61 }, { 0x2be7df, 5 }, { 0x2be975, 1 },
+    { 0x2bf1ab, 1 }, { 0x2c0e6a, 0 }, { 0x2c13ba, 2 }, { 0x2c2b9a, 2 }, { 0x2c2d6a, 0 }, { 0x2c6dc3, 4 },
+    { 0x2c80a3, 4 }, { 0x2c9f51, 1 }, { 0x2ca00e, 1 }, { 0x2ca386, 47 }, { 0x2cc8d0, 17 }, { 0x2ccb83, 31 },
+    { 0x2cd31b, 3 }, { 0x2ce420, 5 }, { 0x2ce6c7, 31 }, { 0x2cf875, 0 }, { 0x2cfce8, 31 }, { 0x2cff67, 31 },
+    { 0x2d27a1, 4 }, { 0x2d2931, 5 }, { 0x2d2e5e, 4 }, { 0x2d2f8e, 4 }, { 0x2d30af, 4 }, { 0x2d33e6, 3 },
+    { 0x2d3967, 0 }, { 0x2d3a9b, 3 }, { 0x2d80f0, 31 }, { 0x2d81d3, 31 }, { 0x2da308, 5 }, { 0x2da382, 5 },
+    { 0x2da3fc, 5 }, { 0x2da531, 5 }, { 0x2da5b2, 5 }, { 0x2da632, 5 }, { 0x2da6ac, 5 }, { 0x2e16e4, 31 },
+    { 0x2e1796, 31 }, { 0x2e1853, 31 }, { 0x2e2161, 0 }, { 0x2e57d9, 5 }, { 0x2e5929, 5 }, { 0x2e9af1, 50 },
+    { 0x2ea5a3, 35 }, { 0x2ea745, 12 }, { 0x2ee2f1, 62 }, { 0x2ee88c, 2 }, { 0x2ef0ae, 5 }, { 0x2ef5ce, 5 },
+    { 0x2f21a2, 21 }, { 0x2f2724, 5 }, { 0x2f654e, 63 }, { 0x2fb1f5, 2 }, { 0x2fbb45, 2 }, { 0x2fc035, 1 },
+    { 0x2fc0bb, 21 }, { 0x2fc68a, 0 }, { 0x2fd1b2, 0 }, { 0x2fd2e1, 3 }, { 0x2fd5a3, 0 }, { 0x2fddaf, 0 },
+    { 0x2ff42a, 64 }, { 0x2fff1d, 52 }, { 0x2fff6b, 65 }, { 0x300302, 52 }, { 0x300350, 65 }, { 0x306445, 0 },
+    { 0x306645, 5 }, { 0x30c7bd, 7 }, { 0x30d29d, 0 }, { 0x30d5dc, 4 }, { 0x30d90c, 23 }, { 0x30d9fe, 3 },
+    { 0x30daae, 3 }, { 0x3101d9, 5 }, { 0x310329, 5 }, { 0x310479, 5 }, { 0x3105c9, 5 }, { 0x310719, 5 },
+    { 0x310869, 5 }, { 0x3109d1, 5 }, { 0x335c46, 4 }, { 0x335f79, 4 }, { 0x336e2b, 3 }, { 0x33947e, 0 },
+    { 0x3394f3, 0 }, { 0x33956c, 0 }, { 0x3395e8, 0 }, { 0x33daf1, 5 }, { 0x33ffc6, 0 }, { 0x346d47, 5 },
+    { 0x346dba, 5 }, { 0x346e33, 5 }, { 0x346ea4, 5 }, { 0x347a4c, 0 }, { 0x347e16, 5 }, { 0x348343, 0 },
+    { 0x34a62e, 5 }, { 0x34c247, 38 }, { 0x35501e, 21 }, { 0x3572f6, 3 }, { 0x35739d, 0 }, { 0x357961, 3 },
+    { 0x358041, 3 }, { 0x358107, 3 }, { 0x358baa, 7 }, { 0x35bc62, 4 }, { 0x35be48, 5 }, { 0x35c853, 61 },
+    { 0x35d1fb, 21 }, { 0x35d283, 23 }, { 0x35db3b, 4 }, { 0x360645, 66 }, { 0x3607b8, 67 }, { 0x36091c, 68 },
+    { 0x360a10, 18 }, { 0x360b42, 18 }, { 0x360d69, 68 }, { 0x360e50, 18 }, { 0x360f31, 18 }, { 0x3625e6, 31 },
+    { 0x365e0d, 0 }, { 0x365e82, 0 }, { 0x365efb, 0 }, { 0x365f70, 0 }, { 0x366121, 0 }, { 0x366196, 0 },
+    { 0x36620f, 0 }, { 0x366284, 0 }, { 0x366405, 0 }, { 0x36647a, 0 }, { 0x3664f3, 0 }, { 0x366568, 0 },
+    { 0x3666de, 0 }, { 0x366753, 0 }, { 0x3667cc, 0 }, { 0x366841, 0 }, { 0x366999, 0 }, { 0x366a0e, 0 },
+    { 0x366a87, 0 }, { 0x366afc, 0 }, { 0x366c8e, 5 }, { 0x366d03, 5 }, { 0x366d7c, 5 }, { 0x366df1, 5 },
+    { 0x38b56a, 69 }, { 0x38ed8d, 31 }, { 0x391814, 5 }, { 0x393c50, 1 }, { 0x39841c, 1 }, { 0x39898a, 1 },
+    { 0x398b1b, 1 }, { 0x39f248, 1 }, { 0x3a0997, 5 }, { 0x3a2b75, 1 }, { 0x3b02fe, 32 }, { 0x3b282b, 5 },
+    { 0x3b2fab, 17 }, { 0x3b30bb, 17 }, { 0x3b4357, 3 }, { 0x3b56fb, 7 }, { 0x3b6e93, 0 }, { 0x3b7672, 62 },
+    { 0x3baf03, 58 }, { 0x3bb12a, 58 }, { 0x3bc2e3, 58 }, { 0x3bc50a, 58 }, { 0x3c2f32, 0 }, { 0x3c7724, 3 },
+    { 0x3cd54c, 5 }, { 0x3cfbbf, 0 }, { 0x73dc37, 70 }, { 0x73de74, 3 }, { 0x73ff61, 71 }, { 0x74018a, 0 },
+    { 0x74ebdc, 72 }, { 0x750057, 0 }, { 0x7500bb, 0 }, { 0x750130, 0 }, { 0x7501b0, 0 }, { 0x75db47, 0 },
+    { 0x75dbab, 0 }, { 0x75dc20, 0 }, { 0x75dca0, 0 }, { 0x75eff0, 73 }, { 0x75f9d5, 1 }, { 0x75fa74, 1 },
+    { 0x75fb07, 1 }, { 0x761767, 0 }, { 0x761807, 0 }, { 0x76188f, 3 }, { 0x76194e, 5 }, { 0x762239, 1 },
+    { 0x762a1b, 0 }, { 0x763129, 59 }, { 0x766feb, 0 }, { 0x76714b, 0 }, { 0x7686f2, 0 }, { 0x76880f, 0 },
+    { 0x768a4a, 0 }, { 0x768bf1, 0 }, { 0x76c715, 5 }, { 0x76cd48, 2 }, { 0x76f405, 32 }, { 0x76f579, 32 },
+    { 0x76f6da, 32 }, { 0x76f83a, 32 }, { 0x76f99a, 32 }, { 0x76fafa, 32 }, { 0x76fc5a, 32 }, { 0x76fdba, 32 },
+    { 0x76ff1a, 32 }, { 0x77007a, 32 }, { 0x7701da, 32 }, { 0x772f79, 74 }, { 0x773039, 74 }, { 0x773578, 75 },
+    { 0x7735ec, 75 }, { 0x77b825, 41 }, { 0x787d56, 0 }, { 0x7881c8, 0 }, { 0x7915a4, 22 }, { 0x79b4e0, 62 },
+    { 0x7a5adb, 52 }, { 0x7aca45, 7 }, { 0x7c17f6, 12 }, { 0x7c26a1, 5 }, { 0x7c2716, 5 }, { 0x7c278f, 5 },
+    { 0x7c2804, 5 }, { 0x7c4ea2, 76 }, { 0x7c5c78, 77 }, { 0x7c69fa, 76 }, { 0x7c70e1, 24 }, { 0x7cb8a7, 5 },
+    { 0x7ce04e, 6 }, { 0x7d619c, 0 }, { 0x7d6a2d, 5 }, { 0x7d6aa2, 5 }, { 0x7d6b1b, 5 }, { 0x7d6b90, 5 },
+    { 0x7da5a3, 5 }, { 0x7daead, 6 }, { 0x7dbdae, 32 }, { 0x7dcf5a, 3 }, { 0x7dcfcc, 3 }, { 0x7dd046, 3 },
+    { 0x7dd0b7, 3 }, { 0x7de008, 5 }, { 0x7de070, 5 }, { 0x7de33d, 5 }, { 0x7de3b0, 5 }, { 0x7de429, 5 },
+    { 0x7de49a, 5 }, { 0x7e0f65, 3 }, { 0x7e0fcd, 3 }, { 0x7e4b29, 6 }, { 0x7e4ba1, 5 }, { 0x7e4c29, 3 },
+    { 0x7e6c68, 1 }, { 0x7e6ec3, 1 }, { 0x7e7f5f, 3 }, { 0x7e8225, 31 }, { 0x7e83a1, 5 }, { 0x7e98f6, 4 },
+    { 0x7e9b3c, 1 }, { 0x7e9b8d, 1 }, { 0x7ecc00, 1 }, { 0x7ecf65, 41 }, { 0x7ed62d, 1 }, { 0x7eee95, 5 },
+    { 0x7ef4fb, 2 }, { 0x7f061f, 1 }, { 0x7f06f7, 78 }, { 0x7f0b0f, 5 }, { 0x7f2767, 1 }, { 0x7f2924, 5 },
+    { 0x7f2c89, 7 }, { 0x7f2ea5, 1 }, { 0x7f3073, 1 }, { 0x7f3237, 1 }, { 0x7f356c, 1 }, { 0x7f365c, 1 },
+    { 0x7f4333, 3 }, { 0x7f6046, 5 }, { 0x7f62c5, 1 }, { 0x7f8b5b, 79 }, { 0x7f8c9c, 80 }, { 0x7f8f5d, 79 },
+    { 0x7fa285, 12 }, { 0x7fa495, 12 }, { 0x7fa751, 5 }, { 0x805169, 0 }, { 0x805386, 0 }, { 0x8053d5, 3 },
+    { 0x805476, 3 }, { 0x8054d3, 3 }, { 0x8055e7, 3 }, { 0x8077c3, 5 }, { 0x807b25, 5 }, { 0x8082d6, 5 },
+    { 0x808349, 5 }, { 0x8083c2, 5 }, { 0x808433, 5 }, { 0x808dd9, 3 }, { 0x808e9a, 3 }, { 0x809fc9, 5 },
+    { 0x80a116, 5 }, { 0x80a269, 5 }, { 0x80a3b9, 5 }, { 0x80a509, 5 }, { 0x80a671, 5 }, { 0x80a7e1, 5 },
+    { 0x80a939, 5 }, { 0x80d1ed, 58 }, { 0x80d773, 3 }, { 0x811def, 5 }, { 0x811f7c, 5 }, { 0x81220e, 3 },
+    { 0x8125d6, 1 }, { 0x815c31, 73 }, { 0x815e8f, 73 }, { 0x815f96, 73 }, { 0x81aa71, 0 }, { 0x822593, 5 },
+    { 0x822daf, 51 }, { 0x823129, 5 }, { 0x823313, 0 }, { 0x823d2a, 32 }, { 0x827579, 4 }, { 0x827744, 3 },
+    { 0x82a6c2, 3 }, { 0x82acb9, 5 }, { 0x830487, 5 }, { 0x830505, 5 }, { 0x83057e, 5 }, { 0x8305f6, 5 },
+    { 0x830680, 5 }, { 0x830812, 64 }, { 0x83089e, 81 }, { 0x830ac9, 14 }, { 0x830b75, 82 }, { 0x830d05, 21 },
+    { 0x830dec, 82 }, { 0x830fe5, 21 }, { 0x8310cc, 82 }, { 0x8312c5, 21 }, { 0x8313ac, 82 }, { 0x831663, 64 },
+    { 0x8316eb, 81 }, { 0x8317c0, 64 }, { 0x83185c, 83 }, { 0x83192b, 64 }, { 0x8319c9, 83 }, { 0x831a9b, 64 },
+    { 0x831b38, 83 }, { 0x831c0c, 64 }, { 0x831cb1, 83 }, { 0x832415, 1 }, { 0x833146, 5 }, { 0x88a58d, 5 },
+    { 0x88ea7b, 3 }, { 0x89a889, 84 }, { 0x8a07ce, 85 }, { 0x8a098b, 86 }, { 0x8a09ff, 86 }, { 0x8a0dfa, 6 },
+    { 0x8a1e62, 4 }, { 0x8a4228, 3 }, { 0x8a42c0, 3 }, { 0x8a4d98, 3 }, { 0x8a5747, 5 }, { 0x8a6c12, 0 },
+    { 0x8a9cfc, 35 }, { 0x8a9d4e, 35 }, { 0x8a9da7, 35 }, { 0x8ab7e9, 35 }, { 0x8ab9b9, 35 }, { 0x8ac77d, 87 },
+    { 0x8ac957, 88 }, { 0x8acabb, 12 }, { 0x8acebc, 1 }, { 0x8ad3f1, 52 }, { 0x8ae1af, 12 }, { 0x8ae52a, 12 },
+    { 0x8af555, 3 }, { 0x8afa57, 1 }, { 0x8afe3e, 7 }, { 0x8b0799, 5 }, { 0x8b4563, 21 }, { 0x8b4f07, 4 },
+    { 0x8b7381, 5 }, { 0x8b7a42, 4 }, { 0x8b8302, 4 }, { 0x8bd510, 7 }, { 0x8bd7fc, 7 }, { 0x8bd8c5, 7 },
+    { 0x8bfa55, 1 }, { 0x8c0965, 7 }, { 0x8c0cdb, 7 }, { 0x8c0f49, 5 }, { 0x8c3a75, 3 }, { 0x8c7f2d, 5 },
+    { 0x8c9d3c, 4 }, { 0x8cba9e, 86 }, { 0x8cbaf8, 73 }, { 0x8cc8be, 3 }, { 0x8d3053, 1 }, { 0x8d3333, 1 },
+    { 0x8db471, 5 }, { 0x8de262, 1 }, { 0x8e4645, 5 }, { 0x8e486a, 6 }, { 0x8e4fba, 1 }, { 0x8e501c, 1 },
+    { 0x8e5db5, 3 }, { 0x8e5e74, 5 }, { 0x8e5edc, 3 }, { 0x8e5fd4, 5 }, { 0x8e6056, 5 }, { 0x8e6166, 5 },
+    { 0x8e61de, 5 }, { 0x8e652b, 6 }, { 0x8e65d7, 5 }, { 0x8e66c0, 5 }, { 0x8e6740, 5 }, { 0x8ec1a9, 23 },
+    { 0x8ec2ac, 32 }, { 0x8ec430, 0 }, { 0x8ec4fc, 15 }, { 0x8fcda3, 5 }, { 0x8fd185, 1 }, { 0x90beba, 24 },
+    { 0x90c0a1, 73 }, { 0x90c354, 12 }, { 0x90cc1a, 89 }, { 0x90cc72, 89 }, { 0x90ccc4, 89 }, { 0x90cd0e, 89 },
+    { 0x90cd62, 89 }, { 0x90cdb6, 89 }, { 0x90ce0a, 89 }, { 0x90ce5e, 89 }, { 0x90de4e, 12 }, { 0x90e35d, 12 },
+    { 0x90e416, 90 }, { 0x9102f8, 3 }, { 0x910365, 3 }, { 0x9103d2, 3 }, { 0x910433, 3 }, { 0x910619, 5 },
+    { 0x9106d8, 23 }, { 0x910747, 3 }, { 0x9107b7, 0 }, { 0x9108cc, 6 }, { 0x910960, 3 }, { 0x910ab7, 23 },
+    { 0x910b41, 3 }, { 0x910c76, 4 }, { 0x910d18, 3 }, { 0x91d8c1, 32 }, { 0x9220c0, 5 }, { 0x92533e, 6 },
+    { 0x932a7a, 7 }, { 0x935885, 0 }, { 0x93966e, 12 }, { 0x9505e8, 1 }, { 0x9692b6, 0 }, { 0x96a061, 5 },
+    { 0x96b580, 69 }, { 0x96b957, 31 }, { 0x96ca4b, 5 }, { 0x96cc3f, 5 }, { 0x96cf10, 31 }, { 0x96cf72, 31 },
+    { 0x96d02f, 31 }, { 0x96d0ef, 5 }, { 0x96d300, 31 }, { 0x96d362, 31 }, { 0x96d41f, 31 }, { 0x96d4df, 5 },
+    { 0x96d6f0, 31 }, { 0x96d752, 31 }, { 0x96d80f, 31 }, { 0x96d8cf, 5 }, { 0x96dae0, 31 }, { 0x96db42, 31 },
+    { 0x96dbff, 31 }, { 0x96dcbf, 5 }, { 0x96ded4, 4 }, { 0x96df40, 4 }, { 0x96dffb, 4 }, { 0x96e0b9, 5 },
+    { 0x96e2c0, 31 }, { 0x96e322, 31 }, { 0x96e3df, 31 }, { 0x96e49f, 5 }, { 0x96e6b0, 31 }, { 0x96e712, 31 },
+    { 0x96e7cf, 31 }, { 0x96e88f, 5 }, { 0x96eaa0, 31 }, { 0x96eb02, 31 }, { 0x96ebbf, 31 }, { 0x96ec7f, 5 },
+    { 0x96ee90, 31 }, { 0x96eef2, 31 }, { 0x96efaf, 31 }, { 0x96f06f, 5 }, { 0x96f290, 31 }, { 0x96f2f2, 31 },
+    { 0x96f3af, 31 }, { 0x96f46f, 5 }, { 0x96f690, 31 }, { 0x96f6f2, 31 }, { 0x96f7af, 31 }, { 0x96f86f, 5 },
+    { 0x96fa90, 31 }, { 0x96faf2, 31 }, { 0x96fbaf, 31 }, { 0x96fc6f, 5 }, { 0x96fe90, 31 }, { 0x96fef2, 31 },
+    { 0x96ffaf, 31 }, { 0x97006f, 5 }, { 0x970290, 31 }, { 0x9702f2, 31 }, { 0x9703af, 31 }, { 0x97046f, 5 },
+    { 0x970690, 31 }, { 0x9706f2, 31 }, { 0x9707af, 31 }, { 0x97086f, 5 }, { 0x9771e1, 32 }, { 0x977261, 32 },
+    { 0x9772e4, 32 }, { 0x977367, 32 }, { 0x9773e7, 32 }, { 0x97746a, 32 }, { 0x979b09, 5 }, { 0x979e7f, 7 },
+    { 0x980d9d, 91 }, { 0x9826e7, 0 }, { 0x98274b, 0 }, { 0x9827c0, 0 }, { 0x982840, 0 }, { 0x988911, 3 },
+    { 0x988975, 3 }, { 0x9889ea, 3 }, { 0x988a6a, 3 }, { 0x9891d4, 5 }, { 0x989235, 5 }, { 0x98f738, 92 },
+    { 0x98f7ba, 93 }, { 0x9902be, 93 }, { 0x990343, 93 }, { 0x995984, 16 }, { 0x9959ea, 16 }, { 0x9965d9, 16 },
+    { 0x996641, 16 }, { 0x996bdf, 16 }, { 0x996c98, 16 }, { 0x996d00, 16 }, { 0x999506, 3 }, { 0x999a91, 69 },
+    { 0x9bd05d, 24 }, { 0x9cbdcb, 15 }, { 0x9cbe86, 17 }, { 0x9cbf4e, 17 }, { 0x9cc016, 17 }, { 0x9cc0de, 17 },
+    { 0x9d09e6, 5 }, { 0xa00c8d, 16 }, { 0xa00d4f, 16 }, { 0xa00de2, 16 }, { 0xa00e77, 16 }, { 0xa00f12, 16 },
+    { 0xa00fda, 16 }, { 0xa0104b, 16 }, { 0xa010c1, 16 }, { 0xa01137, 16 }, { 0xa011ac, 16 }, { 0xa0121d, 16 },
+    { 0xa01296, 16 }, { 0xa0130c, 16 }, { 0xa01381, 16 }, { 0xa013f6, 16 }, { 0xa0146b, 16 }, { 0xa014e0, 16 },
+    { 0xa01a5d, 58 }, { 0xa01b49, 58 }, { 0xa1ae34, 5 }, { 0xa24c74, 1 }, { 0xa29726, 17 }, { 0xa297af, 17 },
+    { 0xa29834, 17 }, { 0xa298b5, 17 }, { 0xa2993a, 17 }, { 0xa299bb, 17 }, { 0xa2fb42, 4 }, { 0xa2fbba, 4 },
+    { 0xa2fd0a, 94 }, { 0xa2fe45, 4 }, { 0xa2ff23, 95 }, { 0xa2ffe0, 5 }, { 0xa30492, 49 }, { 0xa3050b, 49 },
+    { 0xa30644, 96 }, { 0xa308cf, 97 }, { 0xa30991, 48 }, { 0xa3215f, 48 }, { 0xa324fd, 51 }, { 0xa3265e, 51 },
+    { 0xa3c4b8, 1 }, { 0xa54549, 4 }, { 0xa5782d, 3 }, { 0xa57aef, 2 }, { 0xa57ceb, 98 }, { 0xa580bd, 99 },
+    { 0xa58176, 2 }, { 0xa58794, 3 }, { 0xb6f6be, 16 }, { 0xb6f76d, 16 }, { 0xb6f8d4, 16 }, { 0xb70c61, 3 },
+    { 0xb70e21, 3 }, { 0xb7306c, 57 }, { 0xb758f7, 2 }, { 0xb75fa7, 2 }, { 0xb7e8f8, 5 }, { 0xb7eb7a, 100 },
+    { 0xb7ec05, 101 }, { 0xb7ecad, 101 }, { 0xb7ed59, 101 }, { 0xb7ee24, 101 }, { 0xb7ef7b, 102 }, { 0xb816cf, 5 },
+    { 0x1140068, 103 }, { 0x1140a00, 104 },
 };
+/* END generated */
 
 struct horizon_game_fix
 {
@@ -168,6 +561,8 @@ struct horizon_game_fix
     unsigned int time_date_stamp;
     unsigned int size_of_image;
     const char  *what;
+    const struct horizon_game_fix_pattern *patterns;
+    unsigned int pattern_count;
     const struct horizon_game_fix_place *places;
     unsigned int count;
 };
@@ -176,6 +571,8 @@ static const struct horizon_game_fix horizon_game_fixes[] =
 {
     { "Mewgenics", "Mewgenics.exe", 0x6a9c51e5, 0x1574000,
       "arrays grow by 1.5 counted in integers, not by an xmm register",
+      horizon_game_fix_mewgenics_patterns,
+      sizeof(horizon_game_fix_mewgenics_patterns) / sizeof(horizon_game_fix_mewgenics_patterns[0]),
       horizon_game_fix_mewgenics, sizeof(horizon_game_fix_mewgenics) / sizeof(horizon_game_fix_mewgenics[0]) },
 };
 
@@ -219,23 +616,26 @@ static inline enum horizon_game_fix_result horizon_game_fix_apply( unsigned char
         for (i = patched = 0; i < fix->count; i++)
         {
             const struct horizon_game_fix_place *place = &fix->places[i];
+            const struct horizon_game_fix_pattern *pattern;
 
-            if (place->rva > size || place->size > size - place->rva ||
-                memcmp( base + place->rva, place->before, place->size ))
+            pattern = place->pattern < fix->pattern_count ? &fix->patterns[place->pattern] : NULL;
+            if (!pattern || place->rva > size || pattern->size > size - place->rva ||
+                memcmp( base + place->rva, pattern->before, pattern->size ))
             {
                 snprintf( line, line_size, "[GAMEFIX] %s: not applied: exe+%#x is not what the fix expects "
                           "(place %u of %u); nothing changed", fix->game, place->rva, i + 1, fix->count );
                 return HORIZON_GAME_FIX_REFUSED;
             }
-            if (place->after) patched++;
+            if (pattern->after) patched++;
         }
         for (i = 0; i < fix->count; i++)
         {
-            const struct horizon_game_fix_place *place = &fix->places[i];
+            const struct horizon_game_fix_pattern *pattern = &fix->patterns[fix->places[i].pattern];
+            unsigned char *at = base + fix->places[i].rva;
 
-            if (!place->after) continue;
-            memcpy( base + place->rva, place->after, place->after_size );
-            memset( base + place->rva + place->after_size, 0xcc, place->size - place->after_size );
+            if (!pattern->after) continue;
+            memcpy( at, pattern->after, pattern->after_size );
+            memset( at + pattern->after_size, 0xcc, pattern->size - pattern->after_size );
         }
         snprintf( line, line_size, "[GAMEFIX] %s: %u/%u places patched (%s; game-fix=0 or game-fix-off.txt "
                   "turns it off)", fix->game, patched, patched, fix->what );

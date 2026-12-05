@@ -129,7 +129,7 @@ TMPDIR="$build" python3 "$root/horizon-wine/tests/check_exception_dump_guard.py"
 TMPDIR="$build" python3 "$root/horizon-wine/tests/check_fault_registers.py"
 # A context handed out with an exception and continued as it was keeps its vector registers ([XMMGUARD], horizon.c)
 TMPDIR="$build" python3 "$root/horizon-wine/tests/check_xmm_guard.py"
-# Mewgenics' growth factor counted in integers in its image, all 22 places or none (horizon_game_fix.h)
+# Mewgenics' growth factor counted in integers in its image, every proven place or none (horizon_game_fix.h)
 TMPDIR="$build" python3 "$root/horizon-wine/tests/check_game_fix.py"
 python3 "$root/horizon-wine/tests/check_dll_open_paths.py"
 python3 "$root/horizon-wine/tests/check_memory_status.py"
