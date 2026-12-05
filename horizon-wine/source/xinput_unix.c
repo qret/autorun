@@ -95,6 +95,7 @@ int wine_nx_xinput_player( XINPUT_GAMEPAD *gamepad )
 
 extern void wine_nx_pad_note_read( unsigned int buttons ) __attribute__((weak));
 extern void wine_nx_pad_note_ask( void ) __attribute__((weak));
+extern void wine_nx_pad_note_set( void ) __attribute__((weak));
 
 /* Once each: the game's first read of player 1, and the first press that
  * reaches it, so a game that does not answer the pad shows whether it reads
@@ -150,6 +151,9 @@ static NTSTATUS nx_xinput_set_state_unix( void *args )
 
     nx_xinput_read( &state );
     params->connected = state.connected;
+    /* Counted for the line every 10 s (hid_gamepad.c): SDL sets the state
+     * once as it opens the pad. */
+    if (!params->index && wine_nx_pad_note_set) wine_nx_pad_note_set();
     return STATUS_SUCCESS;
 }
 

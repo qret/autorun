@@ -29,6 +29,9 @@ void wine_nx_runtime_trace( const char *msg )
     if (notes < 4) snprintf( note_lines[notes], sizeof(note_lines[notes]), "%s", msg );
     notes++;
 }
+/* The count of sets for the [PAD] line (hid_gamepad.c). */
+static int sets;
+void wine_nx_pad_note_set( void ) { sets++; }
 
 int main(void)
 {
@@ -86,9 +89,14 @@ int main(void)
         mock_sticks[0] = (HidAnalogStickState){123, -456};
         mock_sticks[1] = (HidAnalogStickState){789, -1234};
         mock_tick = 0x100000001ull;
-        /* Rumble alone is no read of the pad. */
+        /* Rumble alone is no read of the pad, but a set is counted: SDL
+         * sets the state as it opens the pad. Another player's is not. */
         wine_nx_xinput_unix_funcs[nx_xinput_set_state](&vibration);
-        assert(vibration.connected && !notes);
+        assert(vibration.connected && !notes && sets == 1);
+        vibration.index = 1;
+        wine_nx_xinput_wow64_unix_funcs[nx_xinput_set_state](&vibration);
+        assert(!vibration.connected && sets == 1);
+        vibration.index = 0;
         /* The first read and the first press, once each, in the log. */
         mock_buttons = 0;
         wine_nx_xinput_unix_funcs[nx_xinput_get_state](&state);
@@ -108,7 +116,7 @@ int main(void)
                !state.state.Gamepad.sThumbLX);
         mock_keyboard = 0;
         wine_nx_xinput_unix_funcs[nx_xinput_set_state](&vibration);
-        assert(vibration.connected);
+        assert(vibration.connected && sets == 2);
         wine_nx_input_profile.pad[1] = (struct input_binding){{1, 3}, 2};
         wine_nx_xinput_unix_funcs[nx_xinput_get_state](&state);
         assert(state.state.Gamepad.wButtons == (XINPUT_GAMEPAD_B | XINPUT_GAMEPAD_Y));

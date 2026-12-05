@@ -209,6 +209,7 @@ enum
     PAD_XINPUT_READS,    /* XInputGetState of player 1 by the program */
     PAD_XINPUT_ASKS,     /* XInputGetCapabilities and the like: is the pad there */
     PAD_XINPUT_PRESSES,  /* reads that brought a button not held at the last one */
+    PAD_XINPUT_SETS,     /* XInputSetState of player 1: SDL's XInput driver opens the pad with one */
     PAD_HID_OPENS,
     PAD_HID_READS,       /* reports handed to a read */
     PAD_RAWINPUT_ASKS,   /* win32u asking for the raw input handle of a device */
@@ -967,6 +968,20 @@ void wine_nx_pad_note_ask( void )
     pthread_mutex_unlock( &hid_lock );
 }
 
+/* XInputSetState of player 1, rumble or none. SDL calls it once as it opens
+ * a pad (SDL_xinputjoystick.c, SDL_XINPUT_JoystickOpen), so it tells an SDL
+ * game that found the pad from one that only asked whether it is there --
+ * and the unix side counts it whichever xinput DLL the game loaded, where
+ * telling a question from a read needs the runtime's own.
+ * A game that rumbles every frame only polls by this count: it writes no
+ * lines of its own. */
+void wine_nx_pad_note_set( void )
+{
+    pthread_mutex_lock( &hid_lock );
+    pad_stats[PAD_XINPUT_SETS]++;
+    pthread_mutex_unlock( &hid_lock );
+}
+
 /* Called with the poll (runtime.c) and a clock in milliseconds. The first
  * call starts the count; then every 10 s, after 30 lines every minute, the
  * counts are written and started again. A stretch with nothing counted
@@ -1004,8 +1019,9 @@ void wine_nx_pad_stats_tick( unsigned long long now_ms )
     pthread_mutex_unlock( &hid_lock );
     if (!any) return;
     snprintf( message, sizeof(message), "[PAD] last %u s: XInput player 1 read %u times, %u new presses, "
-              "asked for %u times; HID gamepad opened %u times, %u reports read; raw input asked for it %u times "
-              "(not given)", seconds, counts[PAD_XINPUT_READS], counts[PAD_XINPUT_PRESSES],
-              counts[PAD_XINPUT_ASKS], counts[PAD_HID_OPENS], counts[PAD_HID_READS], counts[PAD_RAWINPUT_ASKS] );
+              "asked for %u times, set %u times; HID gamepad opened %u times, %u reports read; raw input asked "
+              "for it %u times (not given)", seconds, counts[PAD_XINPUT_READS], counts[PAD_XINPUT_PRESSES],
+              counts[PAD_XINPUT_ASKS], counts[PAD_XINPUT_SETS], counts[PAD_HID_OPENS], counts[PAD_HID_READS],
+              counts[PAD_RAWINPUT_ASKS] );
     wine_nx_runtime_trace( message );
 }

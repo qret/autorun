@@ -81,6 +81,9 @@ mutants = {
     'polling never quiet': ('    if (any && polling) any = pad_stats_poll_lines++ < PAD_STATS_POLL_LINES;\n    else if (any)',
                             '    if (any)'),
     'asks counted as reads': ('    pad_stats[PAD_XINPUT_ASKS]++;', '    pad_stats[PAD_XINPUT_READS]++;'),
+    'sets not counted': ('    pad_stats[PAD_XINPUT_SETS]++;', ''),
+    'sets counted as asks': ('    pad_stats[PAD_XINPUT_SETS]++;', '    pad_stats[PAD_XINPUT_ASKS]++;'),
+    'sets end polling': ('    polling = !counts[PAD_XINPUT_PRESSES] &&', '    polling = !counts[PAD_XINPUT_SETS] && !counts[PAD_XINPUT_PRESSES] &&'),
     'never once a minute': ('pad_stats_lines < PAD_STATS_FIRST_LINES ? PAD_STATS_FIRST_MS : PAD_STATS_LATER_MS',
                             'PAD_STATS_FIRST_MS'),
 }
@@ -89,4 +92,40 @@ for name, (old, new) in mutants.items():
     result = run(name.replace(' ', '-'), driver.replace(old, new))
     assert result.returncode != 0, f'mutant survived: {name}'
     print(f'mutant fails as it should: {name}')
+
+# The unix side counts XInputSetState of player 1 for the line
+# (xinput_unix.c, nx_xinput_set_state_unix), tests/xinput_nx_pad.c.
+xinput = (root / 'horizon-wine/source/xinput_unix.c').read_text()
+
+
+def xinput_run(name, text):
+    tree = work / ('xinput-' + name)
+    (tree / 'horizon-wine/source').mkdir(parents=True)
+    (tree / 'horizon-wine/tests').mkdir()
+    (tree / 'dlls/xinput1_3').mkdir(parents=True)
+    (tree / 'horizon-wine/source/xinput_unix.c').write_text(text)
+    for path in ('horizon-wine/source/input_profile.h', 'horizon-wine/tests/xinput_nx_pad.c', 'dlls/xinput1_3/nx_pad.h'):
+        shutil.copy(root / path, tree / path)
+    for header in (root / 'horizon-wine/source').glob('*.h'):
+        if not (tree / 'horizon-wine/source' / header.name).exists():
+            shutil.copy(header, tree / 'horizon-wine/source' / header.name)
+    built = subprocess.run([cc, '-std=gnu11', '-Wall', '-Wextra', '-Werror', '-D__WINESRC__', '-DWINE_UNIX_LIB',
+                            '-D_WIN64', '-fsanitize=address,undefined', '-I', str(root / 'horizon-wine/tests/xinput-shims'),
+                            '-I', str(root / 'include'), str(tree / 'horizon-wine/tests/xinput_nx_pad.c'),
+                            str(root / 'horizon-wine/source/input_profile.c'), '-lm', '-o', str(tree / 'test')],
+                           capture_output=True, text=True)
+    assert not built.returncode, f'{name} does not build:\n{built.stderr}'
+    return subprocess.run([str(tree / 'test')], capture_output=True, text=True)
+
+
+result = xinput_run('original', xinput)
+print(result.stdout, end='')
+assert result.returncode == 0, result.stdout + result.stderr
+for name, (old, new) in {
+    'set not counted': ('    if (!params->index && wine_nx_pad_note_set) wine_nx_pad_note_set();\n', ''),
+    'another player counted': ('    if (!params->index && wine_nx_pad_note_set)', '    if (wine_nx_pad_note_set)'),
+}.items():
+    assert xinput.count(old) == 1, name
+    assert xinput_run(name.replace(' ', '-'), xinput.replace(old, new)).returncode != 0, f'mutant survived: {name}'
+    print(f'mutant fails as it should: XInput, {name}')
 print(f'HID gamepad check passed; scratch in {work}')
