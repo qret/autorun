@@ -1,0 +1,128 @@
+#!/usr/bin/env python3
+"""Game fixes in memory (dlls/ntdll/unix/horizon_game_fix.h,
+Mewgenics' growth factor
+counted in integers in its image after it is mapped, not read from an xmm
+register FEX loses now and then.
+
+Builds horizon-wine/tests/game_fix.c against the header, then against
+mutants of it, each of which must fail: the fix applied in part, to another
+build, with a wrong instruction, past the view, or with the switch off. And
+where it is called: virtual.c's map_image_into_view after the relocations,
+before the protections; the runtime's switch (game-fix=0, game-fix-off.txt)
+set before the game's image is mapped."""
+from pathlib import Path
+import os
+import subprocess
+import tempfile
+
+root = Path(__file__).resolve().parents[2]
+unix = root / 'dlls/ntdll/unix'
+header = (unix / 'horizon_game_fix.h').read_text()
+test = (root / 'horizon-wine/tests/game_fix.c').read_text()
+virtual = (unix / 'virtual.c').read_text()
+runtime = (root / 'horizon-wine/source/runtime.c').read_text()
+console = (root / 'horizon-wine/check-runtime-console.sh').read_text()
+cc = os.environ.get('CC', 'clang')
+work = Path(tempfile.mkdtemp(prefix='game-fix.', dir=os.environ.get('TMPDIR')))
+
+
+def function(text, head):
+    """The definition of the function head names, prototypes skipped."""
+    start = text.index(head)
+    while ';' in text[start:text.index('{', start)]:
+        start = text.index(head, start + 1)
+    brace = text.index('{', start)
+    depth, end = 1, brace + 1
+    while depth:
+        depth += (text[end] == '{') - (text[end] == '}')
+        end += 1
+    return text[start:end]
+
+
+# Where: after the relocations, before the protections, for the Switch only.
+view = function(virtual, 'static NTSTATUS map_image_into_view(')
+relocated = view.index('process_relocation_block(')
+assert view.index('/* relocate to dynamic base */') < relocated < \
+    view.index('wine_nx_game_fix( nt_name, ptr, total_size, nt );') < view.index('/* set the image protections */', relocated)
+# a flat image returns before the relocations: none of the game's is one
+assert view.count('wine_nx_game_fix(') == 1
+assert '#ifdef __SWITCH__\n    /* A known game\'s fix in memory' in view
+assert '#ifdef __SWITCH__\n#include "horizon_game_fix.h"\n#endif' in virtual
+caller = function(virtual, 'static void wine_nx_game_fix(')
+assert 'nt->OptionalHeader.Magic != IMAGE_NT_OPTIONAL_HDR64_MAGIC' in caller
+assert '!horizon_game_fix_mode, line, sizeof(line) ) != HORIZON_GAME_FIX_NONE' in caller
+assert 'int horizon_game_fix_mode = 1;' in virtual
+# The switch: on unless game-fix=0 (or off) or game-fix-off.txt, given before the game starts.
+assert 'runtime_game_fix = 1;' in runtime
+assert 'launcher_kv_get( &kv, "game-fix", fix, sizeof(fix) )' in runtime
+assert 'runtime_game_fix = strcmp( fix, "0" ) && strcasecmp( fix, "off" );' in runtime
+assert '"%.*sgame-fix-off.txt"' in runtime
+assert 'if (&horizon_game_fix_mode) horizon_game_fix_mode = runtime_game_fix;' in runtime
+assert runtime.index('horizon_game_fix_mode = runtime_game_fix;') < runtime.index('wine_nx_loader_attach_main()')
+assert 'check_game_fix.py' in console
+
+
+def run(name, text, quick=True):
+    tree = work / name.replace(' ', '-')
+    tree.mkdir()
+    (tree / 'horizon_game_fix.h').write_text(text)
+    (tree / 'test.c').write_text(test)
+    built = subprocess.run([cc, '-std=gnu11', '-O2', '-Wall', '-Wextra', '-Werror', '-fsanitize=address,undefined',
+                            '-fno-omit-frame-pointer', f'-I{tree}', str(tree / 'test.c'), '-o', str(tree / 'test')],
+                           capture_output=True, text=True)
+    assert not built.returncode, f'{name} does not build:\n{built.stderr}'
+    try:
+        return subprocess.run([str(tree / 'test')], capture_output=True, text=True, timeout=300,
+                              env=dict(os.environ, ASAN_OPTIONS='detect_leaks=0',
+                                       WINE_NX_GAME_FIX_QUICK='1' if quick else '0'))
+    except subprocess.TimeoutExpired:
+        return subprocess.CompletedProcess([], 1, '', 'timed out')
+
+
+# the whole of 2^32 once; the mutants change no arithmetic
+result = run('original', header, quick=False)
+print(result.stdout, end='')
+assert result.returncode == 0, result.stdout + result.stderr
+
+mutants = {
+    # each place fixed as it is checked: a build that differs in one place is fixed in the others
+    'not all or nothing': (
+        '            if (place->rva > size || place->size > size - place->rva ||\n'
+        '                memcmp( base + place->rva, place->before, place->size ))\n            {',
+        '            if (place->rva > size || place->size > size - place->rva ||\n'
+        '                memcmp( base + place->rva, place->before, place->size )) continue;\n            if (0)\n            {'),
+    # any image whose bytes match is taken for the build
+    'no build check': ('        int known = time_date_stamp == fix->time_date_stamp && size_of_image == fix->size_of_image;',
+                       '        int known = 1;'),
+    'no SizeOfImage check': ('        int known = time_date_stamp == fix->time_date_stamp && size_of_image == fix->size_of_image;',
+                             '        int known = time_date_stamp == fix->time_date_stamp;'),
+    # the switch ignored
+    'no switch': ('        if (off)\n', '        if (off && 0)\n'),
+    # lea r14, [rax + rax*4]: a wrong factor
+    'wrong replacement: scale': ('"\\x0f\\x57\\xc0\\x4c\\x8d\\x34\\x40\\x49\\xd1\\xee\\x0f\\x1f\\x80\\x00\\x00\\x00\\x00" ),',
+                                 '"\\x0f\\x57\\xc0\\x4c\\x8d\\x34\\x80\\x49\\xd1\\xee\\x0f\\x1f\\x80\\x00\\x00\\x00\\x00" ),'),
+    # shr r14 written as shr rsi: the destination left as it was
+    'wrong replacement: register': ('"\\x0f\\x57\\xc0\\x4c\\x8d\\x34\\x40\\x49\\xd1\\xee\\x0f\\x1f\\x80\\x00\\x00\\x00\\x00" ),',
+                                    '"\\x0f\\x57\\xc0\\x4c\\x8d\\x34\\x40\\x48\\xd1\\xee\\x0f\\x1f\\x80\\x00\\x00\\x00\\x00" ),'),
+    # a reserve's jmp one byte short: into its own int3s
+    'wrong replacement: jump': ('"\\x0f\\x57\\xc0\\x4c\\x8d\\x34\\x49\\x49\\xd1\\xee\\x33\\xc0\\xeb\\x3a" ),',
+                                '"\\x0f\\x57\\xc0\\x4c\\x8d\\x34\\x49\\x49\\xd1\\xee\\x33\\xc0\\xeb\\x39" ),'),
+    # the constant the block of 4 x 1.0f reads not checked
+    'constant not checked': ('    GAME_FIX_CHECK( 0x1140a00, ', '    GAME_FIX_CHECK( 0x1140a10, '),
+    # the rest of a place left as it was, not int3
+    'no int3 fill': ('            memset( base + place->rva + place->after_size, 0xcc, place->size - place->after_size );\n', ''),
+    # a place past the view read and written
+    'no view check': ('            if (place->rva > size || place->size > size - place->rva ||\n                memcmp(',
+                      '            if ((void)size,\n                memcmp('),
+}
+
+failed = []
+for name, (old, new) in mutants.items():
+    assert header.count(old) >= 1, name
+    result = run(name, header.replace(old, new, 1))
+    if result.returncode == 0:
+        failed.append(name)
+    else:
+        print(f'mutant "{name}": fails, as it must')
+assert not failed, f'mutants that pass: {failed}'
+print('game fixes: ok, and every mutant fails')

@@ -102,6 +102,9 @@
 #include "wine/unixlib.h"
 #include "unix_private.h"
 #include "horizon_private.h"
+#ifdef __SWITCH__
+#include "horizon_game_fix.h"
+#endif
 #include "wine/debug.h"
 
 #ifdef __SWITCH__
@@ -3837,6 +3840,28 @@ static void wine_nx_log_image_refused( const UNICODE_STRING *nt_name, const char
     va_end( args );
     wine_nx_runtime_trace( msg );
 }
+
+/* The runtime's game-fix (horizon_game_fix.h): 0 when game-fix=0 is in the
+ * game's settings or game-fix-off.txt in its folder. */
+int horizon_game_fix_mode = 1;
+
+/* A known game's image fixed in memory, said in the log when it is one. */
+static void wine_nx_game_fix( const UNICODE_STRING *nt_name, char *base, SIZE_T size, const IMAGE_NT_HEADERS *nt )
+{
+    char line[320], name[128];
+    unsigned int i, start = 0, pos = 0, len = nt_name ? nt_name->Length / sizeof(WCHAR) : 0;
+
+    if (nt->OptionalHeader.Magic != IMAGE_NT_OPTIONAL_HDR64_MAGIC) return;
+    for (i = 0; i < len; i++) if (nt_name->Buffer[i] == '\\') start = i + 1;
+    for (i = start; i < len && pos < sizeof(name) - 1; i++)
+        name[pos++] = nt_name->Buffer[i] < 0x80 ? (char)nt_name->Buffer[i] : '?';
+    name[pos] = 0;
+    if (horizon_game_fix_apply( (unsigned char *)base, size, name, nt->FileHeader.TimeDateStamp,
+                                ((const IMAGE_NT_HEADERS64 *)nt)->OptionalHeader.SizeOfImage,
+                                !horizon_game_fix_mode, line, sizeof(line) ) != HORIZON_GAME_FIX_NONE &&
+        &wine_nx_runtime_trace)
+        wine_nx_runtime_trace( line );
+}
 #endif
 
 static NTSTATUS map_image_into_view( struct file_view *view, const UNICODE_STRING *nt_name, int fd,
@@ -4120,6 +4145,12 @@ static NTSTATUS map_image_into_view( struct file_view *view, const UNICODE_STRIN
                 rel = process_relocation_block( ptr + rel->VirtualAddress, rel, delta );
         }
     }
+
+#ifdef __SWITCH__
+    /* A known game's fix in memory (horizon_game_fix.h): relocated, still
+     * writable, and none of its code has run yet. */
+    wine_nx_game_fix( nt_name, ptr, total_size, nt );
+#endif
 
     /* set the image protections */
 

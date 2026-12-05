@@ -872,6 +872,11 @@ static int runtime_targeted_wakes;
  * fault, and puts back those FEX's own continue lost (horizon.c,
  * horizon_xmmguard_mode: 0 off, 1 log, 2 put back). */
 static int runtime_xmm_guard;
+/* game-fix=0 in the game's settings, or game-fix-off.txt in its folder: a
+ * known game's image is left as its file has it (dlls/ntdll/unix/
+ * horizon_game_fix.h, virtual.c: Mewgenics' growth factor counted in
+ * integers, not read from an xmm register FEX loses now and then). */
+static int runtime_game_fix;
 /* NVK's command buffers and upload streams CPU-cached (nvk-cached-commands in
  * the program's settings, on unless turned off): mesa-switch reads
  * NVK_SWITCH_CPU_WRITE_MEM_UNCACHED each time a Vulkan device is made
@@ -6727,6 +6732,7 @@ int main( int argc, char **argv )
         runtime_lock_boost = 1;
         runtime_targeted_wakes = 1;
         runtime_xmm_guard = 2;
+        runtime_game_fix = 1;
         runtime_nvk_cached = 1;
         runtime_locale_setting[0] = 0;
         horizon_fast_sync_enabled = 0;
@@ -6777,6 +6783,12 @@ int main( int argc, char **argv )
                 if (launcher_kv_get( &kv, "xmm-guard", guard, sizeof(guard) ))
                     runtime_xmm_guard = !strcasecmp( guard, "log" ) ? 1 :
                                         !strcmp( guard, "0" ) || !strcasecmp( guard, "off" ) ? 0 : 2;
+            }
+            {
+                char fix[8];
+
+                if (launcher_kv_get( &kv, "game-fix", fix, sizeof(fix) ))
+                    runtime_game_fix = strcmp( fix, "0" ) && strcasecmp( fix, "off" );
             }
             if (settings.verbose >= 0) wine_nx_runtime_verbose = settings.verbose;
             if (settings.profile >= 0) runtime_profile = settings.profile;
@@ -6987,6 +6999,16 @@ int main( int argc, char **argv )
             }
         }
     }
+    /* A known game's fix in memory left off: game-fix-off.txt in its folder. */
+    if (runtime_game_fix)
+    {
+        char marker[520];
+        const char *slash = strrchr( target, '/' );
+        int length = slash ? snprintf( marker, sizeof(marker), "%.*sgame-fix-off.txt",
+                                       (int)(slash + 1 - target), target ) : -1;
+
+        if (length > 0 && (size_t)length < sizeof(marker) && !access( marker, F_OK )) runtime_game_fix = 0;
+    }
 
     /* Before the game makes its Vulkan device; the launcher's, made before
      * this, kept the driver's own choice. */
@@ -7074,6 +7096,17 @@ int main( int argc, char **argv )
                   runtime_xmm_guard == 1 ? "log: vector registers lost while a fault was handled are said, "
                                            "never put back (xmm-guard=log or xmm-guard-log.txt)" :
                                            "off (xmm-guard=0 or no-xmm-guard.txt)" );
+    }
+    /* Before the game's image is mapped: virtual.c reads it there. */
+    {
+        extern int horizon_game_fix_mode __attribute__((weak));
+
+        if (&horizon_game_fix_mode) horizon_game_fix_mode = runtime_game_fix;
+        log_line( "[INIT] known games' fixes in memory (game-fix): %s",
+                  runtime_game_fix ? "on: a known build of a game in the table gets its fix when its image is "
+                                     "mapped, the file stays as it is ([GAMEFIX] says it); game-fix=0 or "
+                                     "game-fix-off.txt turns it off"
+                                   : "off (game-fix=0 or game-fix-off.txt)" );
     }
     log_line( "[SDCACHE] %s", sd_cache ? "sdmc reads cached: 128 KB chunks, 8 per file, 32 to 192 MB in all"
                                       : "no sdmc device; reads are not cached" );
