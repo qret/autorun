@@ -2375,7 +2375,10 @@ static void put_process_string( WCHAR **cursor, UNICODE_STRING *string, const ch
 /* Minimal environment (sorted, NUL-separated; the literal's own terminator
  * ends the block). Console programs and Wine's DLLs look these up. The user
  * profile is where programs keep saves and settings, and where DXVK keeps
- * its shader cache (LOCALAPPDATA); its directories are made at start-up. */
+ * its shader cache (LOCALAPPDATA); its directories are made at start-up.
+ * This and what runtime_put_environment adds to it is all of the program's
+ * environment: nothing of the runtime's own unix one reaches it, so SDL's
+ * hints are here too (sdl_hints.h). */
 static const char runtime_environment[] =
     "ALLUSERSPROFILE=C:\\ProgramData\0"
     "APPDATA=C:\\users\\steamuser\\AppData\\Roaming\0"
@@ -2388,6 +2391,7 @@ static const char runtime_environment[] =
     "PATH=C:\\windows\\system32;C:\\windows\0"
     "ProgramData=C:\\ProgramData\0"
     "PUBLIC=C:\\users\\Public\0"
+    RUNTIME_SDL_ENVIRONMENT
     "SystemDrive=C:\0"
     "SystemRoot=C:\\windows\0"
     "TEMP=C:\\windows\\temp\0"
@@ -2399,6 +2403,50 @@ static const char runtime_environment[] =
     "windir=C:\\windows\0"
     "WINE_D3D_CONFIG=cs_spin_count=64,explicit_buffer_flush=1\0"
     "WINE_NX_GRAPHICS_PATH=\0";
+
+/* The program's environment block at cursor: runtime_environment, less
+ * DXVK's entries under Wine's Direct3D and DXVK_ASYNC unless the GPL-async
+ * DXVK is there, with the HUD and the graphics DLLs' folder filled in; then
+ * FEX's options, the game's setup folder and Left 4 Dead's Steam ids; then
+ * the empty entry that ends it. runtime_create_process_params counts room
+ * for all of it. Returns where the block ends. */
+static WCHAR *runtime_put_environment( WCHAR *cursor, int wine_d3d, int dxvk_async, const char *dxvk_hud,
+                                       const char *graphics_path, const char *fex, size_t fex_size,
+                                       const char *extra, size_t extra_size, int left4dead )
+{
+    size_t i;
+
+    for (const char *entry = runtime_environment; *entry; entry += strlen( entry ) + 1)
+    {
+        const char *value = entry;
+
+        if (wine_d3d && !strncmp( entry, "DXVK_", 5 )) continue;
+        if (!strncmp( entry, "DXVK_ASYNC=", 11 ) && !dxvk_async) continue;
+        if (!strncmp( entry, "DXVK_HUD=", 9 ))
+        {
+            for (i = 0; i < 9; i++) *cursor++ = (unsigned char)*value++;
+            value = dxvk_hud;
+        }
+        if (!strncmp( entry, "PATH=", 5 ))
+        {
+            for (i = 0; i < 5; i++) *cursor++ = (unsigned char)*value++;
+            for (i = 0; graphics_path[i]; i++) *cursor++ = (unsigned char)graphics_path[i];
+        }
+        if (!strncmp( entry, "WINE_NX_GRAPHICS_PATH=", 22 ))
+        {
+            for (i = 0; i < 22; i++) *cursor++ = (unsigned char)*value++;
+            value = graphics_path;
+        }
+        do *cursor++ = (unsigned char)*value; while (*value++);
+    }
+    for (i = 0; i < fex_size; i++) *cursor++ = (unsigned char)fex[i];
+    for (i = 0; i < extra_size; i++) *cursor++ = (unsigned char)extra[i];
+    if (left4dead)
+        for (i = 0; i < sizeof(LEFT4DEAD_ENVIRONMENT) - 1; i++)
+            *cursor++ = (unsigned char)LEFT4DEAD_ENVIRONMENT[i];
+    *cursor++ = 0;
+    return cursor;
+}
 
 static size_t runtime_fex_environment( const char *target, char *buffer, size_t size )
 {
@@ -2674,7 +2722,7 @@ static RTL_USER_PROCESS_PARAMETERS *runtime_create_process_params( const char *t
     char nt_path[640], dll_path[1024], current_dir[512];
     char cmdline[1024], args_buf[896], args_path[512];
     char fex_environment[NX_FEX_OPTION_COUNT * 80 + 64];
-    size_t chars, size, i, fex_environment_size;
+    size_t chars, size, fex_environment_size;
     WCHAR *cursor;
     const char *cmdline_str, *dxvk_hud = launcher_hud_values[runtime_dxvk_hud];
     char dxvk_dir[96], vkd3d_dir[96], vkd3d_path[104] = "", graphics_path[208] = "";
@@ -2811,37 +2859,22 @@ static RTL_USER_PROCESS_PARAMETERS *runtime_create_process_params( const char *t
     put_process_string( &cursor, &params->WindowTitle, dos_path );
     put_process_string( &cursor, main_nt_name, nt_path );
     params->Environment = cursor;
-    for (const char *entry = runtime_environment; *entry; entry += strlen( entry ) + 1)
-    {
-        const char *value = entry;
-
-        if (runtime_d3d == LAUNCHER_D3D_WINE && !strncmp( entry, "DXVK_", 5 )) continue;
-        if (!strncmp( entry, "DXVK_ASYNC=", 11 ) &&
-            (runtime_dxvk_source != DXVK_SOURCE_GPLASYNC || !dxvk.installed)) continue;
-        if (!strncmp( entry, "DXVK_HUD=", 9 ))
-        {
-            for (i = 0; i < 9; i++) *cursor++ = (unsigned char)*value++;
-            value = dxvk_hud;
-        }
-        if (!strncmp( entry, "PATH=", 5 ))
-        {
-            for (i = 0; i < 5; i++) *cursor++ = (unsigned char)*value++;
-            for (i = 0; graphics_path[i]; i++) *cursor++ = (unsigned char)graphics_path[i];
-        }
-        if (!strncmp( entry, "WINE_NX_GRAPHICS_PATH=", 22 ))
-        {
-            for (i = 0; i < 22; i++) *cursor++ = (unsigned char)*value++;
-            value = graphics_path;
-        }
-        do *cursor++ = (unsigned char)*value; while (*value++);
-    }
-    for (i = 0; i < fex_environment_size; i++) *cursor++ = (unsigned char)fex_environment[i];
-    for (i = 0; i < runtime_extra_environment_size; i++) *cursor++ = (unsigned char)runtime_extra_environment[i];
-    if (left4dead)
-        for (i = 0; i < sizeof(LEFT4DEAD_ENVIRONMENT) - 1; i++)
-            *cursor++ = (unsigned char)LEFT4DEAD_ENVIRONMENT[i];
-    *cursor++ = 0;
+    cursor = runtime_put_environment( cursor, runtime_d3d == LAUNCHER_D3D_WINE,
+                                      runtime_dxvk_source == DXVK_SOURCE_GPLASYNC && dxvk.installed,
+                                      dxvk_hud, graphics_path, fex_environment, fex_environment_size,
+                                      runtime_extra_environment, runtime_extra_environment_size, left4dead );
     params->EnvironmentSize = (cursor - (WCHAR *)params->Environment) * sizeof(WCHAR);
+    /* Read back from the block the program gets, not from what was meant
+     * for it: the hint was set where the program never looked. */
+    {
+        char hints[160];
+
+        if (runtime_sdl_environment_line( params->Environment, hints, sizeof(hints) ))
+            log_line( "[SDL] the program's environment has %s: an SDL game takes the pad through XInput", hints );
+        else
+            log_line( "[SDL] the program's environment has no SDL hints: an SDL game looks for the pad "
+                      "through raw input, which does not list it" );
+    }
 
     params->hStdInput = runtime_open_std_file( RUNTIME_LOGS "/stdin.txt", GENERIC_READ, FILE_OPEN_IF );
     params->hStdOutput = runtime_open_std_file( RUNTIME_LOGS "/stdout.txt", GENERIC_WRITE, FILE_OVERWRITE_IF );
@@ -7057,13 +7090,6 @@ int main( int argc, char **argv )
         setenv( "WINE_NX_SCREEN_FIT", runtime_screen_fit ? "1" : "0", 1 );
         log_line( "[NXINPUT] screen-fit: %s (%s)", runtime_screen_fit ? "on" : "off", runtime_screen_fit_from );
     }
-    /* Before Wine starts, which copies them into the program's environment:
-     * an SDL game reads the pad through XInput (sdl_hints.h). */
-    if (runtime_set_sdl_hints())
-        log_line( "[SDL] SDL_JOYSTICK_RAWINPUT=%s: an SDL game reads the pad through XInput",
-                  getenv( "SDL_JOYSTICK_RAWINPUT" ) );
-    else
-        log_line( "[SDL] SDL_JOYSTICK_RAWINPUT=%s kept from the environment", getenv( "SDL_JOYSTICK_RAWINPUT" ) );
     /* Before Wine starts: the console's language, unless the game's settings
      * name a locale. */
     {
