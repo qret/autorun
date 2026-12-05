@@ -69,6 +69,17 @@ mutants = {
     'no wake': ('    if (changed && wine_nx_device_reports) wine_nx_device_reports();', ''),
     'eleven buttons': ('        REPORT_COUNT(1, 10),\n        REPORT_SIZE(1, 1),', '        REPORT_COUNT(1, 11),\n        REPORT_SIZE(1, 1),'),
     'short read allowed': ('    if (out_max < length) return STATUS_INVALID_BUFFER_SIZE;\n', ''),
+    # raw input gets the pad it never sends a report of
+    'raw input handle given': ('        pad_stats[PAD_RAWINPUT_ASKS]++;\n        status = STATUS_NOT_SUPPORTED;',
+                               '        pad_stats[PAD_RAWINPUT_ASKS]++;\n        status = STATUS_SUCCESS;'),
+    'raw input asks not counted': ('        pad_stats[PAD_RAWINPUT_ASKS]++;\n', ''),
+    'every held button a press': ('    if (buttons & ~pad_stats_buttons) pad_stats[PAD_XINPUT_PRESSES]++;',
+                                  '    if (buttons) pad_stats[PAD_XINPUT_PRESSES]++;'),
+    'HID reads not counted': ('        pad_stats[PAD_HID_READS]++;\n', ''),
+    'counts kept': ('    memset( pad_stats, 0, sizeof(pad_stats) );\n', ''),
+    'a line with nothing counted': ('    if (!any) return;\n', ''),
+    'never once a minute': ('pad_stats_lines < PAD_STATS_FIRST_LINES ? PAD_STATS_FIRST_MS : PAD_STATS_LATER_MS',
+                            'PAD_STATS_FIRST_MS'),
 }
 for name, (old, new) in mutants.items():
     assert driver.count(old) == 1, name

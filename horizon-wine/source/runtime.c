@@ -1267,6 +1267,7 @@ void wine_nx_native_crash( unsigned int status, unsigned long long pc, unsigned 
 void wine_nx_crash_park( const void *teb );
 void wine_nx_request_quit( const char *why );
 extern void wine_nx_hid_poll( void ) __attribute__((weak));
+extern void wine_nx_pad_stats_tick( unsigned long long now_ms ) __attribute__((weak));
 
 
 int wine_nx_pointer_poll( int *x, int *y, unsigned int *buttons )
@@ -1376,6 +1377,8 @@ int wine_nx_pointer_poll( int *x, int *y, unsigned int *buttons )
     /* The HID gamepad sends a report when the pad changed (hid_gamepad.c);
      * from carafe-nx/carafe runtime/patches/autorun/0131 (Deskri). */
     if (wine_nx_hid_poll) wine_nx_hid_poll();
+    /* Every 10 s, what reached the program through XInput and HID. */
+    if (wine_nx_pad_stats_tick) wine_nx_pad_stats_tick( armTicksToNs( now ) / 1000000ull );
     if (leave) wine_nx_request_quit( "+ and - held" );
     wine_nx_cursor_move( *x, *y );
     return moved;

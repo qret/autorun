@@ -93,6 +93,8 @@ int wine_nx_xinput_player( XINPUT_GAMEPAD *gamepad )
     return params.connected;
 }
 
+extern void wine_nx_pad_note_read( unsigned int buttons ) __attribute__((weak));
+
 /* Once each: the game's first read of player 1, and the first press that
  * reaches it, so a game that does not answer the pad shows whether it reads
  * the pad at all. */
@@ -103,6 +105,8 @@ static void nx_xinput_note( const struct nx_xinput_state_params *params )
     char message[128];
 
     if (params->index) return;
+    /* Counted for the line every 10 s (hid_gamepad.c). */
+    if (wine_nx_pad_note_read) wine_nx_pad_note_read( params->connected ? params->state.Gamepad.wButtons : 0 );
     if (!__atomic_exchange_n( &read_noted, 1, __ATOMIC_RELAXED ))
     {
         snprintf( message, sizeof(message), "[XINPUT] the game reads player 1: %s",

@@ -10162,7 +10162,25 @@ static void horizon_server_log_mouse_target_locked( const struct horizon_user_wi
     last = handle;
     if (!target)
     {
-        snprintf( line, sizeof(line), "[INPUT] mouse at %d,%d over no window (capture=%08x)", x, y, capture );
+        /* With the point as the hit test sees it and the top-level windows'
+         * rectangles: Mewgenics' menu got a touch "over no window" with its
+         * window shown, and the log could not say why. */
+        const struct horizon_user_window *window;
+        int virt_x = x, virt_y = y, shown = 0, at;
+
+        horizon_server_map_point_raw_to_virt_locked( &virt_x, &virt_y );
+        at = snprintf( line, sizeof(line), "[INPUT] mouse at %d,%d (%d,%d for windows) over no window "
+                       "(capture=%08x); top-level:", x, y, virt_x, virt_y, capture );
+        for (window = horizon_windows; window && shown < 4 && at > 0 && at < (int)sizeof(line); window = window->next)
+        {
+            if (horizon_server_window_depth_locked( window ) != 1) continue;
+            horizon_server_window_screen_rects_locked( window, &rect, &client );
+            at += snprintf( line + at, sizeof(line) - at, " %08x%s %d,%d-%d,%d", window->handle,
+                            window->style & HORIZON_WS_VISIBLE ? "" : " hidden",
+                            rect.left, rect.top, rect.right, rect.bottom );
+            shown++;
+        }
+        if (!shown && at > 0 && at < (int)sizeof(line)) snprintf( line + at, sizeof(line) - at, " none" );
         wine_nx_runtime_trace( line );
         return;
     }

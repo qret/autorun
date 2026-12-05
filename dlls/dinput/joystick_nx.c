@@ -20,6 +20,7 @@
 #include "device_private.h"
 #include "wine/unixlib.h"
 #include "../xinput1_3/nx_pad.h"
+#include "wine/debug.h"
 
 static INIT_ONCE init_once = INIT_ONCE_STATIC_INIT;
 static BOOL nx_backend;
@@ -40,6 +41,12 @@ static const struct dinput_device_vtbl nx_joystick_vtbl;
 static BOOL CALLBACK init_backend( INIT_ONCE *once, void *param, void **context )
 {
     nx_backend = !__wine_init_unix_call();
+    /* Once a process, for the log: which pad DirectInput, and through it
+     * Windows.Gaming.Input, will find (dlls/ntdll/unix/virtual.c,
+     * wine_nx_unix_lib_withheld, decides by whether that DLL is loaded). */
+    MESSAGE( "[DINPUT] the pads are found as %s; windows.gaming.input.dll %s\n",
+             nx_backend ? "the Switch pad (joystick_nx)" : "HID devices (joystick_hid)",
+             GetModuleHandleW( L"windows.gaming.input.dll" ) ? "is loaded" : "is not loaded" );
     return TRUE;
 }
 

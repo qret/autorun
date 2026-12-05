@@ -31,5 +31,9 @@ void wine_nx_hid_gamepad_announce( void );
 int wine_nx_hid_gamepad_announced( void );
 /* The runtime's input poll (runtime.c). */
 void wine_nx_hid_poll( void );
+/* How the pad reaches the program: XInput reads (xinput_unix.c), counted
+ * with the HID ones and written by the tick every 10 s. */
+void wine_nx_pad_note_read( unsigned int buttons );
+void wine_nx_pad_stats_tick( unsigned long long now_ms );
 
 #endif
