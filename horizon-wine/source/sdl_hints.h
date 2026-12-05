@@ -29,12 +29,18 @@ static const char *const runtime_sdl_hints[][2] =
     { "SDL_JOYSTICK_RAWINPUT", "0" },
 };
 
-static inline void runtime_set_sdl_hints( void )
+/* Returns how many it set; one already in the environment is left alone. */
+static inline int runtime_set_sdl_hints( void )
 {
     size_t i;
+    int set = 0;
 
     for (i = 0; i < sizeof(runtime_sdl_hints) / sizeof(runtime_sdl_hints[0]); i++)
-        setenv( runtime_sdl_hints[i][0], runtime_sdl_hints[i][1], 0 );
+    {
+        if (getenv( runtime_sdl_hints[i][0] )) continue;
+        if (!setenv( runtime_sdl_hints[i][0], runtime_sdl_hints[i][1], 0 )) set++;
+    }
+    return set;
 }
 
 #endif

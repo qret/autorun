@@ -37,7 +37,7 @@ int main( void )
     size_t i;
 
     unsetenv( "SDL_JOYSTICK_RAWINPUT" );
-    runtime_set_sdl_hints();
+    assert( runtime_set_sdl_hints() == 1 );
     assert( getenv( "SDL_JOYSTICK_RAWINPUT" ) && !strcmp( getenv( "SDL_JOYSTICK_RAWINPUT" ), "0" ) );
     /* Wine copies every hint as it is: not dropped, not renamed WINE_HOST_. */
     for (i = 0; i < sizeof(runtime_sdl_hints) / sizeof(runtime_sdl_hints[0]); i++)
@@ -47,7 +47,7 @@ int main( void )
     }
     /* A value set before is kept. */
     setenv( "SDL_JOYSTICK_RAWINPUT", "1", 1 );
-    runtime_set_sdl_hints();
+    assert( runtime_set_sdl_hints() == 0 );
     assert( !strcmp( getenv( "SDL_JOYSTICK_RAWINPUT" ), "1" ) );
     puts( "SDL hints: raw input off for SDL, a set value kept, passed on by ntdll passed" );
     return 0;
@@ -63,7 +63,7 @@ def function(source, name):
 
 def runtime_order(text):
     """runtime.c includes the header and sets the hints before Wine starts."""
-    call = text.find('    runtime_set_sdl_hints();\n')
+    call = text.find('    if (runtime_set_sdl_hints())\n')
     wine = text.find('/* Before Wine starts: the console\'s language')
     return '#include "sdl_hints.h"' in text and call != -1 and wine != -1 and call < wine
 
@@ -89,12 +89,14 @@ assert runtime_order(runtime_c), 'runtime.c does not set the SDL hints before Wi
 print('runtime.c: the hints are set before Wine starts passed')
 
 mutants = {
-    'a set value overwritten': ('header', 'runtime_sdl_hints[i][1], 0 );', 'runtime_sdl_hints[i][1], 1 );'),
+    'a set value overwritten': ('header', '        if (getenv( runtime_sdl_hints[i][0] )) continue;\n'
+                                          '        if (!setenv( runtime_sdl_hints[i][0], runtime_sdl_hints[i][1], 0 ))',
+                                '        if (!setenv( runtime_sdl_hints[i][0], runtime_sdl_hints[i][1], 1 ))'),
     'raw input left on': ('header', '{ "SDL_JOYSTICK_RAWINPUT", "0" }', '{ "SDL_JOYSTICK_RAWINPUT", "1" }'),
     'misspelt hint': ('header', '{ "SDL_JOYSTICK_RAWINPUT", "0" }', '{ "SDL_JOYSTICK_RAW_INPUT", "0" }'),
     'ntdll drops SDL hints': ('env', '            STARTS_WITH( var, "QT_" ) ||\n',
                               '            STARTS_WITH( var, "QT_" ) ||\n            STARTS_WITH( var, "SDL_JOYSTICK_" ) ||\n'),
-    'not set by the runtime': ('runtime', '    runtime_set_sdl_hints();\n', ''),
+    'not set by the runtime': ('runtime', '    if (runtime_set_sdl_hints())\n', '    if (0)\n'),
 }
 for name, (where, old, new) in mutants.items():
     texts = {'header': header, 'env': env_c, 'runtime': runtime_c}

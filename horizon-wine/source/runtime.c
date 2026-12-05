@@ -7026,9 +7026,11 @@ int main( int argc, char **argv )
               getenv( "NOUVEAU_HORIZON_BO_CACHE_MB" ) );
     /* Before Wine starts, which copies them into the program's environment:
      * an SDL game reads the pad through XInput (sdl_hints.h). */
-    runtime_set_sdl_hints();
-    log_line( "[SDL] SDL_JOYSTICK_RAWINPUT=%s: an SDL game reads the pad through XInput",
-              getenv( "SDL_JOYSTICK_RAWINPUT" ) );
+    if (runtime_set_sdl_hints())
+        log_line( "[SDL] SDL_JOYSTICK_RAWINPUT=%s: an SDL game reads the pad through XInput",
+                  getenv( "SDL_JOYSTICK_RAWINPUT" ) );
+    else
+        log_line( "[SDL] SDL_JOYSTICK_RAWINPUT=%s kept from the environment", getenv( "SDL_JOYSTICK_RAWINPUT" ) );
     /* Before Wine starts: the console's language, unless the game's settings
      * name a locale. */
     {

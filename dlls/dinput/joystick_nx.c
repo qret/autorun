@@ -40,13 +40,19 @@ static const struct dinput_device_vtbl nx_joystick_vtbl;
 
 static BOOL CALLBACK init_backend( INIT_ONCE *once, void *param, void **context )
 {
+    WCHAR noted[64];
+
     nx_backend = !__wine_init_unix_call();
     /* Once a process, for the log: which pad DirectInput, and through it
      * Windows.Gaming.Input, will find (dlls/ntdll/unix/virtual.c,
-     * wine_nx_unix_lib_withheld, decides by whether that DLL is loaded). */
-    MESSAGE( "[DINPUT] the pads are found as %s; windows.gaming.input.dll %s\n",
-             nx_backend ? "the Switch pad (joystick_nx)" : "HID devices (joystick_hid)",
-             GetModuleHandleW( L"windows.gaming.input.dll" ) ? "is loaded" : "is not loaded" );
+     * wine_nx_unix_lib_withheld, decides by whether that DLL is loaded).
+     * dinput.dll and dinput8.dll both build this file; the first of them to
+     * get here makes a named mutex of the process, kept open, and writes. */
+    swprintf( noted, ARRAY_SIZE(noted), L"Local\\wine-nx-dinput-noted-%lu", GetCurrentProcessId() );
+    if (CreateMutexW( NULL, FALSE, noted ) && GetLastError() != ERROR_ALREADY_EXISTS)
+        MESSAGE( "[DINPUT] the pads are found as %s; windows.gaming.input.dll %s\n",
+                 nx_backend ? "the Switch pad (joystick_nx)" : "HID devices (joystick_hid)",
+                 GetModuleHandleW( L"windows.gaming.input.dll" ) ? "is loaded" : "is not loaded" );
     return TRUE;
 }
 

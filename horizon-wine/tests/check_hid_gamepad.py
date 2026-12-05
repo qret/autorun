@@ -78,6 +78,9 @@ mutants = {
     'HID reads not counted': ('        pad_stats[PAD_HID_READS]++;\n', ''),
     'counts kept': ('    memset( pad_stats, 0, sizeof(pad_stats) );\n', ''),
     'a line with nothing counted': ('    if (!any) return;\n', ''),
+    'polling never quiet': ('    if (any && polling) any = pad_stats_poll_lines++ < PAD_STATS_POLL_LINES;\n    else if (any)',
+                            '    if (any)'),
+    'asks counted as reads': ('    pad_stats[PAD_XINPUT_ASKS]++;', '    pad_stats[PAD_XINPUT_READS]++;'),
     'never once a minute': ('pad_stats_lines < PAD_STATS_FIRST_LINES ? PAD_STATS_FIRST_MS : PAD_STATS_LATER_MS',
                             'PAD_STATS_FIRST_MS'),
 }
