@@ -59,6 +59,7 @@ void wine_nx_runtime_trace( const char *msg );
 #include "games/profiles.h"
 #include "dxvk_options.h"
 #include "input_profile.h"
+#include "sdl_hints.h"
 #include "config_json.h"
 #include "pointer_cursor.h"
 #include "compositor.h"
@@ -7020,6 +7021,11 @@ int main( int argc, char **argv )
     setenv( "NOUVEAU_HORIZON_BO_CACHE_MB", "32", 0 );
     log_line( "[NVK] freed GPU buffers kept for reuse: %s MB (NOUVEAU_HORIZON_BO_CACHE_MB)",
               getenv( "NOUVEAU_HORIZON_BO_CACHE_MB" ) );
+    /* Before Wine starts, which copies them into the program's environment:
+     * an SDL game reads the pad through XInput (sdl_hints.h). */
+    runtime_set_sdl_hints();
+    log_line( "[SDL] SDL_JOYSTICK_RAWINPUT=%s: an SDL game reads the pad through XInput",
+              getenv( "SDL_JOYSTICK_RAWINPUT" ) );
     /* Before Wine starts: the console's language, unless the game's settings
      * name a locale. */
     {
