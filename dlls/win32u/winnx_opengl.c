@@ -156,6 +156,13 @@ BOOL wine_nx_gl_needs_framebuffer( struct opengl_drawable *base )
     return base->virtual_size.cx != width || base->virtual_size.cy != height;
 }
 
+/* Whether a drawable is the screen's surface, not a hidden window's pbuffer:
+ * only a frame shown on the screen moves the touch (opengl.c). */
+BOOL wine_nx_gl_is_screen( struct opengl_drawable *base )
+{
+    return base->funcs == &nx_drawable_funcs && impl_from_opengl_drawable( base )->screen;
+}
+
 /* The EGL config of a pixel format, as win32u's egldrv chooses it for pbuffers. */
 static EGLConfig nx_config_for_format( int format )
 {

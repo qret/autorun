@@ -75,8 +75,6 @@ struct wine_nx_surface_entry
     RECT screen_rect;
     BOOL visible;
     struct wine_nx_layer *layer;  /* of the window's current surface */
-    RECT client;                  /* on the desktop, as WindowPosChanged last gave it */
-    BOOL has_client;
     struct wine_nx_surface_entry *next;
 };
 
@@ -375,32 +373,32 @@ static struct
     struct screen_map map;
 } wine_nx_screen_map;
 
-static void wine_nx_note_client( HWND hwnd, const RECT *client )
+/* WINE_NX_SCREEN_FIT=1 (runtime.c: screen-fit=1 in the game's settings or
+ * screen-fit.txt): OpenGL windows of another size than the screen are scaled
+ * onto it and the touch follows every scaled picture. Otherwise nothing of
+ * this is done, as before. */
+int wine_nx_screen_fit( void )
 {
-    struct wine_nx_surface_entry *entry;
+    static int fit = -1;
 
-    pthread_mutex_lock( &wine_nx_surface_entries_mutex );
-    if ((entry = find_surface_entry_locked( hwnd, TRUE )))
+    if (fit < 0)
     {
-        entry->client = *client;
-        entry->has_client = TRUE;
+        const char *value = getenv( "WINE_NX_SCREEN_FIT" );
+        fit = value && *value && strcmp( value, "0" );
     }
-    pthread_mutex_unlock( &wine_nx_surface_entries_mutex );
+    return fit;
 }
 
+/* The client area on the desktop, in the raw pixels the server's cursor is
+ * in, as the window is now: a child window's too. */
 static BOOL wine_nx_window_client( HWND hwnd, RECT *client )
 {
-    struct wine_nx_surface_entry *entry;
-    BOOL found = FALSE;
+    struct ratio dpi = get_dpi_for_window( hwnd );
 
-    pthread_mutex_lock( &wine_nx_surface_entries_mutex );
-    if ((entry = find_surface_entry_locked( hwnd, FALSE )) && entry->has_client && !IsRectEmpty( &entry->client ))
-    {
-        *client = entry->client;
-        found = TRUE;
-    }
-    pthread_mutex_unlock( &wine_nx_surface_entries_mutex );
-    return found;
+    if (!get_client_rect( hwnd, client, dpi )) return FALSE;
+    map_window_points( hwnd, 0, (POINT *)client, 2, dpi );
+    *client = map_rect_virt_to_raw( *client, dpi );
+    return client->right > client->left && client->bottom > client->top;
 }
 
 /* Each swapchain made (vulkan.c) and each OpenGL frame of a window scaled onto
@@ -414,6 +412,7 @@ void wine_nx_screen_map_set( HWND hwnd, const void *owner, unsigned int width, u
     int x, y, pointer_width = 0, pointer_height = 0, same;
     RECT client = {0};
 
+    if (!wine_nx_screen_fit()) return;
     wine_nx_cursor_state( &x, &y, &pointer_width, &pointer_height );
     if (!screen_map_set( &map, width, height, host_width, host_height, pointer_width, pointer_height,
                          integer, whole )) return;
@@ -1290,7 +1289,6 @@ void wine_nx_drv_WindowPosChanged( HWND hwnd, HWND insert_after, HWND owner_hint
     BOOL has_old_screen_rect = wine_nx_get_cached_screen_rect( hwnd, &old_screen_rect );
 
     nxdrv_trace( "[NXDRV] WindowPosChanged surface=%d swp=%x", surface ? 1 : 0, swp_flags, 0, 0 );
-    wine_nx_note_client( hwnd, &new_rects->client );
     if (swp_flags & SWP_SHOWWINDOW)
     {
         nx_note_dialog( hwnd );

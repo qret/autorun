@@ -46,6 +46,10 @@ extern void wine_nx_screen_map_set( HWND hwnd, const void *owner, unsigned int w
 extern void wine_nx_screen_map_forget( const void *owner );
 /* winnx_opengl.c */
 extern BOOL wine_nx_gl_needs_framebuffer( struct opengl_drawable *drawable );
+extern BOOL wine_nx_gl_is_screen( struct opengl_drawable *drawable );
+/* winnx_drv.c: WINE_NX_SCREEN_FIT, off unless the game's settings ask. */
+extern int wine_nx_screen_fit( void );
+extern void wine_nx_runtime_trace( const char *msg ) __attribute__((weak));
 #endif
 
 WINE_DEFAULT_DEBUG_CHANNEL(wgl);
@@ -611,6 +615,9 @@ struct framebuffer_surface
 {
     struct opengl_drawable  base;
     struct opengl_drawable *target;         /* driver drawable to present to */
+#ifdef __SWITCH__
+    SIZE                    noted;          /* the frame size last written to the log */
+#endif
 };
 
 static const struct opengl_drawable_funcs framebuffer_surface_funcs;
@@ -895,6 +902,52 @@ static void framebuffer_surface_destroy( struct opengl_drawable *drawable )
     if (surface->target) opengl_drawable_release( surface->target );
 }
 
+#ifdef __SWITCH__
+/* An earlier build put the frame 1:1 where the window's client area is on the screen. */
+static BOOL client_surface_screen_rect( struct client_surface *client, RECT *rect )
+{
+    struct ratio dpi = get_dpi_for_window( client->hwnd );
+
+    if (!get_client_rect( client->hwnd, rect, dpi )) return FALSE;
+    map_window_points( client->hwnd, 0, (POINT *)rect, 2, dpi );
+    *rect = map_rect_virt_to_raw( *rect, dpi );
+    return rect->right > rect->left && rect->bottom > rect->top;
+}
+
+/* For the log, at a window's first frame and whenever its size changes: the
+ * frame the game draws into, the screen's surface, and the viewport the game
+ * left set, read in its own context before the present takes another. Where
+ * a game draws in a window of another size than the screen is otherwise
+ * guesswork (Mewgenics). */
+static void framebuffer_surface_note( struct opengl_drawable *drawable )
+{
+    static LONG lines;
+    struct framebuffer_surface *surface = framebuffer_from_opengl_drawable( drawable );
+    const struct opengl_funcs *funcs = &display_funcs;
+    GLint viewport[4] = {0};
+    EGLint width = 0, height = 0;
+    char line[256];
+
+    if (surface->noted.cx == drawable->virtual_size.cx && surface->noted.cy == drawable->virtual_size.cy) return;
+    surface->noted = drawable->virtual_size;
+    if (!&wine_nx_runtime_trace || InterlockedIncrement( &lines ) > 16) return;
+    if (NtCurrentTeb()->glContext && get_opengl_thread_data()->client_current)
+        funcs->p_glGetIntegerv( GL_VIEWPORT, viewport );
+    if (surface->target && surface->target->surface)
+    {
+        funcs->p_eglQuerySurface( display_egl.display, surface->target->surface, EGL_WIDTH, &width );
+        funcs->p_eglQuerySurface( display_egl.display, surface->target->surface, EGL_HEIGHT, &height );
+    }
+    snprintf( line, sizeof(line), "[NXGL] hwnd %p: the game draws into a %dx%d frame (its client area), "
+              "its viewport %d,%d %dx%d; the surface shown is %dx%d%s; screen-fit %s",
+              drawable->client ? drawable->client->hwnd : NULL, (int)drawable->virtual_size.cx,
+              (int)drawable->virtual_size.cy, viewport[0], viewport[1], viewport[2], viewport[3], width, height,
+              surface->target && wine_nx_gl_is_screen( surface->target ) ? " (the screen)" : "",
+              wine_nx_screen_fit() ? "on" : "off" );
+    wine_nx_runtime_trace( line );
+}
+#endif
+
 
 static void blit_framebuffer_surface( struct opengl_drawable *drawable )
 {
@@ -909,6 +962,8 @@ static void blit_framebuffer_surface( struct opengl_drawable *drawable )
     struct opengl_drawable *target = framebuffer_from_opengl_drawable( drawable )->target;
     EGLint screen_width = 0, screen_height = 0;
     struct screen_map map;
+    RECT screen_rect;
+    BOOL placed = FALSE;
 #endif
 
     TRACE( "%s src %s dst %s fbo %u\n", debugstr_opengl_drawable( drawable ), wine_dbgstr_point( (POINT *)&src ),
@@ -918,19 +973,37 @@ static void blit_framebuffer_surface( struct opengl_drawable *drawable )
     funcs->p_glBindFramebuffer( GL_DRAW_FRAMEBUFFER, 0 );
     funcs->p_glDrawBuffer( GL_BACK );
 #ifdef __SWITCH__
-    /* The window's picture fills the screen with its proportions kept, as
-     * the Vulkan swapchains' blit does (vulkan.c), wherever the window is on
-     * the desktop, and the touch screen is told where (screen_map.h). */
+    /* With screen-fit on (WINE_NX_SCREEN_FIT), a frame shown on the screen
+     * fills it with its proportions kept, as the Vulkan swapchains' blit does
+     * (vulkan.c), wherever the window is on the desktop, and the touch screen
+     * is told where (screen_map.h). Off, as before: the frame 1:1 where the
+     * window's client area is. */
     if (drawable->client && target && target->surface &&
         funcs->p_eglQuerySurface( display_egl.display, target->surface, EGL_WIDTH, &screen_width ) &&
-        funcs->p_eglQuerySurface( display_egl.display, target->surface, EGL_HEIGHT, &screen_height ) &&
-        screen_map_set( &map, src.cx, src.cy, screen_width, screen_height, screen_width, screen_height, 0, 1 ))
+        funcs->p_eglQuerySurface( display_egl.display, target->surface, EGL_HEIGHT, &screen_height ))
     {
-        dst.cx = (int)map.width;
-        dst.cy = (int)map.height;
-        origin.x = (int)map.left;
-        origin.y = screen_height - (int)map.top - dst.cy;
-        wine_nx_screen_map_set( drawable->client->hwnd, drawable, src.cx, src.cy, screen_width, screen_height, 0, 1 );
+        if (wine_nx_screen_fit() && wine_nx_gl_is_screen( target ) &&
+            screen_map_set( &map, src.cx, src.cy, screen_width, screen_height, screen_width, screen_height, 0, 1 ))
+        {
+            dst.cx = (int)map.width;
+            dst.cy = (int)map.height;
+            origin.x = (int)map.left;
+            origin.y = screen_height - (int)map.top - dst.cy;
+            wine_nx_screen_map_set( drawable->client->hwnd, drawable, src.cx, src.cy, screen_width, screen_height,
+                                    0, 1 );
+            placed = TRUE;
+        }
+        else if (client_surface_screen_rect( drawable->client, &screen_rect ))
+        {
+            dst.cx = screen_rect.right - screen_rect.left;
+            dst.cy = screen_rect.bottom - screen_rect.top;
+            origin.x = screen_rect.left;
+            origin.y = screen_height - screen_rect.bottom;
+            placed = TRUE;
+        }
+    }
+    if (placed)
+    {
         if (origin.x || origin.y || dst.cx != screen_width || dst.cy != screen_height)
         {
             funcs->p_glDisable( GL_SCISSOR_TEST );
@@ -991,6 +1064,9 @@ static void framebuffer_surface_flush( struct opengl_drawable *drawable, UINT fl
 
     TRACE( "%s, flags %#x\n", debugstr_opengl_drawable( drawable ), flags );
 
+#ifdef __SWITCH__
+    if (flags & GL_FLUSH_PRESENT) framebuffer_surface_note( drawable );
+#endif
     if (flags & (GL_FLUSH_UPDATED | GL_FLUSH_PRESENT)) make_internal_context_current( NULL, surface->target );
 
     if (flags & GL_FLUSH_UPDATED)
@@ -1032,6 +1108,9 @@ static BOOL framebuffer_surface_swap( struct opengl_drawable *drawable )
 
     TRACE( "%s\n", debugstr_opengl_drawable( drawable ) );
 
+#ifdef __SWITCH__
+    framebuffer_surface_note( drawable );
+#endif
     if (drawable->doublebuffer || surface->target) make_internal_context_current( NULL, surface->target );
 
     if (drawable->doublebuffer)
@@ -2154,7 +2233,8 @@ static struct opengl_drawable *get_window_unused_drawable( HWND hwnd, int format
             if (!(driver_funcs->p_surface_create( client, format, &drawable )))
                 WARN( "Failed to create a drawable for window %p, format %d\n", hwnd, format );
 #ifdef __SWITCH__
-            else if (drawable->funcs != &framebuffer_surface_funcs && wine_nx_gl_needs_framebuffer( drawable ))
+            else if (drawable->funcs != &framebuffer_surface_funcs && wine_nx_screen_fit() &&
+                     wine_nx_gl_needs_framebuffer( drawable ))
             {
                 struct opengl_drawable *framebuffer = framebuffer_surface_create( format, client, drawable );
                 opengl_drawable_release( drawable );

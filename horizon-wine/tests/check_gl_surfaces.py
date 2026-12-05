@@ -206,6 +206,7 @@ static struct client_surface *get_unused_client_surface(HWND hwnd, int format, B
 static BOOL emulate_modeset;
 /* Screen-sized windows here: no framebuffer of the client's size (check_screen_map.py). */
 static BOOL wine_nx_gl_needs_framebuffer(struct opengl_drawable *d) { return FALSE; }
+static int wine_nx_screen_fit(void) { return 0; }
 static struct opengl_drawable *framebuffer_surface_create(int format, struct client_surface *client, struct opengl_drawable *target) { abort(); }
 static const struct { BOOL (*p_surface_create)(struct client_surface *, int, struct opengl_drawable **); } drivers = {nx_surface_create};
 static const typeof(drivers) *driver_funcs = &drivers;

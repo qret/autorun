@@ -3594,18 +3594,15 @@ static VkResult win32u_vkCreateSwapchainKHR( VkDevice client_device, const VkSwa
                                              device->host.device, host_swapchain, &create_info_host );
 #endif
 #ifdef __SWITCH__
-    /* Every swapchain here fills the screen, scaled or not, wherever its
-     * window is on the desktop: the touch goes into that window
-     * (horizon-wine/source/screen_map.h), as the blit below places it. */
+    /* A scaled swapchain fills the screen wherever its window is on the
+     * desktop: with screen-fit on, the touch goes into that window
+     * (horizon-wine/source/screen_map.h) as the blit places the picture. One
+     * of the screen's own size keeps the touch as it was. */
     if (swapchain->fshack_dpi)
         wine_nx_screen_map_set( surface->hwnd, swapchain, swapchain->extents.width, swapchain->extents.height,
                                 swapchain->host_extents.width, swapchain->host_extents.height,
                                 !swapchain->fsr && fs_hack_is_integer(),
                                 swapchain->fsr || fs_hack_is_integer() );
-    else
-        wine_nx_screen_map_set( surface->hwnd, swapchain, create_info_host.imageExtent.width,
-                                create_info_host.imageExtent.height, create_info_host.imageExtent.width,
-                                create_info_host.imageExtent.height, 0, 0 );
 #endif
     *ret = swapchain->obj.client.swapchain;
     return VK_SUCCESS;

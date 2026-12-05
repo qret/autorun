@@ -873,6 +873,12 @@ static int runtime_targeted_wakes;
  * fault, and puts back those FEX's own continue lost (horizon.c,
  * horizon_xmmguard_mode: 0 off, 1 log, 2 put back). */
 static int runtime_xmm_guard;
+/* screen-fit=1 in the game's settings, or screen-fit.txt in its folder: a
+ * window of another size than the screen is drawn over it with its
+ * proportions kept and the touch follows (screen_map.h). Off by default, as
+ * It was drawn so: what Mewgenics shows now is not settled. */
+static int runtime_screen_fit;
+static const char *runtime_screen_fit_from = "default";
 /* game-fix=0 in the game's settings, or game-fix-off.txt in its folder: a
  * known game's image is left as its file has it (dlls/ntdll/unix/
  * horizon_game_fix.h, virtual.c: Mewgenics' growth factor counted in
@@ -6736,6 +6742,8 @@ int main( int argc, char **argv )
         runtime_lock_boost = 1;
         runtime_targeted_wakes = 1;
         runtime_xmm_guard = 2;
+        runtime_screen_fit = 0;
+        runtime_screen_fit_from = "default";
         runtime_game_fix = 1;
         runtime_nvk_cached = 1;
         runtime_locale_setting[0] = 0;
@@ -6784,6 +6792,11 @@ int main( int argc, char **argv )
             {
                 char guard[8];
 
+                if (launcher_kv_get( &kv, "screen-fit", guard, sizeof(guard) ))
+                {
+                    runtime_screen_fit = !strcmp( guard, "1" ) || !strcasecmp( guard, "on" );
+                    runtime_screen_fit_from = "screen-fit in the game's settings";
+                }
                 if (launcher_kv_get( &kv, "xmm-guard", guard, sizeof(guard) ))
                     runtime_xmm_guard = !strcasecmp( guard, "log" ) ? 1 :
                                         !strcmp( guard, "0" ) || !strcasecmp( guard, "off" ) ? 0 : 2;
@@ -7024,6 +7037,22 @@ int main( int argc, char **argv )
     setenv( "NOUVEAU_HORIZON_BO_CACHE_MB", "32", 0 );
     log_line( "[NVK] freed GPU buffers kept for reuse: %s MB (NOUVEAU_HORIZON_BO_CACHE_MB)",
               getenv( "NOUVEAU_HORIZON_BO_CACHE_MB" ) );
+    /* Read by win32u (winnx_drv.c, wine_nx_screen_fit), as vulkan.c reads
+     * WINE_FULLSCREEN_INTEGER_SCALING. */
+    {
+        char marker[520];
+        const char *slash = strrchr( target, '/' );
+        int length = slash ? snprintf( marker, sizeof(marker), "%.*sscreen-fit.txt",
+                                       (int)(slash + 1 - target), target ) : -1;
+
+        if (length > 0 && (size_t)length < sizeof(marker) && !access( marker, F_OK ))
+        {
+            runtime_screen_fit = 1;
+            runtime_screen_fit_from = "screen-fit.txt";
+        }
+        setenv( "WINE_NX_SCREEN_FIT", runtime_screen_fit ? "1" : "0", 1 );
+        log_line( "[NXINPUT] screen-fit: %s (%s)", runtime_screen_fit ? "on" : "off", runtime_screen_fit_from );
+    }
     /* Before Wine starts, which copies them into the program's environment:
      * an SDL game reads the pad through XInput (sdl_hints.h). */
     if (runtime_set_sdl_hints())
