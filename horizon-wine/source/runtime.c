@@ -6790,13 +6790,17 @@ int main( int argc, char **argv )
             if (!launcher_kv_get( &kv, "locale", runtime_locale_setting, sizeof(runtime_locale_setting) ))
                 runtime_locale_setting[0] = 0;
             {
-                char guard[8];
+                char fit[8];
 
-                if (launcher_kv_get( &kv, "screen-fit", guard, sizeof(guard) ))
+                if (launcher_kv_get( &kv, "screen-fit", fit, sizeof(fit) ))
                 {
-                    runtime_screen_fit = !strcmp( guard, "1" ) || !strcasecmp( guard, "on" );
+                    runtime_screen_fit = !strcmp( fit, "1" ) || !strcasecmp( fit, "on" );
                     runtime_screen_fit_from = "screen-fit in the game's settings";
                 }
+            }
+            {
+                char guard[8];
+
                 if (launcher_kv_get( &kv, "xmm-guard", guard, sizeof(guard) ))
                     runtime_xmm_guard = !strcasecmp( guard, "log" ) ? 1 :
                                         !strcmp( guard, "0" ) || !strcasecmp( guard, "off" ) ? 0 : 2;
