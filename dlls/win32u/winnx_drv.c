@@ -33,6 +33,7 @@
 #include "../../horizon-wine/source/compositor.h"
 #include "../../horizon-wine/source/input_events.h"
 #include "../../horizon-wine/source/dialog_answer.h"
+#include "../../horizon-wine/source/screen_map.h"
 
 /* Framebuffer hooks implemented in the runtime (horizon-wine/source/runtime.c). */
 extern void *wine_nx_fb_lock( int *width, int *height, int *stride_px );
@@ -43,6 +44,7 @@ extern void  wine_nx_input_take( struct input_snapshot *out );
 extern void  wine_nx_pointer_set_pos( int x, int y );
 extern void  wine_nx_pointer_follow( int x, int y );
 extern void  wine_nx_cursor_show( int visible );
+extern int   wine_nx_cursor_state( int *x, int *y, int *width, int *height );
 extern void  wine_nx_runtime_trace( const char *msg ) __attribute__((weak));
 /* horizon-wine/source/thread_profile.c: where this thread's x86 code is. */
 extern size_t wine_nx_guest_x86_here( const void *teb, char *buf, size_t size ) __attribute__((weak));
@@ -73,6 +75,8 @@ struct wine_nx_surface_entry
     RECT screen_rect;
     BOOL visible;
     struct wine_nx_layer *layer;  /* of the window's current surface */
+    RECT client;                  /* on the desktop, as WindowPosChanged last gave it */
+    BOOL has_client;
     struct wine_nx_surface_entry *next;
 };
 
@@ -359,6 +363,121 @@ static void wine_nx_note_surface_present( HWND hwnd, const POINT *origin, const 
     entry->screen_rect = *present_rect;
     OffsetRect( &entry->screen_rect, origin->x, origin->y );
     entry->visible = !IsRectEmpty( &entry->screen_rect );
+}
+
+/* The window whose Vulkan picture fills the screen (screen_map.h), set by
+ * vulkan.c for the swapchain it scales, and forgotten with that swapchain. */
+static pthread_mutex_t wine_nx_screen_map_mutex = PTHREAD_MUTEX_INITIALIZER;
+static struct
+{
+    HWND hwnd;
+    const void *owner;
+    struct screen_map map;
+} wine_nx_screen_map;
+
+static void wine_nx_note_client( HWND hwnd, const RECT *client )
+{
+    struct wine_nx_surface_entry *entry;
+
+    pthread_mutex_lock( &wine_nx_surface_entries_mutex );
+    if ((entry = find_surface_entry_locked( hwnd, TRUE )))
+    {
+        entry->client = *client;
+        entry->has_client = TRUE;
+    }
+    pthread_mutex_unlock( &wine_nx_surface_entries_mutex );
+}
+
+static BOOL wine_nx_window_client( HWND hwnd, RECT *client )
+{
+    struct wine_nx_surface_entry *entry;
+    BOOL found = FALSE;
+
+    pthread_mutex_lock( &wine_nx_surface_entries_mutex );
+    if ((entry = find_surface_entry_locked( hwnd, FALSE )) && entry->has_client && !IsRectEmpty( &entry->client ))
+    {
+        *client = entry->client;
+        found = TRUE;
+    }
+    pthread_mutex_unlock( &wine_nx_surface_entries_mutex );
+    return found;
+}
+
+/* Each swapchain made (vulkan.c) and each OpenGL frame of a window scaled onto
+ * the screen (opengl.c, blit_framebuffer_surface) says where its picture is,
+ * so a window or a screen that changes size is followed at the next frame. */
+void wine_nx_screen_map_set( HWND hwnd, const void *owner, unsigned int width, unsigned int height,
+                             unsigned int host_width, unsigned int host_height, int integer, int whole )
+{
+    static unsigned int noted;
+    struct screen_map map;
+    int x, y, pointer_width = 0, pointer_height = 0, same;
+    RECT client = {0};
+
+    wine_nx_cursor_state( &x, &y, &pointer_width, &pointer_height );
+    if (!screen_map_set( &map, width, height, host_width, host_height, pointer_width, pointer_height,
+                         integer, whole )) return;
+    pthread_mutex_lock( &wine_nx_screen_map_mutex );
+    same = wine_nx_screen_map.hwnd == hwnd && wine_nx_screen_map.owner == owner &&
+           !memcmp( &wine_nx_screen_map.map, &map, sizeof(map) );
+    wine_nx_screen_map.hwnd = hwnd;
+    wine_nx_screen_map.owner = owner;
+    wine_nx_screen_map.map = map;
+    pthread_mutex_unlock( &wine_nx_screen_map_mutex );
+    if (same) return;
+    wine_nx_window_client( hwnd, &client );
+    if (noted++ < 8 && &wine_nx_runtime_trace)
+    {
+        char line[200];
+
+        snprintf( line, sizeof(line), "[NXINPUT] the screen shows hwnd %p's %ux%u picture at %d,%d %dx%d; "
+                  "touches go to its client area %d,%d-%d,%d", hwnd, width, height, (int)map.left, (int)map.top,
+                  (int)map.width, (int)map.height, (int)client.left, (int)client.top, (int)client.right,
+                  (int)client.bottom );
+        wine_nx_runtime_trace( line );
+    }
+}
+
+void wine_nx_screen_map_forget( const void *owner )
+{
+    pthread_mutex_lock( &wine_nx_screen_map_mutex );
+    if (wine_nx_screen_map.owner == owner) memset( &wine_nx_screen_map, 0, sizeof(wine_nx_screen_map) );
+    pthread_mutex_unlock( &wine_nx_screen_map_mutex );
+}
+
+static BOOL wine_nx_screen_map_take( struct screen_map *map, RECT *client )
+{
+    HWND hwnd;
+
+    pthread_mutex_lock( &wine_nx_screen_map_mutex );
+    hwnd = wine_nx_screen_map.map.on ? wine_nx_screen_map.hwnd : 0;
+    *map = wine_nx_screen_map.map;
+    pthread_mutex_unlock( &wine_nx_screen_map_mutex );
+    return hwnd && wine_nx_window_client( hwnd, client );
+}
+
+/* A point of the screen (touch, arrow) to the desktop the server hit-tests. */
+static void wine_nx_screen_to_desktop( int *x, int *y )
+{
+    struct screen_map map;
+    RECT client;
+    int client_x, client_y;
+
+    if (!wine_nx_screen_map_take( &map, &client )) return;
+    screen_map_to_client( &map, *x, *y, client.right - client.left, client.bottom - client.top,
+                          &client_x, &client_y );
+    *x = client.left + client_x;
+    *y = client.top + client_y;
+}
+
+static void wine_nx_desktop_to_screen( int *x, int *y )
+{
+    struct screen_map map;
+    RECT client;
+
+    if (!wine_nx_screen_map_take( &map, &client )) return;
+    screen_map_to_screen( &map, *x - client.left, *y - client.top, client.right - client.left,
+                          client.bottom - client.top, x, y );
 }
 
 static void wine_nx_note_surface_hidden( HWND hwnd )
@@ -822,6 +941,9 @@ BOOL wine_nx_drv_ProcessEvents( DWORD mask )
     wine_nx_input_take( &snapshot );
     x = snapshot.x;
     y = snapshot.y;
+    /* The finger and the arrow are on the screen; a scaled Vulkan picture
+     * puts the window somewhere else there (screen_map.h). */
+    wine_nx_screen_to_desktop( &x, &y );
     dx = snapshot.dx;
     dy = snapshot.dy;
     buttons = snapshot.buttons;
@@ -864,7 +986,10 @@ BOOL wine_nx_drv_ProcessEvents( DWORD mask )
                           pos.x, pos.y, dx, dy );
                 wine_nx_runtime_trace( line );
             }
-            wine_nx_pointer_follow( pos.x, pos.y );
+            int screen_x = pos.x, screen_y = pos.y;
+
+            wine_nx_desktop_to_screen( &screen_x, &screen_y );
+            wine_nx_pointer_follow( screen_x, screen_y );
         }
     }
     if (first) nxdrv_trace( "[NXINPUT] buttons=%x flags=%x,%x x=%d", buttons, first, second, x );
@@ -909,6 +1034,7 @@ BOOL wine_nx_drv_ShowSoftwareKeyboard( HWND hwnd )
  */
 BOOL wine_nx_drv_SetCursorPos( INT x, INT y )
 {
+    wine_nx_desktop_to_screen( &x, &y );
     wine_nx_pointer_set_pos( x, y );
     return TRUE;
 }
@@ -1164,6 +1290,7 @@ void wine_nx_drv_WindowPosChanged( HWND hwnd, HWND insert_after, HWND owner_hint
     BOOL has_old_screen_rect = wine_nx_get_cached_screen_rect( hwnd, &old_screen_rect );
 
     nxdrv_trace( "[NXDRV] WindowPosChanged surface=%d swp=%x", surface ? 1 : 0, swp_flags, 0, 0 );
+    wine_nx_note_client( hwnd, &new_rects->client );
     if (swp_flags & SWP_SHOWWINDOW)
     {
         nx_note_dialog( hwnd );

@@ -38,6 +38,15 @@
 #include "wine/opengl_driver.h"
 
 #include "dibdrv/dibdrv.h"
+#ifdef __SWITCH__
+#include "../../horizon-wine/source/screen_map.h"
+/* winnx_drv.c: where a window's picture is on the screen, for the touch. */
+extern void wine_nx_screen_map_set( HWND hwnd, const void *owner, unsigned int width, unsigned int height,
+                                    unsigned int host_width, unsigned int host_height, int integer, int whole );
+extern void wine_nx_screen_map_forget( const void *owner );
+/* winnx_opengl.c */
+extern BOOL wine_nx_gl_needs_framebuffer( struct opengl_drawable *drawable );
+#endif
 
 WINE_DEFAULT_DEBUG_CHANNEL(wgl);
 
@@ -872,6 +881,9 @@ static void framebuffer_surface_destroy( struct opengl_drawable *drawable )
 
     TRACE( "%s\n", debugstr_opengl_drawable( drawable ) );
 
+#ifdef __SWITCH__
+    wine_nx_screen_map_forget( drawable );
+#endif
     make_internal_context_current( NULL, NULL );
 
     if (drawable->draw_fbo != drawable->read_fbo)
@@ -883,17 +895,6 @@ static void framebuffer_surface_destroy( struct opengl_drawable *drawable )
     if (surface->target) opengl_drawable_release( surface->target );
 }
 
-#ifdef __SWITCH__
-static BOOL client_surface_screen_rect( struct client_surface *client, RECT *rect )
-{
-    struct ratio dpi = get_dpi_for_window( client->hwnd );
-
-    if (!get_client_rect( client->hwnd, rect, dpi )) return FALSE;
-    map_window_points( client->hwnd, 0, (POINT *)rect, 2, dpi );
-    *rect = map_rect_virt_to_raw( *rect, dpi );
-    return rect->right > rect->left && rect->bottom > rect->top;
-}
-#endif
 
 static void blit_framebuffer_surface( struct opengl_drawable *drawable )
 {
@@ -907,7 +908,7 @@ static void blit_framebuffer_surface( struct opengl_drawable *drawable )
 #ifdef __SWITCH__
     struct opengl_drawable *target = framebuffer_from_opengl_drawable( drawable )->target;
     EGLint screen_width = 0, screen_height = 0;
-    RECT screen_rect;
+    struct screen_map map;
 #endif
 
     TRACE( "%s src %s dst %s fbo %u\n", debugstr_opengl_drawable( drawable ), wine_dbgstr_point( (POINT *)&src ),
@@ -917,15 +918,19 @@ static void blit_framebuffer_surface( struct opengl_drawable *drawable )
     funcs->p_glBindFramebuffer( GL_DRAW_FRAMEBUFFER, 0 );
     funcs->p_glDrawBuffer( GL_BACK );
 #ifdef __SWITCH__
+    /* The window's picture fills the screen with its proportions kept, as
+     * the Vulkan swapchains' blit does (vulkan.c), wherever the window is on
+     * the desktop, and the touch screen is told where (screen_map.h). */
     if (drawable->client && target && target->surface &&
         funcs->p_eglQuerySurface( display_egl.display, target->surface, EGL_WIDTH, &screen_width ) &&
         funcs->p_eglQuerySurface( display_egl.display, target->surface, EGL_HEIGHT, &screen_height ) &&
-        client_surface_screen_rect( drawable->client, &screen_rect ))
+        screen_map_set( &map, src.cx, src.cy, screen_width, screen_height, screen_width, screen_height, 0, 1 ))
     {
-        dst.cx = screen_rect.right - screen_rect.left;
-        dst.cy = screen_rect.bottom - screen_rect.top;
-        origin.x = screen_rect.left;
-        origin.y = screen_height - screen_rect.bottom;
+        dst.cx = (int)map.width;
+        dst.cy = (int)map.height;
+        origin.x = (int)map.left;
+        origin.y = screen_height - (int)map.top - dst.cy;
+        wine_nx_screen_map_set( drawable->client->hwnd, drawable, src.cx, src.cy, screen_width, screen_height, 0, 1 );
         if (origin.x || origin.y || dst.cx != screen_width || dst.cy != screen_height)
         {
             funcs->p_glDisable( GL_SCISSOR_TEST );
@@ -2148,6 +2153,15 @@ static struct opengl_drawable *get_window_unused_drawable( HWND hwnd, int format
         {
             if (!(driver_funcs->p_surface_create( client, format, &drawable )))
                 WARN( "Failed to create a drawable for window %p, format %d\n", hwnd, format );
+#ifdef __SWITCH__
+            else if (drawable->funcs != &framebuffer_surface_funcs && wine_nx_gl_needs_framebuffer( drawable ))
+            {
+                struct opengl_drawable *framebuffer = framebuffer_surface_create( format, client, drawable );
+                opengl_drawable_release( drawable );
+                drawable = framebuffer;
+                if (drawable) TRACE( "hwnd %p: a framebuffer of the client's size, scaled onto the screen\n", hwnd );
+            }
+#endif
             else if (emulate_modeset && drawable->funcs != &framebuffer_surface_funcs)
             {
                 struct opengl_drawable *framebuffer = framebuffer_surface_create( format, client, drawable );
