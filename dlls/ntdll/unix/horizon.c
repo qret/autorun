@@ -12486,6 +12486,21 @@ static void horizon_report_missing_file( const char *path, unsigned int status,
     wine_nx_runtime_trace( message );
 }
 
+/* An open the card refused that a descriptor of another handle now serves
+ * (horizon_server_handle_create_file): the two handles share one position,
+ * which a program reading the second one from its start would notice. */
+static void horizon_report_shared_descriptor( const char *path, const struct horizon_create_file_request *request )
+{
+    static LONG reported;
+    char message[448];
+
+    if (__atomic_add_fetch( &reported, 1, __ATOMIC_RELAXED ) > 16) return;
+    snprintf( message, sizeof(message), "[FS] %s: open for writing elsewhere, which the card does not open twice; "
+              "this handle shares that one's descriptor (access %08x, sharing %x, disposition %d)",
+              path, request->access, request->sharing, request->create );
+    wine_nx_runtime_trace( message );
+}
+
 static int horizon_server_handle_create_file( struct horizon_server_connection *connection,
                                               const unsigned char *message,
                                               const unsigned char *data, unsigned int data_size )
@@ -12601,10 +12616,36 @@ static int horizon_server_handle_create_file( struct horizon_server_connection *
                 if (!(stored_name = strdup( filename ))) reply.header.error = HORIZON_STATUS_NO_MEMORY;
             }
             /* The SD card refuses to open a file again while it is open for
-             * writing (FS result 0xe02, EIO in libnx), where Windows might share.
-             * The result is taken before opendir() above replaces it. */
+             * writing (FS result 0xe02, EIO in libnx), where Windows shares it
+             * as the sharing checked above allows. A handle of ours holding it
+             * on a descriptor that can serve this open lends a dup() of it
+             * (horizon_file_fd_serves); without one it stays a sharing
+             * violation. The result is taken before opendir() above replaces it. */
             else if (open_errno == EIO && open_result == 0xe02)
-                reply.header.error = HORIZON_STATUS_SHARING_VIOLATION;
+            {
+                const struct horizon_server_handle_entry *other;
+                unsigned int access = horizon_file_map_access( request->access );
+
+                pthread_mutex_lock( &horizon_server_objects_mutex );
+                for (other = horizon_server_handles; other && fd == -1; other = other->next)
+                {
+                    const struct horizon_server_object *object = other->object;
+
+                    if (object->type != HORIZON_SERVER_OBJECT_FILE || !object->file_shared ||
+                        object->file_fd == -1 || !object->file_name ||
+                        !horizon_unix_path_equal( object->file_name, filename ) ||
+                        !horizon_file_fd_serves( object->file_access, access, flags ))
+                        continue;
+                    fd = dup( object->file_fd );
+                }
+                pthread_mutex_unlock( &horizon_server_objects_mutex );
+                if (fd == -1) reply.header.error = HORIZON_STATUS_SHARING_VIOLATION;
+                else
+                {
+                    horizon_report_shared_descriptor( filename, request );
+                    if (!(stored_name = strdup( filename ))) reply.header.error = HORIZON_STATUS_NO_MEMORY;
+                }
+            }
             else reply.header.error = horizon_server_errno_status( open_errno );
         }
         else if (!(stored_name = strdup( filename ))) reply.header.error = HORIZON_STATUS_NO_MEMORY;

@@ -67,6 +67,7 @@ TMPDIR="$build" python3 "$root/horizon-wine/tests/check_gog_script.py"
 TMPDIR="$build" python3 "$root/horizon-wine/tests/check_game_profiles.py"
 TMPDIR="$build" python3 "$root/horizon-wine/tests/check_combase_implicit_mta.py"
 TMPDIR="$build" python3 "$root/horizon-wine/tests/check_metadata_open.py"
+TMPDIR="$build" python3 "$root/horizon-wine/tests/check_file_share_writer.py"
 TMPDIR="$build" python3 "$root/horizon-wine/tests/check_commit_no_memory.py"
 TMPDIR="$build" python3 "$root/horizon-wine/tests/check_dialog_answer.py"
 # Forwarders without video capture, and the ones from before updated in place;

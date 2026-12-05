@@ -50,6 +50,29 @@ static inline int horizon_file_access_mode( unsigned int access )
     return flags;
 }
 
+/* Whether a descriptor the server already holds, opened for fd_access, can
+ * serve a new open for access with these open() flags. The SD card refuses a
+ * second open of a file while it is open for writing (FS result 0xe02, EIO in
+ * libnx), where Windows lets two handles that share each other's access both
+ * open it: Mewgenics keeps its save open read-write in SQLite and opens it
+ * again read-only to copy it, and the copy found no database and crashed
+ * Such an open takes a dup() of the descriptor there
+ * instead, which libsysbase backs with the same open file. It may not
+ * truncate or insist on creating, which a shared descriptor cannot do for
+ * it, and append-only must match, since O_APPEND belongs to the descriptor. */
+static inline int horizon_file_fd_serves( unsigned int fd_access, unsigned int access, int flags )
+{
+    int have = horizon_file_access_mode( fd_access ), need = horizon_file_access_mode( access );
+
+    if (flags & (O_TRUNC | O_EXCL)) return 0;
+    if ((have & O_APPEND) != (need & O_APPEND)) return 0;
+    have &= O_ACCMODE;
+    need &= O_ACCMODE;
+    if (need == O_RDONLY) return have != O_WRONLY;
+    if (need == O_WRONLY) return have != O_RDONLY;
+    return have == O_RDWR;
+}
+
 /* An open that asks for none of the file's data: no reading, writing,
  * appending, executing or deleting, only its security, attributes or
  * synchronization, as SetFileSecurity opens with READ_CONTROL|WRITE_DAC, and

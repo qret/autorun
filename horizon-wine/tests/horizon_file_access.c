@@ -156,6 +156,47 @@ int main(void)
     assert(horizon_security_set_access(DACL_SECURITY_INFORMATION | OWNER_SECURITY_INFORMATION) ==
            (WRITE_DAC | WRITE_OWNER));
     assert(!horizon_security_set_access(0));
-    puts("Horizon file access: generic mappings, write/seek, append-only, read-only, directory opens, disposition, rename checks, scan end status, path matching, entry names, metadata-only opens and security rights passed");
+    /* A descriptor open for writing lends a dup() to an open the card refuses
+     * (0xe02): Mewgenics' save, open read-write by SQLite, opened again with
+     * 80100080 to copy it. */
+    {
+        const unsigned int rw = horizon_file_map_access(GENERIC_READ | GENERIC_WRITE);
+        const unsigned int ro = horizon_file_map_access(GENERIC_READ);
+        const unsigned int wo = horizon_file_map_access(GENERIC_WRITE);
+        const unsigned int ao = horizon_file_map_access(FILE_APPEND_DATA | SYNCHRONIZE);
+        char seen[4] = {0};
+        int first, second;
+
+        assert(horizon_file_fd_serves(rw, 0x80100080u, O_RDONLY));
+        assert(horizon_file_fd_serves(rw, GENERIC_READ, O_RDONLY));
+        assert(horizon_file_fd_serves(rw, GENERIC_WRITE, O_WRONLY));
+        assert(horizon_file_fd_serves(rw, GENERIC_READ | GENERIC_WRITE, O_RDWR));
+        assert(horizon_file_fd_serves(rw, GENERIC_READ | GENERIC_WRITE, O_RDWR | O_CREAT));
+        assert(horizon_file_fd_serves(rw, READ_CONTROL | SYNCHRONIZE, O_RDONLY));
+        assert(horizon_file_fd_serves(ro, GENERIC_READ, O_RDONLY));
+        assert(!horizon_file_fd_serves(ro, GENERIC_WRITE, O_WRONLY));
+        assert(!horizon_file_fd_serves(ro, GENERIC_READ | GENERIC_WRITE, O_RDWR));
+        assert(horizon_file_fd_serves(wo, GENERIC_WRITE, O_WRONLY));
+        assert(!horizon_file_fd_serves(wo, GENERIC_READ, O_RDONLY));
+        assert(!horizon_file_fd_serves(wo, GENERIC_READ | GENERIC_WRITE, O_RDWR));
+        assert(!horizon_file_fd_serves(rw, GENERIC_READ | GENERIC_WRITE, O_RDWR | O_TRUNC));
+        assert(!horizon_file_fd_serves(rw, GENERIC_READ, O_RDONLY | O_CREAT | O_EXCL));
+        assert(!horizon_file_fd_serves(rw, FILE_APPEND_DATA | SYNCHRONIZE, O_WRONLY | O_APPEND));
+        assert(!horizon_file_fd_serves(ao, GENERIC_WRITE, O_WRONLY));
+        assert(horizon_file_fd_serves(ao, FILE_APPEND_DATA, O_WRONLY | O_APPEND));
+        /* On the host: the copy reads what the first wrote, and a read at an
+         * offset through it, as SQLite reads, leaves the shared position. */
+        first = open(path, O_RDWR | O_CREAT | O_TRUNC, 0600);
+        assert(first >= 0);
+        assert(write(first, "save", 4) == 4);
+        second = dup(first);
+        assert(second >= 0);
+        assert(pread(second, seen, 4, 0) == 4 && !memcmp(seen, "save", 4));
+        assert(lseek(first, 0, SEEK_CUR) == 4);
+        close(first);
+        assert(pread(second, seen, 2, 2) == 2 && !memcmp(seen, "ve", 2));
+        assert(close(second) == 0 && unlink(path) == 0);
+    }
+    puts("Horizon file access: generic mappings, write/seek, append-only, read-only, directory opens, disposition, rename checks, scan end status, path matching, entry names, metadata-only opens, security rights and descriptors shared past the card's refusal passed");
     return 0;
 }
