@@ -4988,6 +4988,27 @@ static void nx_trace_window_words( HWND hwnd )
 }
 #endif
 
+#ifdef __SWITCH__
+/* The runtime starts every program maximized (STARTF_USESHOWWINDOW with
+ * SW_SHOWMAXIMIZED, horizon-wine/source/runtime.c), and Windows applies that
+ * to the first showing of a popup with a caption as well. A window of that
+ * kind with neither a sizing frame nor a maximize box cannot be resized by
+ * the user: maximized, it keeps its size, as SDL 3 answers WM_GETMINMAXINFO
+ * for such a window with its own size, and SDL 3 then refuses to resize it
+ * while it is maximized (SDL_windowswindow.c, WIN_SetWindowSize). That is an
+ * SDL 3 window without a border (STYLE_BORDERLESS_WINDOWED): Mewgenics makes
+ * one of 480x360 and then sets it to the screen's size, which it never got
+ * Such a window is shown as the program asked. */
+static INT nx_startup_show_cmd( DWORD style, INT startup_cmd, INT cmd )
+{
+    if ((style & (WS_POPUP | WS_CAPTION)) == (WS_POPUP | WS_CAPTION) &&
+        !(style & (WS_THICKFRAME | WS_MAXIMIZEBOX)) &&
+        (startup_cmd == SW_SHOWMAXIMIZED || startup_cmd == SW_MAXIMIZE))
+        return cmd;
+    return startup_cmd;
+}
+#endif
+
 static BOOL show_window( HWND hwnd, INT cmd )
 {
     WND *win;
@@ -5026,7 +5047,16 @@ static BOOL show_window( HWND hwnd, INT cmd )
     {
         if (cmd == SW_SHOW || cmd == SW_SHOWNORMAL || cmd == SW_SHOWDEFAULT)
         {
+#ifdef __SWITCH__
+            INT asked = cmd;
+
+            cmd = nx_startup_show_cmd( style, startup_show_window, cmd );
+            if (cmd == asked && cmd != (INT)startup_show_window)
+                nx_window_trace( "[NXWIN] hwnd %p (style %#x) cannot be resized: shown with %d, not maximized",
+                                 hwnd, (int)style, cmd );
+#else
             cmd = startup_show_window;
+#endif
             TRACE( "hwnd=%p, using cmd %d from startup info.\n", hwnd, cmd );
         }
     }
