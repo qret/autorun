@@ -91,7 +91,9 @@ first = re.search(r'\{ (0x[0-9a-f]+), (\d+) \},', header)          # the first p
 ones = re.search(r'\{ 0x1140a00, (\d+) \},', header)                # the 4 x 1.0f, checked only
 grow = '"\\x0f\\x57\\xc0\\x48\\x8d\\x34\\x40\\x48\\xd1\\xee\\x0f\\x1f\\x80\\x00\\x00\\x00\\x00" ),'  # rsi = rax * 1.5
 reserve = '\\x33\\xc0\\xeb\\x3a" ),'                                  # the end of a reserve's head: xor eax, eax; jmp
-assert first and ones and grow in header and reserve in header   # the mutants change the first of each
+sixty = re.search(r'\{ 0x113fd90, (\d+) \},', header)              # 60.0 the swf clamp reads, checked only
+clamp = '"\\xf2\\x0f\\x58\\x73\\x30\\xf2\\x0f\\x5d\\x35\\xc7\\x75\\x79\\x00\\xf2\\x0f\\x11\\x73\\x30\\x33\\xf6" ),'
+assert first and ones and sixty and grow in header and reserve in header and clamp in header
 mutants = {
     # each place fixed as it is checked: a build that differs in one place is fixed in the others
     'not all or nothing': (
@@ -118,6 +120,13 @@ mutants = {
     'wrong replacement: no eax = 0': (reserve, reserve.replace('\\x33\\xc0', '\\x90\\x90')),
     # the constant the block of 4 x 1.0f reads not checked (and not in the image the test runs)
     'constant not checked': (ones.group(0), ones.group(0).replace('0x1140a00', '0x1140a10')),
+    # the swf catch-up: not clamped (the 8-byte nop it replaced), clamped by 1.0 (another constant of
+    # .rdata), the 60.0 it reads not checked, or rsi not zeroed for the loop
+    'swf clamp: none': (clamp, clamp.replace('\\xf2\\x0f\\x5d\\x35\\xc7\\x75\\x79\\x00',
+                                             '\\x0f\\x1f\\x84\\x00\\x00\\x00\\x00\\x00')),
+    'swf clamp: another constant': (clamp, clamp.replace('\\xc7\\x75\\x79\\x00', '\\x27\\x73\\x79\\x00')),
+    'swf clamp: 60.0 not checked': (sixty.group(0), sixty.group(0).replace('0x113fd90', '0x113fda0')),
+    'swf clamp: rsi kept': (clamp, clamp.replace('\\x33\\xf6"', '\\x66\\x90"')),
     # a place one byte off, or with another place's pattern: the game's file does not take it
     'place moved': (first.group(0), '{ %#x, %s },' % (int(first.group(1), 16) + 1, first.group(2))),
     'place with another pattern': (first.group(0), '{ %s, %d },' % (first.group(1), int(first.group(2)) + 1)),

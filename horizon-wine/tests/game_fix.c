@@ -11,7 +11,8 @@
  * every general register and xmm1-xmm15 the same; xmm0, dead after a growth
  * (proven by the generator), is 0 after a replacement that keeps the xorps and
  * untouched after one that has none; the block of 4 x 1.0f must leave the
- * frame and xmm0 as the original. Every earlier place is still in the table.
+ * frame and xmm0 as the original; the swf catch-up clamp the same up to
+ * 60 frames and 60.0 past it. Every earlier place is still in the table.
  * (c) Applying it: on an image of the build's size, all places or none -- one
  * byte changed in any place, another TimeDateStamp or SizeOfImage, the switch
  * off, a view too short -- and nothing outside the places touched.
@@ -150,7 +151,7 @@ static long run( struct cpu *cpu, unsigned int rva, unsigned int size )
         {
         case 0x01: case 0x03: case 0x09: case 0x0b: case 0x31: case 0x33: case 0x83: case 0x85: case 0x89:
         case 0x8b: case 0x8d: case 0xc7: case 0xd1: case 0x11f: case 0x110: case 0x128: case 0x129: case 0x12a:
-        case 0x12c: case 0x12f: case 0x157: case 0x158: case 0x159: case 0x15c: case 0x1d6:
+        case 0x12c: case 0x12f: case 0x157: case 0x158: case 0x159: case 0x15c: case 0x15d: case 0x1d6: case 0x111:
         {
             int base = -1, index = -1, scale = 0;
 
@@ -224,14 +225,24 @@ static long run( struct cpu *cpu, unsigned int rva, unsigned int size )
                                                                                   : UINT64_C(1) << 63;
             break;
         }
-        case 0x158: case 0x159: case 0x15c:                     /* addsd, mulsd, subsd */
+        case 0x158: case 0x159: case 0x15c: case 0x15d:         /* addsd, mulsd, subsd, minsd */
         {
+            uint64_t v;
             double a, b;
-            if (!pf2 || mod != 3) return -1;
+            if (!pf2 || (mod != 3 && op != 0x158 && op != 0x15d)) return -1;
+            if (mod == 3) v = cpu->x[rm][0];
+            else if (rip_rel) memcpy( &v, cpu->image + addr, 8 );          /* minsd xmm, [rip + d] */
+            else                                                            /* addsd xmm, [frame] */
+            {
+                const unsigned char *m = frame_at( cpu, addr, 8 );
+                if (!m) return -1;
+                memcpy( &v, m, 8 );
+            }
             a = dbl( cpu->x[reg][0] );
-            b = dbl( cpu->x[rm][0] );
+            b = dbl( v );
             if (op == 0x159) cpu->mul_src = rm;
-            cpu->x[reg][0] = bits( op == 0x158 ? a + b : op == 0x159 ? a * b : a - b );
+            /* minsd as the CPU does it: the source unless the destination is below it (NaN: the source) */
+            cpu->x[reg][0] = bits( op == 0x158 ? a + b : op == 0x159 ? a * b : op == 0x15c ? a - b : a < b ? a : b );
             break;
         }
         case 0x12f:                                             /* comisd */
@@ -251,6 +262,13 @@ static long run( struct cpu *cpu, unsigned int rva, unsigned int size )
             memcpy( &cpu->x[reg][0], cpu->image + addr, 8 );
             cpu->x[reg][1] = 0;
             break;
+        case 0x111:                                             /* movsd [frame], xmm */
+        {
+            unsigned char *m = frame_at( cpu, addr, 8 );
+            if (!pf2 || mod == 3 || rip_rel || !m) return -1;
+            memcpy( m, &cpu->x[reg][0], 8 );
+            break;
+        }
         case 0x128:                                             /* movaps xmm, [rip + d] */
             if (p66 || pf2 || !rip_rel || (addr & 15)) return -1;
             memcpy( cpu->x[reg], cpu->image + addr, 16 );
@@ -375,11 +393,70 @@ static unsigned int patched_count( void )
     return n;
 }
 
+/* MovieClip::update's swf catch-up: acc = [rbx+0x30] + xmm6, clamped to 60.0 on
+ * its way to memory, rsi = 0. Up to 60 the fix ends as the original in every register, xmm6 and the frame; past it,
+ * and for NaN, with 60.0 in both and the rest the same. The original's sum is checked against C's addition, so the
+ * interpreter's doubles are not what makes both agree. (The loop after it is run by the generator, in unicorn.) */
+#define ANIM_RVA 0x9a87bc
+
+static void test_anim( unsigned char *orig, unsigned char *fixed, unsigned int rva, unsigned int size )
+{
+    static const double accs[] = { 0, 0.25, 0.999, 59, -3 };
+    static const double dts[] = { 0, 1e-300, 0.5, 1, 1.5, 59, 59.5, 59.75, 60, 60.5, 61, 1e6, 0x1p60,
+                                  INFINITY, NAN, -5, -INFINITY };
+    const unsigned int at = 128 + 0x30;    /* [rbx + 0x30] in the frame, rbx = FRAME */
+    unsigned int i, j, k, r, runs = 0;
+
+    for (i = 0; i < sizeof(accs) / sizeof(accs[0]); i++)
+        for (j = 0; j < sizeof(dts) / sizeof(dts[0]); j++)
+            for (k = 0; k < 4; k++)
+            {
+                struct cpu start, a, b;
+                double sum = accs[i] + dts[j], got;
+
+                memset( &start, 0, sizeof(start) );
+                for (r = 0; r < 16; r++)
+                {
+                    start.r[r] = rand64();
+                    start.x[r][0] = rand64();
+                    start.x[r][1] = rand64();
+                }
+                start.r[3] = start.r[5] = FRAME;
+                start.x[6][0] = bits( dts[j] );
+                memset( start.frame, 0x5a, sizeof(start.frame) );
+                memcpy( start.frame + at, &accs[i], 8 );
+                a = b = start;
+                a.image = orig;
+                b.image = fixed;
+                if (run( &a, rva, size ) != rva + size || run( &b, rva, size ) != rva + size)
+                {
+                    printf( "exe+%#x: does not end at its end\n", rva );
+                    abort();
+                }
+                memcpy( &got, a.frame + at, 8 );
+                assert( isnan( sum ) ? isnan( got ) : got == sum );
+                for (r = 0; r < 16; r++)
+                    assert( a.r[r] == b.r[r] && (r == 6 || !memcmp( a.x[r], b.x[r], 16 )) );
+                assert( !a.r[6] && a.x[6][1] == b.x[6][1] );
+                if (sum <= 60)
+                    assert( a.x[6][0] == b.x[6][0] && !memcmp( a.frame, b.frame, sizeof(a.frame) ) );
+                else
+                {
+                    memcpy( &got, b.frame + at, 8 );
+                    assert( got == 60 && dbl( b.x[6][0] ) == 60 );
+                    memcpy( b.frame + at, a.frame + at, 8 );
+                    assert( !memcmp( a.frame, b.frame, sizeof(a.frame) ) );
+                }
+                runs++;
+            }
+    printf( "swf catch-up: clamped to 60 frames, the same below, on %u runs\n", runs );
+}
+
 static void test_table( void )
 {
     static const uint64_t edges[] = { 0, 1, 2, 3, 4, 5, 0x7fffffff, 0x80000000, 0xaaaaaaaa, 0xfffffffe, 0xffffffff };
     const unsigned int n_edges = sizeof(edges) / sizeof(edges[0]), count = n_edges + (quick ? 40 : 1000);
-    unsigned int i, k, grows = 0, reserves = 0, data = 0, checks = 0;
+    unsigned int i, k, grows = 0, reserves = 0, data = 0, anim = 0, checks = 0;
     unsigned char *orig = calloc( 1, fix->size_of_image ), *fixed = calloc( 1, fix->size_of_image );
     static const float ones[4] = { 1, 1, 1, 1 };
 
@@ -413,6 +490,12 @@ static void test_table( void )
         if (!pattern->after)
         {
             checks++;
+            continue;
+        }
+        if (rva == ANIM_RVA)
+        {
+            test_anim( orig, fixed, rva, pattern->size );
+            anim++;
             continue;
         }
         /* the registers it reads as constants: the multiplier, the reserve's 2^63 */
@@ -484,7 +567,7 @@ static void test_table( void )
             }
         }
     }
-    assert( grows + reserves + data == patched_count() && data == 1 && reserves >= 4 && grows >= 17 );
+    assert( grows + reserves + data + anim == patched_count() && data == 1 && anim == 1 && reserves >= 4 && grows >= 17 );
     free( orig );
     free( fixed );
     printf( "table: %u growths, %u reserves, the block of 4 x 1.0f and %u constants: original and fix run the same "
