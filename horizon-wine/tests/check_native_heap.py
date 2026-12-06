@@ -379,6 +379,87 @@ int main(void)
         assert(slabs == 3 && allocations == 7 && ballast && !locks);
         spill_off = 1;
     }
+    {
+        /* realloc of newlib's block with newlib out of room goes to a slab
+         * too, before the reserve (Mesa's nv50_ir grew a list to 16 KB,
+         * the reserve went for it, then NULL with 345 MB free). The old
+         * block's contents come along, no more than it held nor than the new
+         * one takes; it is freed and counted out; realloc(NULL) and a slab's
+         * own block grown and shrunk stay right. */
+        unsigned int given, taken;
+        size_t largest;
+        unsigned char *p, *q, *g[3];
+        void *r;
+
+        spill_off = 0;
+        assert(wine_nx_native_ballast_tick(&given, &taken, &largest) && ballast);
+        p = __wrap__malloc_r(_REENT, 8192);
+        assert(p && !owns_pointer(p) && small_used);
+        for (unsigned int i = 0; i < 8192; i++) p[i] = (unsigned char)(i * 7);
+        fail_allocations = 1;
+        q = __wrap__realloc_r(_REENT, p, 16384);
+        assert(q && owns_pointer(q) && ballast && !fail_allocations && !((uintptr_t)q % 16));
+        assert(__wrap__malloc_usable_size_r(_REENT, q) == 16384 && !small_used);
+        for (unsigned int i = 0; i < 8192; i++) assert(q[i] == (unsigned char)(i * 7));
+        memset(q + 8192, 0xee, 8192);
+        __wrap__free_r(_REENT, q);
+        /* Shrunk: no more than the new object takes. Three objects of 128
+         * bytes in a row, the middle one freed for realloc, the last a guard. */
+        for (unsigned int i = 0; i < 3; i++)
+        {
+            fail_allocations = 1;
+            g[i] = __wrap__malloc_r(_REENT, 100);
+            assert(g[i] && owns_pointer(g[i]) && __wrap__malloc_usable_size_r(_REENT, g[i]) == 128);
+        }
+        assert(g[1] == g[0] + 128 && g[2] == g[1] + 128);
+        memset(g[2], 0x5a, 128);
+        __wrap__free_r(_REENT, g[1]);
+        p = __wrap__malloc_r(_REENT, 8192);
+        memset(p, 0x33, 8192);
+        fail_allocations = 1;
+        q = __wrap__realloc_r(_REENT, p, 100);
+        assert(q == g[1] && ballast && !small_used && q[99] == 0x33);
+        for (unsigned int i = 0; i < 128; i++) assert(g[2][i] == 0x5a);
+        /* realloc(NULL) as malloc: a slab, nothing copied nor freed. */
+        fail_allocations = 1;
+        r = __wrap__realloc_r(_REENT, NULL, 100);
+        assert(r && owns_pointer(r) && ballast && !small_used);
+        __wrap__free_r(_REENT, r);
+        /* A slab's object grown in slabs, kept within its size, then a block
+         * of its own past 32 KB, grown and shrunk in place or moved. */
+        fail_allocations = 1;
+        q = __wrap__realloc_r(_REENT, q, 3000);
+        assert(q && owns_pointer(q) && __wrap__malloc_usable_size_r(_REENT, q) == 4096 && q[99] == 0x33);
+        assert(__wrap__realloc_r(_REENT, q, 2500) == q);
+        fail_allocations = 1;
+        p = __wrap__realloc_r(_REENT, q, 40000);
+        assert(p && owns_pointer(p) && p[99] == 0x33 && __wrap__malloc_usable_size_r(_REENT, p) == 65536);
+        q = __wrap__realloc_r(_REENT, p, 200000);
+        assert(q && q[99] == 0x33 && __wrap__malloc_usable_size_r(_REENT, q) == 4 * 65536);
+        p = __wrap__realloc_r(_REENT, q, 70000);
+        assert(p == q && p[99] == 0x33 && __wrap__malloc_usable_size_r(_REENT, p) == 2 * 65536);
+        /* Size 0 frees, slab or newlib, without a slab or the reserve. */
+        assert(!__wrap__realloc_r(_REENT, p, 0));
+        p = __wrap__malloc_r(_REENT, 64);
+        assert(p && small_used && !__wrap__realloc_r(_REENT, p, 0));
+        assert(!small_used && ballast);
+        __wrap__free_r(_REENT, g[0]);
+        __wrap__free_r(_REENT, g[2]);
+        assert(!small_used && ballast && !locks);
+        /* A crash report says which heap refused last: newlib's (and its
+         * slabs), or the aligned storage. */
+        spill_off = 1;
+        wine_nx_native_ballast_keep(1);
+        fail_allocations = 1;
+        assert(!__wrap__malloc_r(_REENT, 64) && !wine_nx_native_heap_refused_aligned());
+        assert(!__wrap__memalign_r(_REENT, 2097152, 256 * 1048576) && wine_nx_native_heap_refused_aligned());
+        p = __wrap__malloc_r(_REENT, 16);
+        fail_allocations = 1;
+        assert(p && !__wrap__realloc_r(_REENT, p, 4096) && !wine_nx_native_heap_refused_aligned());
+        wine_nx_native_ballast_keep(0);
+        __wrap__free_r(_REENT, p);
+        assert(!small_used && ballast && !locks);
+    }
 #ifdef WINE_NX_SHADER_ALLOC_CACHE
     shader_alloc_cache_tests();
 #endif
@@ -423,6 +504,22 @@ mutants = {
     'slab not marked': ('        spill_class[((uintptr_t)slab - heap.base) / BACKING_UNIT] = (unsigned char)(c + 1);\n', ''),
     'calloc spill not zeroed': ('(result = spill_alloc( count * size, 16 )))\n    {\n        memset( result, 0, count * size );',
                                 '(result = spill_alloc( count * size, 16 )))\n    {\n'),
+    # realloc of newlib's block: slabs before the reserve, copy and free right.
+    'realloc never spills': ('        if (!result && size && !allocation_depth && (result = spill_alloc( size, 16 )))\n',
+                             '        if (0)\n'),
+    'realloc gives the reserve before a slab': (
+        '        if (!result && size && !allocation_depth && (result = spill_alloc( size, 16 )))\n',
+        '        if (!result && size && !allocation_depth && ballast_give( reent, size ))\n'
+        '            return wine_nx_native_realloc( reent, pointer, size );\n'
+        '        if (!result && size && !allocation_depth && (result = spill_alloc( size, 16 )))\n'),
+    'realloc copies all the old block': ('                memcpy( result, pointer, size < usable ? size : usable );\n',
+                                         '                memcpy( result, pointer, usable );\n'),
+    'realloc copies the chunk word too': ('                size_t usable = previous - sizeof(size_t);\n                memcpy',
+                                          '                size_t usable = previous;\n                memcpy'),
+    'realloc keeps the old block': (
+        'size < usable ? size : usable );\n                __wrap__free_r( reent, pointer );\n            }\n            return result;',
+        'size < usable ? size : usable );\n            }\n            return result;'),
+    'aligned storage refusal said as newlib\'s': ('        note_refusal( size, 1 );', '        note_refusal( size, 0 );'),
 }
 for name, (old, new) in mutants.items():
     assert source.count(old) == 1, name
