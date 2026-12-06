@@ -12,7 +12,12 @@ Collection, autorunhq/autorun PR #109: c000000d for its User*.iff files).
 
 The fake opendir() replaces the result the way libnx's does. The handler as it
 was, reading the result at the check, is made from the handler as it is, and
-must fail."""
+must fail.
+
+Past 0xe02 a handle of ours on the same path whose descriptor serves the open
+lends a dup() of it: run with a held handle, and with one
+on another path, of the wrong mode, uncounted, or refused by Windows' sharing
+first; four more mutants."""
 from pathlib import Path
 import os
 import re
@@ -100,6 +105,12 @@ static void horizon_report_missing_file( const char *path, unsigned int status,
 {
     (void)path; (void)status; (void)request; (void)error;
 }
+static int shared_reports;
+static void horizon_report_shared_descriptor( const char *path, const struct horizon_create_file_request *request )
+{
+    (void)path; (void)request;
+    shared_reports++;
+}
 
 /* The card: what open() does with the path, and libnx's last FS result,
  * which opendir() replaces as libnx's does on a file. */
@@ -126,10 +137,14 @@ static DIR *fake_opendir( const char *path )
 }
 static int fake_closedir( DIR *dir ) { assert( dir == (DIR *)&opendirs ); return 0; }
 static int fake_close( int fd ) { assert( fd == 42 ); return 0; }
+/* A copy of a descriptor one of our handles holds, as libsysbase's dup(). */
+static int dups;
+static int fake_dup( int fd ) { assert( fd == 42 ); dups++; return 43; }
 #define open fake_open
 #define opendir fake_opendir
 #define closedir fake_closedir
 #define close fake_close
+#define dup fake_dup
 
 static struct horizon_server_object created_object;
 static struct horizon_server_handle_entry created_entry = { NULL, 0x40, &created_object };
@@ -193,7 +208,48 @@ int main( void )
     assert( create( 0x80100080, 0, 0, 0 ) == HORIZON_STATUS_SUCCESS && !created_object.file_is_dir );
     assert( created_object.file_fd == 42 && created_object.file_name );
     free( created_object.file_name );
+    created_object.file_name = NULL;
     puts( "create_file: 0xe02 kept past opendir() is a sharing violation; other failures, directories and opens as before" );
+
+    /* A handle of ours holds the file on a descriptor open read-write, sharing
+     * reads and writes: the read-only open the card refuses with 0xe02 shares
+     * that descriptor (Mewgenics' SQLite copy of its save). */
+    {
+        static char held_name[] = "sdmc:/Sims/UserData/Characters/User00000.iff", other_name[] = "sdmc:/other.iff";
+        struct horizon_server_object held = { .type = HORIZON_SERVER_OBJECT_FILE, .file_fd = 42, .file_shared = 1,
+                                              .file_name = held_name, .file_access = horizon_file_map_access( 0xc0000000u ),
+                                              .file_options = 0x60, .file_sharing = 3 };
+        struct horizon_server_handle_entry entry = { NULL, 0x20, &held };
+
+        horizon_server_handles = &entry;
+        assert( create( 0x80100080, EIO, 0xe02, 0 ) == HORIZON_STATUS_SUCCESS );
+        assert( dups == 1 && shared_reports == 1 && last_reply.handle == 0x40 );
+        assert( created_object.file_fd == 43 && created_object.file_shared && !created_object.file_is_dir );
+        assert( created_object.file_name && !strcmp( created_object.file_name, held_name ) );
+        /* Another card failure is not shared past. */
+        assert( create( 0x80100080, EIO, 0x202, 0 ) == (0xc0000000u | EIO) && dups == 1 );
+        /* Not for an open the descriptor cannot serve, nor from a handle on
+         * another path or without a counted descriptor. */
+        held.file_access = horizon_file_map_access( 0x80000000u );
+        assert( create( 0xc0100080, EIO, 0xe02, 0 ) == HORIZON_STATUS_SHARING_VIOLATION && dups == 1 );
+        held.file_access = horizon_file_map_access( 0xc0000000u );
+        held.file_name = other_name;
+        assert( create( 0x80100080, EIO, 0xe02, 0 ) == HORIZON_STATUS_SHARING_VIOLATION && dups == 1 );
+        held.file_name = held_name;
+        held.file_shared = 0;
+        assert( create( 0x80100080, EIO, 0xe02, 0 ) == HORIZON_STATUS_SHARING_VIOLATION && dups == 1 );
+        held.file_shared = 1;
+        /* What Windows refuses is refused before the card is asked: the held
+         * handle shares reads only, and this one would write. */
+        held.file_sharing = 1;
+        opens = 0;
+        assert( create( 0xc0100080, EIO, 0xe02, 0 ) == HORIZON_STATUS_SHARING_VIOLATION && !opens && dups == 1 );
+        assert( shared_reports == 1 );
+        horizon_server_handles = NULL;
+        free( created_object.file_name );
+    }
+    puts( "create_file: past 0xe02 a read-write descriptor of ours on the path is shared; other paths, modes and "
+          "Windows' refusals are not" );
     return 0;
 }
 '''
@@ -229,8 +285,19 @@ with tempfile.TemporaryDirectory(prefix='horizon-open-result-') as directory:
             'open_result', 'fsdevGetLastResult()')),
         # the result not looked at
         'no 0xe02 check': handler.replace(check, check.replace('0xe02', '0xe03')),
+        # the descriptor shared past 0xe02
+        'no descriptor lent': handler.replace('                    fd = dup( object->file_fd );\n', ''),
+        'any descriptor lent': handler.replace(
+            '!horizon_file_fd_serves( object->file_access, access, flags )', '!((void)access, (void)flags, 1)'),
+        'another path lent': handler.replace(
+            '                        !horizon_unix_path_equal( object->file_name, filename ) ||\n'
+            '                        !horizon_file_fd_serves(', '                        !horizon_file_fd_serves('),
+        'a handle without a counted descriptor lent': handler.replace(
+            'if (object->type != HORIZON_SERVER_OBJECT_FILE || !object->file_shared ||\n                        object->file_fd',
+            'if (object->type != HORIZON_SERVER_OBJECT_FILE ||\n                        object->file_fd'),
     }
     for name, handler_text in mutants.items():
+        assert handler_text != handler, f'mutant not made: {name}'
         result = run(name.replace(' ', '-'), handler_text)
         assert 'error:' not in result.stderr, result.stderr  # built, then failed
         assert result.returncode != 0, f'mutant survived: {name}\n' + result.stdout
