@@ -1411,10 +1411,14 @@ static void guest_read_x64( uint64_t teb, const ThreadContext *ctx, struct nx_gu
                             unsigned int max )
 {
     struct nx_prof_host_regs host = { ctx->pc.x, ctx->lr, ctx->sp, ctx->cpu_gprs[NX_PROF_X64_RSP_REG].x,
-                                      ctx->cpu_gprs[NX_PROF_FEX_STATE_REG].x, ctx->fp };
+                                      ctx->cpu_gprs[NX_PROF_FEX_STATE_REG].x, ctx->fp,
+                                      ctx->cpu_gprs[NX_PROF_X64_RBX_REG].x, { 0, 0 }, { 0, 0 } };
     MemoryInfo info;
     uint64_t rsp, top;
 
+    /* The kernel's copy of the paused thread's v6 and v7, as 128 bits each. */
+    memcpy( host.v6, &ctx->fpu_gprs[NX_PROF_X64_XMM6_VREG], sizeof(host.v6) );
+    memcpy( host.v7, &ctx->fpu_gprs[NX_PROF_X64_XMM7_VREG], sizeof(host.v7) );
     w->words = 0;
     w->where = nx_prof_guest_x64( teb, &host, &live_memory, &w->regs );
     if (w->where == NX_PROF_X64_UNKNOWN) return;
@@ -1444,8 +1448,32 @@ static int guest_is_return64( uint64_t address )
     return nx_prof_x86_after_call( code );
 }
 
-/* " | x64 at module+offset (how) block module+offset rsp= rbp= | stack: ...",
- * appended; runs of one module folded as guest_format does. */
+static double guest_double( uint64_t bits )
+{
+    double d;
+
+    memcpy( &d, &bits, sizeof(d) );
+    return d;
+}
+
+/* " rbx=... [rbx+0x30]=d xmm6=d (high:low) xmm7=d (high:low)": a loop's
+ * values in the game's code, where only these registers can tell a wrong
+ * step from a wrong amount. The doubles
+ * as a person reads them, the bits for what %g cannot say. */
+static int guest_format_x64_regs( const struct nx_prof_x64_regs *regs, char *line, int len )
+{
+    len = appendf( line, len, " rbx=%#lx", (unsigned long)regs->rbx );
+    if (regs->field_read)
+        len = appendf( line, len, " [rbx+%#x]=%.9g", NX_PROF_X64_RBX_FIELD, guest_double( regs->field ) );
+    len = appendf( line, len, " xmm6=%.9g (%016llx:%016llx) xmm7=%.9g (%016llx:%016llx)",
+                   guest_double( regs->xmm6[0] ), (unsigned long long)regs->xmm6[1], (unsigned long long)regs->xmm6[0],
+                   guest_double( regs->xmm7[0] ), (unsigned long long)regs->xmm7[1], (unsigned long long)regs->xmm7[0] );
+    return len;
+}
+
+/* " | x64 at module+offset (how) block module+offset rsp= rbp= [rbx= xmm6=
+ * xmm7=] | stack: ...", appended; runs of one module folded as guest_format
+ * does. */
 static int guest_format_x64( struct nx_guest_where64 *w, const uint64_t *stack, char *line, int len )
 {
     static const char *const how[] = { "", "exact", "called from", "next block", "FEX's state" };
@@ -1467,6 +1495,7 @@ static int guest_format_x64( struct nx_guest_where64 *w, const uint64_t *stack, 
         }
         len = appendf( line, len, " rsp=%#lx", (unsigned long)w->regs.rsp );
         if (w->regs.rbp) len = appendf( line, len, " rbp=%#lx", (unsigned long)w->regs.rbp );
+        if (w->regs.guest) len = guest_format_x64_regs( &w->regs, line, len );
     }
     n = nx_prof_x64_scan( stack, w->words, guest_is_return64, w->callers, 0, NX_GUEST_CALLERS );
     if (n) len = appendf( line, len, " | stack:" );

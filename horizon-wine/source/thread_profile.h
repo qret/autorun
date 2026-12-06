@@ -426,7 +426,14 @@ static inline unsigned int nx_prof_x86_scan( const uint32_t *words, unsigned int
  * and gregs are written only when FEX itself needs them (a block's exit to
  * the dispatcher, a call into its compiler), so they are the last word only
  * when the thread is in FEX's own code. tests/check_guest_x86.py checks the
- * offsets against FEX's sources. */
+ * offsets against FEX's sources.
+ * Inside a block every statically allocated guest register is in its host
+ * register (x64::SRA and SRAFPR for arm64ec): rbx in x27, xmm0-xmm15 in
+ * v0-v15. The stall report shows rbx, the double at [rbx+0x30] and xmm6 and
+ * xmm7 there, and only there: in code a block called v6 and v7 are the
+ * host's to clobber, and out of blocks nothing says the registers are the
+ * guest's (Mewgenics' swf catch-up loop, whose
+ * accumulator is [rbx+0x30], its dt xmm6 and its step xmm7). */
 #define NX_PROF_CHPE_FRAME            0x30   /* EmulatorData[0] */
 #define NX_PROF_CHPE_THREAD           0x38   /* EmulatorData[1] */
 #define NX_PROF_FEX_FRAME_THREAD      0x528  /* offsetof(CpuStateFrame, Thread), FEX-2611.1 */
@@ -440,6 +447,10 @@ static inline unsigned int nx_prof_x86_scan( const uint32_t *words, unsigned int
 #define NX_PROF_FEX_STATE_REG         28
 #define NX_PROF_X64_RSP_REG           23
 #define NX_PROF_X64_RBP_REG           29
+#define NX_PROF_X64_RBX_REG           27
+#define NX_PROF_X64_XMM6_VREG         6      /* xmm<n> is v<n> */
+#define NX_PROF_X64_XMM7_VREG         7
+#define NX_PROF_X64_RBX_FIELD         0x30   /* the double shown at [rbx + this] */
 #define NX_PROF_FEX_BLOCK_MAX         0x1000000  /* a block larger is not one */
 #define NX_PROF_FEX_RIP_ENTRIES_MAX   4096
 
@@ -538,12 +549,18 @@ enum nx_prof_x64_where
 struct nx_prof_host_regs
 {
     uint64_t pc, lr, sp, x23, x28, x29;
+    uint64_t x27;
+    uint64_t v6[2], v7[2];   /* low, high */
 };
 
 struct nx_prof_x64_regs
 {
     uint64_t rip, rsp, rbp;  /* rip 0 where not known; rbp 0 where x29 may not hold it */
     uint64_t block;          /* the guest address the block starts at, or 0 */
+    int      guest;          /* rbx, xmm6 and xmm7 below are the guest's: in a block only */
+    int      field_read;     /* [rbx + NX_PROF_X64_RBX_FIELD] was readable and is in field */
+    uint64_t rbx, field;
+    uint64_t xmm6[2], xmm7[2];
 };
 
 static inline enum nx_prof_x64_where nx_prof_guest_x64( uint64_t teb, const struct nx_prof_host_regs *host,
@@ -598,6 +615,18 @@ static inline enum nx_prof_x64_where nx_prof_guest_x64( uint64_t teb, const stru
     {
         regs->rip = nx_prof_fex_rip( block, tail, size, host->pc, mem );
         regs->rbp = host->x29;
+        regs->guest = 1;
+        regs->rbx = host->x27;
+        memcpy( regs->xmm6, host->v6, sizeof(regs->xmm6) );
+        memcpy( regs->xmm7, host->v7, sizeof(regs->xmm7) );
+        /* rbx is whatever the game keeps there: read only what is mapped,
+         * aligned, and not past the top of the address space */
+        if (!(host->x27 & 7) && host->x27 + NX_PROF_X64_RBX_FIELD > host->x27 &&
+            mem->readable( host->x27 + NX_PROF_X64_RBX_FIELD, 8 ))
+        {
+            regs->field = mem->read64( host->x27 + NX_PROF_X64_RBX_FIELD );
+            regs->field_read = 1;
+        }
         return NX_PROF_X64_EXACT;
     }
     /* lr is past the call: the call itself is the instruction before. */

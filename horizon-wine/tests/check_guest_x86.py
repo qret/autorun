@@ -75,6 +75,15 @@ for banned in ('image_at', 'name_address', 'pthread_mutex', 'malloc', 'trace'):
     assert banned not in read64, banned
 assert 'ctx->cpu_gprs[NX_PROF_X64_RSP_REG].x' in read64 and 'ctx->cpu_gprs[NX_PROF_FEX_STATE_REG].x, ctx->fp' in read64
 assert 'if (!readable_size( rsp, 8, &info )) return;' in read64
+# rbx, xmm6 and xmm7 from the paused thread's context, shown only where the header says they are the guest's
+assert 'ctx->cpu_gprs[NX_PROF_X64_RBX_REG].x' in read64
+assert 'memcpy( host.v6, &ctx->fpu_gprs[NX_PROF_X64_XMM6_VREG], sizeof(host.v6) );' in read64
+assert 'memcpy( host.v7, &ctx->fpu_gprs[NX_PROF_X64_XMM7_VREG], sizeof(host.v7) );' in read64
+assert read64.index('memcpy( host.v7') < read64.index('nx_prof_guest_x64(')
+format64 = function(profile, 'static int guest_format_x64(')
+assert 'if (w->regs.guest) len = guest_format_x64_regs( &w->regs, line, len );' in format64
+regs64 = function(profile, 'static int guest_format_x64_regs(')
+assert 'if (regs->field_read)' in regs64 and 'regs->xmm6[1]' in regs64 and 'regs->xmm7[0] )' in regs64
 translated = function(profile, 'static int guest_x64_translated(')
 assert 'NX_PROF_X64_EXACT' in translated and 'NX_PROF_X64_DISPATCH' in translated and 'NATIVE' not in translated
 assert "kind == 'w'" in report
@@ -125,7 +134,14 @@ def fex_x64(fex):
     sra = re.findall(r'ARMEmitter::Reg::r(\d+)', ec[:ec.index('};')])
     # gregs[RSP] and gregs[RBP], where the sampler takes them from
     assert sra[4] == reg('NX_PROF_X64_RSP_REG') and sra[5] == reg('NX_PROF_X64_RBP_REG'), sra
-    assert 'ctx->cpu_gprs[NX_PROF_X64_RSP_REG].x' in profile and 'ctx->fp };' in profile
+    # rbx, and xmm6 and xmm7 as v6 and v7 (SRAFPR for arm64ec), shown in a block
+    assert sra[3] == reg('NX_PROF_X64_RBX_REG'), sra
+    fpr = ec[ec.index('SRAFPR = {'):]
+    fpr = re.findall(r'ARMEmitter::VReg::v(\d+)', fpr[:fpr.index('};')])
+    assert fpr == [str(i) for i in range(16)], fpr
+    assert fpr[6] == reg('NX_PROF_X64_XMM6_VREG') and fpr[7] == reg('NX_PROF_X64_XMM7_VREG')
+    assert 'ctx->cpu_gprs[NX_PROF_X64_RSP_REG].x' in profile and \
+        'ctx->fp,\n                                      ctx->cpu_gprs[NX_PROF_X64_RBX_REG].x' in profile
     jit = (fex / 'FEXCore/Source/Interface/Core/JIT/JIT.cpp').read_text()
     assert 'str(TMP1, STATE, offsetof(FEXCore::Core::CPUState, InlineJITBlockHeader));' in jit
     assert 'JITBlockTail.OffsetToRIPEntries = JITRIPEntriesBegin - JITBlockTailLocation;' in jit
@@ -305,6 +321,13 @@ mutants = {
     'x64: lr taken as the call': ('nx_prof_fex_rip( block, tail, size, host->lr - 4, mem )', 'nx_prof_fex_rip( block, tail, size, host->lr, mem )'),
     'x64: a size short of the tail taken': ('if (size <= offset + NX_PROF_FEX_TAIL_BYTES || ', 'if ('),
     'x64: rbp kept outside the block': ('        return NX_PROF_X64_CALLED;\n', '        regs->rbp = host->x29;\n        return NX_PROF_X64_CALLED;\n'),
+    'x64: rbx and the xmm outside a block': ('        return NX_PROF_X64_CALLED;\n',
+                                             '        regs->guest = 1;\n        return NX_PROF_X64_CALLED;\n'),
+    'x64: xmm6 and xmm7 swapped': ('memcpy( regs->xmm6, host->v6,', 'memcpy( regs->xmm6, host->v7,'),
+    'x64: [rbx+0x30] read unaligned': ('        if (!(host->x27 & 7) && host->x27 + NX_PROF_X64_RBX_FIELD',
+                                       '        if (host->x27 + NX_PROF_X64_RBX_FIELD'),
+    'x64: [rbx+0x30] read unmapped': ('&&\n            mem->readable( host->x27 + NX_PROF_X64_RBX_FIELD, 8 ))', ')'),
+    'x64: the field off by 8': ('#define NX_PROF_X64_RBX_FIELD         0x30', '#define NX_PROF_X64_RBX_FIELD         0x38'),
     'x64: the stack scan repeats itself': ('        if (j == n) out[n++] = word;\n    }\n    return n;\n}\n\n/* Two call sites',
                                            '        out[n++] = word;\n    }\n    return n;\n}\n\n/* Two call sites'),
     'the alias window ignored': ('uint32_t next = read( ebp + delta ), ret = read( (uint64_t)ebp + 4 + delta );',

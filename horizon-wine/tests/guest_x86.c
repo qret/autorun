@@ -90,6 +90,12 @@ static void fex( uint32_t control )
 #define BLOCK    0x17000u
 #define TAIL     (BLOCK + 0x500u)
 #define ENTRY    0x140001000ull
+#define OBJ      0x16000u                  /* what rbx points at: the double at +0x30 */
+#define FIELD    0x401e000000000000ull     /* 7.5 */
+#define XMM6_LO  0x404e000000000000ull     /* 60.0 */
+#define XMM6_HI  0x1111111111111111ull
+#define XMM7_LO  0x3ff0000000000000ull     /* 1.0 */
+#define XMM7_HI  0x2222222222222222ull
 
 static void fex64( unsigned int back )
 {
@@ -118,15 +124,21 @@ static void fex64( unsigned int back )
     put32( TAIL + 24, 5 );                   /* NumberOfRIPEntries */
     put32( TAIL + 28, 40 );                  /* OffsetToRIPEntries: sizeof(JITCodeTail) */
     memcpy( memory + (TAIL + 40 - BASE), entries, sizeof(entries) );
+    put64( OBJ + 0x30, FIELD );
+    put64( OBJ + 0x38, 0x5555555555555555ull );
 }
 
 static uint64_t x64_rip( uint64_t pc )
 {
-    struct nx_prof_host_regs host = { pc, 0, 0x7f0000, 0x7fe000, FRAME64, 0x7fe080 };
+    struct nx_prof_host_regs host = { pc, 0, 0x7f0000, 0x7fe000, FRAME64, 0x7fe080, OBJ,
+                                      { XMM6_LO, XMM6_HI }, { XMM7_LO, XMM7_HI } };
     struct nx_prof_x64_regs regs;
 
     assert( nx_prof_guest_x64( TEB, &host, &mem, &regs ) == NX_PROF_X64_EXACT );
     assert( regs.rsp == 0x7fe000 && regs.rbp == 0x7fe080 && regs.block == ENTRY );
+    /* in a block the host registers are the guest's: rbx (x27), xmm6 and xmm7 (v6, v7), and [rbx+0x30] */
+    assert( regs.guest && regs.rbx == OBJ && regs.field_read && regs.field == FIELD );
+    assert( regs.xmm6[0] == XMM6_LO && regs.xmm6[1] == XMM6_HI && regs.xmm7[0] == XMM7_LO && regs.xmm7[1] == XMM7_HI );
     return regs.rip;
 }
 
@@ -265,28 +277,42 @@ int main(void)
     assert( x64_rip( BLOCK + 0x478 ) == ENTRY + 110 + 0x100000000ull );
     assert( x64_rip( BLOCK + 0x54c ) == ENTRY + 110 + 0x100000000ull );
     {
-        struct nx_prof_host_regs host = { BLOCK + 0x550, BLOCK + 0x70, 0x7f0000, 0x7fe000, FRAME64, 0x7fe080 };
+        struct nx_prof_host_regs host = { BLOCK + 0x550, BLOCK + 0x70, 0x7f0000, 0x7fe000, FRAME64, 0x7fe080, OBJ,
+                                          { XMM6_LO, XMM6_HI }, { XMM7_LO, XMM7_HI } };
         struct nx_prof_x64_regs r;
 
-        /* In code the block called: the call's instruction, by lr; rbp not sure. */
+        /* In code the block called: the call's instruction, by lr; rbp not sure, nor rbx and the xmm. */
         assert( nx_prof_guest_x64( TEB, &host, &mem, &r ) == NX_PROF_X64_CALLED );
         assert( r.rip == ENTRY + 15 && r.rsp == 0x7fe000 && !r.rbp && r.block == ENTRY );
+        assert( !r.guest && !r.field_read && !r.rbx && !r.xmm6[0] && !r.xmm7[0] );
         /* Neither in it: State.rip, the dispatcher's next block. */
         host.lr = BLOCK + 0x550;
         assert( nx_prof_guest_x64( TEB, &host, &mem, &r ) == NX_PROF_X64_DISPATCH );
-        assert( r.rip == 0x140222000ull && r.rsp == 0x7fe000 );
+        assert( r.rip == 0x140222000ull && r.rsp == 0x7fe000 && !r.guest && !r.field_read );
+        /* In the block, rbx at what can not be read as a double: unaligned, unmapped, wrapping past the top --
+         * the registers still, the field not. */
+        host.pc = BLOCK + 0x10;
+        host.x27 = OBJ + 4;
+        assert( nx_prof_guest_x64( TEB, &host, &mem, &r ) == NX_PROF_X64_EXACT );
+        assert( r.guest && r.rbx == OBJ + 4 && !r.field_read && r.xmm6[0] == XMM6_LO );
+        host.x27 = 0x90000000ull;
+        assert( nx_prof_guest_x64( TEB, &host, &mem, &r ) == NX_PROF_X64_EXACT && r.guest && !r.field_read );
+        host.x27 = 0xfffffffffffffff8ull;
+        assert( nx_prof_guest_x64( TEB, &host, &mem, &r ) == NX_PROF_X64_EXACT && r.guest && !r.field_read );
+        host.x27 = OBJ;
+        host.pc = BLOCK + 0x550;
         /* lr at the block's very start is no call from it. */
         host.lr = BLOCK;
         assert( nx_prof_guest_x64( TEB, &host, &mem, &r ) == NX_PROF_X64_DISPATCH );
         /* x28 not the frame: FEX's own code, State as it was written. */
         host.x28 = 0;
         assert( nx_prof_guest_x64( TEB, &host, &mem, &r ) == NX_PROF_X64_FEX );
-        assert( r.rip == 0x140222000ull && r.rsp == 0x7ff000 && r.rbp == 0x7ff100 );
+        assert( r.rip == 0x140222000ull && r.rsp == 0x7ff000 && r.rbp == 0x7ff100 && !r.guest );
         /* Out of translated code: the stack is sp. */
         host.x28 = FRAME64;
         put32( CHPE, 0 );
         assert( nx_prof_guest_x64( TEB, &host, &mem, &r ) == NX_PROF_X64_NATIVE );
-        assert( r.rsp == 0x7f0000 && !r.rip );
+        assert( r.rsp == 0x7f0000 && !r.rip && !r.guest );
         put32( CHPE, 1 );
         /* FEX-2609's back pointer is as good; none, or a frame unaligned, far
          * from its thread or unmapped, is no FEX thread. */
