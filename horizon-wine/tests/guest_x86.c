@@ -80,6 +80,61 @@ static void fex( uint32_t control )
     put64( FRAME + 32 + 5 * 8, 0x000000000018e040ull ); /* gregs[RBP] */
 }
 
+/* A 64-bit game's thread under FEX-2611 as ARM64EC: its CHPEv2 area (the
+ * x86 tests' CHPE), its InternalThreadState and CpuStateFrame (64-aligned,
+ * Thread pointing back at 0x528), and one translated block: the
+ * JITCodeHeader, code, the JITCodeTail at 0x500 and five RIP entries, one
+ * of each vl64pair form and a negative guest step. */
+#define THREAD64 0x15000u
+#define FRAME64  0x150c0u
+#define BLOCK    0x17000u
+#define TAIL     (BLOCK + 0x500u)
+#define ENTRY    0x140001000ull
+
+static void fex64( unsigned int back )
+{
+    static const unsigned char entries[] = {
+        0x23,                                             /* vl8: host +0x10, guest +3 */
+        0x8c, 0x10,                                       /* vl16: host +0x40, guest +12 */
+        0xbb, 0x08,                                       /* vl16: host +0x20, guest -5 */
+        0xc0, 0x00, 0x04, 0, 0, 100, 0, 0, 0,             /* vl32: host +0x400, guest +100 */
+        0xe0, 8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0,  /* vl64: host +8, guest +2^32 */
+    };
+
+    reset( 0 );
+    put64( TEB + 0x1788, CHPE );             /* ChpeV2CpuAreaInfo */
+    put32( CHPE, 1 );                        /* InSimulation */
+    put64( CHPE + 0x30, FRAME64 );           /* EmulatorData[0] */
+    put64( CHPE + 0x38, THREAD64 );          /* EmulatorData[1] */
+    put64( FRAME64 + back, THREAD64 );       /* Thread */
+    put64( FRAME64 + 0, BLOCK );             /* State.InlineJITBlockHeader */
+    put64( FRAME64 + 24, 0x140222000ull );   /* State.rip */
+    put64( FRAME64 + 32 + 4 * 8, 0x7ff000ull );  /* State.gregs[RSP] */
+    put64( FRAME64 + 32 + 5 * 8, 0x7ff100ull );  /* State.gregs[RBP] */
+    put32( BLOCK, 0x500 );                   /* OffsetToBlockTail */
+    put64( TAIL + 0, 0x550 );                /* Size, header to the entries' end */
+    put64( TAIL + 8, ENTRY );                /* RIP */
+    put64( TAIL + 16, 0x40 );                /* GuestSize */
+    put32( TAIL + 24, 5 );                   /* NumberOfRIPEntries */
+    put32( TAIL + 28, 40 );                  /* OffsetToRIPEntries: sizeof(JITCodeTail) */
+    memcpy( memory + (TAIL + 40 - BASE), entries, sizeof(entries) );
+}
+
+static uint64_t x64_rip( uint64_t pc )
+{
+    struct nx_prof_host_regs host = { pc, 0, 0x7f0000, 0x7fe000, FRAME64, 0x7fe080 };
+    struct nx_prof_x64_regs regs;
+
+    assert( nx_prof_guest_x64( TEB, &host, &mem, &regs ) == NX_PROF_X64_EXACT );
+    assert( regs.rsp == 0x7fe000 && regs.rbp == 0x7fe080 && regs.block == ENTRY );
+    return regs.rip;
+}
+
+static int is_return64( uint64_t address )
+{
+    return address == 0x140010000ull || address == 0x7ffa0000ull;
+}
+
 int main(void)
 {
     struct nx_prof_x86_regs regs;
@@ -198,7 +253,100 @@ int main(void)
         n = nx_prof_x86_scan( words, 8, is_return, out, 1, 2 );
         assert( n == 2 && out[1] == 0x00401234 );
     }
+    /* x64 under FEX-2611: the guest instruction inside a block, entry by entry. */
+    fex64( 0x528 );
+    assert( x64_rip( BLOCK + 0x8 ) == ENTRY );
+    assert( x64_rip( BLOCK + 0x10 ) == ENTRY + 3 );
+    assert( x64_rip( BLOCK + 0x4c ) == ENTRY + 3 );
+    assert( x64_rip( BLOCK + 0x50 ) == ENTRY + 15 );
+    assert( x64_rip( BLOCK + 0x70 ) == ENTRY + 10 );
+    assert( x64_rip( BLOCK + 0x46c ) == ENTRY + 10 );
+    assert( x64_rip( BLOCK + 0x470 ) == ENTRY + 110 );
+    assert( x64_rip( BLOCK + 0x478 ) == ENTRY + 110 + 0x100000000ull );
+    assert( x64_rip( BLOCK + 0x54c ) == ENTRY + 110 + 0x100000000ull );
+    {
+        struct nx_prof_host_regs host = { BLOCK + 0x550, BLOCK + 0x70, 0x7f0000, 0x7fe000, FRAME64, 0x7fe080 };
+        struct nx_prof_x64_regs r;
+
+        /* In code the block called: the call's instruction, by lr; rbp not sure. */
+        assert( nx_prof_guest_x64( TEB, &host, &mem, &r ) == NX_PROF_X64_CALLED );
+        assert( r.rip == ENTRY + 15 && r.rsp == 0x7fe000 && !r.rbp && r.block == ENTRY );
+        /* Neither in it: State.rip, the dispatcher's next block. */
+        host.lr = BLOCK + 0x550;
+        assert( nx_prof_guest_x64( TEB, &host, &mem, &r ) == NX_PROF_X64_DISPATCH );
+        assert( r.rip == 0x140222000ull && r.rsp == 0x7fe000 );
+        /* lr at the block's very start is no call from it. */
+        host.lr = BLOCK;
+        assert( nx_prof_guest_x64( TEB, &host, &mem, &r ) == NX_PROF_X64_DISPATCH );
+        /* x28 not the frame: FEX's own code, State as it was written. */
+        host.x28 = 0;
+        assert( nx_prof_guest_x64( TEB, &host, &mem, &r ) == NX_PROF_X64_FEX );
+        assert( r.rip == 0x140222000ull && r.rsp == 0x7ff000 && r.rbp == 0x7ff100 );
+        /* Out of translated code: the stack is sp. */
+        host.x28 = FRAME64;
+        put32( CHPE, 0 );
+        assert( nx_prof_guest_x64( TEB, &host, &mem, &r ) == NX_PROF_X64_NATIVE );
+        assert( r.rsp == 0x7f0000 && !r.rip );
+        put32( CHPE, 1 );
+        /* FEX-2609's back pointer is as good; none, or a frame unaligned, far
+         * from its thread or unmapped, is no FEX thread. */
+        fex64( 0x5e0 );
+        assert( x64_rip( BLOCK + 0x50 ) == ENTRY + 15 );
+        fex64( 0x530 );
+        assert( nx_prof_guest_x64( TEB, &host, &mem, &r ) == NX_PROF_X64_UNKNOWN );
+        fex64( 0x528 );
+        put64( CHPE + 0x30, FRAME64 + 8 ); put64( FRAME64 + 8 + 0x528, THREAD64 );
+        assert( nx_prof_guest_x64( TEB, &host, &mem, &r ) == NX_PROF_X64_UNKNOWN );
+        put64( CHPE + 0x30, FRAME64 + 0x10000 );
+        assert( nx_prof_guest_x64( TEB, &host, &mem, &r ) == NX_PROF_X64_UNKNOWN );
+        put64( CHPE + 0x30, 0x90000000ull );
+        put64( CHPE + 0x38, 0x90000000ull - 0x40 );
+        assert( nx_prof_guest_x64( TEB, &host, &mem, &r ) == NX_PROF_X64_UNKNOWN );
+        put64( TEB + 0x1788, 0 );
+        assert( nx_prof_guest_x64( TEB, &host, &mem, &r ) == NX_PROF_X64_UNKNOWN );
+        assert( nx_prof_guest_x64( 0, &host, &mem, &r ) == NX_PROF_X64_UNKNOWN );
+        /* A block that does not hold together leaves State.rip: no header, a
+         * tail past the memory, a size that does not cover the tail. */
+        fex64( 0x528 );
+        host.pc = BLOCK + 0x10;
+        put64( FRAME64, 0 );
+        assert( nx_prof_guest_x64( TEB, &host, &mem, &r ) == NX_PROF_X64_DISPATCH && !r.block );
+        put64( FRAME64, BLOCK );
+        put32( BLOCK, 0x7fffff0 );
+        assert( nx_prof_guest_x64( TEB, &host, &mem, &r ) == NX_PROF_X64_DISPATCH && !r.block );
+        put32( BLOCK, 0x500 );
+        put64( TAIL, 0x510 );
+        assert( nx_prof_guest_x64( TEB, &host, &mem, &r ) == NX_PROF_X64_DISPATCH && !r.block );
+        /* A count of entries past the real ones reads on to the block's end
+         * and no further (the padding after decodes as host +4, guest +1, as
+         * it would for FEX). */
+        put64( TAIL, 0x550 );
+        put32( TAIL + 24, 0xffffffffu );
+        assert( x64_rip( BLOCK + 0x478 ) == ENTRY + 110 + 0x100000000ull );
+        assert( x64_rip( BLOCK + 0x54c ) == ENTRY + 110 + 0x100000000ull + 9 );
+    }
+    /* Each vl64pair form, as FEX's encoder writes it, and a short one. */
+    {
+        static const unsigned char vl[][17] = {
+            { 0x7f }, { 0x80 | 0x20, 0x80 }, { 0xc0, 0xff, 0xff, 0xff, 0xff, 0x00, 0x00, 0x00, 0x80 },
+        };
+        uint64_t arm, x86;
+
+        assert( nx_prof_vl64pair( vl[0], 1, &arm, &x86 ) == 1 && arm == 64 && x86 == 8 );
+        assert( nx_prof_vl64pair( vl[1], 2, &arm, &x86 ) == 2 && (int64_t)arm == -512 && (int64_t)x86 == -32 );
+        assert( nx_prof_vl64pair( vl[2], 9, &arm, &x86 ) == 9 && (int64_t)arm == -1 && (int64_t)x86 == INT32_MIN );
+        assert( nx_prof_vl64pair( vl[2], 8, &arm, &x86 ) == 0 && nx_prof_vl64pair( vl[1], 1, &arm, &x86 ) == 0 );
+    }
+    /* The 64-bit stack scan. */
+    {
+        uint64_t w64[6] = { 5, 0x140010000ull, 0x7fe000, 0x140010000ull, 0x7ffa0000ull, 0x140020000ull }, o64[4];
+
+        n = nx_prof_x64_scan( w64, 6, is_return64, o64, 0, 4 );
+        assert( n == 2 && o64[0] == 0x140010000ull && o64[1] == 0x7ffa0000ull );
+        assert( nx_prof_x64_scan( w64, 6, is_return64, o64, 0, 1 ) == 1 );
+    }
     puts( "Guest x86: FEX's state at a gate, the CPU area for Box64 or a newer context, nothing in translated "
-          "code or a state that does not hold; calls before return addresses; the stack scan passed" );
+          "code or a state that does not hold; x64 under FEX: the instruction in a block, by lr, State outside; "
+          "calls before return addresses; the stack scans passed" );
     return 0;
 }

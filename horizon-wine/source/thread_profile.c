@@ -1392,6 +1392,110 @@ static int guest_format( struct nx_guest_where *w, const uint32_t *stack, char *
     return len;
 }
 
+/* Where a 64-bit game's thread under FEX stands (thread_profile.h,
+ * nx_prof_guest_x64), read and named as the x86 one above: its block and
+ * RIP entries read and its stack copied while it is paused, the addresses
+ * named once it runs again. No frame chain: the game's x64 code keeps none
+ * worth following, so the return addresses are the words on its stack that
+ * point just past a call in a mapped module -- the call encodings are x86's
+ * with a REX prefix before, which the last bytes checked do not reach. */
+struct nx_guest_where64
+{
+    enum nx_prof_x64_where where;
+    struct nx_prof_x64_regs regs;
+    uint64_t callers[NX_GUEST_CALLERS];
+    unsigned int words;               /* stack words copied */
+};
+
+static void guest_read_x64( uint64_t teb, const ThreadContext *ctx, struct nx_guest_where64 *w, uint64_t *stack,
+                            unsigned int max )
+{
+    struct nx_prof_host_regs host = { ctx->pc.x, ctx->lr, ctx->sp, ctx->cpu_gprs[NX_PROF_X64_RSP_REG].x,
+                                      ctx->cpu_gprs[NX_PROF_FEX_STATE_REG].x, ctx->fp };
+    MemoryInfo info;
+    uint64_t rsp, top;
+
+    w->words = 0;
+    w->where = nx_prof_guest_x64( teb, &host, &live_memory, &w->regs );
+    if (w->where == NX_PROF_X64_UNKNOWN) return;
+    rsp = w->regs.rsp;
+    if (!readable_size( rsp, 8, &info )) return;
+    top = info.addr + info.size;
+    w->words = (unsigned int)((top - rsp) / 8 < max ? (top - rsp) / 8 : max);
+    memcpy( stack, (const void *)(uintptr_t)rsp, w->words * 8 );
+}
+
+/* Whether the paused thread was in translated code, where x29 is the game's
+ * rbp and a frame chain from it means nothing on the host. */
+static int guest_x64_translated( const struct nx_guest_where64 *w )
+{
+    return w->where == NX_PROF_X64_EXACT || w->where == NX_PROF_X64_CALLED || w->where == NX_PROF_X64_DISPATCH;
+}
+
+static int guest_is_return64( uint64_t address )
+{
+    uint8_t code[8];
+    char name[8];
+    void *base;
+
+    if (!image_at( address, &base, name, sizeof(name) ) || address - 8 < (uintptr_t)base) return 0;
+    if (!live_readable( address - 8, 8 )) return 0;
+    memcpy( code, (const void *)(uintptr_t)(address - 8), sizeof(code) );
+    return nx_prof_x86_after_call( code );
+}
+
+/* " | x64 at module+offset (how) block module+offset rsp= rbp= | stack: ...",
+ * appended; runs of one module folded as guest_format does. */
+static int guest_format_x64( struct nx_guest_where64 *w, const uint64_t *stack, char *line, int len )
+{
+    static const char *const how[] = { "", "exact", "called from", "next block", "FEX's state" };
+    char where[96], module[64], last[64] = "";
+    unsigned int i, n, run = 0, folded = 0;
+    void *base;
+
+    if (w->where == NX_PROF_X64_UNKNOWN) return len;
+    if (w->where == NX_PROF_X64_NATIVE)
+        len = appendf( line, len, " | x64: out of translated code, rsp=%#lx", (unsigned long)w->regs.rsp );
+    else
+    {
+        name_address( w->regs.rip, where, sizeof(where) );
+        len = appendf( line, len, " | x64 at %s (%s)", where, how[w->where] );
+        if (w->regs.block)
+        {
+            name_address( w->regs.block, where, sizeof(where) );
+            len = appendf( line, len, " block %s", where );
+        }
+        len = appendf( line, len, " rsp=%#lx", (unsigned long)w->regs.rsp );
+        if (w->regs.rbp) len = appendf( line, len, " rbp=%#lx", (unsigned long)w->regs.rbp );
+    }
+    n = nx_prof_x64_scan( stack, w->words, guest_is_return64, w->callers, 0, NX_GUEST_CALLERS );
+    if (n) len = appendf( line, len, " | stack:" );
+    for (i = 0; i < n; i++)
+    {
+        if (!image_at( w->callers[i], &base, module, sizeof(module) )) module[0] = 0;
+        if (!module[0]) snprintf( module, sizeof(module), "exe" );
+        if (run && !strcmp( module, last ))
+        {
+            if (++run > 2)
+            {
+                folded++;
+                continue;
+            }
+        }
+        else
+        {
+            if (folded) len = appendf( line, len, " (+%u in %s)", folded, last );
+            folded = 0;
+            run = 1;
+            snprintf( last, sizeof(last), "%s", module );
+        }
+        name_address( w->callers[i], where, sizeof(where) );
+        len = appendf( line, len, " %s", where );
+    }
+    if (folded) len = appendf( line, len, " (+%u in %s)", folded, last );
+    return len;
+}
+
 size_t wine_nx_guest_x86_here( const void *teb, char *buf, size_t size )
 {
     uint32_t stack[NX_GUEST_HERE_WORDS];
@@ -1417,8 +1521,14 @@ size_t wine_nx_guest_x86_here( const void *teb, char *buf, size_t size )
  * long enough to read it, as the sampler does, and set going again. */
 void wine_nx_threads_report_stalled( void )
 {
-    /* Only the stall watch's thread reports (runtime.c, stall_dump). */
-    static uint32_t guest_stack[NX_GUEST_STACK_WORDS];
+    /* Only the stall watch's thread reports (runtime.c, stall_dump). One
+     * 8 KB copy of the stack, in 32-bit words for an x86 thread or 64-bit
+     * ones for an x64 thread under FEX. */
+    static union
+    {
+        uint32_t x86[NX_GUEST_STACK_WORDS];
+        uint64_t x64[NX_GUEST_STACK_WORDS / 2];
+    } guest_stack;
     Handle self = threadGetCurHandle();
     unsigned int i, reported = 0;
 
@@ -1426,6 +1536,7 @@ void wine_nx_threads_report_stalled( void )
     {
         uint64_t callers[NX_PROF_DEPTH];
         struct nx_guest_where guest;
+        struct nx_guest_where64 guest64;
         char line[NX_PROF_LINE], where[96], kind;
         Handle handle = registry[i].handle;
         unsigned int frames, f, tid;
@@ -1442,12 +1553,18 @@ void wine_nx_threads_report_stalled( void )
         }
         for (tries = 0; R_FAILED( rc = svcGetThreadContext3( &ctx, handle ) ) && tries < 4; tries++)
             svcSleepThread( 0 );
-        frames = R_SUCCEEDED( rc ) ? walk_callers( &ctx, callers ) : 0;
         tid = registry[i].tid;
         kind = registry[i].kind;
         guest.where = NX_PROF_X86_UNKNOWN;
+        guest64.where = NX_PROF_X64_UNKNOWN;
         if (R_SUCCEEDED( rc ) && kind == 'w')
-            guest_read( registry[i].teb, &ctx, &guest, guest_stack, NX_GUEST_STACK_WORDS );
+        {
+            guest_read( registry[i].teb, &ctx, &guest, guest_stack.x86, NX_GUEST_STACK_WORDS );
+            if (guest.where == NX_PROF_X86_UNKNOWN)
+                guest_read_x64( registry[i].teb, &ctx, &guest64, guest_stack.x64, NX_GUEST_STACK_WORDS / 2 );
+        }
+        /* In translated code x29 is the game's rbp: no host frames above. */
+        frames = R_SUCCEEDED( rc ) && !guest_x64_translated( &guest64 ) ? walk_callers( &ctx, callers ) : 0;
         svcSetThreadActivity( handle, ThreadActivity_Runnable );
         pthread_mutex_unlock( &profile_mutex );
         if (R_FAILED( rc )) continue;
@@ -1462,7 +1579,8 @@ void wine_nx_threads_report_stalled( void )
         }
         /* The game's own code under the translator's: what the host frames
          * above cannot name. */
-        len = guest_format( &guest, guest_stack, line, len );
+        len = guest_format( &guest, guest_stack.x86, line, len );
+        len = guest_format_x64( &guest64, guest_stack.x64, line, len );
         wine_nx_runtime_trace( line );
         reported++;
     }
