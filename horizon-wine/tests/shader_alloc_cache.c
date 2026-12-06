@@ -35,11 +35,14 @@ static void cache_basic(void)
         assert(b == a && !((uintptr_t)b & (align - 1)));
         __wrap__free_r(_REENT, b);
     }
+    /* The aligned storage may hold the reserve and slabs from the tests
+     * before: the block goes back to it, not to the cache. */
+    size_t used = heap.used;
     a = __wrap__memalign_r(_REENT, 65536, 1048576);
     assert(a && owns_pointer(a));
     held = cache.bytes;
     __wrap__free_r(_REENT, a);
-    assert(cache.bytes == held && !heap.used);
+    assert(cache.bytes == held && heap.used == used);
     wine_nx_shader_alloc_end();
     assert(!small_used);
 }
@@ -296,6 +299,9 @@ static void *cache_limit_worker(void *unused)
 static void shader_alloc_cache_tests(void)
 {
     pthread_t threads[16];
+    /* Written before the reserve and the slabs: the reserve the tests
+     * before took again is given back, so a refusal here stays one. */
+    if (ballast) assert(ballast_give(_REENT, 0));
     cache_basic();
     cache_resize_and_pressure();
     cache_limits();

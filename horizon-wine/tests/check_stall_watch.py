@@ -70,6 +70,10 @@ assert 'stall_crash_memory_low( refused, given, free_mb, largest_mb, measured )'
 assert 'given = wine_nx_native_ballast_given();' in crash and 'runtime_reserve.given' not in crash
 out = crash[crash.index('if (low == STALL_CRASH_MEMORY_OUT)'):crash.index('else if (low == STALL_CRASH_MEMORY_LOW)')]
 assert 'memory had probably run out' in out
+# Which heap refused the last request: newlib's small heap (and its slabs) or
+# the aligned storage; Mesa's 16 KB once came with 345 MB free, all of it
+# out of newlib's reach.
+assert 'wine_nx_native_heap_refused_aligned() ? "the aligned storage" :' in out
 low = crash[crash.index('else if (low == STALL_CRASH_MEMORY_LOW)'):crash.index('else if (measured)')]
 assert 'memory was low but not out: no allocation refused' in low and 'run out' not in low
 assert crash.index('__atomic_exchange_n( &crashed, 1') < crash.index('__atomic_store_n( &runtime_crash_pending, 1')
@@ -104,6 +108,9 @@ assert heap.count('note_refusal(') == 6  # the definition and five calls
 for head in ('void *wine_nx_native_malloc(', 'void *wine_nx_native_calloc(', 'void *wine_nx_native_memalign(',
              'void *wine_nx_native_realloc('):
     assert 'note_refusal(' in function(heap, head), head
+# Only memalign's block of the aligned storage is its refusal; the rest are
+# newlib's, after the slabs.
+assert heap.count(', 1 );') == 1 and 'note_refusal( size, 1 );' in function(heap, 'void *wine_nx_native_memalign(')
 
 
 def run(name, text):

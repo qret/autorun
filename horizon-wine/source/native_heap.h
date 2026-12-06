@@ -25,6 +25,11 @@ size_t wine_nx_native_ballast_tick( unsigned int *given, unsigned int *taken, si
 /* Allocations refused for good (NULL to the caller, reserve and all), and the
  * size of the last; no lock, so a crash report can ask. */
 unsigned int wine_nx_native_heap_refusals( size_t *last );
+/* Whether the last of them was refused by the aligned storage (a block of
+ * 64 KB and up) rather than by newlib's small heap and the slabs after it. */
+int wine_nx_native_heap_refused_aligned( void );
+/* newlib's free space, and how far sbrk may still grow it. */
+void wine_nx_native_small_room( size_t *small_free, size_t *gap );
 /* How often the reserve was given back, as it is now; no lock either. */
 unsigned int wine_nx_native_ballast_given( void );
 void wine_nx_native_ballast_keep( int keep );

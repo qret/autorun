@@ -49,14 +49,22 @@ static int file_pages_give( size_t size )
 
 /* What a crash report says of the heap: Styx's shader compiler wrote
  * through the NULL it was given, and only the count tells that apart from a
- * fault of its own. */
+ * fault of its own. Where the last refusal was: newlib's small heap (and the
+ * slabs after it), or the aligned storage, a block of 64 KB and up. */
 static unsigned int refusals;
 static size_t refused_size;
+static int refused_aligned;
 
-static void note_refusal( size_t size )
+static void note_refusal( size_t size, int aligned )
 {
     __atomic_store_n( &refused_size, size, __ATOMIC_RELAXED );
+    __atomic_store_n( &refused_aligned, aligned, __ATOMIC_RELAXED );
     __atomic_add_fetch( &refusals, 1, __ATOMIC_RELEASE );
+}
+
+int wine_nx_native_heap_refused_aligned( void )
+{
+    return __atomic_load_n( &refused_aligned, __ATOMIC_RELAXED );
 }
 
 unsigned int wine_nx_native_heap_refusals( size_t *last )
@@ -92,7 +100,7 @@ retry:
     if (!result && !allocation_depth && ballast_give( reent, size )) return wine_nx_native_malloc( reent, size );
     if (!allocation_depth && result)
         __atomic_fetch_add( &small_used, small_allocation_size( reent, result ), __ATOMIC_RELAXED );
-    else if (!allocation_depth && size) note_refusal( size );
+    else if (!allocation_depth && size) note_refusal( size, 0 );
     return result;
 }
 
@@ -128,7 +136,7 @@ retry:
     if (!allocation_depth && result)
         __atomic_fetch_add( &small_used, small_allocation_size( reent, result ), __ATOMIC_RELAXED );
     else if (!allocation_depth && count && size)
-        note_refusal( count > SIZE_MAX / size ? SIZE_MAX : count * size );
+        note_refusal( count > SIZE_MAX / size ? SIZE_MAX : count * size, 0 );
     return result;
 }
 
@@ -397,7 +405,7 @@ retry:
             return wine_nx_native_memalign( reent, alignment, size );
         if (!allocation_depth && result)
             __atomic_fetch_add( &small_used, small_allocation_size( reent, result ), __ATOMIC_RELAXED );
-        else if (!allocation_depth && size) note_refusal( size );
+        else if (!allocation_depth && size) note_refusal( size, 0 );
         return result;
     }
     __malloc_lock( reent );
@@ -411,7 +419,7 @@ retry:
     else
     {
         reent->_errno = ENOMEM;
-        note_refusal( size );
+        note_refusal( size, 1 );
     }
     __malloc_unlock( reent );
     return result;
@@ -498,11 +506,28 @@ retry:
          * malloc newlib makes inside it is too deep to give the reserve. */
         if (!result && size && !allocation_depth && file_pages_give( size ))
             return wine_nx_native_realloc( reent, pointer, size );
+        /* Then a slab, as malloc does, before the reserve: Mesa's shader
+         * compiler (nv50_ir's DynArray) grew a list to 16 KB, newlib had no
+         * room, the 192 MB reserve went back for it into a hole newlib could
+         * not reach either, and the next refusal was NULL to a caller that
+         * wrote through it, with 345 MB free (Mewgenics).
+         * The old block is newlib's: previous is its chunk, one word more
+         * than it holds. */
+        if (!result && size && !allocation_depth && (result = spill_alloc( size, 16 )))
+        {
+            if (pointer)
+            {
+                size_t usable = previous - sizeof(size_t);
+                memcpy( result, pointer, size < usable ? size : usable );
+                __wrap__free_r( reent, pointer );
+            }
+            return result;
+        }
         if (!result && size && !allocation_depth && ballast_give( reent, size ))
             return wine_nx_native_realloc( reent, pointer, size );
         if (!allocation_depth && (result || !size))
             __atomic_fetch_add( &small_used, small_allocation_size( reent, result ) - previous, __ATOMIC_RELAXED );
-        else if (!allocation_depth) note_refusal( size );
+        else if (!allocation_depth) note_refusal( size, 0 );
         return result;
     }
     if (!size) { __wrap__free_r( reent, pointer ); return NULL; }
@@ -645,6 +670,23 @@ void wine_nx_native_heap_stats( struct wine_nx_native_heap_stats *stats )
     if (stats->gap > stats->largest) stats->largest = stats->gap;
     stats->small_largest += stats->gap;
     stats->complete = horizon_heap_largest( (uintptr_t)fake_heap_start, floor, info.ordblks, &stats->small_largest );
+    __malloc_unlock( _REENT );
+}
+
+/* For [MEMUSE]: what newlib holds free, and how far it may still grow by sbrk
+ * before the lowest block of the aligned storage. free_mb= counts the holes
+ * among the aligned blocks as well, which newlib cannot reach: 345 MB were
+ * free when it refused 16 KB. */
+void wine_nx_native_small_room( size_t *small_free, size_t *gap )
+{
+    uintptr_t floor, limit;
+    struct mallinfo info;
+    __malloc_lock( _REENT );
+    info = __real__mallinfo_r( _REENT );
+    floor = (uintptr_t)__real__sbrk_r( _REENT, 0 );
+    limit = heap.blocks ? heap.base + (size_t)heap.bottom * BACKING_UNIT : (uintptr_t)fake_heap_end;
+    *small_free = info.fordblks > 0 ? (size_t)info.fordblks : 0;
+    *gap = limit > floor ? limit - floor : 0;
     __malloc_unlock( _REENT );
 }
 

@@ -208,6 +208,7 @@ typedef struct { struct { void *UniqueProcess, *UniqueThread; } ClientId; } TEB;
 #define WINE_NX_RUNTIME_ROOT "sdmc:/switch/wine"
 static Result svcQueryMemory( MemoryInfo *info, u32 *page, u64 addr ) { (void)addr; memset( info, 0, sizeof(*info) ); *page = 0; return 1; }
 static unsigned int wine_nx_native_heap_refusals( size_t *last ) { *last = 512; return 23; }
+static int wine_nx_native_heap_refused_aligned( void ) { return 0; }
 static unsigned int wine_nx_native_ballast_given( void ) { return 1; }
 static int horizon_file_pages_crash_line( char *line, size_t size ) { (void)line; (void)size; return 0; }
 static int horizon_cmem_crash_line( char *line, size_t size ) { (void)line; (void)size; return 0; }
@@ -383,6 +384,7 @@ def run(name, text, sd_text):
         try:
             done = subprocess.run([str(tree / 'test'), str(number), str(tree / f'note-{number}.txt'),
                                    str(tree / f'log-{number}.txt')], capture_output=True, text=True, timeout=30)
+            (tree / f'out-{number}.txt').write_text(done.stdout)
             results[scenario] = (done.returncode, done.stdout.strip().split('\n')[-1])
         except subprocess.TimeoutExpired:
             results[scenario] = (1, 'timed out')
@@ -397,6 +399,10 @@ def show(results):
 results = run('original', runtime, sd_cache)
 show(results)
 assert all(code == 0 for code, _ in results.values()), 'the process is not closed after a crash'
+# The crash line names the heap that refused last (newlib's, with 345 MB
+# free elsewhere).
+said = (work / 'original' / 'out-0.txt').read_text()
+assert 'memory had probably run out: 23 allocations refused (the last of 512 bytes, by the small heap and its '     'slabs)' in said, said
 
 # Outside the section: the crash watch starts with the runtime and ends before
 # the loader takes the process back; the stall watch no longer drives it.
