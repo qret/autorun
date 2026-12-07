@@ -12,6 +12,12 @@ static struct { uintptr_t start, end; } mapped[128];
 static unsigned int mapped_count;
 
 int wine_nx_low_window_reserve(void) { return 1; }
+/* Packing above 4 GB has its own test (horizon_va_pack.c): no region here. */
+Result svcGetInfo(u64 *out, u32 id0, Handle handle, u64 id1) { (void)id0; (void)handle; (void)id1; *out = 0; return 1; }
+void *virtmemFindCodeMemory(size_t size, size_t guard) { (void)size; (void)guard; return NULL; }
+int wine_nx_alias_window_range(uint64_t *base, uint64_t *size) { *base = *size = 0; return 0; }
+void virtmemLock(void) { abort(); }
+void virtmemUnlock(void) { abort(); }
 
 static void check_locked(void) { assert(pthread_mutex_trylock(&lock) != 0); }
 VirtmemReservation *__real_virtmemAddReservation(void *address, size_t size)
