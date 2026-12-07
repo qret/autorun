@@ -27371,12 +27371,28 @@ static void *horizon_mmap_tryfixed( void *start, size_t size, int prot, int flag
     return ret;
 }
 
+/* Where a mapping without an address goes: libnx's random search, or packed
+ * above 4 GB once the program reserves a lot (horizon_virtmem.c). */
+extern void *horizon_virtmem_place( size_t size, int *how ) __attribute__((weak));
+
+static void horizon_va_packing_note( size_t size, void *addr, int how )
+{
+    static int said;
+    char msg[192];
+
+    /* The first view packing placed and that was then reserved. */
+    if ((how != 1 && how != 2) || __atomic_exchange_n( &said, 1, __ATOMIC_RELAXED )) return;
+    snprintf( msg, sizeof(msg), "[VA] packing above 4 GB is on from here: %lu KB went to %p; "
+              "[VA] space says why and how far (no-va-pack.txt turns it off)", (unsigned long)(size >> 10), addr );
+    wine_nx_runtime_trace( msg );
+}
+
 static void *horizon_mmap_alloc( size_t size, int prot, int flags, int fd, off_t offset )
 {
     BOOL anonymous = fd == -1;
     VirtmemReservation *transition = NULL;
     void *addr;
-    int ret;
+    int ret, how = 0;
 
     size = page_align_size( size );
     if (!size)
@@ -27387,7 +27403,7 @@ static void *horizon_mmap_alloc( size_t size, int prot, int flags, int fd, off_t
 
     pthread_mutex_lock( &mapping_mutex );
     virtmemLock();
-    addr = virtmemFindCodeMemory( size, 0x1000 );
+    addr = horizon_virtmem_place ? horizon_virtmem_place( size, &how ) : virtmemFindCodeMemory( size, 0x1000 );
     if (!addr)
     {
         errno = ENOMEM;
@@ -27417,6 +27433,7 @@ static void *horizon_mmap_alloc( size_t size, int prot, int flags, int fd, off_t
         remove_reservation( transition );
     }
     pthread_mutex_unlock( &mapping_mutex );
+    if (!ret) horizon_va_packing_note( size, addr, how );
 
     return ret ? MAP_FAILED : addr;
 }

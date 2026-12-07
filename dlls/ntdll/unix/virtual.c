@@ -2982,6 +2982,30 @@ failed:
     return status;
 }
 
+#ifdef __SWITCH__
+extern int horizon_virtmem_large_high __attribute__((weak));
+
+/* Whether a view goes above 4 GB rather than into the reserved area below it.
+ * horizon_reserve_guest_address_space keeps everything below 4 GB in every
+ * launch, and a 64-bit program that asks for high-entropy ASLR is still handed
+ * the 2 GB from 0x7ffe0000 first: on Windows and in Wine on Linux the same
+ * program gets high addresses. One that reserves in pieces that fit there --
+ * Mewgenics with 64 MB pools -- fills that area, and then what needs an
+ * address below 4 GB, zero_bits and the like, finds none. Large views without
+ * a limit go above, as on Windows; the area stays for small ones and for what
+ * asks for a limit, and is the last resort when there is no room above
+ * (map_view). Off with no-va-pack.txt (horizon_virtmem_pack_arm). */
+static inline BOOL horizon_view_goes_high( ULONG_PTR limit_low, ULONG_PTR limit_high, int top_down,
+                                           size_t size )
+{
+    if (!&horizon_virtmem_large_high || !__atomic_load_n( &horizon_virtmem_large_high, __ATOMIC_RELAXED ))
+        return FALSE;
+    if (limit_low || limit_high || top_down || size < ((size_t)32 << 20)) return FALSE;
+    if ((ULONG_PTR)host_addr_space_limit <= limit_4g) return FALSE;
+    return is_win64 && !is_wow64() && use_aslr();
+}
+#endif
+
 /***********************************************************************
  *           map_view
  *
@@ -3044,11 +3068,15 @@ static NTSTATUS map_view( struct file_view **view_ret, void *base, size_t size,
         void *end = min( user_space_limit, host_addr_space_limit );
         size_t host_size = ROUND_SIZE( 0, size, host_page_mask );
         size_t unmap_size, view_size = host_size + align_mask + 1;
+        BOOL high = FALSE;
 
         if (limit_low && (void *)limit_low > start) start = (void *)limit_low;
         if (limit_high && (void *)limit_high < end) end = (char *)limit_high + 1;
+#ifdef __SWITCH__
+        high = horizon_view_goes_high( limit_low, limit_high, top_down, host_size );
+#endif
 
-        if ((ptr = map_reserved_area( start, end, host_size, top_down, unix_prot, align_mask )))
+        if (!high && (ptr = map_reserved_area( start, end, host_size, top_down, unix_prot, align_mask )))
         {
             TRACE( "got mem in reserved area %p-%p\n", ptr, (char *)ptr + size );
             goto done;
@@ -3066,6 +3094,14 @@ static NTSTATUS map_view( struct file_view **view_ret, void *base, size_t size,
         {
             if ((ptr = anon_mmap_alloc( view_size, unix_prot )) == MAP_FAILED)
             {
+                int err = errno;
+
+                if (high && (ptr = map_reserved_area( start, end, host_size, top_down, unix_prot, align_mask )))
+                {
+                    TRACE( "no room above 4 GB, got mem in reserved area %p-%p\n", ptr, (char *)ptr + size );
+                    goto done;
+                }
+                errno = err;   /* out of address space above, whatever went wrong below */
                 status = (errno == ENOMEM) ? STATUS_NO_MEMORY : STATUS_INVALID_PARAMETER;
                 ERR( "anon mmap error %s, size %p, unix_prot %#x\n",
                      strerror(errno), (void *)view_size, unix_prot );
@@ -6696,23 +6732,36 @@ static void virtual_release_address_space(void)
  * NtAllocateVirtualMemory[Ex] implementation.
  */
 #ifdef __SWITCH__
+/* horizon_virtmem.c: what is reserved above 4 GB and the room left there ([VA] space). */
+extern int horizon_virtmem_space_report( char *line, size_t size ) __attribute__((weak));
+
 /* What fills a 32-bit program's address space: Wine's views by kind, the
- * largest ones, and the kernel's own map of the low 4 GB. */
+ * largest ones, and the kernel's own map of the low 4 GB. Above 4 GB, where a
+ * 64-bit program's reservations go once the low range is full, only counts:
+ * Mewgenics reserves its pools there a gigabyte at a time, and a dump
+ * showed none of them. */
 static void wine_nx_log_views(void)
 {
     struct { void *base; size_t size, committed; unsigned int protect; } top[12] = {{0}};
-    size_t image = 0, file = 0, system = 0, anon = 0, anon_committed = 0;
-    unsigned int count = 0, i, j;
+    size_t image = 0, file = 0, system = 0, anon = 0, anon_committed = 0, high = 0, high_largest = 0;
+    unsigned int count = 0, high_count = 0, high_gb = 0, i, j;
     struct file_view *view;
     sigset_t sigset;
-    char msg[256];
+    char msg[512];
 
     server_enter_uninterrupted_section( &virtual_mutex, &sigset );
     WINE_RB_FOR_EACH_ENTRY( view, &views_tree, struct file_view, entry )
     {
         size_t committed = 0, off;
 
-        if ((ULONG_PTR)view->base >= 0x100000000ull) continue;
+        if ((ULONG_PTR)view->base >= 0x100000000ull)
+        {
+            high_count++;
+            high += view->size;
+            if (view->size >= 0x40000000) high_gb++;
+            if (view->size > high_largest) high_largest = view->size;
+            continue;
+        }
         count++;
         if (view->protect & VPROT_SYSTEM) system += view->size;
         else if (view->protect & SEC_IMAGE) image += view->size;
@@ -6746,6 +6795,11 @@ static void wine_nx_log_views(void)
         wine_nx_runtime_trace( msg );
     }
     horizon_log_low_address_space();
+    snprintf( msg, sizeof(msg), "[VA] %u views above 4 GB: %lu MB, %u of them 1 GB or more, the largest %lu MB",
+              high_count, (unsigned long)(high >> 20), high_gb, (unsigned long)(high_largest >> 20) );
+    wine_nx_runtime_trace( msg );
+    if (horizon_virtmem_space_report && horizon_virtmem_space_report( msg, sizeof(msg) ))
+        wine_nx_runtime_trace( msg );
 }
 #endif
 
@@ -6915,6 +6969,13 @@ static NTSTATUS allocate_virtual_memory( void **ret, SIZE_T *size_ptr, ULONG typ
                           (unsigned long)(size >> 10), (unsigned int)type, base, (void *)limit_high );
                 wine_nx_runtime_trace( msg );
                 if (logs == 1) wine_nx_log_views();
+                else if (horizon_virtmem_space_report)
+                {
+                    char space[512];
+
+                    /* Each refusal: what is reserved above 4 GB now and the room left. */
+                    if (horizon_virtmem_space_report( space, sizeof(space) )) wine_nx_runtime_trace( space );
+                }
             }
         }
 #endif

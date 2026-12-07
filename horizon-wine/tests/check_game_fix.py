@@ -3,12 +3,15 @@
 Mewgenics'
 growth factor counted in integers in its image after it is mapped, not read
 from an xmm register FEX loses now and then -- at every place the generator
-(scripts/mewgenics-gamefix-table.py) proves the same.
+(scripts/mewgenics-gamefix-table.py) proves the same; and
+its pools' chunk, 64 MB of addresses reserved at a
+time, not 1 GB.
 
 Builds horizon-wine/tests/game_fix.c against the header, then against
 mutants of it, each of which must fail: the fix applied in part, to another
 build, with a wrong instruction, at a wrong place, past the view, or with the
-switch off. And
+switch off; a pool's chunk left at 1 GB or too small, on the wrong store, or
+a pool left out. And
 where it is called: virtual.c's map_image_into_view after the relocations,
 before the protections; the runtime's switch (game-fix=0, game-fix-off.txt)
 set before the game's image is mapped."""
@@ -87,13 +90,18 @@ result = run('original', header, quick=False)
 print(result.stdout, end='')
 assert result.returncode == 0, result.stdout + result.stderr
 
-first = re.search(r'\{ (0x[0-9a-f]+), (\d+) \},', header)          # the first place of the table
+pool = re.search(r'/\* (\d+): pool: ', header)                     # the pools' chunk, its pattern
+first = re.search(r'\{ (0x[0-9a-f]+), (?!%s \})(\d+) \},' % pool.group(1), header)  # the first, not a pool
 ones = re.search(r'\{ 0x1140a00, (\d+) \},', header)                # the 4 x 1.0f, checked only
 grow = '"\\x0f\\x57\\xc0\\x48\\x8d\\x34\\x40\\x48\\xd1\\xee\\x0f\\x1f\\x80\\x00\\x00\\x00\\x00" ),'  # rsi = rax * 1.5
 reserve = '\\x33\\xc0\\xeb\\x3a" ),'                                  # the end of a reserve's head: xor eax, eax; jmp
 sixty = re.search(r'\{ 0x113fd90, (\d+) \},', header)              # 60.0 the swf clamp reads, checked only
 clamp = '"\\xf2\\x0f\\x58\\x73\\x30\\xf2\\x0f\\x5d\\x35\\xc7\\x75\\x79\\x00\\xf2\\x0f\\x11\\x73\\x30\\x33\\xf6" ),'
 assert first and ones and sixty and grow in header and reserve in header and clamp in header
+# the pools' chunk: 1 GB in the file, 64 MB fixed; the first pool's place, at its initializer's immediate
+chunk = '"\\x00\\x00\\x00\\x40",\n                      "\\x00\\x00\\x00\\x04" ),'
+first_pool = re.search(r'\{ (0x[0-9a-f]+), %s \},' % pool.group(1), header)
+assert chunk in header and first_pool
 mutants = {
     # each place fixed as it is checked: a build that differs in one place is fixed in the others
     'not all or nothing': (
@@ -127,6 +135,13 @@ mutants = {
     'swf clamp: another constant': (clamp, clamp.replace('\\xc7\\x75\\x79\\x00', '\\x27\\x73\\x79\\x00')),
     'swf clamp: 60.0 not checked': (sixty.group(0), sixty.group(0).replace('0x113fd90', '0x113fda0')),
     'swf clamp: rsi kept': (clamp, clamp.replace('\\x33\\xf6"', '\\x66\\x90"')),
+    # the pools' chunk: left at 1 GB, 4 KB (below a commit of the largest element), a place on the element's
+    # size before it (the file does not take it), a pool left out
+    'pool chunk: 1 GB kept': (chunk, chunk.replace('\\x00\\x00\\x00\\x04', '\\x00\\x00\\x00\\x40')),
+    'pool chunk: 4 KB': (chunk, chunk.replace('\\x00\\x00\\x00\\x04', '\\x00\\x10\\x00\\x00')),
+    'pool chunk: on the element': (first_pool.group(0), '{ %#x, %s },' % (int(first_pool.group(1), 16) - 11,
+                                                                          pool.group(1))),
+    'pool chunk: a pool left out': (first_pool.group(0) + ' ', ''),
     # a place one byte off, or with another place's pattern: the game's file does not take it
     'place moved': (first.group(0), '{ %#x, %s },' % (int(first.group(1), 16) + 1, first.group(2))),
     'place with another pattern': (first.group(0), '{ %s, %d },' % (first.group(1), int(first.group(2)) + 1)),
