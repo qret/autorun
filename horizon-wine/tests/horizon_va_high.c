@@ -53,7 +53,11 @@ static void *map_reserved_area(void *start, void *end, size_t size, int top_down
 
     (void)top_down; (void)prot; (void)align;
     reserved_calls++;
-    if (!reserved_room || high <= low || high - low < size) return NULL;
+    if (!reserved_room || high <= low || high - low < size)
+    {
+        errno = EINVAL;   /* as anon_mmap_fixed refusing, or anything else on the way */
+        return NULL;
+    }
     return RESERVED_AT;
 }
 
@@ -150,7 +154,7 @@ int main(void)
     high_room = 0;
     assert(placed(64 * MB, 0, 0) == RESERVED_AT && anon_calls == 1 && reserved_calls == 1);
     reserved_room = 0;
-    assert(place(64 * MB, 0, 0, 0, &ptr) == STATUS_NO_MEMORY);
+    assert(place(64 * MB, 0, 0, 0, &ptr) == STATUS_NO_MEMORY);   /* and so [VA] out of address space */
     /* Below full, room above: above, whether the switch is on or off. */
     high_room = 1;
     assert(placed(64 * MB, 0, 0) == HIGH_AT);

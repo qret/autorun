@@ -7185,7 +7185,8 @@ int main( int argc, char **argv )
         armed = horizon_virtmem_pack_arm( runtime_va_pack );
         log_line( "[VA] packing above 4 GB (no-va-pack.txt): %s",
                   !armed ? "none: no address space above 4 GB" :
-                  runtime_va_pack ? "on once 8 GB are reserved above 4 GB or libnx's random search finds no room; "
+                  runtime_va_pack ? "on once libnx holds 8 GB of reservations above 4 GB (views and memory "
+                                    "committed in them) or its random search finds no room; "
                                     "the game's views then go next to each other, as on Windows; a 64-bit "
                                     "ASLR program's views of 32 MB and more go above 4 GB, leaving the area "
                                     "below to what must be there"

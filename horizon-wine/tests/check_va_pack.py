@@ -70,18 +70,23 @@ mutants = {
     'kernel map not asked': ('if (!pack_unmapped( at, at + size, &next ))', 'if (0 && !pack_unmapped( at, at + size, &next ))'),
     'stack region not kept out': ('{ InfoType_StackRegionAddress, InfoType_StackRegionSize } };',
                                   '{ InfoType_HeapRegionAddress, InfoType_HeapRegionSize } };'),
-    'alias window not kept out': ('if (wine_nx_alias_window_range( &base, &size ) && size <= UINT64_MAX - base)',
-                                  'if (0 && wine_nx_alias_window_range( &base, &size ))'),
+    'alias window not kept out': ('if (start < pack_window.end && pack_window.start < end) return pack_window.end;',
+                                  ''),
+    'alias window reserved after arming not seen': ('    pack_window_update();\n    length = pack_round_up( size );',
+                                                    '    length = pack_round_up( size );'),
+    'slot count stops at 255': ('#define PACK_FULL 0xffff', '#define PACK_FULL 255'),
+    'packing named for what the random search placed': ('        turned = 1;\n    }', '        turned = 1;\n        *how = 2;\n    }'),
+    'random search left below 4 GB': ('if ((uintptr_t)addr >= PACK_LOW || !pack_allowed', 'if (1 || !pack_allowed'),
     'reservations made before the map not in it': (
         'for (range = reservations; range; range = range->next) pack_mark( map, range->start, range->end, 1 );',
         '(void)range;'),
     'a reservation removed stays in the map': ('        va_note( range->start, range->end, 0 );\n', ''),
     'no-va-pack.txt ignored after a failure': ('if (pack_allowed && !tried && (addr = pack_find( size )))',
                                                'if (!tried && (addr = pack_find( size )))'),
-    '8 GB reserved does not turn it on': ('if (pack_allowed && !pack_on && va.above_bytes >= PACK_PRESSURE)',
+    '8 GB in reservations does not turn it on': ('if (pack_allowed && !pack_on && va.above_bytes >= PACK_PRESSURE)',
                                           'if (0)'),
-    'packing used before the random search': ('    va.random_calls++;\n    if ((addr = virtmemFindCodeMemory( size, 0x1000 ))) return addr;',
-                                              '    va.random_calls++;\n    if ((addr = pack_find( size ))) return addr;'),
+    'packing used before the random search': ('    va.random_calls++;\n    if ((addr = virtmemFindCodeMemory( size, 0x1000 )))\n',
+                                              '    va.random_calls++;\n    if ((addr = pack_find( size )))\n'),
 }
 for name, (old, new) in mutants.items():
     assert virtmem.count(old) == 1, name
@@ -132,6 +137,7 @@ for name, (old, new) in {
     'no-va-pack.txt ignored': ('!__atomic_load_n( &horizon_virtmem_large_high, __ATOMIC_RELAXED )', '0'),
     'large views still below first': ('if (!high && (ptr = map_reserved_area(', 'if ((ptr = map_reserved_area('),
     'no last resort below when above is full': ('if (high && (ptr = map_reserved_area(', 'if (0 && high && (ptr = map_reserved_area('),
+    'errno of the way below kept': ('                errno = err;   /* out of address space above', '                (void)err;   /* out of address space above'),
 }.items():
     assert virtual.count(old) == 1, name
     result = run_high(re.sub(r'\W+', '-', name), virtual.replace(old, new))

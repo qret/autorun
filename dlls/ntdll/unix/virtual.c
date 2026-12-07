@@ -3094,11 +3094,14 @@ static NTSTATUS map_view( struct file_view **view_ret, void *base, size_t size,
         {
             if ((ptr = anon_mmap_alloc( view_size, unix_prot )) == MAP_FAILED)
             {
+                int err = errno;
+
                 if (high && (ptr = map_reserved_area( start, end, host_size, top_down, unix_prot, align_mask )))
                 {
                     TRACE( "no room above 4 GB, got mem in reserved area %p-%p\n", ptr, (char *)ptr + size );
                     goto done;
                 }
+                errno = err;   /* out of address space above, whatever went wrong below */
                 status = (errno == ENOMEM) ? STATUS_NO_MEMORY : STATUS_INVALID_PARAMETER;
                 ERR( "anon mmap error %s, size %p, unix_prot %#x\n",
                      strerror(errno), (void *)view_size, unix_prot );
