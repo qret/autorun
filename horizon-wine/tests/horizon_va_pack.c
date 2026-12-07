@@ -159,6 +159,7 @@ int main(void)
     void *addr;
 
     /* The launcher, before the game arms it: the random search alone, even when it finds nothing. */
+    assert(!horizon_virtmem_large_high);   /* map_view keeps the launcher's views where they were */
     random_next[random_count++] = 0x5000000000ULL;
     assert(horizon_virtmem_place(GB, &how) == (void *)0x5000000000ULL && how == 0);
     assert(!horizon_virtmem_place(GB, &how) && how == 3 && random_calls == 2);
@@ -171,6 +172,7 @@ int main(void)
     assert(horizon_virtmem_pack_arm(1));
     assert(horizon_virtmem_space_report(line, sizeof(line)));
     assert(strstr(line, "packing waiting"));
+    assert(horizon_virtmem_large_high);   /* large 64-bit views above 4 GB from here (virtual.c) */
     assert(report_number(line, "space above 4 GB: ") == 1 && report_number(line, "reservations, ") == 64);
 
     /* Under 8 GB with the random search finding room: as before. */
@@ -261,6 +263,7 @@ int main(void)
 
     /* no-va-pack.txt: random only, even when it finds nothing. */
     assert(horizon_virtmem_pack_arm(0));
+    assert(!horizon_virtmem_large_high);   /* and below 4 GB first again */
     count = random_calls;
     random_next[random_count++] = 0x6000000000ULL;
     assert(horizon_virtmem_place(GB, &how) == (void *)0x6000000000ULL && how == 0);

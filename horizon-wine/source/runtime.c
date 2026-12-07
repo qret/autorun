@@ -7186,8 +7186,10 @@ int main( int argc, char **argv )
         log_line( "[VA] packing above 4 GB (no-va-pack.txt): %s",
                   !armed ? "none: no address space above 4 GB" :
                   runtime_va_pack ? "on once 8 GB are reserved above 4 GB or libnx's random search finds no room; "
-                                    "the game's views then go next to each other, as on Windows"
-                                  : "off: views go where libnx's random search puts them" );
+                                    "the game's views then go next to each other, as on Windows; a 64-bit "
+                                    "ASLR program's views of 32 MB and more go above 4 GB, leaving the area "
+                                    "below to what must be there"
+                                  : "off: views go where libnx's random search puts them, and below 4 GB first" );
     }
     /* Only now, for the game, as well. */
     {

@@ -2982,6 +2982,30 @@ failed:
     return status;
 }
 
+#ifdef __SWITCH__
+extern int horizon_virtmem_large_high __attribute__((weak));
+
+/* Whether a view goes above 4 GB rather than into the reserved area below it.
+ * horizon_reserve_guest_address_space keeps everything below 4 GB in every
+ * launch, and a 64-bit program that asks for high-entropy ASLR is still handed
+ * the 2 GB from 0x7ffe0000 first: on Windows and in Wine on Linux the same
+ * program gets high addresses. One that reserves in pieces that fit there --
+ * Mewgenics with 64 MB pools -- fills that area, and then what needs an
+ * address below 4 GB, zero_bits and the like, finds none. Large views without
+ * a limit go above, as on Windows; the area stays for small ones and for what
+ * asks for a limit, and is the last resort when there is no room above
+ * (map_view). Off with no-va-pack.txt (horizon_virtmem_pack_arm). */
+static inline BOOL horizon_view_goes_high( ULONG_PTR limit_low, ULONG_PTR limit_high, int top_down,
+                                           size_t size )
+{
+    if (!&horizon_virtmem_large_high || !__atomic_load_n( &horizon_virtmem_large_high, __ATOMIC_RELAXED ))
+        return FALSE;
+    if (limit_low || limit_high || top_down || size < ((size_t)32 << 20)) return FALSE;
+    if ((ULONG_PTR)host_addr_space_limit <= limit_4g) return FALSE;
+    return is_win64 && !is_wow64() && use_aslr();
+}
+#endif
+
 /***********************************************************************
  *           map_view
  *
@@ -3044,11 +3068,15 @@ static NTSTATUS map_view( struct file_view **view_ret, void *base, size_t size,
         void *end = min( user_space_limit, host_addr_space_limit );
         size_t host_size = ROUND_SIZE( 0, size, host_page_mask );
         size_t unmap_size, view_size = host_size + align_mask + 1;
+        BOOL high = FALSE;
 
         if (limit_low && (void *)limit_low > start) start = (void *)limit_low;
         if (limit_high && (void *)limit_high < end) end = (char *)limit_high + 1;
+#ifdef __SWITCH__
+        high = horizon_view_goes_high( limit_low, limit_high, top_down, host_size );
+#endif
 
-        if ((ptr = map_reserved_area( start, end, host_size, top_down, unix_prot, align_mask )))
+        if (!high && (ptr = map_reserved_area( start, end, host_size, top_down, unix_prot, align_mask )))
         {
             TRACE( "got mem in reserved area %p-%p\n", ptr, (char *)ptr + size );
             goto done;
@@ -3066,6 +3094,11 @@ static NTSTATUS map_view( struct file_view **view_ret, void *base, size_t size,
         {
             if ((ptr = anon_mmap_alloc( view_size, unix_prot )) == MAP_FAILED)
             {
+                if (high && (ptr = map_reserved_area( start, end, host_size, top_down, unix_prot, align_mask )))
+                {
+                    TRACE( "no room above 4 GB, got mem in reserved area %p-%p\n", ptr, (char *)ptr + size );
+                    goto done;
+                }
                 status = (errno == ENOMEM) ? STATUS_NO_MEMORY : STATUS_INVALID_PARAMETER;
                 ERR( "anon mmap error %s, size %p, unix_prot %#x\n",
                      strerror(errno), (void *)view_size, unix_prot );

@@ -53,6 +53,11 @@ static struct { uintptr_t start, end; } pack_skip[4];
 static unsigned int pack_skips;
 static int pack_allowed, pack_on;
 
+/* Read by Wine's map_view (virtual.c, horizon_view_goes_high): a 64-bit
+ * program's large views go above 4 GB, not into the area below it that Wine
+ * keeps reserved. Set with the packing, and off with it. */
+int horizon_virtmem_large_high;
+
 /* For [VA] space; changed under the lock, read without it. */
 static struct
 {
@@ -184,6 +189,7 @@ int horizon_virtmem_pack_arm( int allowed )
         map = NULL;
     }
     pack_allowed = allowed;
+    __atomic_store_n( &horizon_virtmem_large_high, allowed, __ATOMIC_RELAXED );
     virtmemUnlock();
     free( map );
     return 1;

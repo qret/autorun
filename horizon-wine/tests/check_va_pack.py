@@ -9,6 +9,11 @@ reading no-va-pack.txt (runtime.c).
 An earlier build's Mewgenics was refused a gigabyte by libnx's random search, which had
 512 GB to search and scattered views all over it.
 
+Then map_view (dlls/ntdll/unix/virtual.c, horizon_view_goes_high): a 64-bit
+ASLR program's views of 32 MB and more go above 4 GB, not into the 2 GB Wine
+keeps reserved below it, which 64 MB pools would fill; tests/horizon_va_high.c
+against the function and the branch cut out of virtual.c, then mutants.
+
 The scratch folders are left in a new temporary directory, named at the end."""
 from pathlib import Path
 import os
@@ -23,6 +28,7 @@ tests = root / 'horizon-wine/tests'
 virtmem = (source_dir / 'horizon_virtmem.c').read_text()
 horizon = (root / 'dlls/ntdll/unix/horizon.c').read_text()
 runtime = (source_dir / 'runtime.c').read_text(encoding='utf-8')
+virtual = (root / 'dlls/ntdll/unix/virtual.c').read_text()
 work = Path(tempfile.mkdtemp(prefix='va-pack-'))
 cc = os.environ.get('CC') or shutil.which('clang') or 'cc'
 
@@ -92,4 +98,48 @@ for name, (horizon_text, runtime_text) in {
     assert (horizon_text, runtime_text) != (horizon, runtime), name
     assert not wired(horizon_text, runtime_text), f'mutant survived: {name}'
     print(f'mutant fails as it should: {name}')
+
+
+def run_high(name, text):
+    tree = work / ('high-' + name)
+    tree.mkdir()
+    start = text.index('extern int horizon_virtmem_large_high __attribute__((weak));')
+    (tree / 'high.inc').write_text(text[start:text.index('\n}\n', start) + 3])
+    view = function(text, 'static NTSTATUS map_view(')
+    start = view.index('        void *start = address_space_start;')
+    end_text = 'ptr = unmap_extra_space( ptr, view_size, host_size, align_mask );\n'
+    (tree / 'branch.inc').write_text(view[start:view.index(end_text, start) + len(end_text)])
+    built = subprocess.run([cc, '-std=gnu11', '-Wall', '-Wextra', '-Werror', '-Wno-unused-function', '-Wno-unused-parameter',
+                            '-fsanitize=address,undefined', '-fno-omit-frame-pointer',
+                            f'-DVIEW_HIGH_SOURCE="{tree / "high.inc"}"',
+                            f'-DVIEW_BRANCH_SOURCE="{tree / "branch.inc"}"',
+                            str(tests / 'horizon_va_high.c'), '-o', str(tree / 'test')],
+                           capture_output=True, text=True)
+    assert not built.returncode, f'{name} does not build:\n{built.stderr}'
+    return subprocess.run([str(tree / 'test')], capture_output=True, text=True)
+
+
+result = run_high('original', virtual)
+print(result.stdout, end='')
+assert result.returncode == 0, result.stderr
+assert virtmem.count('__atomic_store_n( &horizon_virtmem_large_high, allowed, __ATOMIC_RELAXED );') == 1
+
+for name, (old, new) in {
+    'small views go above too': ('size < ((size_t)32 << 20)', 'size < ((size_t)0)'),
+    'zero_bits views go above': ('if (limit_low || limit_high || top_down ||', 'if (limit_low || top_down ||'),
+    'WoW64 goes above': ('return is_win64 && !is_wow64() && use_aslr();', 'return is_win64 && use_aslr();'),
+    'without ASLR goes above': ('return is_win64 && !is_wow64() && use_aslr();', 'return is_win64 && !is_wow64();'),
+    'no-va-pack.txt ignored': ('!__atomic_load_n( &horizon_virtmem_large_high, __ATOMIC_RELAXED )', '0'),
+    'large views still below first': ('if (!high && (ptr = map_reserved_area(', 'if ((ptr = map_reserved_area('),
+    'no last resort below when above is full': ('if (high && (ptr = map_reserved_area(', 'if (0 && high && (ptr = map_reserved_area('),
+}.items():
+    assert virtual.count(old) == 1, name
+    result = run_high(re.sub(r'\W+', '-', name), virtual.replace(old, new))
+    assert result.returncode != 0, f'mutant survived: {name}'
+    print(f'mutant fails as it should: {name}')
+
+result = run('arm-leaves-map-view-below', virtmem.replace(
+    '__atomic_store_n( &horizon_virtmem_large_high, allowed, __ATOMIC_RELAXED );', ''))
+assert result.returncode != 0, 'mutant survived: arming does not send large views above'
+print('mutant fails as it should: arming does not send large views above')
 print(f'Packing above 4 GB check passed; scratch in {work}')
