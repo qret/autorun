@@ -27380,7 +27380,8 @@ static void horizon_va_packing_note( size_t size, void *addr, int how )
     static int said;
     char msg[192];
 
-    if (how != 2 || __atomic_exchange_n( &said, 1, __ATOMIC_RELAXED )) return;
+    /* The first view packing placed and that was then reserved. */
+    if ((how != 1 && how != 2) || __atomic_exchange_n( &said, 1, __ATOMIC_RELAXED )) return;
     snprintf( msg, sizeof(msg), "[VA] packing above 4 GB is on from here: %lu KB went to %p; "
               "[VA] space says why and how far (no-va-pack.txt turns it off)", (unsigned long)(size >> 10), addr );
     wine_nx_runtime_trace( msg );
