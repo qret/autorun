@@ -45,6 +45,9 @@ int wine_nx_alias_window_probe( void (*report)( const char * ) );
  * them (a power of two from WINE_NX_ALIAS_WINDOW_SIZE to _MAX), and above
  * 128 MiB the same addresses outside it; its base, or 0. */
 uintptr_t wine_nx_alias_window_reserve( uint64_t size );
+/* That reservation, [*base, *base + *size), made past the reservations
+ * horizon_virtmem.c keeps; 0 when there is none. Under the lock as well. */
+int wine_nx_alias_window_range( uint64_t *base, uint64_t *size );
 
 /* How much of 128 MiB up to limit a 32-bit guest can still have in this
  * process: unmapped and outside the kernel's heap, alias and stack regions.

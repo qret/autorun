@@ -241,6 +241,13 @@ uintptr_t wine_nx_alias_window_reserve( uint64_t size )
     return alias_reserved_size == size ? alias_reserved : 0;
 }
 
+int wine_nx_alias_window_range( uint64_t *base, uint64_t *size )
+{
+    *base = alias_reserved;
+    *size = alias_reserved_size;
+    return alias_reserved && alias_reserved_size;
+}
+
 uint64_t wine_nx_guest_room_below( uint64_t limit )
 {
     struct alias_layout layout;

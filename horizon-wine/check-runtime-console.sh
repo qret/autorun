@@ -92,6 +92,8 @@ python3 "$root/horizon-wine/tests/check_horizon_thread_tls.py"
 "${CC:-clang}" $flags -pthread -I"$root/horizon-wine/tests/horizon_virtmem" \
     "$root/horizon-wine/tests/horizon_virtmem.c" -o "$build/virtmem"
 "$build/virtmem"
+# Wine's views packed above 4 GB once a program reserves a lot, and its mutants (horizon_virtmem.c)
+TMPDIR="$build" python3 "$root/horizon-wine/tests/check_va_pack.py"
 python3 "$root/horizon-wine/tests/check_commit_chunks.py"
 python3 "$root/horizon-wine/tests/check_waitable_timer.py"
 "${CC:-clang}" $flags -D__WINESRC__ -DWINE_UNIX_LIB -D_WIN64 \

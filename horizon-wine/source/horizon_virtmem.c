@@ -1,4 +1,5 @@
 #include <stdint.h>
+#include <stdio.h>
 #include <stdlib.h>
 #include <switch.h>
 #include "low_window.h"
@@ -16,6 +17,87 @@ static struct reservation_range
     uintptr_t start, end;
 } *reservations;
 
+/* Packed placement above 4 GB.
+ *
+ * What Wine maps without an address (horizon.c, horizon_mmap_alloc) libnx
+ * places at random in the whole ASLR region: 512 tries, each a random page
+ * that has to be clear of the kernel's map and of every reservation. Over
+ * 512 GB that scatters a program's views, and each one that lands in free
+ * space splits it: a large reservation then needs a run clear of all of
+ * them, and a few thousand small views leave no such run long before the
+ * space is used up. Mewgenics reserves its object pools a gigabyte at a time,
+ * 119 of them and one of 4 GB by the time a level is up -- 129 GB of
+ * addresses over 5.8 GB of memory on a PC -- and once the search
+ * found no room for one more gigabyte, which the game did not check before
+ * writing through NULL. Windows hands such reservations out bottom-up, one
+ * next to the other, and so does Linux top-down.
+ *
+ * So once the program shows it reserves that much -- 8 GB reserved above
+ * 4 GB, or the first time the random search finds nothing -- Wine's views go
+ * packed: next-fit over a map of the reservations by 2 MB slots, each place
+ * checked against the kernel's map before it is handed out. Only above 4 GB,
+ * which a 32-bit program cannot reach, and out of the kernel's heap, alias
+ * and stack regions (libnx puts thread stacks in the last one alone) and the
+ * alias window. What it hands out the random search would have taken as well:
+ * no reservation and nothing mapped there. A program that reserves less is
+ * placed as it always was; no-va-pack.txt keeps it so for any game. */
+#define PACK_SHIFT 21
+#define PACK_SLOT ((uintptr_t)1 << PACK_SHIFT)
+#define PACK_LOW ((uintptr_t)0x100000000ULL)
+#define PACK_PRESSURE ((unsigned long long)8 << 30)
+#define PACK_FULL 255   /* a slot this full stays taken: the count no longer adds up */
+
+static unsigned char *pack_map;   /* reservations touching each slot of [pack_base, pack_end) */
+static uintptr_t pack_base, pack_end, pack_cursor;
+static struct { uintptr_t start, end; } pack_skip[4];
+static unsigned int pack_skips;
+static int pack_allowed, pack_on;
+
+/* For [VA] space; changed under the lock, read without it. */
+static struct
+{
+    unsigned long long above_bytes;   /* reserved above 4 GB */
+    unsigned int above_count;
+    unsigned int random_calls, random_failed;
+    unsigned int packed, fallback, packed_failed;
+    int why;                          /* packing on: 1 by 8 GB reserved, 2 by a failed search */
+} va;
+
+static void pack_mark( unsigned char *map, uintptr_t start, uintptr_t end, int add )
+{
+    uintptr_t i, last;
+
+    if (!map || end <= pack_base || start >= pack_end) return;
+    if (start < pack_base) start = pack_base;
+    if (end > pack_end) end = pack_end;
+    last = (end - 1 - pack_base) >> PACK_SHIFT;
+    for (i = (start - pack_base) >> PACK_SHIFT; i <= last; i++)
+    {
+        if (map[i] == PACK_FULL) continue;
+        if (add) map[i]++;
+        else if (map[i]) map[i]--;
+    }
+}
+
+static void va_note( uintptr_t start, uintptr_t end, int add )
+{
+    if (end > PACK_LOW)
+    {
+        unsigned long long bytes = end - (start > PACK_LOW ? start : PACK_LOW);
+
+        if (add)
+        {
+            va.above_count++;
+            va.above_bytes += bytes;
+        }
+        else
+        {
+            va.above_count--;
+            va.above_bytes -= bytes;
+        }
+    }
+    pack_mark( pack_map, start, end, add );
+}
 VirtmemReservation *__wrap_virtmemAddReservation( void *address, size_t size )
 {
     struct reservation_range *range;
@@ -33,6 +115,7 @@ VirtmemReservation *__wrap_virtmemAddReservation( void *address, size_t size )
     range->reservation = reservation;
     range->next = reservations;
     reservations = range;
+    va_note( range->start, range->end, 1 );
     return reservation;
 }
 
@@ -44,9 +127,246 @@ void __wrap_virtmemRemoveReservation( VirtmemReservation *reservation )
     if ((range = *link))
     {
         *link = range->next;
+        va_note( range->start, range->end, 0 );
         free( range );
     }
     __real_virtmemRemoveReservation( reservation );
+}
+
+/* Made for the game: the map starts from every reservation there is.
+ * allowed is whether packing may turn on (no-va-pack.txt clears it); the map
+ * is made either way, for [VA] space. 0 when there is no address space above
+ * 4 GB or no memory for the map. Takes the lock itself, after the map's
+ * memory: malloc is not asked for a quarter of a megabyte under it. */
+int horizon_virtmem_pack_arm( int allowed )
+{
+    static const InfoType regions[][2] = { { InfoType_HeapRegionAddress, InfoType_HeapRegionSize },
+                                           { InfoType_AliasRegionAddress, InfoType_AliasRegionSize },
+                                           { InfoType_StackRegionAddress, InfoType_StackRegionSize } };
+    struct reservation_range *range;
+    uintptr_t map_base, map_end;
+    unsigned char *map = NULL;
+    unsigned int i;
+    u64 base, size;
+
+    if (!__atomic_load_n( &pack_map, __ATOMIC_ACQUIRE ))
+    {
+        if (R_FAILED(svcGetInfo( &base, InfoType_AslrRegionAddress, CUR_PROCESS_HANDLE, 0 )) ||
+            R_FAILED(svcGetInfo( &size, InfoType_AslrRegionSize, CUR_PROCESS_HANDLE, 0 )) ||
+            size > UINT64_MAX - base || base + size <= PACK_LOW + PACK_SLOT) return 0;
+        map_base = base > PACK_LOW ? (base + PACK_SLOT - 1) & ~(PACK_SLOT - 1) : PACK_LOW;
+        map_end = (base + size) & ~(PACK_SLOT - 1);
+        if (map_end <= map_base || !(map = calloc( (map_end - map_base) >> PACK_SHIFT, 1 ))) return 0;
+    }
+    virtmemLock();
+    if (map && !pack_map)
+    {
+        pack_base = map_base;
+        pack_end = map_end;
+        pack_skips = 0;
+        for (i = 0; i < sizeof(regions) / sizeof(regions[0]); i++)
+            if (R_SUCCEEDED(svcGetInfo( &base, regions[i][0], CUR_PROCESS_HANDLE, 0 )) &&
+                R_SUCCEEDED(svcGetInfo( &size, regions[i][1], CUR_PROCESS_HANDLE, 0 )) &&
+                size && size <= UINT64_MAX - base)
+            {
+                pack_skip[pack_skips].start = base;
+                pack_skip[pack_skips++].end = base + size;
+            }
+        /* Reserved past the list above, for the rest of the process (low_window.c). */
+        if (wine_nx_alias_window_range( &base, &size ) && size <= UINT64_MAX - base)
+        {
+            pack_skip[pack_skips].start = base;
+            pack_skip[pack_skips++].end = base + size;
+        }
+        for (range = reservations; range; range = range->next) pack_mark( map, range->start, range->end, 1 );
+        pack_cursor = pack_base;
+        __atomic_store_n( &pack_map, map, __ATOMIC_RELEASE );
+        map = NULL;
+    }
+    pack_allowed = allowed;
+    virtmemUnlock();
+    free( map );
+    return 1;
+}
+
+/* The end of a region to keep out of that [start, end) touches, or 0. */
+static uintptr_t pack_skipped( uintptr_t start, uintptr_t end )
+{
+    unsigned int i;
+
+    for (i = 0; i < pack_skips; i++)
+        if (start < pack_skip[i].end && pack_skip[i].start < end) return pack_skip[i].end;
+    return 0;
+}
+
+/* 1 when the kernel has nothing in [at, end); else 0 and *next past what is
+ * there, or 0 when the kernel cannot be asked. */
+static int pack_unmapped( uintptr_t at, uintptr_t end, uintptr_t *next )
+{
+    *next = 0;
+    while (at < end)
+    {
+        MemoryInfo info;
+        u32 page_info;
+        uintptr_t block_end;
+
+        if (R_FAILED(svcQueryMemory( &info, &page_info, at )) || !info.size || info.addr > at) return 0;
+        block_end = info.addr + info.size;
+        if (info.type != MemType_Unmapped)
+        {
+            if (block_end > at) *next = block_end;
+            return 0;
+        }
+        if (block_end <= at) return 1;   /* the last block reaches the top and wraps */
+        at = block_end;
+    }
+    return 1;
+}
+
+static uintptr_t pack_round_up( uintptr_t addr )
+{
+    return addr > UINTPTR_MAX - PACK_SLOT ? UINTPTR_MAX & ~(PACK_SLOT - 1) : (addr + PACK_SLOT - 1) & ~(PACK_SLOT - 1);
+}
+
+/* Next-fit from where the last one went, then once more from 4 GB. */
+static void *pack_find( size_t size )
+{
+    uintptr_t length, at, next;
+    int pass;
+
+    if (!pack_map || !size || size > pack_end - pack_base - PACK_SLOT) return NULL;
+    length = pack_round_up( size );
+    for (pass = 0; pass < 2; pass++)
+    {
+        if (pass && pack_cursor == pack_base) break;
+        at = pass ? pack_base : pack_cursor;
+        while (at >= pack_base && at < pack_end && length <= pack_end - at)
+        {
+            uintptr_t first = (at - pack_base) >> PACK_SHIFT, i = first + (length >> PACK_SHIFT);
+
+            if ((next = pack_skipped( at, at + length )))
+            {
+                at = pack_round_up( next );
+                continue;
+            }
+            while (i > first && !pack_map[i - 1]) i--;
+            if (i > first)
+            {
+                at = pack_base + (i << PACK_SHIFT);
+                continue;
+            }
+            if (!pack_unmapped( at, at + size, &next ))
+            {
+                if (!next) return NULL;
+                at = pack_round_up( next );
+                continue;
+            }
+            pack_cursor = at + length;
+            return (void *)at;
+        }
+    }
+    return NULL;
+}
+
+/* Where horizon_mmap_alloc puts size bytes that Wine maps without an
+ * address, under the lock. *how: 0 the random search, 1 packed, 2 packed and
+ * packing just turned on, 3 nothing found. */
+void *horizon_virtmem_place( size_t size, int *how )
+{
+    int tried = 0;
+    void *addr;
+
+    *how = 0;
+    if (pack_allowed && !pack_on && va.above_bytes >= PACK_PRESSURE)
+    {
+        pack_on = 1;
+        va.why = 1;
+        *how = 2;
+    }
+    if (pack_allowed && pack_on)
+    {
+        tried = 1;
+        if ((addr = pack_find( size )))
+        {
+            va.packed++;
+            if (!*how) *how = 1;
+            return addr;
+        }
+    }
+    va.random_calls++;
+    if ((addr = virtmemFindCodeMemory( size, 0x1000 ))) return addr;
+    va.random_failed++;
+    if (pack_allowed && !tried && (addr = pack_find( size )))
+    {
+        va.packed++;
+        va.fallback++;
+        if (!pack_on)
+        {
+            pack_on = 1;
+            va.why = 2;
+            *how = 2;
+        }
+        else if (!*how) *how = 1;
+        return addr;
+    }
+    if (pack_allowed) va.packed_failed++;
+    *how = 3;
+    return NULL;
+}
+
+/* [VA] space: what is reserved above 4 GB, the longest run there clear of
+ * reservations, of the kernel's map and of the regions to keep out of, and
+ * how the views were placed. Without the lock: numbers of the moment, the map
+ * is only read and never freed. 0 before the map is made. */
+int horizon_virtmem_space_report( char *line, size_t size )
+{
+    unsigned char *map = __atomic_load_n( &pack_map, __ATOMIC_ACQUIRE );
+    unsigned long long largest = 0, run = 0, free_total = 0;
+    uintptr_t at;
+
+    if (!map || !size) return 0;
+    at = pack_base;
+    while (at < pack_end)
+    {
+        MemoryInfo info;
+        u32 page_info;
+        uintptr_t block_end, slot;
+
+        if (R_FAILED(svcQueryMemory( &info, &page_info, at )) || !info.size || info.addr > at) break;
+        block_end = info.addr + info.size;
+        if (block_end <= at || block_end > pack_end) block_end = pack_end;
+        if (info.type != MemType_Unmapped)
+        {
+            run = 0;
+            at = block_end;
+            continue;
+        }
+        /* Slots wholly in this free block; a slot cut by its edges is taken. */
+        if ((slot = pack_round_up( at )) != at) run = 0;
+        for (; slot < block_end && PACK_SLOT <= block_end - slot; slot += PACK_SLOT)
+        {
+            if (map[(slot - pack_base) >> PACK_SHIFT] || pack_skipped( slot, slot + PACK_SLOT ))
+            {
+                run = 0;
+                continue;
+            }
+            run += PACK_SLOT;
+            free_total += PACK_SLOT;
+            if (run > largest) largest = run;
+        }
+        if (slot != block_end) run = 0;
+        at = block_end;
+    }
+    snprintf( line, size, "[VA] space above 4 GB: %u reservations, %llu MB reserved; largest free run %llu MB, "
+              "free %llu MB of %llu MB; random search %u, found nothing %u; packed %u (%u after the random search "
+              "found nothing), found nothing %u; packing %s",
+              va.above_count, va.above_bytes >> 20, largest >> 20, free_total >> 20,
+              (unsigned long long)(pack_end - pack_base) >> 20, va.random_calls, va.random_failed, va.packed,
+              va.fallback, va.packed_failed,
+              !pack_allowed ? "off (no-va-pack.txt)" :
+              !pack_on ? "waiting (on at 8 GB reserved or when the random search finds nothing)" :
+              va.why == 1 ? "on since 8 GB were reserved" : "on since the random search found nothing" );
+    return 1;
 }
 
 void *__wrap_virtmemFindStack( size_t size, size_t guard )

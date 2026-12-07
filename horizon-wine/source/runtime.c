@@ -861,6 +861,10 @@ static int runtime_lock_boost;
  * folder: with Standard sync every change of an object wakes every waiting
  * server thread again (horizon.c, horizon_sync_targeted_wakes). */
 static int runtime_targeted_wakes;
+/* no-va-pack.txt in the game's folder: Wine's views keep going where libnx's
+ * random search puts them, however much the program reserves
+ * (horizon_virtmem.c, horizon_virtmem_place). */
+static int runtime_va_pack = 1;
 /* xmm-guard in the game's settings -- on unless 0 (off) or log (said, never
  * put back) -- or no-xmm-guard.txt / xmm-guard-log.txt in its folder: whether
  * [XMMGUARD] compares the vector registers of contexts continued after a
@@ -2129,7 +2133,14 @@ static void runtime_report_memory( struct mallinfo *heap_out, unsigned long long
                 vk_total = wine_nx_vulkan_total_bytes ? wine_nx_vulkan_total_bytes( &vk_in_program ) : 0;
                 log_line( "%s vk_live_mb=%llu vk_in_program_mb=%llu", map, vk_total >> 20, vk_in_program >> 20 );
             }
-            if (runtime_kernel_map( map, sizeof(map) )) log_line( "%s", map );
+            if (runtime_kernel_map( map, sizeof(map) ))
+            {
+                extern int horizon_virtmem_space_report( char *line, size_t size );
+
+                log_line( "%s", map );
+                /* Beside it, as often: what is reserved above 4 GB and the room left there. */
+                if (horizon_virtmem_space_report( map, sizeof(map) )) log_line( "%s", map );
+            }
         }
         /* Beside it, what file pages hold and have given up. */
         {
@@ -7038,6 +7049,15 @@ int main( int argc, char **argv )
 
         if (length > 0 && (size_t)length < sizeof(marker) && !access( marker, F_OK )) runtime_targeted_wakes = 0;
     }
+    /* Packing above 4 GB left off for one game: no-va-pack.txt in its folder. */
+    {
+        char marker[520];
+        const char *slash = strrchr( target, '/' );
+        int length = slash ? snprintf( marker, sizeof(marker), "%.*sno-va-pack.txt",
+                                       (int)(slash + 1 - target), target ) : -1;
+
+        if (length > 0 && (size_t)length < sizeof(marker) && !access( marker, F_OK )) runtime_va_pack = 0;
+    }
     /* [XMMGUARD] for one game: no-xmm-guard.txt in its folder turns it off,
      * xmm-guard-log.txt leaves it saying only. */
     if (runtime_xmm_guard)
@@ -7156,6 +7176,19 @@ int main( int argc, char **argv )
                                        "targeted-wakes=0 or no-targeted-wakes.txt turns it off"
                                      : "off: every change wakes every waiting server thread "
                                        "(targeted-wakes=0 or no-targeted-wakes.txt)" );
+    /* Only now, for the game: the launcher's views went where libnx put
+     * them, and the map of reservations starts from what is there. */
+    {
+        extern int horizon_virtmem_pack_arm( int allowed );
+        int armed;
+
+        armed = horizon_virtmem_pack_arm( runtime_va_pack );
+        log_line( "[VA] packing above 4 GB (no-va-pack.txt): %s",
+                  !armed ? "none: no address space above 4 GB" :
+                  runtime_va_pack ? "on once 8 GB are reserved above 4 GB or libnx's random search finds no room; "
+                                    "the game's views then go next to each other, as on Windows"
+                                  : "off: views go where libnx's random search puts them" );
+    }
     /* Only now, for the game, as well. */
     {
         extern int horizon_xmmguard_mode __attribute__((weak));
