@@ -12,13 +12,20 @@
  * (proven by the generator), is 0 after a replacement that keeps the xorps and
  * untouched after one that has none; the block of 4 x 1.0f must leave the
  * frame and xmm0 as the original; the swf catch-up clamp the same up to
- * 60 frames and 60.0 past it. Every earlier place is still in the table.
+ * 60 frames and 60.0 past it. Every earlier place is still in the table. The
+ * pools' chunk: each of the 2246 places is the
+ * immediate 1 GB, and becomes 64 MB -- a multiple of the 64 KB granularity,
+ * below 1 GB, room for any pool's commit.
  * (c) Applying it: on an image of the build's size, all places or none -- one
  * byte changed in any place, another TimeDateStamp or SizeOfImage, the switch
  * off, a view too short -- and nothing outside the places touched.
  * (d) With the game's file (WINE_NX_MEWGENICS_EXE, or the usual place), its
  * sections laid out as the loader maps them: applied, N/N, no relocation
- * inside a place. */
+ * inside a place; and each pool's place, read again from the file: the
+ * immediate of mov qword [pool], imm32 in an initializer that calls the pools'
+ * constructor with rcx = pool and stores the element's size, the chunk and 1,
+ * the element small enough for a 64 MB chunk -- every initializer of the
+ * file, none left out. */
 #define _GNU_SOURCE
 #include <assert.h>
 #include <math.h>
@@ -379,6 +386,38 @@ static uint64_t rand64( void )
     return ((uint64_t)rand() << 42) ^ ((uint64_t)rand() << 21) ^ (uint64_t)rand();
 }
 
+/* the pools' chunk: 1 GB in the file, 64 MB fixed */
+#define POOL_CHUNK       0x40000000u
+#define POOL_CHUNK_FIXED 0x4000000u
+#define POOL_COUNT       2246
+#define POOL_ELEMENT_MAX 0x2cf0u     /* the largest element of the build: a commit of three pages */
+
+static int is_pool( const struct horizon_game_fix_pattern *pattern )
+{
+    uint32_t v;
+
+    if (pattern->size != 4) return 0;
+    memcpy( &v, pattern->before, 4 );
+    return v == POOL_CHUNK;
+}
+
+static void test_pool( const struct horizon_game_fix_pattern *pattern, unsigned int rva )
+{
+    uint32_t v;
+
+    if (!pattern->after || pattern->after_size != 4)
+    {
+        printf( "exe+%#x: a pool's chunk not replaced whole\n", rva );
+        abort();
+    }
+    memcpy( &v, pattern->after, 4 );
+    if (v != POOL_CHUNK_FIXED || v % 0x10000 || v >= POOL_CHUNK || v < ((POOL_ELEMENT_MAX + 0xfff) & ~0xfffu))
+    {
+        printf( "exe+%#x: a pool's chunk of %#x\n", rva, v );
+        abort();
+    }
+}
+
 /* the places fixed by hand: still fixed */
 static const unsigned int old_sites[] =
 {
@@ -456,7 +495,7 @@ static void test_table( void )
 {
     static const uint64_t edges[] = { 0, 1, 2, 3, 4, 5, 0x7fffffff, 0x80000000, 0xaaaaaaaa, 0xfffffffe, 0xffffffff };
     const unsigned int n_edges = sizeof(edges) / sizeof(edges[0]), count = n_edges + (quick ? 40 : 1000);
-    unsigned int i, k, grows = 0, reserves = 0, data = 0, anim = 0, checks = 0;
+    unsigned int i, k, grows = 0, reserves = 0, data = 0, anim = 0, checks = 0, pools = 0;
     unsigned char *orig = calloc( 1, fix->size_of_image ), *fixed = calloc( 1, fix->size_of_image );
     static const float ones[4] = { 1, 1, 1, 1 };
 
@@ -496,6 +535,12 @@ static void test_table( void )
         {
             test_anim( orig, fixed, rva, pattern->size );
             anim++;
+            continue;
+        }
+        if (is_pool( pattern ))
+        {
+            test_pool( pattern, rva );
+            pools++;
             continue;
         }
         /* the registers it reads as constants: the multiplier, the reserve's 2^63 */
@@ -567,11 +612,12 @@ static void test_table( void )
             }
         }
     }
-    assert( grows + reserves + data + anim == patched_count() && data == 1 && anim == 1 && reserves >= 4 && grows >= 17 );
+    assert( grows + reserves + data + anim + pools == patched_count() && data == 1 && anim == 1 && reserves >= 4 &&
+            grows >= 17 && pools == POOL_COUNT );
     free( orig );
     free( fixed );
     printf( "table: %u growths, %u reserves, the block of 4 x 1.0f and %u constants: original and fix run the same "
-            "on %u counts each\n", grows, reserves, checks, count );
+            "on %u counts each; %u pools' chunks of 64 MB\n", grows, reserves, checks, count, pools );
 }
 
 /* ---- (c) applying it ---- */
@@ -695,6 +741,52 @@ static void test_apply( void )
 
 /* ---- (d) the game's own file ---- */
 
+static int32_t s32( const unsigned char *p ) { int32_t v; memcpy( &v, p, 4 ); return v; }
+
+/* lea rcx, [rip + d] (7); call rel32 (5); then 11 bytes each: mov qword ptr [rip + d], imm32 */
+static int is_rip_store( const unsigned char *image, unsigned int at, unsigned int target, uint32_t *imm )
+{
+    if (memcmp( image + at, "\x48\xc7\x05", 3 ) || at + 11 + s32( image + at + 3 ) != target) return 0;
+    memcpy( imm, image + at + 7, 4 );
+    return 1;
+}
+
+/* every pool's place, from the image the loader mapped (the fix applied): the immediate of the chunk's store in
+ * an initializer that calls the pools' constructor with rcx = pool and stores the element, the chunk and 1;
+ * and every call of the constructor in .text is one of the table's initializers */
+static void test_file_pools( const unsigned char *image, unsigned int size )
+{
+    const unsigned int ctor = 0x9693d0;
+    unsigned int i, at, pools = 0, calls = 0;
+
+    for (i = 0; i < fix->count; i++)
+    {
+        unsigned int rva = fix->places[i].rva, pool, store = rva - 7;
+        uint32_t element, chunk, count;
+
+        if (!is_pool( pattern_of( i ) )) continue;
+        assert( store >= 30 && rva + 4 + 11 <= size );
+        assert( !memcmp( image + store - 23, "\x48\x8d\x0d", 3 ) && image[store - 16] == 0xe8 );
+        pool = store - 16 + s32( image + store - 20 );
+        assert( store - 11 + s32( image + store - 15 ) == ctor );
+        assert( is_rip_store( image, store - 11, pool + 0x10, &element ) );
+        assert( is_rip_store( image, store, pool, &chunk ) && chunk == POOL_CHUNK_FIXED );
+        assert( is_rip_store( image, store + 11, pool + 8, &count ) && count == 1 );
+        assert( element && element <= POOL_ELEMENT_MAX && ((element + 0xfff) & ~0xfffu) <= chunk );
+        pools++;
+    }
+    for (at = 0x1000; at + 5 <= size && at < 0xe3e684; at++)   /* .text */
+        if (image[at] == 0xe8 && at + 5 + s32( image + at + 1 ) == ctor && at >= 7 &&
+            !memcmp( image + at - 7, "\x48\x8d\x0d", 3 ))
+        {
+            for (i = 0; i < fix->count; i++) if (fix->places[i].rva == at + 5 + 11 + 7) break;
+            assert( i < fix->count && is_pool( pattern_of( i ) ) );
+            calls++;
+        }
+    assert( pools == POOL_COUNT && calls == POOL_COUNT );
+    printf( "the game's file: %u pools, each made by an initializer of the table, chunk 64 MB\n", pools );
+}
+
 static void test_file( void )
 {
     const char *path = getenv( "WINE_NX_MEWGENICS_EXE" );
@@ -773,6 +865,7 @@ static void test_file( void )
         }
     assert( !memcmp( copy, mapped, size ) );
     printf( "the game's file: %u relocations, none in a place\n", relocs );
+    test_file_pools( mapped, size );
     free( file );
     free( mapped );
     free( copy );
