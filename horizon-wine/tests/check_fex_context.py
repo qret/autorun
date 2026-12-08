@@ -13,7 +13,9 @@ source = (horizon_wine / 'source/fex_context.S').read_text()
 source = source.replace('    svc #0x28', '    b test_return')
 source = source.replace('    mrs x2, tpidrro_el0',
                         '    adrp x2, test_tls\n    ldr x2, [x2, :lo12:test_tls]')
-assembly = ['.text', '.global test_invoke', 'test_invoke:', 'sub sp, sp, #256']
+# Horizon lets user mode read the physical counter; Linux, the virtual one.
+source = source.replace('cntpct_el0', 'cntvct_el0')
+assembly =['.text', '.global test_invoke', 'test_invoke:', 'sub sp, sp, #256']
 assembly += [f'stp x{i}, x{i + 1}, [sp, #{(i - 19) * 8}]' for i in range(19, 31, 2)]
 assembly += [f'stp q{i}, q{i + 1}, [sp, #{96 + (i - 8) * 16}]' for i in range(8, 16, 2)]
 assembly += ['mrs x3, fpcr', 'mrs x4, fpsr', 'stp x3, x4, [sp, #224]',
@@ -47,6 +49,7 @@ struct slot { uintptr_t tls; void *dump, *top; } wine_nx_fex_exception_slots[256
 struct context captured;
 uintptr_t test_tls;
 int original_called;
+uint64_t wine_nx_fex_vector_reloads;
 extern void test_invoke(const struct context *, struct kernel_context *, unsigned);
 extern void wine_nx_fex_continue_context(void), __libnx_exception_returnentry(void);
 static unsigned char stacks[2][0x10400] __attribute__((aligned(16)));

@@ -19,4 +19,5 @@ enum { Module_Libnx = 345, LibnxError_OutOfMemory = 2 };
 int threadTlsAlloc( void (*destroy)(void *) );
 void *threadTlsGet( int key );
 void threadTlsSet( int key, void *value );
+static inline void *armGetTls( void ) { static __thread unsigned char tls[0x200]; return tls; }
 #endif
