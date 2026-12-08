@@ -135,6 +135,8 @@ job 'TMPDIR="$build" python3 "$root/horizon-wine/tests/check_cmem.py"'
 job 'TMPDIR="$build" python3 "$root/horizon-wine/tests/check_cmem_locks.py"'
 job 'TMPDIR="$build" python3 "$root/horizon-wine/tests/check_fex_state_kept.py"'
 job 'TMPDIR="$build" python3 "$root/horizon-wine/tests/check_fex_block_list.py"'
+# FEX's heap bridge (fex_unix.c) and HorizonHeap.h as the shipped FEX-2611 has them
+job 'WINE_NX_FEX_DIR="$root/horizon-wine/toolchains/fex-2611-fork" TMPDIR="$build" python3 "$root/horizon-wine/tests/check_fex_heap.py"'
 # Our FEX-2611 builds: no preserve_all, no 3DNow! in CPUID, as FEX-2609
 job 'TMPDIR="$build" python3 "$root/horizon-wine/tests/check_fex_build_options.py"'
 job 'TMPDIR="$build" python3 "$root/horizon-wine/tests/check_memory_report.py"'
