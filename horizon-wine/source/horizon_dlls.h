@@ -166,6 +166,8 @@ void horizon_dlls_free( struct horizon_dll_manifest *manifest );
 enum horizon_dlls_result horizon_dlls_plan( const char *root, struct horizon_dll_manifest *remote,
         const struct horizon_dll_manifest *local, int verify, horizon_dlls_progress progress, void *opaque,
         struct horizon_dlls_plan *plan );
+/* Name the files the plan left unsupported, for the log. */
+void horizon_dlls_unsupported_names( const struct horizon_dll_manifest *remote, char *out, size_t size );
 /* Download and put in place every file the plan left new or changed, and write
  * the card's manifest and classes.reg for what it then holds, also when it
  * stops part of the way. connections downloads run at once, one transport

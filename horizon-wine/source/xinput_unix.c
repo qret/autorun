@@ -12,6 +12,7 @@
 #include "xinput.h"
 #include "wine/unixlib.h"
 #include "../../dlls/xinput1_3/nx_pad.h"
+#include "../../dlls/xinput1_3/nx_pad_ask.h"
 #include "input_profile.h"
 
 extern struct input_profile wine_nx_input_profile;

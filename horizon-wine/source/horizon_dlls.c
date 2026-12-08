@@ -652,6 +652,40 @@ enum horizon_dlls_result horizon_dlls_plan( const char *root, struct horizon_dll
     return HORIZON_DLLS_OK;
 }
 
+/* The files horizon_dlls_plan left unsupported, as "folder/name (what is
+ * missing)", for the log: a count alone does not say which program loses what
+ * (six xinput files no card got, read off as "6 need another
+ * runtime"). */
+void horizon_dlls_unsupported_names( const struct horizon_dll_manifest *remote, char *out, size_t size )
+{
+    unsigned int i, shown = 0, left = 0;
+    size_t used = 0;
+
+    if (!size) return;
+    out[0] = 0;
+    for (i = 0; i < remote->count; i++)
+    {
+        const struct horizon_dll_file *f = &remote->files[i];
+        const char *folder = horizon_dlls_folders[f->folder];
+        const char *last = strrchr( folder, '/' );
+        int n;
+
+        if (f->state != HORIZON_DLL_UNSUPPORTED) continue;
+        n = snprintf( out + used, size - used, "%s%s/%s (%s)", shown ? ", " : "", last ? last + 1 : folder,
+                      f->name, f->missing );
+        /* Keep room for the tail that counts the rest. */
+        if (n < 0 || used + n + 24 >= size)
+        {
+            out[used] = 0;
+            left++;
+            continue;
+        }
+        used += n;
+        shown++;
+    }
+    if (left) snprintf( out + used, size - used, "%sand %u more", shown ? ", " : "", left );
+}
+
 /***********************************************************************
  * Bringing the card up to date
  */

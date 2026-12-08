@@ -235,6 +235,14 @@ static int worker( void *opaque )
                   d->planned ? d->plan.unsupported : 0, d->have_remote ? d->remote.skipped : 0,
                   ready( d, why, sizeof(why) ) ? "can start programs" : why );
         wine_nx_runtime_trace( line );
+        if (d->planned && d->plan.unsupported && d->have_remote)
+        {
+            char names[sizeof(line) - 40];  /* the whole of it fits the line, "and N more" too */
+
+            horizon_dlls_unsupported_names( &d->remote, names, sizeof(names) );
+            snprintf( line, sizeof(line), "[DLLS] need another runtime: %s", names );
+            wine_nx_runtime_trace( line );
+        }
     }
     SDL_AtomicSet( &d->done, 1 );
     event.type = SDL_USEREVENT;

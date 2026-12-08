@@ -171,7 +171,7 @@ def xinput_run(name, text):
     (tree / 'dlls/xinput1_3').mkdir(parents=True)
     (tree / 'horizon-wine/source/xinput_unix.c').write_text(text)
     for path in ('horizon-wine/source/input_profile.h', 'horizon-wine/tests/xinput_nx_pad.c',
-                 'dlls/xinput1_3/nx_pad.h'):
+                 'dlls/xinput1_3/nx_pad.h', 'dlls/xinput1_3/nx_pad_ask.h'):
         shutil.copy(root / path, tree / path)
     for header in (root / 'horizon-wine/source').glob('*.h'):
         if not (tree / 'horizon-wine/source' / header.name).exists():
