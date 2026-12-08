@@ -133,6 +133,8 @@ python3 "$root/horizon-wine/tests/check_horizon_image_info.py"
 python3 "$root/horizon-wine/tests/check_image_refusals.py"
 python3 "$root/horizon-wine/tests/check_exception_fault_lines.py"
 TMPDIR="$build" python3 "$root/horizon-wine/tests/check_exception_dump_guard.py"
+# An old kernel's switch inside the exception entry spoils v0-v7 and v16-v31 at few places (fex_context.S)
+TMPDIR="$build" python3 "$root/horizon-wine/tests/check_exception_fpu_window.py"
 # The registers of the fault a program ends on, past the probes of new threads' stacks (horizon.c)
 TMPDIR="$build" python3 "$root/horizon-wine/tests/check_fault_registers.py"
 # A context handed out with an exception and continued as it was keeps its vector registers ([XMMGUARD], horizon.c)

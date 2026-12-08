@@ -1,7 +1,9 @@
 #include <errno.h>
 #include <pthread.h>
 #include <stdint.h>
+#include <stdio.h>
 #include <stdlib.h>
+#include <string.h>
 #include <switch.h>
 
 /*
@@ -171,6 +173,68 @@ int wine_nx_fex_exception_dump_intact( const void *dump )
     return 1;
 }
 
+/*
+ * The window of an old kernel (fex_context.S): switched out between its entry
+ * and the stores of q0-q31, a thread gets v0-v7 and v16-v31 back as they were
+ * at its last full switch, and the dump keeps them so. The entry leaves the
+ * counter's ticks over its stores in the dump's padding word; a resume that
+ * loaded the q registers again after a switch counts in
+ * wine_nx_fex_vector_reloads. Both are said from the next fault's entry, the
+ * first 8 times and then at powers of two. A line goes through the card's IPC,
+ * whose message is built in the thread's TLS, so the TLS is put back
+ * (horizon.c, horizon_fault_trace).
+ */
+#define FEX_WINDOW_TICKS 96   /* 5 us of the 19.2 MHz counter; the stores take far less */
+
+uint64_t wine_nx_fex_vector_reloads;
+extern void wine_nx_runtime_trace( const char *message );
+static unsigned int window_switches;
+static uint64_t window_reloads_said;
+
+static void fex_window_trace( const char *line )
+{
+    unsigned char saved[0x100];
+
+    memcpy( saved, armGetTls(), sizeof(saved) );
+    wine_nx_runtime_trace( line );
+    memcpy( armGetTls(), saved, sizeof(saved) );
+}
+
+static int fex_window_sampled( uint64_t count )
+{
+    return count <= 8 || !(count & (count - 1));
+}
+
+static void fex_exception_window_check( const void *dump )
+{
+    const uint64_t *words = dump;
+    uint64_t ticks = words[35], reloads, said;
+    unsigned int count;
+    char line[256];
+
+    if (ticks > FEX_WINDOW_TICKS)
+    {
+        count = __atomic_add_fetch( &window_switches, 1, __ATOMIC_RELAXED );
+        if (fex_window_sampled( count ))
+        {
+            snprintf( line, sizeof(line), "[EXC] the fault's entry stopped for %llu us before its vector registers "
+                      "were saved, pc=0x%llx: a switch there on a kernel before Atmosphere 1.12.2 gives v0-v7 and "
+                      "v16-v31 back old (%u)",
+                      (unsigned long long)(ticks * 10 / 192), (unsigned long long)words[34], count );
+            fex_window_trace( line );
+        }
+    }
+    reloads = __atomic_load_n( &wine_nx_fex_vector_reloads, __ATOMIC_RELAXED );
+    said = __atomic_load_n( &window_reloads_said, __ATOMIC_RELAXED );
+    if (reloads != said && fex_window_sampled( reloads ) &&
+        __atomic_compare_exchange_n( &window_reloads_said, &said, reloads, 0, __ATOMIC_RELAXED, __ATOMIC_RELAXED ))
+    {
+        snprintf( line, sizeof(line), "[EXC] a resume loaded the vector registers again: stopped while it loaded "
+                  "them (%llu)", (unsigned long long)reloads );
+        fex_window_trace( line );
+    }
+}
+
 /* For the fault handler on entry (horizon.c, __libnx_exception_handler): 1
  * when this thread's slot dump had lost its guard before this fault, which is
  * then set again. Such a loss came after the last check, once the registers
@@ -180,6 +244,7 @@ int wine_nx_fex_exception_dump_rearm( const void *dump )
 {
     struct fex_exception_slot *slot;
 
+    fex_exception_window_check( dump );
     if (wine_nx_fex_exception_dump_intact( dump )) return 0;
     if (slot_key < 0 || !(slot = get_slot()) || dump != slot->dump) return 0;
     fex_dump_guard_fill( slot->dump );

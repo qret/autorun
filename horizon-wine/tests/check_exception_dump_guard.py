@@ -135,6 +135,7 @@ static void save( ThreadExceptionDump *dump, unsigned int seed )
     ((uint32_t *)dump)[3] = 0xfec0;
     for (i = 0; i < 29; i++) dump->cpu_gprs[i].x = seed + i;
     dump->pc.x = 0x7100001000ull + seed;
+    dump->padding = 3;  /* the counter's ticks over the entry's vector stores */
     for (i = 0; i < 32; i++) dump->fpu_gprs[i] = (unsigned __int128)(0x3ff8000000000000ull + i) << 64 | (seed + i);
     dump->far.x = 0x55aa;
     dump->esr = 0x92000047;
@@ -309,6 +310,29 @@ static void check_slot( const char *how )
     save( dump, 0x320 );
     entered( dump, 0 );
     assert( resumed( dump ) );
+
+    /* switched out before the entry's vector stores (an old kernel's window,
+     * fex_context.S): said on entry, the fault resumed whole */
+    save( dump, 0x324 );
+    dump->padding = 200;
+    entered( dump, 1 );
+    if (!strstr( trace, "[EXC] the fault's entry stopped for 10 us before its vector registers were saved, pc=0x7100001324" ) ||
+        !strstr( trace, "Atmosphere 1.12.2" ) || !resumed( dump ) || parked)
+    {
+        printf( "%s: a switch in the entry's window: line \"%s\" (parked %u)\n", how, trace, parked );
+        exit( 1 );
+    }
+    /* a resume that loaded the vector registers again: said once */
+    wine_nx_fex_vector_reloads++;
+    save( dump, 0x328 );
+    entered( dump, 1 );
+    if (!strstr( trace, "[EXC] a resume loaded the vector registers again" ))
+    {
+        printf( "%s: a reload not said: \"%s\"\n", how, trace );
+        exit( 1 );
+    }
+    save( dump, 0x32c );
+    entered( dump, 0 );
 
     /* lost while this fault is handled: stopped, as before */
     save( dump, 0x330 );
@@ -530,6 +554,9 @@ mutants = {
     'Box64\'s call-ret resume unchecked': ('horizon', '            horizon_check_exception_dump( ctx );\n'
                                            '            horizon_restore_exception_context_x9( ctx );\n',
                                            '            horizon_restore_exception_context_x9( ctx );\n'),
+    # an old kernel's window (fex_context.S)
+    'no look at the window on entry': ('slots', '    fex_exception_window_check( dump );\n', ''),
+    'the window line never said': ('slots', '    if (ticks > FEX_WINDOW_TICKS)\n', '    if (0)\n'),
 }
 caught = 0
 for i, (name, (key, old, new)) in enumerate(mutants.items()):
