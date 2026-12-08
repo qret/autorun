@@ -1725,6 +1725,7 @@ static void runtime_report_interpreter(void)
                             wine_nx_sd_flush_end, wine_nx_sd_flush_close, wine_nx_sd_flush_timer;
         extern unsigned long long wine_nx_file_read_bytes __attribute__((weak));
         extern unsigned int wine_nx_sd_cache_mb( void );
+        extern void wine_nx_sd_cache_report( char *buffer, size_t size );
         extern unsigned int wine_nx_usb_reads __attribute__((weak));
         extern unsigned int wine_nx_usb_sectors __attribute__((weak));
         extern unsigned int wine_nx_usb_cache_hits __attribute__((weak));
@@ -1776,6 +1777,7 @@ static void runtime_report_interpreter(void)
                                      ? __atomic_load_n( &wine_nx_file_read_100ns, __ATOMIC_RELAXED ) / 10000 : 0;
         unsigned int syscalls = &wine_nx_syscalls ? __atomic_load_n( &wine_nx_syscalls, __ATOMIC_RELAXED ) : 0;
         char native[384] = "", gl[512] = "", vk[256] = "", clk[48] = "", audio[32] = "", systop[64] = "", usb[128] = "";
+        char sd[192] = "";
 
         if (!start) start = now;
         if (++calls % 2) return;
@@ -1913,6 +1915,9 @@ static void runtime_report_interpreter(void)
         }
         runtime_format_vk( vk, sizeof(vk), &vk_now, &last_vk );
         runtime_format_clocks( clk, sizeof(clk) );
+        /* The card's requests by size, how many went out together, waits for
+         * the cache's lock and reading ahead (sd_cache.c). */
+        wine_nx_sd_cache_report( sd, sizeof(sd) );
         /* Gaps in playback: audout ran out of queued frames. */
         if (&wine_nx_audio_underruns && wine_nx_audio_underruns)
             snprintf( audio, sizeof(audio), " audio_under=%u",
@@ -1938,7 +1943,7 @@ static void runtime_report_interpreter(void)
         log_line( "[PROGRESS] %llus reads=%u read_ms=%llu read_mb=%llu sd_reads=%u sd_ms=%llu sd_mb=%llu "
                   "sd_writes=%u sd_write_ms=%llu writes_held=%u sd_stats=%u stat_hits=%u flushes=%u/%u/%u/%u/%u "
                   "cache_hits=%u cache_mb=%u syscalls=%u "
-                  "frames=%u heap_used_mb=%llu heap_free_mb=%llu%s%s%s%s%s%s%s",
+                  "frames=%u heap_used_mb=%llu heap_free_mb=%llu%s%s%s%s%s%s%s%s",
                   (unsigned long long)(armTicksToNs( now - start ) / 1000000000ull), reads, read_ms,
                   &wine_nx_file_read_bytes
                       ? __atomic_load_n( &wine_nx_file_read_bytes, __ATOMIC_RELAXED ) >> 20 : 0,
@@ -1953,7 +1958,7 @@ static void runtime_report_interpreter(void)
                   wine_nx_sd_flush_jump, wine_nx_sd_flush_path, wine_nx_sd_flush_end,
                   wine_nx_sd_flush_close, wine_nx_sd_flush_timer,
                   __atomic_load_n( &wine_nx_sd_hits, __ATOMIC_RELAXED ), wine_nx_sd_cache_mb(), syscalls, frames,
-                  (unsigned long long)heap.uordblks >> 20, heap_free >> 20, clk, systop, native, gl, vk, audio, usb );
+                  (unsigned long long)heap.uordblks >> 20, heap_free >> 20, clk, systop, native, gl, vk, audio, usb, sd );
         {
             extern void wine_nx_thread_report( void );
             extern void horizon_memory_pool_stats( char *buffer, size_t size );
@@ -7218,8 +7223,12 @@ int main( int argc, char **argv )
                                      "game-fix-off.txt turns it off"
                                    : "off (game-fix=0 or game-fix-off.txt)" );
     }
-    log_line( "[SDCACHE] %s", sd_cache ? "sdmc reads cached: 128 KB chunks, 8 per file, 32 to 192 MB in all"
-                                      : "no sdmc device; reads are not cached" );
+    log_line( "[SDCACHE] %s", sd_cache == 2 ? "sdmc reads cached: 128 KB chunks, 8 per file, 32 to 192 MB in all; "
+                                           "files read in order are read ahead up to 512 KB a request; the card is "
+                                           "read at an offset, outside the cache's lock, pread too"
+                              : sd_cache ? "sdmc reads cached: 128 KB chunks, 8 per file, 32 to 192 MB in all; "
+                                           "files read in order are read ahead up to 512 KB a request"
+                                         : "no sdmc device; reads are not cached" );
     if (wine_nx_lazy_file_views)
         log_line( "[INIT] views of files read on demand (lazy-file-views): only the parts a program touches come from the card" );
     runtime_file_pages = horizon_file_pages_configure( runtime_file_pages );

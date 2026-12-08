@@ -291,6 +291,11 @@ BOOL simulate_writecopy __attribute__((weak)) = FALSE;
  * Ordinary read/write on a shared descriptor still require caller coordination. */
 static pthread_mutex_t positioned_io_mutex = PTHREAD_MUTEX_INITIALIZER;
 
+/* A file on the card is read at the offset itself (sd_cache.c), without the
+ * seeks or this lock: every image Wine maps and every ReadFile with an
+ * OVERLAPPED offset came through here one at a time, whatever the file. */
+extern ssize_t wine_nx_sd_cache_pread( int fd, void *buffer, size_t size, long long offset ) __attribute__((weak));
+
 ssize_t pread( int fd, void *buffer, size_t size, off_t offset ) __attribute__((weak));
 ssize_t pread( int fd, void *buffer, size_t size, off_t offset )
 {
@@ -298,6 +303,8 @@ ssize_t pread( int fd, void *buffer, size_t size, off_t offset )
     off_t saved;
     int saved_errno;
 
+    if (wine_nx_sd_cache_pread && (total = wine_nx_sd_cache_pread( fd, buffer, size, offset )) != -2) return total;
+    total = 0;
     pthread_mutex_lock( &positioned_io_mutex );
     saved = lseek( fd, 0, SEEK_CUR );
     if (saved == (off_t)-1 || lseek( fd, offset, SEEK_SET ) == (off_t)-1)

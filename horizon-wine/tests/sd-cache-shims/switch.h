@@ -8,4 +8,13 @@ static inline u64 armGetSystemTick(void) { return 1; }
 static inline u64 armTicksToNs( u64 ticks ) { return ticks; }
 static inline void svcSleepThread( long long ns ) { (void)ns; }
 
+/* libnx's file read at an offset; the test reads its card in memory. */
+typedef uint32_t Result;
+typedef int64_t s64;
+typedef uint32_t u32;
+#define R_SUCCEEDED(rc) ((rc) == 0)
+#define FsReadOption_None 0
+typedef struct { int unused; } FsFile;
+Result fsFileRead( FsFile *f, s64 off, void *buf, u64 read_size, u32 option, u64 *bytes_read );
+
 #endif

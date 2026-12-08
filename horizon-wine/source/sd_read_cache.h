@@ -20,6 +20,14 @@
  * than the replay in tests/sd_read_cache.c does, so the runtime keeps whole
  * chunks (fill_min 0) and this stays for a pool that wants it.
  *
+ * Past a chunk the same doubling goes on, up to run, for a file read in order:
+ * a miss where the last fill or the last read ended. Every log with the card
+ * busy for long says the size of a request sets the
+ * speed: 26 MB a busy second at 64 KB a request, 37 at 128 KB, 60 to 65 from
+ * 256 KB. Mewgenics reads a 5 GB archive 64 KB at a time and kept the card busy
+ * 201 s of 265 at 2.4 ms a request. A fill of a run is one buffer, a line of
+ * its own, and counts as the chunks it is made of, so the pool's limit holds.
+ *
  * A file is cached whatever it was opened for, and a write to a path throws
  * away what every open file with that path holds (sd_cache_written), so the
  * next read of it goes to the card. Refusing to cache anything opened for
@@ -27,6 +35,14 @@
  * card one kilobyte at a time: it opens them for writing and then only reads.
  * A writer that cannot be recorded, whose writes would go unnoticed, still
  * stops the cache for good. The caller locks around these functions.
+ *
+ * The request itself may be made with the lock released (sd_cache_read_locked
+ * with a struct sd_cache_lock): the cache's one lock used to queue the card
+ * reads of every thread behind one another, while libnx keeps three sessions
+ * to the FS service for requests to go out together. The buffer being filled
+ * belongs to no line and no file meanwhile, only to the pool's count (flying);
+ * it becomes a line when it comes back, unless the file was written, dropped
+ * or closed while it was out (generation), when it is thrown away.
  */
 #ifndef WINE_NX_SD_READ_CACHE_H
 #define WINE_NX_SD_READ_CACHE_H
@@ -35,8 +51,9 @@
 #include <stdlib.h>
 #include <string.h>
 
-#define SD_CACHE_CHUNK  (128 * 1024)  /* the most a miss reads, and a line's buffer */
+#define SD_CACHE_CHUNK  (128 * 1024)  /* a miss reads this much, and the pool counts in it */
 #define SD_CACHE_FILL_MIN (16 * 1024) /* what a miss reads until a file is read in order */
+#define SD_CACHE_RUN    (512 * 1024)  /* the most a fill reads, for a file read in order */
 #define SD_CACHE_LINES  8             /* chunks kept per file */
 #define SD_CACHE_DIRECT (64 * 1024)   /* reads this large go straight to the file */
 #define SD_CACHE_BYPASS (-2)          /* sd_cache_read found no memory: read directly */
@@ -46,8 +63,9 @@
 struct sd_cache_line
 {
     char *data;
+    size_t size;       /* bytes data has room for: a chunk, or a run of them */
     long long start;   /* file offset of data[0], or -1 while it holds nothing */
-    size_t len;        /* bytes held; less than a chunk only at the end of the file */
+    size_t len;        /* bytes held; less than size only at the end of the file */
     unsigned int lru;  /* high bit set on use, shifted down on every miss */
     unsigned long long used_at;  /* the pool's clock when last read */
 };
@@ -58,7 +76,7 @@ struct sd_cache_line
  * Sims 2 keeps hundreds of packages open, filled the pool in its first
  * seconds, and read every other package from the card for the rest of the
  * run -- about eight reads a chunk while there was room, then 149,000 card
- * reads in five minutes. held lists the lines holding a chunk.
+ * reads in five minutes. held lists the lines holding a buffer.
  *
  * max is how many chunks the pool may hold, and the runtime moves it with the
  * heap the game leaves free (sd_cache.c): 32 MB is little next to a collection
@@ -70,75 +88,114 @@ struct sd_cache_pool
     unsigned int used, max;        /* chunks allocated for all files, and the limit */
     unsigned int cap;              /* how many held can list; max never passes it */
     unsigned int fill_min;         /* the smallest fill, or 0 for whole chunks */
+    unsigned int run;              /* the largest fill, in bytes; 0 for a chunk */
+    unsigned int lines;            /* lines holding a buffer, listed in held */
+    unsigned int held_size;        /* how many held has room for */
+    unsigned int flying;           /* chunks out with a request, in no line yet */
     unsigned long long clock;      /* counts every chunk read, across files */
-    struct sd_cache_line **held;   /* the lines holding a chunk, used of them */
+    unsigned int ahead_fills;      /* fills of more than a chunk */
+    unsigned long long ahead_bytes;  /* what they brought */
+    unsigned int ahead_hits;       /* reads they served past their first chunk, with no request */
+    struct sd_cache_line **held;   /* the lines holding a buffer, lines of them */
 };
+
+static inline unsigned int sd_cache_chunks( size_t bytes )
+{
+    return (unsigned int)((bytes + SD_CACHE_CHUNK - 1) / SD_CACHE_CHUNK);
+}
+
+/* Room in held for one more line, the oldest line going if there is none. */
+static inline struct sd_cache_line *sd_cache_oldest( struct sd_cache_pool *pool );
+static inline void sd_cache_release( struct sd_cache_pool *pool, struct sd_cache_line *line );
+
+static inline int sd_cache_held_room( struct sd_cache_pool *pool )
+{
+    if (!pool->held)
+    {
+        unsigned int size = pool->cap > pool->max ? pool->cap : pool->max;
+
+        if (!size || !(pool->held = calloc( size, sizeof(*pool->held) ))) return 0;
+        pool->held_size = size;
+    }
+    while (pool->lines >= pool->held_size)
+    {
+        struct sd_cache_line *old = sd_cache_oldest( pool );
+
+        if (!old) return 0;
+        sd_cache_release( pool, old );
+        if (!pool->held) return sd_cache_held_room( pool );
+    }
+    return 1;
+}
 
 static inline void sd_cache_held_add( struct sd_cache_pool *pool, struct sd_cache_line *line )
 {
-    pool->held[pool->used++] = line;
+    pool->held[pool->lines++] = line;
+    pool->used += sd_cache_chunks( line->size );
 }
 
 static inline void sd_cache_held_remove( struct sd_cache_pool *pool, struct sd_cache_line *line )
 {
     unsigned int i;
 
-    for (i = 0; i < pool->used; i++)
+    for (i = 0; i < pool->lines; i++)
     {
         if (pool->held[i] != line) continue;
-        pool->held[i] = pool->held[--pool->used];
+        pool->held[i] = pool->held[--pool->lines];
+        pool->used -= sd_cache_chunks( line->size );
         break;
     }
-    if (!pool->used)
+    if (!pool->lines)
     {
         free( pool->held );
         pool->held = NULL;
+        pool->held_size = 0;
     }
 }
 
-/* A chunk changes hands without the count changing: removing it first would
- * free the list when it held the only one. */
-static inline void sd_cache_held_replace( struct sd_cache_pool *pool, struct sd_cache_line *old,
-                                          struct sd_cache_line *line )
-{
-    unsigned int i;
-
-    for (i = 0; i < pool->used; i++)
-    {
-        if (pool->held[i] != old) continue;
-        pool->held[i] = line;
-        return;
-    }
-}
-
-/* The chunk read longest ago, by any file. */
+/* The line read longest ago, by any file. */
 static inline struct sd_cache_line *sd_cache_oldest( struct sd_cache_pool *pool )
 {
     struct sd_cache_line *oldest = NULL;
     unsigned int i;
 
-    for (i = 0; i < pool->used; i++)
+    for (i = 0; i < pool->lines; i++)
         if (!oldest || pool->held[i]->used_at < oldest->used_at) oldest = pool->held[i];
     return oldest;
+}
+
+/* Take a line's buffer out of the pool's list, the line left holding nothing. */
+static inline char *sd_cache_detach( struct sd_cache_pool *pool, struct sd_cache_line *line )
+{
+    char *data = line->data;
+
+    sd_cache_held_remove( pool, line );
+    line->data = NULL;
+    line->size = 0;
+    line->start = -1;
+    line->len = 0;
+    line->lru = 0;
+    return data;
+}
+
+static inline void sd_cache_release( struct sd_cache_pool *pool, struct sd_cache_line *line )
+{
+    free( sd_cache_detach( pool, line ) );
 }
 
 /* Give chunks back, the one read longest ago first, until the pool holds no
  * more than max. The runtime lowers max as the game's own allocations take
  * the heap: a cache that kept its chunks would be taking memory from the
- * program it is there to speed up. */
+ * program it is there to speed up. Chunks out with a request count, and go
+ * when they come back. */
 static inline void sd_cache_trim( struct sd_cache_pool *pool )
 {
-    while (pool->used > pool->max)
+    while (pool->used + pool->flying > pool->max)
     {
         struct sd_cache_line *old = sd_cache_oldest( pool );
 
         if (!old) break;
-        free( old->data );
-        old->data = NULL;
-        old->start = -1;
-        old->len = 0;
-        old->lru = 0;
-        sd_cache_held_remove( pool, old );
+        sd_cache_release( pool, old );
     }
 }
 
@@ -148,7 +205,7 @@ static inline size_t sd_cache_reclaim( struct sd_cache_pool *pool, size_t bytes 
     unsigned int before = pool->used;
 
     if (count > before) count = before;
-    pool->max = before - (unsigned int)count;
+    pool->max = before - (unsigned int)count + pool->flying;
     sd_cache_trim( pool );
     return (size_t)(before - pool->used) * SD_CACHE_CHUNK;
 }
@@ -158,20 +215,34 @@ struct sd_cache_file
     void *key;         /* libnx's per-open file data */
     char *path;
     int writable;
+    int write_only;    /* opened O_WRONLY: a read is the card's to refuse */
     int append;        /* opened with O_APPEND: every write lands at the end */
     int shared;        /* the path was open more than once at some point */
     unsigned int direct_writes;  /* writes that went straight to the card */
     int cacheable;
     unsigned int window;     /* the size of the last fill, 0 before the first */
     long long fill_end;      /* where the last fill ended: a miss there reads on in order */
+    long long read_end;      /* where the last read ended, cached or not */
     int size_known;          /* a fill came back short: the file ends at size */
     long long size;
+    unsigned int generation; /* moves whenever what the file holds is thrown away */
+    unsigned int busy;       /* reads with the lock let go: the record outlives a close */
+    int gone;                /* closed while busy; the last reader frees it */
     struct sd_cache_line lines[SD_CACHE_LINES];
     struct sd_cache_file *next;
 };
 
 /* Reads size bytes at offset into buf. Returns the bytes read or -1. */
 typedef long long (*sd_cache_fill_fn)( void *ctx, long long offset, char *buf, size_t size );
+
+/* How sd_cache_read_locked lets go of the caller's lock around a request and
+ * takes it again. */
+struct sd_cache_lock
+{
+    void (*unlock)( void *ctx );
+    void (*lock)( void *ctx );
+    void *ctx;
+};
 
 static inline void sd_cache_drop( struct sd_cache_file *file, struct sd_cache_pool *pool )
 {
@@ -180,14 +251,15 @@ static inline void sd_cache_drop( struct sd_cache_file *file, struct sd_cache_po
     for (i = 0; i < SD_CACHE_LINES; i++)
     {
         if (!file->lines[i].data) continue;
-        free( file->lines[i].data );
-        sd_cache_held_remove( pool, &file->lines[i] );
+        sd_cache_release( pool, &file->lines[i] );
         memset( &file->lines[i], 0, sizeof(file->lines[i]) );
     }
-    /* A write may have moved the end, and the order reads come in. */
+    /* A write may have moved the end, and the order reads come in. A fill
+     * still out was started before this and is not kept. */
     file->window = 0;
     file->fill_end = 0;
     file->size_known = 0;
+    file->generation++;
 }
 
 static inline struct sd_cache_line *sd_cache_line_for( struct sd_cache_file *file, long long offset )
@@ -208,6 +280,29 @@ static inline struct sd_cache_line *sd_cache_line_for( struct sd_cache_file *fil
     return NULL;
 }
 
+/* Whether a line holds the byte at offset, without counting it as a use. */
+static inline int sd_cache_holds( const struct sd_cache_file *file, long long offset )
+{
+    unsigned int i;
+
+    for (i = 0; i < SD_CACHE_LINES; i++)
+    {
+        const struct sd_cache_line *line = &file->lines[i];
+
+        if (line->data && line->start >= 0 && offset >= line->start &&
+            offset < line->start + (long long)line->len) return 1;
+    }
+    return 0;
+}
+
+/* The largest fill: run, when the pool is large enough that one file reading
+ * ahead does not crowd out the others' chunks. */
+static inline unsigned int sd_cache_most( const struct sd_cache_pool *pool )
+{
+    if (pool->run <= SD_CACHE_CHUNK || pool->max < 8 * sd_cache_chunks( pool->run )) return SD_CACHE_CHUNK;
+    return pool->run;
+}
+
 /* Where the next fill starts and how much it reads, for a miss at offset. It
  * starts at a fill_min boundary, so small reads next to one another share it,
  * and stops short of a line that already holds what follows. Returns 0 at or
@@ -215,14 +310,17 @@ static inline struct sd_cache_line *sd_cache_line_for( struct sd_cache_file *fil
 static inline int sd_cache_plan( const struct sd_cache_file *file, const struct sd_cache_pool *pool,
                                  long long offset, long long *start, size_t *size, unsigned int *window )
 {
-    unsigned int step = pool->fill_min ? pool->fill_min : SD_CACHE_CHUNK, i;
+    unsigned int step = pool->fill_min ? pool->fill_min : SD_CACHE_CHUNK, most = sd_cache_most( pool ), i;
     long long end;
 
     if (file->size_known && offset >= file->size) return 0;
-    if (!pool->fill_min) *window = SD_CACHE_CHUNK;
-    else if (file->window && offset == file->fill_end)  /* read on in order */
-        *window = file->window * 2 > SD_CACHE_CHUNK ? SD_CACHE_CHUNK : file->window * 2;
-    else *window = pool->fill_min;
+    if ((file->window && offset == file->fill_end) || (offset && offset == file->read_end))  /* in order */
+    {
+        unsigned int last = file->window > step ? file->window : step;
+
+        *window = last * 2 > most ? most : last * 2;
+    }
+    else *window = step;
     *start = offset - offset % step;
     end = *start + *window;
     if (end - offset < 1) end = offset + 1;
@@ -260,16 +358,106 @@ static inline struct sd_cache_line *sd_cache_victim( struct sd_cache_file *file 
     return victim;
 }
 
+/* A buffer of bytes for a fill, out of the pool: the victim's own when it is
+ * that size, then new memory while the pool has room, then the buffer of the
+ * line read longest ago by any file. A run that finds no room is cut to a
+ * chunk. Returns NULL without memory; *slot is the victim's index, where the
+ * fill goes when it comes back. */
+static inline char *sd_cache_take( struct sd_cache_file *file, struct sd_cache_pool *pool,
+                                   size_t *want, unsigned int *window, size_t *bytes, unsigned int *slot )
+{
+    struct sd_cache_line *line = sd_cache_victim( file ), *old;
+    char *data;
+
+    *slot = (unsigned int)(line - file->lines);
+    for (;;)
+    {
+        unsigned int need = sd_cache_chunks( *want );
+
+        if (!need) need = 1;
+        *bytes = (size_t)need * SD_CACHE_CHUNK;
+        if (line->data && line->size == *bytes)
+        {
+            data = sd_cache_detach( pool, line );
+            pool->flying += need;
+            return data;
+        }
+        if (line->data) sd_cache_release( pool, line );
+        /* Full: take what was read longest ago, whoever read it. */
+        while (pool->used + pool->flying + need > pool->max && (old = sd_cache_oldest( pool )))
+        {
+            if (old->size == *bytes)
+            {
+                data = sd_cache_detach( pool, old );
+                pool->flying += need;
+                return data;
+            }
+            sd_cache_release( pool, old );
+        }
+        if (pool->used + pool->flying + need <= pool->max && (data = malloc( *bytes )))
+        {
+            pool->flying += need;
+            return data;
+        }
+        if (need == 1) return NULL;
+        /* No room for a run: a chunk, as a miss anywhere else reads. */
+        *want = SD_CACHE_CHUNK;
+        *window = SD_CACHE_CHUNK;
+    }
+}
+
+/* A fill came back: its buffer becomes a line of the file, holding got bytes
+ * from start, or nothing when the request failed -- the next fill reuses it.
+ * Thrown away when the file was dropped, closed or no longer cached while the
+ * request was out, or when another thread's fill got there first. */
+static inline struct sd_cache_line *sd_cache_settle( struct sd_cache_file *file, struct sd_cache_pool *pool,
+                                                     char *data, size_t bytes, unsigned int slot,
+                                                     unsigned int generation, long long start, long long got )
+{
+    struct sd_cache_line *line;
+
+    pool->flying -= sd_cache_chunks( bytes );
+    if (file->gone || !file->cacheable || generation != file->generation ||
+        (got > 0 && sd_cache_holds( file, start )))
+    {
+        free( data );
+        return NULL;
+    }
+    line = &file->lines[slot];
+    if (line->data) line = sd_cache_victim( file );  /* another fill took the slot meanwhile */
+    if (line->data) sd_cache_release( pool, line );
+    if (!sd_cache_held_room( pool ))
+    {
+        free( data );
+        return NULL;
+    }
+    line->data = data;
+    line->size = bytes;
+    line->start = got > 0 ? start : -1;
+    line->len = got > 0 ? (size_t)got : 0;
+    line->lru = 0x80000000u;
+    line->used_at = ++pool->clock;
+    sd_cache_held_add( pool, line );
+    /* max may have come down while the request was out. */
+    sd_cache_trim( pool );
+    return line->data == data ? line : NULL;
+}
+
 /* Copy size bytes at offset into buf, filling chunks through fill. Returns the
  * bytes copied (fewer only at the end of the file), -1 when a request fails
  * before anything was copied, or SD_CACHE_BYPASS when no chunk can be
- * allocated. *fills counts the requests made. */
-static inline long long sd_cache_read( struct sd_cache_file *file, struct sd_cache_pool *pool, long long offset,
-                                       char *buf, size_t size, sd_cache_fill_fn fill, void *ctx,
-                                       unsigned int *fills )
+ * allocated or the file was closed meanwhile. *fills counts the requests
+ * made. With lock, the caller's lock is let go for each request. The caller
+ * must not use file after this returns: a close meanwhile frees it here. */
+static inline long long sd_cache_read_locked( struct sd_cache_file *file, struct sd_cache_pool *pool,
+                                              long long offset, char *buf, size_t size, sd_cache_fill_fn fill,
+                                              void *ctx, unsigned int *fills, const struct sd_cache_lock *lock )
 {
     size_t done = 0;
+    long long result;
+    int ahead = 0;
 
+    file->busy++;
     while (done < size)
     {
         long long at = offset + (long long)done;
@@ -279,57 +467,85 @@ static inline long long sd_cache_read( struct sd_cache_file *file, struct sd_cac
         if (!line)
         {
             long long start, got;
-            unsigned int window;
-            size_t want;
+            unsigned int window, slot, generation;
+            size_t want, bytes;
+            char *data;
 
+            if (file->gone)
+            {
+                result = done ? (long long)done : SD_CACHE_BYPASS;
+                goto out;
+            }
             if (!sd_cache_plan( file, pool, at, &start, &want, &window )) break;
-            line = sd_cache_victim( file );
-            if (!line->data && pool->used >= pool->max)
+            if (!(data = sd_cache_take( file, pool, &want, &window, &bytes, &slot )))
             {
-                /* Full: take the chunk read longest ago, whoever read it. */
-                struct sd_cache_line *old = sd_cache_oldest( pool );
-
-                if (!old) return done ? (long long)done : SD_CACHE_BYPASS;
-                line->data = old->data;
-                old->data = NULL;
-                old->start = -1;
-                old->len = 0;
-                old->lru = 0;
-                sd_cache_held_replace( pool, old, line );
+                result = done ? (long long)done : SD_CACHE_BYPASS;
+                goto out;
             }
-            else if (!line->data)
-            {
-                if (!pool->held &&
-                    !(pool->held = calloc( pool->cap ? pool->cap : pool->max, sizeof(*pool->held) )))
-                    return done ? (long long)done : SD_CACHE_BYPASS;
-                if (!(line->data = malloc( SD_CACHE_CHUNK )))
-                    return done ? (long long)done : SD_CACHE_BYPASS;
-                sd_cache_held_add( pool, line );
-            }
-            line->start = -1;
-            line->len = 0;
+            generation = file->generation;
             (*fills)++;
-            if ((got = fill( ctx, start, line->data, want )) < 0)
-                return done ? (long long)done : -1;
-            line->start = start;
-            line->len = (size_t)got;
-            file->window = window;
-            file->fill_end = start + got;
-            if ((size_t)got < want)  /* the end of the file */
+            if (lock) lock->unlock( lock->ctx );
+            got = fill( ctx, start, data, want );
+            if (lock) lock->lock( lock->ctx );
+            if (got < 0)
             {
-                file->size = start + got;
-                file->size_known = 1;
+                sd_cache_settle( file, pool, data, bytes, slot, generation, start, -1 );
+                result = done ? (long long)done : -1;
+                goto out;
             }
+            /* What this read wanted, before the buffer can be thrown away. */
+            if (at < start + got)
+            {
+                skip = (size_t)(at - start);
+                count = (size_t)got - skip;
+                if (count > size - done) count = size - done;
+                memcpy( buf + done, data + skip, count );
+                done += count;
+            }
+            if (generation == file->generation && !file->gone)
+            {
+                file->window = window;
+                file->fill_end = start + got;
+                if ((size_t)got < want)  /* the end of the file */
+                {
+                    file->size = start + got;
+                    file->size_known = 1;
+                }
+            }
+            if (bytes > SD_CACHE_CHUNK)
+            {
+                pool->ahead_fills++;
+                pool->ahead_bytes += (unsigned long long)got;
+            }
+            sd_cache_settle( file, pool, data, bytes, slot, generation, start, got );
             if (at >= start + got) break;
+            continue;
         }
         line->used_at = ++pool->clock;
         skip = (size_t)(at - line->start);
+        if (skip >= SD_CACHE_CHUNK) ahead = 1;
         count = line->len - skip;
         if (count > size - done) count = size - done;
         memcpy( buf + done, line->data + skip, count );
         done += count;
     }
-    return (long long)done;
+    result = (long long)done;
+    if (ahead && !*fills) pool->ahead_hits++;
+out:
+    if (result > 0) file->read_end = offset + result;
+    if (!--file->busy && file->gone)
+    {
+        free( file->path );
+        free( file );
+    }
+    return result;
+}
+
+static inline long long sd_cache_read( struct sd_cache_file *file, struct sd_cache_pool *pool, long long offset,
+                                       char *buf, size_t size, sd_cache_fill_fn fill, void *ctx,
+                                       unsigned int *fills )
+{
+    return sd_cache_read_locked( file, pool, offset, buf, size, fill, ctx, fills, NULL );
 }
 
 /* FAT ignores ASCII case, repeated and trailing slashes name the same file,
@@ -403,6 +619,9 @@ static inline struct sd_cache_file *sd_cache_opened( struct sd_cache_file **list
     return file;
 }
 
+/* A file closed while a read of it has the lock let go stays in memory, out
+ * of the list, until that read comes back to it: libnx may hand the same key
+ * to the next open. */
 static inline void sd_cache_closed( struct sd_cache_file **list, struct sd_cache_pool *pool, void *key )
 {
     struct sd_cache_file **prev, *file;
@@ -412,6 +631,12 @@ static inline void sd_cache_closed( struct sd_cache_file **list, struct sd_cache
         if (file->key != key) continue;
         *prev = file->next;
         sd_cache_drop( file, pool );
+        if (file->busy)
+        {
+            file->gone = 1;
+            file->next = NULL;
+            return;
+        }
         free( file->path );
         free( file );
         return;
