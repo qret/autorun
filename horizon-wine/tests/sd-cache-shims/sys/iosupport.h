@@ -11,6 +11,7 @@ typedef struct { int device; } DIR_ITER;
 
 typedef struct
 {
+    const char *name;
     int (*open_r)( struct _reent *, void *, const char *, int, int );
     int (*close_r)( struct _reent *, void * );
     ssize_t (*read_r)( struct _reent *, void *, char *, size_t );
@@ -30,5 +31,8 @@ typedef struct
 
 extern const devoptab_t *devoptab_list[1];
 int FindDevice( const char *name );
+
+typedef struct { int device; unsigned int refcount; void *fileStruct; } __handle;
+__handle *__get_handle( int fd );
 
 #endif

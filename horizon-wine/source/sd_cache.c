@@ -13,6 +13,11 @@
  * opening, renaming or deleting a file sends what is held for it first; stat
  * and fstat add it to the size. The runtime sends everything out every 200 ms
  * and before it leaves.
+ *
+ * Reads from the card are made at an offset (fsFileRead), not at the file's
+ * position, and with the lock let go: a thread waiting for the card no longer
+ * holds up the others, and pread (runtime_platform.c) no longer goes through
+ * the seek, read and seek back that one lock had to keep together.
  */
 #include <switch.h>
 
@@ -42,8 +47,21 @@ unsigned int wine_nx_sd_stat_hits;     /* stat and lstat answered from sd_stat_c
  * a read or open of the file, a seek from its end, closing it, the timer. */
 unsigned int wine_nx_sd_flush_jump, wine_nx_sd_flush_path, wine_nx_sd_flush_end,
              wine_nx_sd_flush_close, wine_nx_sd_flush_timer;
+/* For wine_nx_sd_cache_report: what the card was asked for by size (under 64,
+ * 128 and 256 KB, and the rest), the most requests out at once, the time
+ * threads spent waiting for the cache's lock to read, and reads at an offset
+ * the FS service refused, which went the old way. */
+unsigned int wine_nx_sd_sizes[4];
+unsigned int wine_nx_sd_parallel;
+unsigned int wine_nx_sd_lock_waits;
+unsigned long long wine_nx_sd_lock_wait_ns;
+unsigned int wine_nx_sd_read_at_failed;
+static unsigned int sd_card_inflight;
 
 extern void wine_nx_runtime_trace( const char *msg );
+/* native_heap.c: a failed allocation of the cache costs only time, and must not
+ * take the heap's reserve. */
+extern void wine_nx_native_ballast_keep( int keep ) __attribute__((weak));
 /* File pages (dlls/ntdll/unix/horizon.c): a file about to change on the card
  * gives back what was read from it first, while it still holds that. Called
  * with none of the cache's locks held. */
@@ -56,6 +74,10 @@ static void sd_cache_path_changing( const char *path )
 
 static const devoptab_t *sd_cache_base;
 static devoptab_t sd_cache_device;
+static int sd_cache_index = -1;       /* the device's place in devoptab_list */
+/* libnx's own sdmc device: a file's data starts with its FsFile (fs_dev.c,
+ * fsdev_read reads with fsFileRead on it, at the offset kept beside it). */
+static int sd_cache_positional;
 static pthread_mutex_t sd_cache_mutex = PTHREAD_MUTEX_INITIALIZER;
 static struct sd_cache_file *sd_cache_files;
 static u64 sd_cache_settled_at;
@@ -65,7 +87,7 @@ static u64 sd_cache_settled_at;
  * time went from 41.7 to 39.3 s, which is not worth a request every few
  * kilobytes. The game rereads close to what it just read more than the
  * replay in tests/sd_read_cache.c does. */
-static struct sd_cache_pool sd_cache_pool = { .max = SD_CACHE_POOL_MIN, .cap = SD_CACHE_POOL_MAX };
+static struct sd_cache_pool sd_cache_pool = { .max = SD_CACHE_POOL_MIN, .cap = SD_CACHE_POOL_MAX, .run = SD_CACHE_RUN };
 static int sd_cache_off;
 static struct sd_write_buffer *sd_write_buffers;  /* under sd_cache_mutex */
 static int sd_write_hold;  /* every way of seeing a file sends held writes first */
@@ -81,15 +103,63 @@ static void sd_stat_changed( const char *path )
     else sd_stat_forget_all( &sd_stat_cache );
 }
 
+/* The read path's lock, counting how long a thread waited for it. */
+static void sd_cache_lock(void)
+{
+    u64 start;
+
+    if (!pthread_mutex_trylock( &sd_cache_mutex )) return;
+    start = armGetSystemTick();
+    pthread_mutex_lock( &sd_cache_mutex );
+    __atomic_add_fetch( &wine_nx_sd_lock_waits, 1, __ATOMIC_RELAXED );
+    __atomic_add_fetch( &wine_nx_sd_lock_wait_ns, armTicksToNs( armGetSystemTick() - start ), __ATOMIC_RELAXED );
+}
+
+static void sd_cache_lock_again( void *ctx )
+{
+    (void)ctx;
+    sd_cache_lock();
+}
+
+static void sd_cache_let_go( void *ctx )
+{
+    (void)ctx;
+    pthread_mutex_unlock( &sd_cache_mutex );
+}
+
+/* Let go of the lock while a fill is out to the card. */
+static const struct sd_cache_lock sd_cache_fill_unlocked = { sd_cache_let_go, sd_cache_lock_again, NULL };
+
 struct sd_cache_fill_ctx
 {
     struct _reent *r;
     void *fd;
 };
 
+static u64 sd_card_begin(void)
+{
+    unsigned int out = __atomic_add_fetch( &sd_card_inflight, 1, __ATOMIC_RELAXED );
+    unsigned int most = __atomic_load_n( &wine_nx_sd_parallel, __ATOMIC_RELAXED );
+
+    while (out > most && !__atomic_compare_exchange_n( &wine_nx_sd_parallel, &most, out, 0,
+                                                       __ATOMIC_RELAXED, __ATOMIC_RELAXED )) {}
+    return armGetSystemTick();
+}
+
+static void sd_card_end( u64 start, long long ret, size_t len )
+{
+    unsigned int size = len < 64 * 1024 ? 0 : len < 128 * 1024 ? 1 : len < 256 * 1024 ? 2 : 3;
+
+    __atomic_sub_fetch( &sd_card_inflight, 1, __ATOMIC_RELAXED );
+    __atomic_add_fetch( &wine_nx_sd_reads, 1, __ATOMIC_RELAXED );
+    __atomic_add_fetch( &wine_nx_sd_sizes[size], 1, __ATOMIC_RELAXED );
+    __atomic_add_fetch( &wine_nx_sd_read_ns, armTicksToNs( armGetSystemTick() - start ), __ATOMIC_RELAXED );
+    if (ret > 0) __atomic_add_fetch( &wine_nx_sd_bytes, (unsigned long long)ret, __ATOMIC_RELAXED );
+}
+
 static ssize_t sd_cache_base_read( struct _reent *r, void *fd, char *ptr, size_t len )
 {
-    u64 start = armGetSystemTick();
+    u64 start = sd_card_begin();
     ssize_t ret = sd_cache_base->read_r( r, fd, ptr, len );
 
     if (ret < 0 && r->_errno == EIO && sd_cache_base->seek_r && sd_cache_base->fstat_r)
@@ -104,9 +174,36 @@ static ssize_t sd_cache_base_read( struct _reent *r, void *fd, char *ptr, size_t
             r->_errno = error;
     }
 
-    __atomic_add_fetch( &wine_nx_sd_reads, 1, __ATOMIC_RELAXED );
-    __atomic_add_fetch( &wine_nx_sd_read_ns, armTicksToNs( armGetSystemTick() - start ), __ATOMIC_RELAXED );
-    if (ret > 0) __atomic_add_fetch( &wine_nx_sd_bytes, (unsigned long long)ret, __ATOMIC_RELAXED );
+    sd_card_end( start, ret, len );
+    return ret;
+}
+
+/* Read size bytes at offset, leaving the file position where it was. One
+ * request at an offset needs no lock: libnx sends it on whichever of its
+ * sessions to the FS service is free. A refusal (a buffer the service cannot
+ * map, a read past the end that libnx turns into 0) goes libnx's own way, at a
+ * seek to offset, for its handling and its errno. */
+static long long sd_cache_card_read_at( struct _reent *r, void *fd, long long offset, char *buf, size_t size )
+{
+    long long ret;
+    off_t saved;
+    int error;
+
+    if (sd_cache_positional)
+    {
+        u64 start = sd_card_begin(), out = 0;
+        Result rc = fsFileRead( (FsFile *)fd, offset, buf, size, FsReadOption_None, &out );
+
+        sd_card_end( start, R_SUCCEEDED( rc ) ? (long long)out : -1, size );
+        if (R_SUCCEEDED( rc )) return (long long)out;
+        __atomic_add_fetch( &wine_nx_sd_read_at_failed, 1, __ATOMIC_RELAXED );
+    }
+    if ((saved = sd_cache_base->seek_r( r, fd, 0, SEEK_CUR )) == -1) return -1;
+    if (sd_cache_base->seek_r( r, fd, offset, SEEK_SET ) == -1) return -1;
+    ret = sd_cache_base_read( r, fd, buf, size );
+    error = r->_errno;
+    sd_cache_base->seek_r( r, fd, saved, SEEK_SET );
+    r->_errno = error;
     return ret;
 }
 
@@ -131,7 +228,7 @@ static unsigned int sd_cache_room(void)
     unsigned int used;
 
     pthread_mutex_lock( &sd_cache_mutex );
-    used = sd_cache_pool.used;
+    used = sd_cache_pool.used + sd_cache_pool.flying;
     pthread_mutex_unlock( &sd_cache_mutex );
     room = free_mb + (((unsigned long long)used * SD_CACHE_CHUNK) >> 20);
 
@@ -183,17 +280,42 @@ unsigned int wine_nx_sd_cache_mb(void)
     unsigned int used;
 
     pthread_mutex_lock( &sd_cache_mutex );
-    used = sd_cache_pool.used;
+    used = sd_cache_pool.used + sd_cache_pool.flying;
     pthread_mutex_unlock( &sd_cache_mutex );
     return (unsigned int)(((unsigned long long)used * SD_CACHE_CHUNK) >> 20);
+}
+
+/* For the runtime's [PROGRESS] line: card requests by size, the most out at
+ * once, waits for the lock to read, and reading ahead -- fills of more than a
+ * chunk, what they brought, and reads they answered with no request. */
+void wine_nx_sd_cache_report( char *buffer, size_t size )
+{
+    unsigned int fills, hits, failed = __atomic_load_n( &wine_nx_sd_read_at_failed, __ATOMIC_RELAXED );
+    unsigned long long bytes;
+
+    pthread_mutex_lock( &sd_cache_mutex );
+    fills = sd_cache_pool.ahead_fills;
+    bytes = sd_cache_pool.ahead_bytes;
+    hits = sd_cache_pool.ahead_hits;
+    pthread_mutex_unlock( &sd_cache_mutex );
+    snprintf( buffer, size, " sd_sizes=%u/%u/%u/%u sd_parallel=%u sd_lock_waits=%u sd_lock_ms=%llu "
+              "ahead_fills=%u ahead_mb=%llu ahead_hits=%u",
+              __atomic_load_n( &wine_nx_sd_sizes[0], __ATOMIC_RELAXED ),
+              __atomic_load_n( &wine_nx_sd_sizes[1], __ATOMIC_RELAXED ),
+              __atomic_load_n( &wine_nx_sd_sizes[2], __ATOMIC_RELAXED ),
+              __atomic_load_n( &wine_nx_sd_sizes[3], __ATOMIC_RELAXED ),
+              __atomic_load_n( &wine_nx_sd_parallel, __ATOMIC_RELAXED ),
+              __atomic_load_n( &wine_nx_sd_lock_waits, __ATOMIC_RELAXED ),
+              __atomic_load_n( &wine_nx_sd_lock_wait_ns, __ATOMIC_RELAXED ) / 1000000, fills, bytes >> 20, hits );
+    if (failed && strlen( buffer ) + 32 < size)
+        snprintf( buffer + strlen( buffer ), size - strlen( buffer ), " sd_at_failed=%u", failed );
 }
 
 static long long sd_cache_fill( void *ctx, long long offset, char *buf, size_t size )
 {
     struct sd_cache_fill_ctx *fill = ctx;
 
-    if (sd_cache_base->seek_r( fill->r, fill->fd, offset, SEEK_SET ) == -1) return -1;
-    return sd_cache_base_read( fill->r, fill->fd, buf, size );
+    return sd_cache_card_read_at( fill->r, fill->fd, offset, buf, size );
 }
 
 static ssize_t sd_cache_base_write( struct _reent *r, void *fd, const char *ptr, size_t len )
@@ -388,6 +510,7 @@ static int sd_cache_open( struct _reent *r, void *fd, const char *path, int flag
         struct sd_cache_file *other;
 
         file->append = !!(flags & O_APPEND);
+        file->write_only = (flags & O_ACCMODE) == O_WRONLY;
         /* Held writes stay one file's own business only while nothing else has
          * the path open: another open reads and writes at positions of its own.
          * Settled here, as a check on every write cost the main thread of
@@ -432,21 +555,25 @@ static int sd_cache_close( struct _reent *r, void *fd )
  * hands a program half of what it wanted with nothing to say so. Halo reports
  * that one of its files is missing or corrupted and never says which, so a card
  * that answers a request with less than it holds has to be visible. */
-static void sd_cache_report_short_read( struct _reent *r, void *fd, long long got, size_t len )
+static void sd_cache_report_short_read( struct _reent *r, void *fd, long long got, size_t len, long long offset )
 {
     static unsigned int reported;
     const struct sd_cache_file *file;
-    int failure = errno;
-    off_t at, end;
+    int failure = r->_errno;
+    long long at, end;
+    struct stat st;
     char message[384];
 
     if (reported >= 16) return;
     /* A file the program never opened for reading is the runtime's own stdout
      * or stderr, and refusing to read it is not the card holding data back. */
     if (got < 0 && (failure == EBADF || failure == EACCES || failure == EPERM)) return;
-    if ((at = sd_cache_base->seek_r( r, fd, 0, SEEK_CUR )) == -1) return;
-    if ((end = sd_cache_base->seek_r( r, fd, 0, SEEK_END )) == -1) return;
-    sd_cache_base->seek_r( r, fd, at, SEEK_SET );
+    /* Where the read ended: past offset for a read at one, else the position. */
+    if (offset >= 0) at = offset + (got > 0 ? got : 0);
+    else if ((at = sd_cache_base->seek_r( r, fd, 0, SEEK_CUR )) == -1) return;
+    if (sd_cache_base->fstat_r( r, fd, &st ) == -1) return;
+    end = (long long)st.st_size;
+    r->_errno = failure;
     /* The file really ending there is a short read of its own. */
     if (got >= 0 && (long long)at >= (long long)end) return;
     reported++;
@@ -454,45 +581,77 @@ static void sd_cache_report_short_read( struct _reent *r, void *fd, long long go
     file = sd_cache_find( sd_cache_files, fd );
     snprintf( message, sizeof(message), "[FS] %s gave %lld of %u bytes, at %lld of %lld",
               file && file->path ? file->path : "a file on the card", got, (unsigned int)len,
-              (long long)at - (got > 0 ? got : 0), (long long)end );
+              at - (got > 0 ? got : 0), end );
     pthread_mutex_unlock( &sd_cache_mutex );
     wine_nx_runtime_trace( message );
 }
 
-static ssize_t sd_cache_read_file( struct _reent *r, void *fd, char *ptr, size_t len )
+/* The cached file for fd that a read may use, or NULL. Called with the lock held. */
+static struct sd_cache_file *sd_cache_readable( void *fd )
+{
+    struct sd_cache_file *file;
+
+    if (sd_cache_off || !(file = sd_cache_find( sd_cache_files, fd ))) return NULL;
+    return file->cacheable && !file->write_only ? file : NULL;
+}
+
+/* Read len bytes into ptr at offset, or at the file position with offset -1,
+ * which then moves past them as it does for a plain read.
+ *
+ * Reads smaller than SD_CACHE_DIRECT go through the cache, and so do larger
+ * ones, up to a run, that carry on where the last read of the file ended:
+ * Mewgenics reads its archive 64 KB at a time, one request each, and those
+ * now come from fills of up to 512 KB. Other large reads go straight to the
+ * card. */
+static ssize_t sd_cache_read_at( struct _reent *r, void *fd, char *ptr, size_t len, long long offset )
 {
     struct sd_cache_fill_ctx ctx = { r, fd };
     struct sd_cache_file *file;
     unsigned int fills = 0;
-    long long got = SD_CACHE_BYPASS;
-    char *copy;
-    off_t pos;
+    long long got = SD_CACHE_BYPASS, pos = offset;
+    int positioned = offset >= 0, cached = 0;
+    char *copy = NULL;
 
     /* The bytes asked for may be held, in this file or another open of it. */
     if (__atomic_load_n( &sd_write_buffers, __ATOMIC_RELAXED ))
     {
-        pthread_mutex_lock( &sd_cache_mutex );
+        sd_cache_lock();
         sd_cache_flush_for_read_locked( r, fd );
         pthread_mutex_unlock( &sd_cache_mutex );
     }
-    if (!len || len >= SD_CACHE_DIRECT || !(copy = malloc( len )))
-    {
-        ssize_t direct = sd_cache_base_read( r, fd, ptr, len );
+    if (!len) return positioned ? 0 : sd_cache_base_read( r, fd, ptr, len );
 
-        if (len && (size_t)direct != len) sd_cache_report_short_read( r, fd, direct, len );
-        return direct;
-    }
-
-    if (!sd_cache_off) sd_cache_resize();
-    pthread_mutex_lock( &sd_cache_mutex );
-    if (!sd_cache_off && (file = sd_cache_find( sd_cache_files, fd )) && file->cacheable &&
-        (pos = sd_cache_base->seek_r( r, fd, 0, SEEK_CUR )) != -1)
+    /* The cache's memory, the copy included, costs only time if it is not there. */
+    if (wine_nx_native_ballast_keep) wine_nx_native_ballast_keep( 1 );
+    if (!sd_cache_off && (len >= SD_CACHE_DIRECT || (copy = malloc( len ))))
     {
-        got = sd_cache_read( file, &sd_cache_pool, pos, copy, len, sd_cache_fill, &ctx, &fills );
-        /* The file position ends after the bytes returned, as for a plain read. */
-        sd_cache_base->seek_r( r, fd, got >= 0 ? pos + got : pos, SEEK_SET );
+        if (copy) sd_cache_resize();
+        sd_cache_lock();
+        if ((file = sd_cache_readable( fd )) &&
+            (positioned || (pos = sd_cache_base->seek_r( r, fd, 0, SEEK_CUR )) != -1))
+        {
+            if (copy) cached = 1;
+            else if (len < sd_cache_most( &sd_cache_pool ) && pos && pos == file->read_end) cached = 1;
+            else file->read_end = pos + (long long)len;
+        }
+        if (cached && !copy)
+        {
+            /* Not under the lock: the heap may have to give memory back first. */
+            pthread_mutex_unlock( &sd_cache_mutex );
+            copy = malloc( len );
+            sd_cache_lock();
+            if (!copy || !(file = sd_cache_readable( fd ))) cached = 0;
+        }
+        if (cached)
+        {
+            got = sd_cache_read_locked( file, &sd_cache_pool, pos, copy, len, sd_cache_fill, &ctx, &fills,
+                                        sd_cache_positional ? &sd_cache_fill_unlocked : NULL );
+            /* The file position ends after the bytes returned, as for a plain read. */
+            if (!positioned) sd_cache_base->seek_r( r, fd, got >= 0 ? pos + got : pos, SEEK_SET );
+        }
+        pthread_mutex_unlock( &sd_cache_mutex );
     }
-    pthread_mutex_unlock( &sd_cache_mutex );
+    if (wine_nx_native_ballast_keep) wine_nx_native_ballast_keep( 0 );
 
     if (got >= 0)
     {
@@ -502,13 +661,46 @@ static ssize_t sd_cache_read_file( struct _reent *r, void *fd, char *ptr, size_t
     free( copy );
     if (got == SD_CACHE_BYPASS)
     {
-        ssize_t direct = sd_cache_base_read( r, fd, ptr, len );
+        long long direct = positioned ? sd_cache_card_read_at( r, fd, offset, ptr, len )
+                                      : sd_cache_base_read( r, fd, ptr, len );
 
-        if ((size_t)direct != len) sd_cache_report_short_read( r, fd, direct, len );
-        return direct;
+        if (direct != (long long)len) sd_cache_report_short_read( r, fd, direct, len, offset );
+        return (ssize_t)direct;
     }
-    if ((size_t)got != len) sd_cache_report_short_read( r, fd, got, len );
+    if ((size_t)got != len) sd_cache_report_short_read( r, fd, got, len, offset );
     return (ssize_t)got;  /* -1 keeps the errno of the failed request */
+}
+
+static ssize_t sd_cache_read_file( struct _reent *r, void *fd, char *ptr, size_t len )
+{
+    return sd_cache_read_at( r, fd, ptr, len, -1 );
+}
+
+/* pread on the card (runtime_platform.c): a read at an offset, which leaves
+ * the file position alone and needs neither the seeks around it nor the lock
+ * every positioned read in the process used to take. Returns -2 for a
+ * descriptor that is not a file on the card, for pread to read as before. */
+ssize_t wine_nx_sd_cache_pread( int fd, void *buffer, size_t size, long long offset )
+{
+    __handle *handle;
+    size_t total = 0;
+
+    if (!sd_cache_base || !sd_cache_positional || offset < 0) return -2;
+    if (!(handle = __get_handle( fd )) || (int)handle->device != sd_cache_index || !handle->fileStruct) return -2;
+    while (total < size)
+    {
+        ssize_t ret = sd_cache_read_at( _REENT, handle->fileStruct, (char *)buffer + total, size - total,
+                                        offset + (long long)total );
+
+        if (ret > 0)
+        {
+            total += (size_t)ret;
+            continue;
+        }
+        if (!ret) break;
+        return total ? (ssize_t)total : -1;
+    }
+    return (ssize_t)total;
 }
 
 /* A write makes what the cache holds for that path out of date. Every write on
@@ -821,6 +1013,8 @@ int wine_nx_sd_cache_install(void)
 
     if (device < 0 || !devoptab_list[device] || sd_cache_base) return 0;
     sd_cache_base = devoptab_list[device];
+    sd_cache_index = device;
+    sd_cache_positional = sd_cache_base->name && !strcmp( sd_cache_base->name, "sdmc" ) && sd_cache_base->seek_r;
     sd_cache_device = *sd_cache_base;
     sd_cache_device.open_r = sd_cache_open;
     sd_cache_device.close_r = sd_cache_close;
@@ -844,5 +1038,5 @@ int wine_nx_sd_cache_install(void)
     if (sd_cache_base->unlink_r) sd_cache_device.unlink_r = sd_cache_unlink;
     if (sd_cache_base->ftruncate_r) sd_cache_device.ftruncate_r = sd_cache_ftruncate;
     devoptab_list[device] = &sd_cache_device;
-    return 1;
+    return sd_cache_positional ? 2 : 1;
 }
