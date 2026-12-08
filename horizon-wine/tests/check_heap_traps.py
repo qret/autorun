@@ -54,6 +54,7 @@ from pathlib import Path
 import os
 import re
 import subprocess
+from concurrent.futures import ThreadPoolExecutor
 import sys
 import tempfile
 
@@ -1541,9 +1542,18 @@ with tempfile.TemporaryDirectory() as temp:
     if rc != 0:
         sys.exit(f'FAIL: the heap traps test does not pass ({rc})')
     caught = 0
-    for i, (what, old, new) in enumerate(mutants):
+    # Mutants build and run side by side, each its own files; read back in order.
+    pool = ThreadPoolExecutor(int(os.environ.get('CHECK_JOBS') or os.cpu_count() or 4))
+    for what, old, new in mutants:
         assert region.count(old) == 1, f'mutant "{what}": {old!r} is not in heap.c once'
-        rc, out = run(build_source(region.replace(old, new)), f'mutant{i}')
+    for what, old, new in header_mutants:
+        assert header.count(old) == 1, f'mutant "{what}": {old!r} is not in horizon_heap_traps.h once'
+    runs = [pool.submit(run, build_source(region.replace(old, new)), f'mutant{i}')
+            for i, (what, old, new) in enumerate(mutants)]
+    header_runs = [pool.submit(run, build_source(region, header.replace(old, new)), f'header_mutant{i}')
+                   for i, (what, old, new) in enumerate(header_mutants)]
+    for i, (what, old, new) in enumerate(mutants):
+        rc, out = runs[i].result()
         if rc == 'build':
             sys.exit(f'FAIL: mutant "{what}" does not build:\n{out}')
         if rc == 0:
@@ -1555,8 +1565,7 @@ with tempfile.TemporaryDirectory() as temp:
                        f'exit {rc}')
             print(f'caught: {what} -- {why.strip()[:150]}')
     for i, (what, old, new) in enumerate(header_mutants):
-        assert header.count(old) == 1, f'mutant "{what}": {old!r} is not in horizon_heap_traps.h once'
-        rc, out = run(build_source(region, header.replace(old, new)), f'header_mutant{i}')
+        rc, out = header_runs[i].result()
         if rc == 'build':
             sys.exit(f'FAIL: mutant "{what}" does not build:\n{out}')
         if rc == 0:
@@ -1568,6 +1577,7 @@ with tempfile.TemporaryDirectory() as temp:
                         or '[HEAPTRAP] line' in line), f'exit {rc}')
             print(f'caught: {what} -- {why.strip()[:150]}')
     print(f'mutants caught: {caught} of {len(mutants) + len(header_mutants)}')
+    pool.shutdown()
     if caught != len(mutants) + len(header_mutants):
         sys.exit('FAIL: a mutant passed')
 print('PASS heap traps')

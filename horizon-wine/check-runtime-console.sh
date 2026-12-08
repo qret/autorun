@@ -7,172 +7,190 @@ root="$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)"
 build="$(mktemp -d "${TMPDIR:-/tmp}/wine-nx-console.XXXXXX")"
 trap 'rm -rf "$build"' EXIT HUP INT TERM
 flags="-std=gnu11 -Wall -Wextra -Werror -fsanitize=address,undefined -fno-omit-frame-pointer"
-"${CC:-clang}" $flags "$root/horizon-wine/tests/std_stream_lines.c" -o "$build/std_stream_lines"
-"$build/std_stream_lines"
-"${CC:-clang}" $flags -I"$root/include" "$root/horizon-wine/tests/horizon_file_access.c" -o "$build/file_access"
-"$build/file_access"
-"${CC:-clang}" $flags "$root/horizon-wine/tests/pointer_cursor.c" -o "$build/pointer_cursor"
-"$build/pointer_cursor"
-"${CC:-clang}" $flags "$root/horizon-wine/tests/horizon_message_queue.c" -o "$build/message_queue"
-"$build/message_queue"
-"${CC:-clang}" $flags "$root/horizon-wine/tests/horizon_win_timers.c" -o "$build/win_timers"
-"$build/win_timers"
-"${CC:-clang}" $flags "$root/horizon-wine/tests/horizon_msg_queue.c" -o "$build/msg_queue"
-"$build/msg_queue"
-"${CC:-clang}" $flags "$root/horizon-wine/tests/horizon_clipboard.c" -o "$build/clipboard"
-"$build/clipboard"
-"${CC:-clang}" $flags "$root/horizon-wine/tests/launcher_list.c" -o "$build/launcher_list"
-"$build/launcher_list"
-"${CC:-clang}" $flags "$root/horizon-wine/tests/launcher_settings.c" -o "$build/launcher_settings"
-"$build/launcher_settings"
-"${CC:-clang}" $flags "$root/horizon-wine/tests/launcher_pe.c" -o "$build/launcher_pe"
-"$build/launcher_pe"
-"${CC:-clang}" $flags "$root/horizon-wine/tests/sd_read_cache.c" -o "$build/sd_read_cache"
-"${CC:-clang}" $flags "$root/horizon-wine/tests/sd_write_buffer.c" -o "$build/sd_write_buffer"
-"${CC:-clang}" $flags "$root/horizon-wine/tests/sd_stat_cache.c" -o "$build/sd_stat_cache"
-"$build/sd_stat_cache"
-"$build/sd_write_buffer"
-"$build/sd_read_cache"
+jobs="${JOBS:-$(nproc 2>/dev/null || echo 4)}"
+# Tests that build their mutants side by side (CHECK_JOBS) take few at a time here:
+# with every core busy already, more only fill the memory.
+CHECK_JOBS="${CHECK_JOBS:-2}"
+export CHECK_JOBS
+
+# Every step is a job of its own (a test, or a test built and then run), with a
+# TMPDIR of its own; they run side by side, JOBS at once (JOBS=1: one by one), and
+# their output is printed in this order once all are done.
+: > "$build/jobs"
+job() { printf '%s\n' "$1" >> "$build/jobs"; }
+# A race whose mutants are caught only when threads meet in time runs alone,
+# after the rest: under a full machine a mutant there once lived (check_sync_lock).
+alone() { printf '#alone %s\n' "$1" >> "$build/jobs"; }
+
+job '"${CC:-clang}" $flags "$root/horizon-wine/tests/std_stream_lines.c" -o "$build/std_stream_lines" && "$build/std_stream_lines"'
+job '"${CC:-clang}" $flags -I"$root/include" "$root/horizon-wine/tests/horizon_file_access.c" -o "$build/file_access" && "$build/file_access"'
+job '"${CC:-clang}" $flags "$root/horizon-wine/tests/pointer_cursor.c" -o "$build/pointer_cursor" && "$build/pointer_cursor"'
+job '"${CC:-clang}" $flags "$root/horizon-wine/tests/horizon_message_queue.c" -o "$build/message_queue" && "$build/message_queue"'
+job '"${CC:-clang}" $flags "$root/horizon-wine/tests/horizon_win_timers.c" -o "$build/win_timers" && "$build/win_timers"'
+job '"${CC:-clang}" $flags "$root/horizon-wine/tests/horizon_msg_queue.c" -o "$build/msg_queue" && "$build/msg_queue"'
+job '"${CC:-clang}" $flags "$root/horizon-wine/tests/horizon_clipboard.c" -o "$build/clipboard" && "$build/clipboard"'
+job '"${CC:-clang}" $flags "$root/horizon-wine/tests/launcher_list.c" -o "$build/launcher_list" && "$build/launcher_list"'
+job '"${CC:-clang}" $flags "$root/horizon-wine/tests/launcher_settings.c" -o "$build/launcher_settings" && "$build/launcher_settings"'
+job '"${CC:-clang}" $flags "$root/horizon-wine/tests/launcher_pe.c" -o "$build/launcher_pe" && "$build/launcher_pe"'
+job '"${CC:-clang}" $flags "$root/horizon-wine/tests/sd_read_cache.c" -o "$build/sd_read_cache" && "$build/sd_read_cache"'
+job '"${CC:-clang}" $flags "$root/horizon-wine/tests/sd_write_buffer.c" -o "$build/sd_write_buffer" && "$build/sd_write_buffer"'
+job '"${CC:-clang}" $flags "$root/horizon-wine/tests/sd_stat_cache.c" -o "$build/sd_stat_cache" && "$build/sd_stat_cache"'
 # The device itself (sd_cache.c) over a card in memory; glibc's mallinfo is
 # deprecated and its fields are int, where libnx's are not.
-"${CC:-clang}" $flags -pthread -Wno-deprecated-declarations -Wno-sign-compare -I"$root/horizon-wine/tests/sd-cache-shims" \
-    "$root/horizon-wine/tests/sd_cache_device.c" -o "$build/sd_cache_device"
-"$build/sd_cache_device"
-"${CC:-clang}" $flags "$root/horizon-wine/tests/box64_code_arena.c" -o "$build/box64_code_arena"
-"$build/box64_code_arena"
-"${CC:-clang}" $flags "$root/horizon-wine/tests/horizon_registry.c" -o "$build/registry"
-"$build/registry"
-"${CC:-clang}" $flags "$root/horizon-wine/tests/registry_paths.c" -o "$build/registry_paths"
-"$build/registry_paths"
-"${CC:-clang}" $flags "$root/horizon-wine/tests/horizon_read_redirect.c" -o "$build/read_redirect"
-"$build/read_redirect"
-"${CC:-clang}" $flags "$root/horizon-wine/tests/horizon_object_dirs.c" -o "$build/object_dirs"
-"$build/object_dirs"
-"${CC:-clang}" $flags "$root/horizon-wine/tests/horizon_cdrom.c" -o "$build/cdrom"
-"$build/cdrom"
-python3 "$root/horizon-wine/tests/check_cdrom.py"
-python3 "$root/horizon-wine/tests/check_list_touch.py"
-TMPDIR="$build" python3 "$root/horizon-wine/tests/check_sdl_hints.py"
-TMPDIR="$build" python3 "$root/horizon-wine/tests/check_early_log.py"
-TMPDIR="$build" python3 "$root/horizon-wine/tests/check_hid_gamepad.py"
-TMPDIR="$build" python3 "$root/horizon-wine/tests/check_screen_map.py"
-TMPDIR="$build" python3 "$root/horizon-wine/tests/check_startup_show.py"
-python3 "$root/horizon-wine/tests/check_gpu_cache.py"
-python3 "$root/horizon-wine/tests/check_forwarder_restart.py"
-TMPDIR="$build" python3 "$root/horizon-wine/tests/check_generals.py"
-TMPDIR="$build" python3 "$root/horizon-wine/tests/check_dxhr.py"
-TMPDIR="$build" python3 "$root/horizon-wine/tests/check_mewgenics.py"
-TMPDIR="$build" python3 "$root/horizon-wine/tests/check_prince_resolution.py"
-TMPDIR="$build" python3 "$root/horizon-wine/tests/check_registry_fill.py"
-TMPDIR="$build" python3 "$root/horizon-wine/tests/check_gog_script.py"
-TMPDIR="$build" python3 "$root/horizon-wine/tests/check_game_profiles.py"
-TMPDIR="$build" python3 "$root/horizon-wine/tests/check_combase_implicit_mta.py"
-TMPDIR="$build" python3 "$root/horizon-wine/tests/check_metadata_open.py"
-TMPDIR="$build" python3 "$root/horizon-wine/tests/check_file_share_writer.py"
-TMPDIR="$build" python3 "$root/horizon-wine/tests/check_commit_no_memory.py"
-TMPDIR="$build" python3 "$root/horizon-wine/tests/check_dialog_answer.py"
+job '"${CC:-clang}" $flags -pthread -Wno-deprecated-declarations -Wno-sign-compare -I"$root/horizon-wine/tests/sd-cache-shims" "$root/horizon-wine/tests/sd_cache_device.c" -o "$build/sd_cache_device" && "$build/sd_cache_device"'
+job '"${CC:-clang}" $flags "$root/horizon-wine/tests/box64_code_arena.c" -o "$build/box64_code_arena" && "$build/box64_code_arena"'
+job '"${CC:-clang}" $flags "$root/horizon-wine/tests/horizon_registry.c" -o "$build/registry" && "$build/registry"'
+job '"${CC:-clang}" $flags "$root/horizon-wine/tests/registry_paths.c" -o "$build/registry_paths" && "$build/registry_paths"'
+job '"${CC:-clang}" $flags "$root/horizon-wine/tests/horizon_read_redirect.c" -o "$build/read_redirect" && "$build/read_redirect"'
+job '"${CC:-clang}" $flags "$root/horizon-wine/tests/horizon_object_dirs.c" -o "$build/object_dirs" && "$build/object_dirs"'
+job '"${CC:-clang}" $flags "$root/horizon-wine/tests/horizon_cdrom.c" -o "$build/cdrom" && "$build/cdrom"'
+job 'python3 "$root/horizon-wine/tests/check_cdrom.py"'
+job 'python3 "$root/horizon-wine/tests/check_list_touch.py"'
+job 'TMPDIR="$build" python3 "$root/horizon-wine/tests/check_sdl_hints.py"'
+job 'TMPDIR="$build" python3 "$root/horizon-wine/tests/check_early_log.py"'
+job 'TMPDIR="$build" python3 "$root/horizon-wine/tests/check_hid_gamepad.py"'
+job 'TMPDIR="$build" python3 "$root/horizon-wine/tests/check_screen_map.py"'
+job 'TMPDIR="$build" python3 "$root/horizon-wine/tests/check_startup_show.py"'
+job 'python3 "$root/horizon-wine/tests/check_gpu_cache.py"'
+job 'python3 "$root/horizon-wine/tests/check_forwarder_restart.py"'
+job 'TMPDIR="$build" python3 "$root/horizon-wine/tests/check_generals.py"'
+job 'TMPDIR="$build" python3 "$root/horizon-wine/tests/check_dxhr.py"'
+job 'TMPDIR="$build" python3 "$root/horizon-wine/tests/check_mewgenics.py"'
+job 'TMPDIR="$build" python3 "$root/horizon-wine/tests/check_prince_resolution.py"'
+job 'TMPDIR="$build" python3 "$root/horizon-wine/tests/check_registry_fill.py"'
+job 'TMPDIR="$build" python3 "$root/horizon-wine/tests/check_gog_script.py"'
+job 'TMPDIR="$build" python3 "$root/horizon-wine/tests/check_game_profiles.py"'
+job 'TMPDIR="$build" python3 "$root/horizon-wine/tests/check_combase_implicit_mta.py"'
+job 'TMPDIR="$build" python3 "$root/horizon-wine/tests/check_metadata_open.py"'
+job 'TMPDIR="$build" python3 "$root/horizon-wine/tests/check_file_share_writer.py"'
+job 'TMPDIR="$build" python3 "$root/horizon-wine/tests/check_commit_no_memory.py"'
+job 'TMPDIR="$build" python3 "$root/horizon-wine/tests/check_dialog_answer.py"'
 # Forwarders without video capture, and the ones from before updated in place;
 # the builder part needs the loader NPDM of a build ($WINE_NX_HBL_NPDM).
-TMPDIR="$build" python3 "$root/horizon-wine/tests/check_forwarder_update.py"
-TMPDIR="$build" python3 "$root/horizon-wine/tests/check_stall_watch.py"
-TMPDIR="$build" python3 "$root/horizon-wine/tests/check_crash_close.py"
-TMPDIR="$build" python3 "$root/horizon-wine/tests/check_guest_x86.py"
-TMPDIR="$build" python3 "$root/horizon-wine/tests/check_nx_edid.py"
-"${CC:-clang}" $flags "$root/horizon-wine/tests/horizon_keyboard.c" -o "$build/keyboard"
-"$build/keyboard"
-"${CC:-clang}" $flags -D__WINESRC__ -DWINE_UNIX_LIB -D_WIN64 -I"$root/include" "$root/horizon-wine/tests/horizon_completion.c" -o "$build/completion"
-"$build/completion"
-"${CC:-clang}" $flags "$root/horizon-wine/tests/horizon_free_range.c" -o "$build/free_range"
-"$build/free_range"
-python3 "$root/horizon-wine/tests/check_horizon_va_search.py"
-python3 "$root/horizon-wine/tests/check_horizon_guest_reserve.py"
-python3 "$root/horizon-wine/tests/check_horizon_reservation_transition.py"
-python3 "$root/horizon-wine/tests/check_horizon_reservation_bounds.py"
-python3 "$root/horizon-wine/tests/check_horizon_thread_tls.py"
-"${CC:-clang}" $flags -pthread -I"$root/horizon-wine/tests/horizon_virtmem" \
-    "$root/horizon-wine/tests/horizon_virtmem.c" -o "$build/virtmem"
-"$build/virtmem"
+job 'TMPDIR="$build" python3 "$root/horizon-wine/tests/check_forwarder_update.py"'
+job 'TMPDIR="$build" python3 "$root/horizon-wine/tests/check_stall_watch.py"'
+job 'TMPDIR="$build" python3 "$root/horizon-wine/tests/check_crash_close.py"'
+job 'TMPDIR="$build" python3 "$root/horizon-wine/tests/check_guest_x86.py"'
+job 'TMPDIR="$build" python3 "$root/horizon-wine/tests/check_nx_edid.py"'
+job '"${CC:-clang}" $flags "$root/horizon-wine/tests/horizon_keyboard.c" -o "$build/keyboard" && "$build/keyboard"'
+job '"${CC:-clang}" $flags -D__WINESRC__ -DWINE_UNIX_LIB -D_WIN64 -I"$root/include" "$root/horizon-wine/tests/horizon_completion.c" -o "$build/completion" && "$build/completion"'
+job '"${CC:-clang}" $flags "$root/horizon-wine/tests/horizon_free_range.c" -o "$build/free_range" && "$build/free_range"'
+job 'python3 "$root/horizon-wine/tests/check_horizon_va_search.py"'
+job 'python3 "$root/horizon-wine/tests/check_horizon_guest_reserve.py"'
+job 'python3 "$root/horizon-wine/tests/check_horizon_reservation_transition.py"'
+job 'python3 "$root/horizon-wine/tests/check_horizon_reservation_bounds.py"'
+job 'python3 "$root/horizon-wine/tests/check_horizon_thread_tls.py"'
+job '"${CC:-clang}" $flags -pthread -I"$root/horizon-wine/tests/horizon_virtmem" "$root/horizon-wine/tests/horizon_virtmem.c" -o "$build/virtmem" && "$build/virtmem"'
 # Wine's views packed above 4 GB once a program reserves a lot, and its mutants (horizon_virtmem.c)
-TMPDIR="$build" python3 "$root/horizon-wine/tests/check_va_pack.py"
-python3 "$root/horizon-wine/tests/check_commit_chunks.py"
-python3 "$root/horizon-wine/tests/check_waitable_timer.py"
-"${CC:-clang}" $flags -D__WINESRC__ -DWINE_UNIX_LIB -D_WIN64 \
-    -I"$root/horizon-wine/tests/xinput-shims" -I"$root/include" \
-    "$root/horizon-wine/tests/xinput_nx_pad.c" "$root/horizon-wine/source/input_profile.c" -lm -o "$build/xinput_pad"
-"$build/xinput_pad"
-"${CC:-clang}" $flags "$root/horizon-wine/tests/thread_profile.c" -o "$build/thread_profile"
-"$build/thread_profile"
-python3 "$root/horizon-wine/tests/check_core_affinity.py"
-"${CC:-clang}" $flags -I"$root/horizon-wine/source" "$root/horizon-wine/tests/core_spread.c" -o "$build/core_spread"
-"$build/core_spread"
-TMPDIR="$build" python3 "$root/horizon-wine/tests/check_core_spread.py"
+job 'TMPDIR="$build" python3 "$root/horizon-wine/tests/check_va_pack.py"'
+job 'python3 "$root/horizon-wine/tests/check_commit_chunks.py"'
+job 'python3 "$root/horizon-wine/tests/check_waitable_timer.py"'
+job '"${CC:-clang}" $flags -D__WINESRC__ -DWINE_UNIX_LIB -D_WIN64 -I"$root/horizon-wine/tests/xinput-shims" -I"$root/include" "$root/horizon-wine/tests/xinput_nx_pad.c" "$root/horizon-wine/source/input_profile.c" -lm -o "$build/xinput_pad" && "$build/xinput_pad"'
+job '"${CC:-clang}" $flags "$root/horizon-wine/tests/thread_profile.c" -o "$build/thread_profile" && "$build/thread_profile"'
+job 'python3 "$root/horizon-wine/tests/check_core_affinity.py"'
+job '"${CC:-clang}" $flags -I"$root/horizon-wine/source" "$root/horizon-wine/tests/core_spread.c" -o "$build/core_spread" && "$build/core_spread"'
+job 'TMPDIR="$build" python3 "$root/horizon-wine/tests/check_core_spread.py"'
 # Where a thread runs ([THREADS] @ideal[seen]), the kernel's count by core.
-TMPDIR="$build" python3 "$root/horizon-wine/tests/check_thread_cores.py"
-TMPDIR="$build" python3 "$root/horizon-wine/tests/check_shader_affinity.py"
+job 'TMPDIR="$build" python3 "$root/horizon-wine/tests/check_thread_cores.py"'
+job 'TMPDIR="$build" python3 "$root/horizon-wine/tests/check_shader_affinity.py"'
 # [SYNC] lock, the lock boost and the processor number (horizon_sync_lock.h).
-"${CC:-clang}" $flags -pthread "$root/horizon-wine/tests/sync_lock.c" -o "$build/sync_lock"
-"$build/sync_lock"
-TMPDIR="$build" python3 "$root/horizon-wine/tests/check_sync_lock.py"
+job '"${CC:-clang}" $flags -pthread "$root/horizon-wine/tests/sync_lock.c" -o "$build/sync_lock" && "$build/sync_lock"'
+alone 'TMPDIR="$build" python3 "$root/horizon-wine/tests/check_sync_lock.py"'
 # Targeted wakes with Standard sync and [SYNC] wakes (horizon.c, thread_profile.c).
-TMPDIR="$build" python3 "$root/horizon-wine/tests/check_sync_wakes.py"
-"${CC:-clang}" $flags "$root/horizon-wine/tests/box64_options.c" -o "$build/box64_options"
-"$build/box64_options"
-"${CC:-clang}" $flags "$root/horizon-wine/tests/fex_options.c" -o "$build/fex_options"
-"$build/fex_options"
-"${CC:-clang}" $flags "$root/horizon-wine/tests/horizon_pool.c" -o "$build/horizon_pool"
-python3 "$root/horizon-wine/tests/check_horizon_backings.py"
-"$build/horizon_pool"
-python3 "$root/horizon-wine/tests/check_horizon_backings.py"
-python3 "$root/horizon-wine/tests/check_horizon_refused_sources.py"
-"${CC:-clang}" $flags -pthread "$root/horizon-wine/tests/horizon_memfile.c" -o "$build/horizon_memfile"
-"$build/horizon_memfile"
-"${CC:-clang}" $flags -pthread "$root/horizon-wine/tests/horizon_memfile_pieces.c" -o "$build/horizon_memfile_pieces"
-"$build/horizon_memfile_pieces"
-python3 "$root/horizon-wine/tests/check_horizon_sections.py"
-python3 "$root/horizon-wine/tests/check_horizon_image_info.py"
-python3 "$root/horizon-wine/tests/check_image_refusals.py"
-python3 "$root/horizon-wine/tests/check_exception_fault_lines.py"
-TMPDIR="$build" python3 "$root/horizon-wine/tests/check_exception_dump_guard.py"
+job 'TMPDIR="$build" python3 "$root/horizon-wine/tests/check_sync_wakes.py"'
+job '"${CC:-clang}" $flags "$root/horizon-wine/tests/box64_options.c" -o "$build/box64_options" && "$build/box64_options"'
+job '"${CC:-clang}" $flags "$root/horizon-wine/tests/fex_options.c" -o "$build/fex_options" && "$build/fex_options"'
+job '"${CC:-clang}" $flags "$root/horizon-wine/tests/horizon_pool.c" -o "$build/horizon_pool" && "$build/horizon_pool"'
+job 'python3 "$root/horizon-wine/tests/check_horizon_backings.py"'
+job 'python3 "$root/horizon-wine/tests/check_horizon_backings.py"'
+job 'python3 "$root/horizon-wine/tests/check_horizon_refused_sources.py"'
+job '"${CC:-clang}" $flags -pthread "$root/horizon-wine/tests/horizon_memfile.c" -o "$build/horizon_memfile" && "$build/horizon_memfile"'
+job '"${CC:-clang}" $flags -pthread "$root/horizon-wine/tests/horizon_memfile_pieces.c" -o "$build/horizon_memfile_pieces" && "$build/horizon_memfile_pieces"'
+job 'python3 "$root/horizon-wine/tests/check_horizon_sections.py"'
+job 'python3 "$root/horizon-wine/tests/check_horizon_image_info.py"'
+job 'python3 "$root/horizon-wine/tests/check_image_refusals.py"'
+job 'python3 "$root/horizon-wine/tests/check_exception_fault_lines.py"'
+job 'TMPDIR="$build" python3 "$root/horizon-wine/tests/check_exception_dump_guard.py"'
 # An old kernel's switch inside the exception entry spoils v0-v7 and v16-v31 at few places (fex_context.S)
-TMPDIR="$build" python3 "$root/horizon-wine/tests/check_exception_fpu_window.py"
+job 'TMPDIR="$build" python3 "$root/horizon-wine/tests/check_exception_fpu_window.py"'
 # The registers of the fault a program ends on, past the probes of new threads' stacks (horizon.c)
-TMPDIR="$build" python3 "$root/horizon-wine/tests/check_fault_registers.py"
+job 'TMPDIR="$build" python3 "$root/horizon-wine/tests/check_fault_registers.py"'
 # A context handed out with an exception and continued as it was keeps its vector registers ([XMMGUARD], horizon.c)
-TMPDIR="$build" python3 "$root/horizon-wine/tests/check_xmm_guard.py"
+job 'TMPDIR="$build" python3 "$root/horizon-wine/tests/check_xmm_guard.py"'
 # Mewgenics' growth factor counted in integers in its image, every proven place or none (horizon_game_fix.h)
-TMPDIR="$build" python3 "$root/horizon-wine/tests/check_game_fix.py"
-python3 "$root/horizon-wine/tests/check_dll_open_paths.py"
-python3 "$root/horizon-wine/tests/check_memory_status.py"
-python3 "$root/horizon-wine/tests/check_memuse.py"
-TMPDIR="$build" python3 "$root/horizon-wine/tests/check_native_heap.py"
+job 'TMPDIR="$build" python3 "$root/horizon-wine/tests/check_game_fix.py"'
+job 'python3 "$root/horizon-wine/tests/check_dll_open_paths.py"'
+job 'python3 "$root/horizon-wine/tests/check_memory_status.py"'
+job 'python3 "$root/horizon-wine/tests/check_memuse.py"'
+job 'TMPDIR="$build" python3 "$root/horizon-wine/tests/check_native_heap.py"'
 # Wine's heap with the traps of the fork's ntdll.dll (dlls/ntdll/heap.c, HEAPTRAP)
-TMPDIR="$build" python3 "$root/horizon-wine/tests/check_heap_traps.py"
-TMPDIR="$build" python3 "$root/horizon-wine/tests/check_fex_code_memory.py"
-python3 "$root/horizon-wine/tests/check_user_profile.py"
-python3 "$root/horizon-wine/tests/check_sims2_setup.py"
-python3 "$root/horizon-wine/tests/check_sims2_layout.py"
-python3 "$root/horizon-wine/tests/check_lazy_file_views.py"
-TMPDIR="$build" python3 "$root/horizon-wine/tests/check_file_pages.py"
-TMPDIR="$build" python3 "$root/horizon-wine/tests/check_cmem.py"
-TMPDIR="$build" python3 "$root/horizon-wine/tests/check_cmem_locks.py"
-TMPDIR="$build" python3 "$root/horizon-wine/tests/check_fex_state_kept.py"
+job 'TMPDIR="$build" python3 "$root/horizon-wine/tests/check_heap_traps.py"'
+job 'TMPDIR="$build" python3 "$root/horizon-wine/tests/check_fex_code_memory.py"'
+job 'python3 "$root/horizon-wine/tests/check_user_profile.py"'
+job 'python3 "$root/horizon-wine/tests/check_sims2_setup.py"'
+job 'python3 "$root/horizon-wine/tests/check_sims2_layout.py"'
+job 'python3 "$root/horizon-wine/tests/check_lazy_file_views.py"'
+job 'TMPDIR="$build" python3 "$root/horizon-wine/tests/check_file_pages.py"'
+job 'TMPDIR="$build" python3 "$root/horizon-wine/tests/check_cmem.py"'
+job 'TMPDIR="$build" python3 "$root/horizon-wine/tests/check_cmem_locks.py"'
+job 'TMPDIR="$build" python3 "$root/horizon-wine/tests/check_fex_state_kept.py"'
 # Our FEX-2611 builds: no preserve_all, no 3DNow! in CPUID, as FEX-2609
-TMPDIR="$build" python3 "$root/horizon-wine/tests/check_fex_build_options.py"
-TMPDIR="$build" python3 "$root/horizon-wine/tests/check_memory_report.py"
-TMPDIR="$build" python3 "$root/horizon-wine/tests/check_dxvk_state_cache.py"
-python3 "$root/horizon-wine/tests/check_open_fs_result.py"
-python3 "$root/horizon-wine/tests/check_file_fd_cache.py"
-python3 "$root/horizon-wine/tests/check_horizon_sock_bind.py"
-python3 "$root/horizon-wine/tests/check_afd_layouts.py"
-python3 "$root/horizon-wine/tests/check_wow64_buffer_flush.py"
-python3 "$root/horizon-wine/tests/check_dxvk_payload.py"
-python3 "$root/horizon-wine/tests/check_vulkan_wow64_mapping.py"
-python3 "$root/horizon-wine/tests/check_vulkan_cursor.py"
-python3 "$root/horizon-wine/tests/check_vulkan_srgb.py"
-python3 "$root/horizon-wine/tests/check_frame_metrics.py"
-python3 "$root/horizon-wine/tests/check_d3dkmt_resources.py"
-python3 "$root/horizon-wine/tests/check_package_amd64.py"
-python3 "$root/horizon-wine/tests/check_dxvk_sarek_package.py"
-if [ -f "$root/horizon-wine/vendor/dxvk/src/dxvk/dxvk_device_info.cpp" ]; then
-    python3 "$root/horizon-wine/tests/check_dxvk_requirements.py"
-fi
+job 'TMPDIR="$build" python3 "$root/horizon-wine/tests/check_fex_build_options.py"'
+job 'TMPDIR="$build" python3 "$root/horizon-wine/tests/check_memory_report.py"'
+job 'TMPDIR="$build" python3 "$root/horizon-wine/tests/check_dxvk_state_cache.py"'
+job 'python3 "$root/horizon-wine/tests/check_open_fs_result.py"'
+job 'python3 "$root/horizon-wine/tests/check_file_fd_cache.py"'
+job 'python3 "$root/horizon-wine/tests/check_horizon_sock_bind.py"'
+job 'python3 "$root/horizon-wine/tests/check_afd_layouts.py"'
+job 'python3 "$root/horizon-wine/tests/check_wow64_buffer_flush.py"'
+job 'python3 "$root/horizon-wine/tests/check_dxvk_payload.py"'
+job 'python3 "$root/horizon-wine/tests/check_vulkan_wow64_mapping.py"'
+job 'python3 "$root/horizon-wine/tests/check_vulkan_cursor.py"'
+job 'python3 "$root/horizon-wine/tests/check_vulkan_srgb.py"'
+job 'python3 "$root/horizon-wine/tests/check_frame_metrics.py"'
+job 'python3 "$root/horizon-wine/tests/check_d3dkmt_resources.py"'
+job 'python3 "$root/horizon-wine/tests/check_package_amd64.py"'
+job 'python3 "$root/horizon-wine/tests/check_dxvk_sarek_package.py"'
+job 'if [ -f "$root/horizon-wine/vendor/dxvk/src/dxvk/dxvk_device_info.cpp" ]; then python3 "$root/horizon-wine/tests/check_dxvk_requirements.py"; fi'
+
+export root build flags
+[ -z "${CC:-}" ] || export CC
+count=$(wc -l < "$build/jobs")
+seq 1 "$count" | xargs -P "$jobs" -I{} sh -c '
+    n=$1
+    line=$(sed -n "${n}p" "$build/jobs")
+    case "$line" in "#alone "*) exit 0 ;; esac
+    mkdir -p "$build/t.$n"
+    start=$(date +%s)
+    TMPDIR="$build/t.$n" sh -c "$line" > "$build/log.$n" 2>&1
+    echo $? > "$build/rc.$n"
+    echo "$(( $(date +%s) - start ))s $line" > "$build/time.$n"
+' sh {}
+n=1
+while [ "$n" -le "$count" ]; do
+    line=$(sed -n "${n}p" "$build/jobs")
+    case "$line" in
+    "#alone "*)
+        line=${line#"#alone "}
+        start=$(date +%s)
+        mkdir -p "$build/t.$n"
+        TMPDIR="$build/t.$n" sh -c "$line" > "$build/log.$n" 2>&1
+        echo $? > "$build/rc.$n"
+        echo "$(( $(date +%s) - start ))s $line" > "$build/time.$n"
+        ;;
+    esac
+    n=$((n + 1))
+done
+failed=0
+n=1
+while [ "$n" -le "$count" ]; do
+    cat "$build/log.$n"
+    if [ "$(cat "$build/rc.$n" 2>/dev/null)" != 0 ]; then
+        echo "FAILED: $(sed -n "${n}p" "$build/jobs")"
+        failed=1
+    fi
+    n=$((n + 1))
+done
+echo "slowest jobs:"
+cat "$build"/time.* | sort -rn | head -5 | cut -c1-160
+exit "$failed"

@@ -22,6 +22,7 @@ from pathlib import Path
 import os
 import re
 import subprocess
+from concurrent.futures import ThreadPoolExecutor
 import tempfile
 
 root = Path(__file__).resolve().parents[2]
@@ -31,6 +32,21 @@ fp_header = (unix / 'horizon_file_pages.h').read_text()
 test = (root / 'horizon-wine/tests/horizon_cmem.c').read_text()
 cc = os.environ.get('CC', 'clang')
 work = Path(tempfile.mkdtemp(prefix='cmem.', dir=os.environ.get('TMPDIR')))
+# Mutants build and run side by side, each in a tree of its own; results come back
+# in order, so the output reads as it did one by one (CHECK_JOBS=1: one by one).
+pool = ThreadPoolExecutor(int(os.environ.get('CHECK_JOBS') or os.cpu_count() or 4))
+
+
+def mutate(text, name, change):
+    for old, new in change if isinstance(change, list) else [change]:
+        assert text.count(old) == 1, name
+        text = text.replace(old, new)
+    return text
+
+
+def each(items, start):
+    futures = [(name, pool.submit(start, name, change)) for name, change in items]
+    return [(name, future.result()) for name, future in futures]
 
 
 def run(name, text, steps):
@@ -199,12 +215,8 @@ mutants = {
                     ('    cm_unhold_regions( store, addr, size );\n    if (!size || end < addr || !store->records) return 0;',
                      '    if (!size || end < addr || !store->records) return 0;')],
 }
-for name, change in mutants.items():
-    mutated = header
-    for old, new in change if isinstance(change, list) else [change]:
-        assert header.count(old) == 1, name
-        mutated = mutated.replace(old, new)
-    result = run(name.replace(' ', '-').replace("'", ''), mutated, 60000)
+for name, result in each(mutants.items(), lambda name, change: run(
+        name.replace(' ', '-').replace("'", ''), mutate(header, name, change), 60000)):
     assert result.returncode != 0, f'mutant survived: {name}'
     if name == "early holds":
         assert 'hold: under pressure, raw data then pictures in one region: 0 of 32' in result.stdout, result.stdout
@@ -934,9 +946,8 @@ flag_mutants = {
     'protection pieces unmarked': ('    inherit_page_out( left, mapping );\n    inherit_page_out( middle, mapping );\n'
                                    '    inherit_page_out( right, mapping );\n', ''),
 }
-for name, (old, new) in flag_mutants.items():
-    assert flags_host.count(old) == 1, name
-    result = run_host('flags-' + name.replace(' ', '-'), flags_host.replace(old, new))
+for name, result in each(flag_mutants.items(), lambda name, change: run_host('flags-' + name.replace(' ', '-'), 
+        mutate(flags_host, name, change))):
     assert result.returncode != 0, f'mutant survived: {name}'
     print(f'mutant fails as it should: {name}')
 
@@ -1006,9 +1017,8 @@ bench_mutants = {
     'a changed chunk let through': ('        if (memcmp( back, data + i * CM_CHUNK, CM_CHUNK )) goto done;\n',
                                     '        back[0] ^= 1;\n        if (memcmp( back, data + i * CM_CHUNK, CM_CHUNK )) goto done;\n'),
 }
-for name, (old, new) in bench_mutants.items():
-    assert bench_host.count(old) == 1, name
-    result = run_bench(name.replace(' ', '-').replace(',', ''), bench_host.replace(old, new))
+for name, result in each(bench_mutants.items(), lambda name, change: run_bench(name.replace(' ', '-').replace(',', ''), 
+        mutate(bench_host, name, change))):
     assert result.returncode != 0, f'mutant survived: {name}'
     print(f'mutant fails as it should: {name}')
 
@@ -1150,9 +1160,8 @@ config_mutants = {
     # [INIT] does not say what the kernel answered
     'no result code': ('"its thread could not be made (rc=%#x)", rc', '"its thread could not be made (rc=%#x)", 0u'),
 }
-for name, (old, new) in config_mutants.items():
-    assert config_host.count(old) == 1, name
-    result = run_config(name.replace(' ', '-'), config_host.replace(old, new))
+for name, result in each(config_mutants.items(), lambda name, change: run_config(name.replace(' ', '-'), 
+        mutate(config_host, name, change))):
     assert result.returncode != 0, f'mutant survived: {name}'
     print(f'mutant fails as it should: {name}')
 
@@ -1312,9 +1321,8 @@ report_mutants = {
     'reg_raw and reg_hot swapped': ('(cmem_profile.skip_reg_raw * CM_CHUNK) >> 20,\n              (cmem_profile.skip_reg_hot * CM_CHUNK) >> 20',
                                     '(cmem_profile.skip_reg_hot * CM_CHUNK) >> 20,\n              (cmem_profile.skip_reg_raw * CM_CHUNK) >> 20'),
 }
-for name, (old, new) in report_mutants.items():
-    assert report_host.count(old) == 1, name
-    result = run_report(name.replace(' ', '-'), report_host.replace(old, new))
+for name, result in each(report_mutants.items(), lambda name, change: run_report(name.replace(' ', '-'), 
+        mutate(report_host, name, change))):
     assert result.returncode != 0, f'mutant survived: {name}'
     print(f'mutant fails as it should: {name}')
 
@@ -1488,9 +1496,8 @@ take_out_mutants = {
     # the mask of pages given up made where the runtime's heap has refused
     'nothing prepared at the probe': (' || page_out_prepare( mapping->backing, heap ) < 0', ''),
 }
-for name, (old, new) in take_out_mutants.items():
-    assert take_out_host.count(old) == 1, name
-    result = run_host('take-out-' + name.replace(' ', '-'), take_out_host.replace(old, new))
+for name, result in each(take_out_mutants.items(), lambda name, change: run_host('take-out-' + name.replace(' ', '-'), 
+        mutate(take_out_host, name, change))):
     assert result.returncode != 0, f'mutant survived: {name}'
     print(f'mutant fails as it should: {name}')
 
@@ -1579,9 +1586,8 @@ probe_check_mutants = {
     'a later probe compared': ('        chunk->since_ns != cmem_probe_checks[slot].since)', '        0)'),
     'a kept chunk compared': ('(chunk->state != CM_PROBED && chunk->state != CM_PACKING) ||', '0 ||'),
 }
-for name, (old, new) in probe_check_mutants.items():
-    assert probe_check_host.count(old) == 1, name
-    result = run_host('probe-check-' + name.replace(' ', '-'), probe_check_host.replace(old, new))
+for name, result in each(probe_check_mutants.items(), lambda name, change: run_host('probe-check-' + name.replace(' ', '-'), 
+        mutate(probe_check_host, name, change))):
     assert result.returncode != 0, f'mutant survived: {name}\n{result.stdout}{result.stderr}'
     print(f'mutant fails as it should: {name}')
 
@@ -1615,9 +1621,8 @@ repeat_mutants = {
                               '    return __atomic_add_fetch( &repeats, 1, __ATOMIC_RELAXED ) > 256 && 0;'),
     'the count never restarts': ('        __atomic_store_n( &repeats, 0, __ATOMIC_RELAXED );\n', ''),
 }
-for name, (old, new) in repeat_mutants.items():
-    assert repeats_host.count(old) == 1, name
-    result = run_host('repeats-' + name.replace(' ', '-'), repeats_host.replace(old, new))
+for name, result in each(repeat_mutants.items(), lambda name, change: run_host('repeats-' + name.replace(' ', '-'), 
+        mutate(repeats_host, name, change))):
     assert result.returncode != 0, f'mutant survived: {name}'
     print(f'mutant fails as it should: {name}')
 fault = function(horizon, 'static BOOL horizon_commit_lazy_fault(')

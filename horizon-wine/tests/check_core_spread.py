@@ -32,6 +32,7 @@ import os
 import re
 import shutil
 import subprocess
+from concurrent.futures import ThreadPoolExecutor
 import tempfile
 
 root = Path(__file__).resolve().parents[2]
@@ -108,9 +109,13 @@ header_mutants = {
                             '(unsigned long long)frames * NX_SPREAD_TICK_HZ / ticks * 10'),
     'unplaced not said': ('if (ours->unplaced && window && (size_t)len < size)', 'if (0)'),
 }
+pool = ThreadPoolExecutor(int(os.environ.get('CHECK_JOBS') or os.cpu_count() or 4))  # mutants side by side, read back in order
 for name, (old, new) in header_mutants.items():
     assert header.count(old) == 1, name
-    result = rules(re.sub(r'\W+', '-', name), header.replace(old, new))
+runs = {name: pool.submit(rules, re.sub(r'\W+', '-', name), header.replace(old, new))
+        for name, (old, new) in header_mutants.items()}
+for name in header_mutants:
+    result = runs[name].result()
     assert result.returncode != 0, f'mutant survived: {name}'
     print(f'mutant fails as it should: {name}')
 
@@ -151,7 +156,10 @@ settings_mutants = {
 }
 for name, (old, new) in settings_mutants.items():
     assert settings_h.count(old) == 1, name
-    assert settings_test(name.replace(' ', '-'), settings_h.replace(old, new)) != 0, f'mutant survived: {name}'
+runs = {name: pool.submit(settings_test, name.replace(' ', '-'), settings_h.replace(old, new))
+        for name, (old, new) in settings_mutants.items()}
+for name in settings_mutants:
+    assert runs[name].result() != 0, f'mutant survived: {name}'
     print(f'mutant fails as it should: settings, {name}')
 runtime_mutants = {
     'the setting not taken': ('            runtime_thread_spread = settings.thread_spread;\n', ''),

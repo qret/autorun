@@ -19,6 +19,7 @@ from pathlib import Path
 import os
 import re
 import subprocess
+from concurrent.futures import ThreadPoolExecutor
 import tempfile
 
 root = Path(__file__).resolve().parents[2]
@@ -153,9 +154,12 @@ mutants = {
                       '            if (!pattern || ((void)size, 0) ||\n                memcmp('),
 }
 failed = []
+pool = ThreadPoolExecutor(int(os.environ.get('CHECK_JOBS') or os.cpu_count() or 4))  # mutants side by side, read back in order
 for name, (old, new) in mutants.items():
     assert header.count(old) >= 1, name
-    result = run(name, header.replace(old, new, 1))
+runs = {name: pool.submit(run, name, header.replace(old, new, 1)) for name, (old, new) in mutants.items()}
+for name in mutants:
+    result = runs[name].result()
     if result.returncode == 0:
         failed.append(name)
     else:

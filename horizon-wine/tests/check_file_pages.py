@@ -9,6 +9,7 @@ program changed, or a page a file no longer holds, from being handed back."""
 from pathlib import Path
 import os
 import subprocess
+from concurrent.futures import ThreadPoolExecutor
 import tempfile
 
 root = Path(__file__).resolve().parents[2]
@@ -81,9 +82,13 @@ mutants = {
     'whole pieces in part': ('                else if (run && whole && run == hi - lo && run >= FP_SMALL_RUN_PAGES)',
                              '                else if (run && whole && run >= FP_SMALL_RUN_PAGES)'),
 }
+pool = ThreadPoolExecutor(int(os.environ.get('CHECK_JOBS') or os.cpu_count() or 4))  # mutants side by side, read back in order
 for name, (old, new) in mutants.items():
     assert header.count(old) == 1, name
-    result = run(name.replace(' ', '-'), header.replace(old, new))
+runs = {name: pool.submit(run, name.replace(' ', '-'), header.replace(old, new))
+        for name, (old, new) in mutants.items()}
+for name in mutants:
+    result = runs[name].result()
     assert result.returncode != 0, f'mutant survived: {name}'
     print(f'mutant fails as it should: {name}')
 
