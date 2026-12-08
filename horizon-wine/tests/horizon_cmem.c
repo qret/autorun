@@ -498,8 +498,12 @@ static void test_repack(void)
         assert( chunk && chunk->state == CM_STORED );
         chunk->fast = 1;
     }
+    /* Not while they are young, likely unpacked again soon. */
+    assert( !cm_repack_take( &store, &cursor, 64, old, &job, now + CM_REPACK_AGE_NS - 1 ) );
+    now += CM_REPACK_AGE_NS;
+    cursor = 0;
     /* Moved by compaction, or unpacked, after it was taken: not put back. */
-    assert( cm_repack_take( &store, &cursor, 64, old, &job ) );
+    assert( cm_repack_take( &store, &cursor, 64, old, &job, now ) );
     {
         unsigned int p, first = (unsigned int)((job.addr - (uintptr_t)guest) / CM_PAGE);
 
@@ -508,7 +512,7 @@ static void test_repack(void)
     }
     before = store.stored_bytes;
     cursor = 0;
-    while (cm_repack_take( &store, &cursor, 64, old, &job ))
+    while (cm_repack_take( &store, &cursor, 64, old, &job, now ))
     {
         taken++;
         assert( !decompress( NULL, plain, CM_CHUNK, old, job.length ) && fp_xxh64( plain, CM_CHUNK ) == job.check );
@@ -519,7 +523,7 @@ static void test_repack(void)
     assert( taken >= 30 && put >= 1 && store.stored_bytes < before && store.st.repacked == put );
     /* Nothing packed at the fast level is left to take. */
     cursor = 0;
-    assert( !cm_repack_take( &store, &cursor, 4096, old, &job ) );
+    assert( !cm_repack_take( &store, &cursor, 4096, old, &job, now ) );
     check_all();
     printf( "repack: %u taken, %u put back, %llu bytes saved, %llu raced\n", taken, put, store.st.repack_saved,
             store.st.repack_raced );
@@ -675,6 +679,34 @@ static void test_pace(void)
     for (i = 0; i < 110; i++, t += CM_SAMPLE_NS)
         cm_pace( &policy, (size_t)1200 << 20, (size_t)1200 << 20, 0, &feedback, t );
     assert( policy.age_shift >= 1 && policy.rush && policy.min_age_ns == CM_PROBE_AGE_LOW_NS );
+    /* What was learned is a head start for the climb. Once
+     * compression saved as much, and the program stopped growing, it counts
+     * no more: Mewgenics once stood on its level with 650-890 MB free and the
+     * background, aiming at 2176 MB, packed 4.1 GB there and unpacked 3.4 GB
+     * of it again. Here 1200 MB free, 1100 MB saved, no growth: nothing works. */
+    {
+        unsigned long long saved = 0;
+
+        assert( policy.learning );
+        for (i = 0; i < 110; i++, t += CM_SAMPLE_NS)   /* saving climbs 100 MB/s: the program grows */
+            cm_pace( &policy, (size_t)1200 << 20, (size_t)1200 << 20, saved += (unsigned long long)10 << 20,
+                     &feedback, t );
+        assert( policy.learning && policy.rush );
+        for (i = 0; i < 600; i++, t += CM_SAMPLE_NS)
+            cm_pace( &policy, (size_t)1200 << 20, (size_t)1200 << 20, saved, &feedback, t );
+        assert( policy.learned_given && !policy.learning && !policy.background && !policy.rush && !policy.budget );
+        /* The usual watermarks still hold: below 512 MB it works, as before. */
+        for (i = 0; i < 20; i++, t += CM_SAMPLE_NS)
+            cm_pace( &policy, (size_t)400 << 20, (size_t)400 << 20, saved, &feedback, t );
+        assert( policy.background && policy.u > 0 && policy.budget );
+        for (i = 0; i < 600; i++, t += CM_SAMPLE_NS)
+            cm_pace( &policy, (size_t)1200 << 20, (size_t)1200 << 20, saved, &feedback, t );
+        assert( !policy.background && !policy.learning );
+        /* It grows again, 40 MB/s: what was learned counts again within seconds. */
+        for (i = 0; i < 100; i++, t += CM_SAMPLE_NS)
+            cm_pace( &policy, (size_t)(1200 - 4 * i) << 20, (size_t)(1200 - 4 * i) << 20, saved, &feedback, t );
+        assert( policy.learning && policy.background && policy.rush );
+    }
     cm_pace_init( &policy, t, 0 );
     for (i = 0; i < 50; i++, t += CM_SAMPLE_NS)
         cm_pace( &policy, (size_t)480 << 20, (size_t)480 << 20, 0, &feedback, t );
@@ -854,6 +886,7 @@ static void test_rush(void)
 {
     struct cm_chunk *chunk;
     unsigned int i;
+    uint64_t rng_kept;
 
     reset();
     chunk = cm_record( &store, chunk_addr( 200 ) );
@@ -871,6 +904,38 @@ static void test_rush(void)
     assert( cm_candidate( &store, chunk_addr( 201 ), now + CM_HOT_RUSH_NS ) );
     assert( cm_candidate( &store, chunk_addr( 200 ), now + CM_HOT_RUSH_NS ) );
     store.rush = 0;
+
+    /* A chunk unpacked for the game holds its minute in a
+     * rush too -- an earlier build unpacked 70 % of what it packed, each chunk about
+     * twice -- and goes again after CM_HOT_RUSH_NS only when memory runs out
+     * now (acute), as before. The random sequence of the tests after it is
+     * kept as it was: test_concurrent's counts depend on it. */
+    rng_kept = rng;
+    reset();
+    fill_chunk( 150, 2 );
+    assert( probe( 150 ) );
+    now += CM_PROBE_AGE_NS;
+    while (pack_one( CM_PROBE_AGE_NS, 0 )) {}
+    assert( cm_find( &store, chunk_addr( 150 ) )->state == CM_STORED );
+    for (i = 0; i < CM_CHUNK_PAGES; i++) fault( 150 * CM_CHUNK_PAGES + i );
+    chunk = cm_find( &store, chunk_addr( 150 ) );
+    assert( chunk && chunk->state == CM_KEEP && chunk->restored );
+    store.rush = 1;
+    assert( !cm_candidate( &store, chunk_addr( 150 ), now + CM_HOT_RUSH_NS ) );
+    assert( !cm_candidate( &store, chunk_addr( 150 ), now + CM_HOT_NS - 1 ) );
+    store.acute = 1;
+    assert( cm_candidate( &store, chunk_addr( 150 ), now + CM_HOT_RUSH_NS ) );
+    store.acute = 0;
+    store.rush = 0;
+    /* Probed and touched again, it is only touched: short in a rush. */
+    now += CM_HOT_NS;
+    assert( probe( 150 ) && !cm_find( &store, chunk_addr( 150 ) )->restored );
+    fault( 150 * CM_CHUNK_PAGES );
+    store.rush = 1;
+    assert( cm_candidate( &store, chunk_addr( 150 ), now + CM_HOT_RUSH_NS ) );
+    store.rush = 0;
+    check_all();
+    rng = rng_kept;
 }
 
 /* ---- What did not compress, and the memory taken again ----

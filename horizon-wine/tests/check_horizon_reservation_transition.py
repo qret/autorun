@@ -56,6 +56,9 @@ static struct horizon_mapping *maps[8];
 static int map_count, mapping_pool, allocations, fail_allocation, fail_reservation;
 static int observe, require_target, kernel_target, violation, fail_replace;
 static pthread_mutex_t mapping_mutex = PTHREAD_MUTEX_INITIALIZER;
+/* The wait for the lock is cmem's (check_cmem.py): no clock here. */
+static u64 armGetSystemTick(void) { return 0; }
+static __thread u64 page_out_fault_wait;
 static int svcQueryMemory(MemoryInfo *info, u32 *page_info, u64 address)
 { (void)info; (void)page_info; (void)address; return -1; }
 static struct horizon_mapping *find_overlap_mapping(void *p, size_t size)

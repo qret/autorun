@@ -23587,6 +23587,17 @@ static void page_out_note_refill_failed( unsigned char kind, BOOL remap )
     else __atomic_add_fetch( &file_pages_profile.restore_failed, 1, __ATOMIC_RELAXED );
 }
 
+/* Where a compressed chunk's way back goes, in ticks ([MEMMAP] restore_steps_ms,
+ * a backing made for it, its bytes unpacked and checked, mapped; and a
+ * probed chunk mapped back as it was. Mewgenics once took 0.96 ms a chunk,
+ * of which zstd's part on the bench is about 0.22. */
+enum page_out_step { PAGE_OUT_STEP_BACKING, PAGE_OUT_STEP_UNPACK, PAGE_OUT_STEP_MAP, PAGE_OUT_STEP_PUT_BACK,
+                     PAGE_OUT_STEP_WAIT,
+                     PAGE_OUT_STEPS };
+static unsigned long long page_out_step_ticks[PAGE_OUT_STEPS];
+/* This thread's wait for mapping_mutex in its last fault (horizon_commit_lazy_fault). */
+static __thread u64 page_out_fault_wait;
+
 static int page_out_refill_locked( struct horizon_mapping *mapping, char *start, size_t size,
                                    page_out_fill_fn fill, void *ctx )
 {
@@ -23594,6 +23605,7 @@ static int page_out_refill_locked( struct horizon_mapping *mapping, char *start,
     struct horizon_backing *backing, *old;
     VirtmemReservation *reservation;
     unsigned char kind = mapping->fp_freed;
+    u64 tick = armGetSystemTick(), made, filled;
 
     if (!(piece = split_backing_mapping_metadata( mapping, start, size )))
     {
@@ -23612,6 +23624,7 @@ static int page_out_refill_locked( struct horizon_mapping *mapping, char *start,
         else __atomic_add_fetch( &file_pages_profile.restore_failed, 1, __ATOMIC_RELAXED );
         return -1;
     }
+    made = armGetSystemTick();
     if (fill( ctx, start, size, backing->heap_addr ))
     {
         destroy_backing( backing );
@@ -23619,6 +23632,7 @@ static int page_out_refill_locked( struct horizon_mapping *mapping, char *start,
         errno = EIO;
         return -1;
     }
+    filled = armGetSystemTick();
 
     virtmemLock();
     reservation = reserve_fixed_range_locked( start, size );
@@ -23646,6 +23660,12 @@ static int page_out_refill_locked( struct horizon_mapping *mapping, char *start,
     backing->refs = 1;
     release_backing( old );
     page_out_account( (uintptr_t)start, size, kind, PAGE_OUT_NONE );
+    if (kind == PAGE_OUT_STORE)
+    {
+        __atomic_add_fetch( &page_out_step_ticks[PAGE_OUT_STEP_BACKING], made - tick, __ATOMIC_RELAXED );
+        __atomic_add_fetch( &page_out_step_ticks[PAGE_OUT_STEP_UNPACK], filled - made, __ATOMIC_RELAXED );
+        __atomic_add_fetch( &page_out_step_ticks[PAGE_OUT_STEP_MAP], armGetSystemTick() - filled, __ATOMIC_RELAXED );
+    }
     return 0;
 }
 
@@ -23707,7 +23727,15 @@ static int page_out_restore_locked( struct horizon_mapping *mapping, char *start
     switch (mapping->fp_freed)
     {
     case PAGE_OUT_FILE: return file_pages_restore_locked( mapping, start, size );
-    case PAGE_OUT_PROBE: return cmem_put_back_locked( mapping, start, size, TRUE );
+    case PAGE_OUT_PROBE:
+    {
+        u64 tick = armGetSystemTick();
+        int ret = cmem_put_back_locked( mapping, start, size, TRUE );
+
+        __atomic_add_fetch( &page_out_step_ticks[PAGE_OUT_STEP_PUT_BACK], armGetSystemTick() - tick,
+                            __ATOMIC_RELAXED );
+        return ret;
+    }
     case PAGE_OUT_STORE: return cmem_restore_locked( mapping, start, size );
     }
     errno = EFAULT;
@@ -23908,6 +23936,9 @@ static BOOL file_pages_refault_locked( struct horizon_mapping *mapping, unsigned
 
     chunk = max( chunk, (char *)mapping->addr );
     stop = min( stop, map_end );
+    /* How long the game's thread waited for mapping_mutex before a compressed range came back. */
+    if (mapping->fp_freed == PAGE_OUT_STORE || mapping->fp_freed == PAGE_OUT_PROBE)
+        __atomic_add_fetch( &page_out_step_ticks[PAGE_OUT_STEP_WAIT], page_out_fault_wait, __ATOMIC_RELAXED );
     memcpy( ipc, armGetTls(), sizeof(ipc) );
     ok = !page_out_restore_locked( mapping, chunk, stop - chunk );
     memcpy( armGetTls(), ipc, sizeof(ipc) );
@@ -24787,6 +24818,7 @@ static size_t cmem_reclaim_locked( size_t size, BOOL may_probe )
     u64 start = armGetSystemTick(), deadline = start + armNsToTicks( FILE_PAGES_BUDGET_NS ), elapsed;
     uint64_t now = armTicksToNs( start );
     size_t freed = 0, got;
+    BOOL acute;
 
     if (!cmem_active()) return 0;
     /* Copying segments together frees memory without unpacking anything, so
@@ -24801,6 +24833,10 @@ static size_t cmem_reclaim_locked( size_t size, BOOL may_probe )
         __atomic_add_fetch( &cmem_profile.direct_ticks, elapsed, __ATOMIC_RELAXED );
         return freed;
     }
+    /* A thread that needs memory now: what was unpacked lately may go too
+     * (cm_keep_over), as before. */
+    acute = cmem->acute;
+    cmem->acute = 1;
     while (freed < size && armGetSystemTick() < deadline)
     {
         if (cmem_pack_locked( CM_DIRECT_AGE_NS, now, &got ))
@@ -24813,6 +24849,7 @@ static size_t cmem_reclaim_locked( size_t size, BOOL may_probe )
             break;
         while (freed < size && armGetSystemTick() < deadline && cmem_pack_locked( 0, now, &got )) freed += got;
     }
+    cmem->acute = acute;
     elapsed = armGetSystemTick() - start;
     __atomic_add_fetch( &cmem_profile.direct_ticks, elapsed, __ATOMIC_RELAXED );
     file_pages_max( &cmem_profile.max_direct_ticks, elapsed );
@@ -24845,6 +24882,9 @@ static BOOL cmem_sample_locked( size_t heap, uint64_t now )
     /* What did not compress is tried again soon under pressure (cm_pace). */
     cmem->hold_ns = cmem_policy.hold_ns;
     cmem->rush = cmem_policy.rush;
+    /* Memory running out now: what the game had unpacked may go again too
+     * (cm_keep_over); otherwise it is left a minute, rush or not. */
+    cmem->acute = cmem_policy.assist || cmem_profile.free < CM_DIRECT_BELOW;
     return background;
 }
 
@@ -25044,9 +25084,12 @@ static BOOL cmem_repack_one(void)
     /* Room held for what the probes bring, and the reserve whole: packing
      * again must not take the place a chunk coming in needs
      * a review). */
-    taken = !releasing_everything && cmem && cmem_policy.background && cm_can_accept( cmem ) &&
-            cmem_reserve_count == CMEM_RESERVE_PIECES &&
-            cm_repack_take( cmem, &cmem_repack_cursor, 512, cmem_repack_in, &job );
+    /* And only short of memory: on Mewgenics' level an earlier build packed 36,000 chunks
+     * again for 128 MB with 650-890 MB free, sharing core 3 with the
+     * graphics workers. */
+    taken = !releasing_everything && cmem && cmem_policy.background && cmem_policy.u >= CM_RUSH_U &&
+            cm_can_accept( cmem ) && cmem_reserve_count == CMEM_RESERVE_PIECES &&
+            cm_repack_take( cmem, &cmem_repack_cursor, 512, cmem_repack_in, &job, file_pages_now() );
     pthread_mutex_unlock( &mapping_mutex );
     if (!taken) return FALSE;
     tick = armGetSystemTick();
@@ -25461,12 +25504,20 @@ int horizon_memory_map_report( char *line, size_t size )
               "pool_free_mb=%llu mappings=%u walk_ms=%llu written_behind=%llu last_behind=%#llx "
               "raw_tested=%llu raw_fit=%llu raw_saved_kb=%llu repacked=%llu repack_saved_kb=%llu repack_raced=%llu "
               "probe_checked=%llu probe_changed=%llu native_faults=%u slotless_faults=%u unslotted_threads=%u "
-              "probe_read_waits=%u",
+              "probe_read_waits=%u restore_steps_ms=%llu/%llu/%llu/%llu fault_wait_ms=%llu",
               horizon_memory_program_bytes() >> 20, prog >> 20, keep >> 20, untracked >> 20, untracked_ro >> 20,
               code >> 20, section >> 20, file >> 20, probed >> 20, out >> 20, lazy >> 20, segments >> 20,
               pool_free >> 20, count, armTicksToNs( armGetSystemTick() - start ) / 1000000, behind,
               behind_last, raw_tested, raw_fit, raw_saved >> 10, repacked, repack_saved >> 10, repack_raced,
-              probe_checked, probe_changed, native_faults, slotless_faults, unslotted_threads, read_waits );
+              probe_checked, probe_changed, native_faults, slotless_faults, unslotted_threads, read_waits,
+              /* the way back of a compressed chunk step by step -- a backing, unpacking and the
+               * check, mapping -- a probed chunk mapped back, and the wait for mapping_mutex before
+               * either in a fault; beside [CMEM] restore_ms, which [CMEM] has no room for. */
+              file_pages_ms( __atomic_load_n( &page_out_step_ticks[PAGE_OUT_STEP_BACKING], __ATOMIC_RELAXED ) ),
+              file_pages_ms( __atomic_load_n( &page_out_step_ticks[PAGE_OUT_STEP_UNPACK], __ATOMIC_RELAXED ) ),
+              file_pages_ms( __atomic_load_n( &page_out_step_ticks[PAGE_OUT_STEP_MAP], __ATOMIC_RELAXED ) ),
+              file_pages_ms( __atomic_load_n( &page_out_step_ticks[PAGE_OUT_STEP_PUT_BACK], __ATOMIC_RELAXED ) ),
+              file_pages_ms( __atomic_load_n( &page_out_step_ticks[PAGE_OUT_STEP_WAIT], __ATOMIC_RELAXED ) ) );
     return 1;
 }
 
@@ -25491,7 +25542,7 @@ int horizon_cmem_report( char *line, size_t size )
     static size_t probed, out, stored, segments, arenas;
     static unsigned int reserve, raw_chunks;
     static uint64_t hold_ns;
-    static uint64_t paused_until;
+    static BOOL paused;
     size_t lower, heap;
     uint64_t now = file_pages_now(), active_ns;
     double g;
@@ -25521,7 +25572,9 @@ int horizon_cmem_report( char *line, size_t size )
         reserve = cmem_reserve_count;
         raw_chunks = cmem->raw_chunks;
         hold_ns = cmem->hold_ns;
-        paused_until = cmem->thrash_until_ns;
+        /* The pause that holds now, not one only noted: an earlier build said paused=1
+         * through Mewgenics' level while the pressure overrode it. */
+        paused = cmem_paused( now );
         for (i = 0, arenas = heap; i < backing_pages.capacity; i++)
             if (backing_pages.arenas[i].memory && backing_pages.arenas[i].free_pages == HORIZON_POOL_PAGES)
                 arenas += HORIZON_POOL_ARENA;
@@ -25536,7 +25589,7 @@ int horizon_cmem_report( char *line, size_t size )
     active_ns = pace.active_ns + (pace.background ? now - pace.active_since_ns : 0);
     snprintf( line, size, "[CMEM] on=1 stale=%d active=%d active_s=%llu first_active_s=%llu free_mb=%llu low_mb=%llu "
               "rate_mbs=%llu g_fast_mbs=%lld g_slow_mbs=%lld t_s=%llu t_hi_s=%llu u=%u.%02u budget_mbs=%llu "
-              "s_est=%u.%02u raw_share=%u.%02u age_ms=%llu assist=%d hot=%u.%02u need_mb=%llu "
+              "s_est=%u.%02u raw_share=%u.%02u age_ms=%llu assist=%d learn=%d hot=%u.%02u need_mb=%llu "
               "probed_mb=%llu out_mb=%llu stored_mb=%llu ratio=%llu.%llu same=%llu incompressible=%llu sampled_out=%llu "
               "hold_s=%llu held_mb=%llu unheld_new=%llu unheld_freed=%llu unheld_regions=%llu "
               "packed=%llu comp_mb=%llu comp_ms=%llu bg_ms=%llu direct_ms=%llu helper_ms=%llu restores=%llu "
@@ -25557,6 +25610,7 @@ int horizon_cmem_report( char *line, size_t size )
               (unsigned int)(pace.u * 100) % 100, pace.budget * (CM_SECOND_NS / CM_SAMPLE_NS) >> 20,
               (unsigned int)pace.s_est, (unsigned int)(pace.s_est * 100) % 100, (unsigned int)pace.raw_share,
               (unsigned int)(pace.raw_share * 100) % 100, (unsigned long long)(pace.min_age_ns / 1000000), pace.assist,
+              pace.learning,
               (unsigned int)pace.hot, (unsigned int)(pace.hot * 100) % 100, pace.need >> 20,
               (unsigned long long)probed >> 20, (unsigned long long)out >> 20,
               (unsigned long long)stored >> 20, stored ? (unsigned long long)(out * 10 / stored) / 10 : 0ull,
@@ -25571,7 +25625,7 @@ int horizon_cmem_report( char *line, size_t size )
               st.restores, st.restore_bytes >> 20,
               file_pages_ms( __atomic_load_n( &cmem_profile.restore_ticks, __ATOMIC_RELAXED ) ),
               file_pages_ms( __atomic_load_n( &cmem_profile.max_restore_ticks, __ATOMIC_RELAXED ) ),
-              st.soft_faults, st.raced, st.no_room, cmem_profile.busy, st.thrash, now < paused_until,
+              st.soft_faults, st.raced, st.no_room, cmem_profile.busy, st.thrash, paused,
               (unsigned long long)segments >> 20, st.compacted_bytes >> 20, (unsigned int)((reserve * CM_CHUNK) >> 10),
               cmem_profile.reserve_taken, (unsigned long long)arenas >> 20,
               cmem_profile.sysres_used >> 10, cmem_profile.sysres_total >> 10, cmem_profile.sysres_stops,
@@ -26924,6 +26978,7 @@ static BOOL horizon_commit_lazy_fault( unsigned long long address, unsigned int 
     struct horizon_mapping *mapping;
     char *chunk_start, *chunk_end, *mapping_start, *mapping_end;
     BOOL handled = FALSE, from_file;
+    u64 waited;
 
     if ((exception_class != 0x20 && exception_class != 0x21 &&
          exception_class != 0x24 && exception_class != 0x25) ||
@@ -26932,7 +26987,9 @@ static BOOL horizon_commit_lazy_fault( unsigned long long address, unsigned int 
     needed = (exception_class == 0x20 || exception_class == 0x21) ? PROT_EXEC :
              (esr & 0x40) ? PROT_WRITE : PROT_READ;
 
+    waited = armGetSystemTick();
     pthread_mutex_lock( &mapping_mutex );
+    page_out_fault_wait = armGetSystemTick() - waited;
     mapping = find_overlap_mapping( (void *)(uintptr_t)address, 1 );
     /* Native code handed a pointer into the alias window faults at the low
      * address; a page given up behind it comes back at its base, and the

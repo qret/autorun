@@ -63,19 +63,36 @@ mutants = {
     'no compaction past half': ('#define CM_COMPACT_LIVE_SHORT   (CM_SEGMENT * 3 / 4)',
                                 '#define CM_COMPACT_LIVE_SHORT   (CM_SEGMENT / 2)'),
     # a game that ran short waits for the pressure to rush
-    'rush by pressure alone': ('    policy->rush = policy->u >= CM_RUSH_U || (policy->learned && policy->background);',
+    'rush by pressure alone': ('    policy->rush = policy->u >= CM_RUSH_U || (learned && policy->background);',
                                '    policy->rush = policy->u >= CM_RUSH_U;'),
+    # what was learned held for good, Mewgenics' level packed and unpacked 4 GB
+    'learned for good': ('    learned = policy->learned && (!policy->learned_given ||',
+                         '    learned = policy->learned && (1 ||'),
+    'learned never again on growth': ('    if (policy->g_slow >= CM_LEARN_GROWTH) policy->grew_ns = now;\n', ''),
+    'learned off from the start': ('    if (saved >= policy->learned) policy->learned_given = 1;',
+                                   '    policy->learned_given = 1;'),
+    # a chunk unpacked for the game taken again 5 s later in a rush
+    'unpacked chunks short in a rush': ('    if (store->rush && (!chunk->restored || store->acute) && now',
+                                        '    if (store->rush && now'),
+    'unpacked chunks kept when acute': ('    if (store->rush && (!chunk->restored || store->acute) && now',
+                                        '    if (store->rush && !chunk->restored && now'),
+    'unpacked mark never set': ('    cm_keep( store, chunk, now + CM_HOT_NS );\n    chunk->restored = 1;',
+                                '    cm_keep( store, chunk, now + CM_HOT_NS );'),
+    # chunks packed again moments before they come back
+    'young chunks packed again': ('        if (now < chunk->since_ns + CM_REPACK_AGE_NS) continue;',
+                                  '        if (now < chunk->since_ns + 0 * CM_REPACK_AGE_NS) continue;'),
     # age doubled in a rush despite rush keeping min_age_ns at 1 s
     'age doubled in a rush': ('? 0 : policy->age_shift);', '? policy->age_shift : policy->age_shift);'),
     # presampled raw locks the whole 2 MB region
     'presampled raw locks the region': ('    store->st.presampled++;\n',
                                         '    store->st.presampled++;\n    cm_region_of( store, addr )->raw_ns = now ? now : 1;\n'),
     # in a rush, touched chunks and regions still left alone for long
-    'rush ignored for chunks': ('    if (store->rush && now + (CM_HOT_NS - CM_HOT_RUSH_NS) >= chunk->since_ns) return 1;\n', ''),
+    'rush ignored for chunks': ('    if (store->rush && (!chunk->restored || store->acute) && now + (CM_HOT_NS - CM_HOT_RUSH_NS) >= chunk->since_ns)\n'
+                                '        return 1;\n', ''),
     'rush ignored for regions': ('    if (store->rush && region->pause_ns > CM_REGION_PAUSE_RUSH_NS && until)\n'
                                  '        until -= region->pause_ns - CM_REGION_PAUSE_RUSH_NS;\n', ''),
     # a game that ran short waits as long as any
-    'learned wait ignored': ('    if (policy->learned && age > CM_PROBE_AGE_LOW_NS) age = CM_PROBE_AGE_LOW_NS;', ''),
+    'learned wait ignored': ('    if (learned && age > CM_PROBE_AGE_LOW_NS) age = CM_PROBE_AGE_LOW_NS;', ''),
     # an entropy threshold that calls everything raw, or nothing
     'entropy calls all raw': ('    return 12.0f - sum / (float)CM_SAMPLE >= CM_ENTROPY_RAW;', '    return sum >= 0;'),
     'entropy calls none raw': ('    return 12.0f - sum / (float)CM_SAMPLE >= CM_ENTROPY_RAW;', '    return sum < 0;'),
@@ -84,7 +101,7 @@ mutants = {
     # stuck below the floor with no growth, the budget fell to nothing
     'no watermark budget': ('        if (gap > budget) budget = gap;', '        (void)gap;'),
     # a run that ran short teaches nothing
-    'learned ignored': ('    if (free < CM_LOW_MIN + policy->learned)\n', '    if (free < CM_LOW_MIN)\n'),
+    'learned ignored': ('    if (free < CM_LOW_MIN + learned)\n', '    if (free < CM_LOW_MIN)\n'),
     # what unpacks is handed on unchecked
     'no check on unpack': ('    if (fp_xxh64( out, CM_CHUNK ) != chunk->check)', '    if (0)'),
     # a chunk of one word comes back as zeros
@@ -315,6 +332,20 @@ def wiring_error_of(t):
         return 'the helper out of its bounds'
     if '&& !cmem_policy.assist && cmem_policy.u < CM_RUSH_U &&' not in function(h, 'static BOOL cmem_paused('):
         return 'the thrash pause under pressure, or none in a learned rush'
+    # what the game had unpacked is left a minute, rush or not,
+    # but goes again as before when memory runs out now; packed again only
+    # short of memory; the log says paused only for a pause that holds.
+    if 'cmem->acute = cmem_policy.assist || cmem_profile.free < CM_DIRECT_BELOW;' not in \
+            function(h, 'static BOOL cmem_sample_locked('):
+        return 'unpacked chunks kept a minute even when memory runs out'
+    reclaim = function(h, 'static size_t cmem_reclaim_locked(')
+    if '    cmem->acute = 1;\n' not in reclaim or '    cmem->acute = acute;\n' not in reclaim or \
+            reclaim.index('cmem->acute = 1;') > reclaim.index('cmem_pack_locked('):
+        return 'a thread out of memory spares what was unpacked'
+    if 'cmem_policy.background && cmem_policy.u >= CM_RUSH_U &&' not in function(h, 'static BOOL cmem_repack_one('):
+        return 'packed again without want of memory'
+    if 'paused = cmem_paused( now );' not in function(h, 'int horizon_cmem_report('):
+        return 'the log says paused for a pause that does not hold'
     if 'return cmem_fast_ok && (cmem_policy.rush || cmem_policy.assist) ? CMEM_FAST : 0;' not in function(h, 'static int cmem_fast_locked(') or 'cmem_fast_ok = fast && !wine_nx_cmem_decompress(' not in function(h, 'static int cmem_bench(') or             'fast = cmem_fast_locked();' not in helper or 'fast = cmem_fast_locked();' not in function(h, 'static BOOL cmem_round('):
         return 'the fast level not where it is wanted'
     conf_helper = function(h, 'int horizon_cmem_configure(')
@@ -424,7 +455,7 @@ def wiring_error_of(t):
         return 'the reserve taken by anyone'
     # The way back, by kind; and memory used without a fault comes back first.
     back = function(h, 'static int page_out_restore_locked(')
-    if 'case PAGE_OUT_PROBE: return cmem_put_back_locked( mapping, start, size, TRUE );' not in back or \
+    if 'int ret = cmem_put_back_locked( mapping, start, size, TRUE );' not in back or \
             'case PAGE_OUT_STORE: return cmem_restore_locked( mapping, start, size );' not in back:
         return 'a compressed range has no way back'
     if 'if (cmem_active() && horizon_file_pages_resident( buffer, size )) return;' not in \
@@ -614,6 +645,12 @@ wiring_mutants = {
     'allocation keeps the hold': ('horizon', '    if (flag & PAGE_OUT_PROGRAM) cmem_unhold_locked( cursor, end - cursor );\n', ''),
     'nothing let go': ('horizon', '    if (cmem) cm_unhold( cmem, (uintptr_t)addr, size );\n', ''),
     'the hold not from the pace': ('horizon', '    cmem->hold_ns = cmem_policy.hold_ns;\n', ''),
+    #
+    'acute never set': ('horizon', '    cmem->acute = cmem_policy.assist || cmem_profile.free < CM_DIRECT_BELOW;\n', ''),
+    'a thread out of memory not acute': ('horizon', '    cmem->acute = 1;\n', ''),
+    'packed again without want': ('horizon', 'cmem_policy.background && cmem_policy.u >= CM_RUSH_U &&\n            cm_can_accept',
+                                  'cmem_policy.background &&\n            cm_can_accept'),
+    'paused as noted': ('horizon', '        paused = cmem_paused( now );', '        paused = cm_paused( cmem, now );'),
     'raw counted as saving nothing': ('horizon', 'cm_pace_packed( &cmem_policy, 0, 1 );', 'cm_pace_packed( &cmem_policy, 0, 0 );'),
     'the next run learns s_est alone': ('horizon', 'cmem_policy.s_est * (1 - cmem_policy.raw_share) * 100',
                                         'cmem_policy.s_est * 100'),
@@ -671,8 +708,24 @@ for field in ('[CMEM] on=1', 'active=', 'active_s=', 'first_active_s=', 'free_mb
               'stale=', 'g_fast_mbs=', 'g_slow_mbs=', 't_s=', 't_hi_s=', 'u=', 'budget_mbs=', 's_est=', 'age_ms=',
               'assist=', 'hot=', 'need_mb=', 'sampled_out=',
               # what did not compress
-              'raw_share=', 'hold_s=', 'held_mb=', 'unheld_new=', 'unheld_freed=', 'unheld_regions='):
+              'raw_share=', 'hold_s=', 'held_mb=', 'unheld_new=', 'unheld_freed=', 'unheld_regions=',
+              # whether what was learned counts
+              'learn='):
     assert field in report, field
+# The way back of a compressed chunk step by step, in [MEMMAP] ([CMEM] is full)
+memmap = function(horizon, 'int horizon_memory_map_report(')
+for field in ('restore_steps_ms=%llu/%llu/%llu/%llu fault_wait_ms=%llu', 'page_out_step_ticks[PAGE_OUT_STEP_BACKING]',
+              'page_out_step_ticks[PAGE_OUT_STEP_UNPACK]', 'page_out_step_ticks[PAGE_OUT_STEP_MAP]',
+              'page_out_step_ticks[PAGE_OUT_STEP_PUT_BACK]', 'page_out_step_ticks[PAGE_OUT_STEP_WAIT]'):
+    assert field in memmap, field
+refill = function(horizon, 'static int page_out_refill_locked(')
+assert refill.index('made = armGetSystemTick();') < refill.index('if (fill( ctx, start, size, backing->heap_addr ))') \
+    < refill.index('filled = armGetSystemTick();')
+assert 'if (kind == PAGE_OUT_STORE)' in refill
+assert 'page_out_fault_wait = armGetSystemTick() - waited;' in function(horizon, 'static BOOL horizon_commit_lazy_fault(')
+refault = function(horizon, 'static BOOL file_pages_refault_locked(')
+assert refault.index('&page_out_step_ticks[PAGE_OUT_STEP_WAIT], page_out_fault_wait') < \
+    refault.index('page_out_restore_locked(')
 # first_active_s from the game's start, not the console's (an early build printed ticks since boot)
 assert '(pace.first_active_ns - pace.start_ns) / CM_SECOND_NS' in report
 # stale=1 unless the numbers were had just now
@@ -1142,6 +1195,7 @@ static unsigned long long file_pages_ms( unsigned long long ticks ) { return tic
 ''' + '\n'.join(line for line in horizon.split('\n') if line.startswith('#define CMEM_')) + '\n' \
     + section(horizon, 'static int cmem_on;\n', '} cmem_profile;') + '\n' \
     + function(horizon, 'static BOOL cmem_active(') + '\n' \
+    + function(horizon, 'static BOOL cmem_paused(') + '\n' \
     + 'static BOOL cmem_sysres_high( void ) { cmem_profile.sysres_total = 16384 << 10; return FALSE; }\n' \
     + 'static BOOL cmem_sysres_read( u64 *used, u64 *total ) { *used = 0; *total = cmem_profile.sysres_total = 16384 << 10; return TRUE; }\n' \
     + 'static unsigned long long horizon_memory_refusals = 99999999999ull;\n' \
@@ -1174,6 +1228,8 @@ int main( void )
     assert( strstr( line, " s_est=1.00 " ) && strstr( line, " raw_share=0.65 " ) && strstr( line, " hot=1.50 " ) );
     assert( strstr( line, " hold_s=10 held_mb=234 unheld_new=41 unheld_freed=42 unheld_regions=43 " ) );
     assert( strstr( line, " skip_mb=1/2/3/4" ) && strlen( strstr( line, " skip_mb=1/2/3/4" ) ) == 16 );
+    /* Whether what was learned counts. */
+    assert( strstr( line, " assist=0 learn=0 hot=" ) );
     /* Every counter large: the line still fits log_line's 1024 bytes (runtime.c), newline and all. */
     for (counter = (unsigned long long *)&cmem->st; counter < (unsigned long long *)(&cmem->st + 1); counter++)
         *counter = 99999999999ull;

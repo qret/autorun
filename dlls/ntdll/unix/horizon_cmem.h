@@ -63,6 +63,10 @@
 #define CM_HOT_RUSH_NS          (UINT64_C(5) * CM_SECOND_NS)   /* ... this long in a rush */
 #define CM_REGION_PAUSE_RUSH_NS (UINT64_C(5) * CM_SECOND_NS)   /* a region touched often, in a rush */
 #define CM_RUSH_U               0.5                            /* the store is in a rush from this pressure */
+/* A packed chunk is packed again at the full level (cm_repack_take) only once
+ * it has stayed packed this long: an early helper packed 36,000 chunks again on
+ * Mewgenics' level for 128 MB, most of them unpacked again soon after. */
+#define CM_REPACK_AGE_NS        (UINT64_C(30) * CM_SECOND_NS)
 #define CM_INCOMPRESSIBLE_NS    (UINT64_C(300) * CM_SECOND_NS)   /* not compressed, without pressure */
 /* ... and with it (cm_pace's u above 0). On a loading screen what is read raw
  * is decoded and freed within seconds, and pictures take its place: an early build left
@@ -108,7 +112,7 @@ struct cm_chunk
     struct list link;           /* PROBED, PACKING: the probe line, oldest first; STORED: its segment's */
     uintptr_t addr;
     uint64_t check;             /* STORED: XXH64 of the chunk; SAME: the word */
-    uint64_t since_ns;          /* PROBED: when; KEEP: until when, or since when if raw */
+    uint64_t since_ns;          /* PROBED, STORED, SAME: since when; KEEP: until when, or since when if raw */
     uint32_t offset, length;    /* STORED: where in its segment */
     uint32_t attempt;           /* PACKING: which, so a result of an earlier one is not taken */
     uint16_t segment;
@@ -116,6 +120,7 @@ struct cm_chunk
     uint8_t state;
     uint8_t raw;                /* KEEP: for not compressing, left alone for the store's hold_ns */
     uint8_t fast;               /* STORED: packed at the fast level, to pack again when idle (cm_repack_take) */
+    uint8_t restored;           /* KEEP: unpacked for the program, not just touched on a probe (cm_keep_over) */
 };
 
 struct cm_segment
@@ -182,6 +187,7 @@ struct cm_store
     unsigned int raw_chunks;         /* chunks left alone for not compressing */
     uint64_t hold_ns;                /* for how long, now: CM_INCOMPRESSIBLE_NS or the short one (cm_pace) */
     int rush;                        /* memory about to run short (cm_pace): what was touched is left alone briefly */
+    int acute;                       /* memory running out now: what was unpacked may go again too (cm_keep_over) */
     struct cm_stats st;
 };
 
@@ -384,11 +390,15 @@ static inline int cm_held( const struct cm_store *store, uint64_t since, uint64_
  * of that holds, those set before the rush as well. Mewgenics reads what it
  * just loaded once more, a few seconds later, and is done with it; an early build left
  * 50 to 320 MB of it alone for a minute, and regions of it for 30 s and more,
- * while the game ran out. */
+ * while the game ran out. A chunk unpacked for the program, though,
+ * holds its CM_HOT_NS through a rush, short only while memory runs out now
+ * (acute): an earlier build packed 13 GB of Mewgenics and unpacked 9.1 GB of it again,
+ * each chunk about twice, 0.96 ms each in the game's own threads. */
 static inline int cm_keep_over( const struct cm_store *store, const struct cm_chunk *chunk, uint64_t now )
 {
     if (chunk->raw) return !cm_held( store, chunk->since_ns, now );
-    if (store->rush && now + (CM_HOT_NS - CM_HOT_RUSH_NS) >= chunk->since_ns) return 1;
+    if (store->rush && (!chunk->restored || store->acute) && now + (CM_HOT_NS - CM_HOT_RUSH_NS) >= chunk->since_ns)
+        return 1;
     return now >= chunk->since_ns;
 }
 
@@ -730,6 +740,7 @@ static inline int cm_store_packed( struct cm_store *store, struct cm_chunk *chun
     }
     chunk->check = packed->check;
     chunk->out = CM_ALL_PAGES;
+    chunk->since_ns = now;
     store->probed_bytes -= CM_CHUNK;
     store->out_bytes += CM_CHUNK;
     store->st.packed++;
@@ -832,6 +843,7 @@ static inline void cm_restored( struct cm_store *store, uintptr_t addr, size_t s
     if (chunk->out) return;
     store->out_bytes -= CM_CHUNK;
     cm_keep( store, chunk, now + CM_HOT_NS );
+    chunk->restored = 1;
 }
 
 static inline int cm_region_unhold( struct cm_region *region )
@@ -999,10 +1011,11 @@ struct cm_repack
     uint16_t segment;
 };
 
-/* The next chunk packed at the fast level from *cursor on, looking at budget
- * records at most; its bytes copied to dst (CM_STORED_MAX). 1 with one. */
+/* The next chunk packed at the fast level from *cursor on, packed
+ * CM_REPACK_AGE_NS ago at least, looking at budget records at most; its bytes
+ * copied to dst (CM_STORED_MAX). 1 with one. */
 static inline int cm_repack_take( struct cm_store *store, uintptr_t *cursor, unsigned int budget, void *dst,
-                                  struct cm_repack *job )
+                                  struct cm_repack *job, uint64_t now )
 {
     /* From the cursor down the tree, not along it from the first record: an earlier build
      * walked every record before the cursor under the lock, each time
@@ -1017,6 +1030,7 @@ static inline int cm_repack_take( struct cm_store *store, uintptr_t *cursor, uns
         entry = rb_next( entry );
         *cursor = chunk->addr + CM_CHUNK;
         if (chunk->state != CM_STORED || !chunk->fast || !chunk->length) continue;
+        if (now < chunk->since_ns + CM_REPACK_AGE_NS) continue;   /* likely unpacked soon: not worth it yet */
         memcpy( dst, store->segments[chunk->segment].base + chunk->offset, chunk->length );
         job->addr = chunk->addr;
         job->check = chunk->check;
@@ -1128,6 +1142,15 @@ static inline void cm_expire( struct cm_store *store, uint64_t now, unsigned int
 #define CM_STALL_SHARE          0.01                  /* unpacking and helping over 1 % of the time: half the pace */
 #define CM_LEARN_SPEED          (70.0 * 1048576)      /* one compressor on a busy console, bytes a second */
 #define CM_DEMAND_MAX           (8.0 * 1073741824)    /* a sample of demand, bytes a second, at most */
+/* What a run before learned is a head start for the climb, not a level to
+ * hold for good: it counts until compression saved as much once, and again
+ * while the program grows (g_slow) and CM_LEARN_HOLD_NS after. The earlier
+ * Mewgenics stood on its level with 650-890 MB free, needing 1.6-1.7 GB of
+ * compression and saving 2.45 GB, and the background still aimed at 2176 MB
+ * free: in a rush for good, it packed 4.1 GB there in 194 s and 83 % came
+ * back, a quarter of a core of the game's threads unpacking. */
+#define CM_LEARN_GROWTH         (16.0 * 1048576)
+#define CM_LEARN_HOLD_NS        (UINT64_C(20) * CM_SECOND_NS)
 
 /* What the caller counts, since the game started, for the feedback. */
 struct cm_feedback
@@ -1156,6 +1179,9 @@ struct cm_policy
     double hot;                 /* soft faults per chunk probed, the last window */
     unsigned long long need;    /* most memory compression had to give, over the floor */
     size_t learned;             /* from a run before that ran short: free memory kept above the watermarks */
+    int learning;               /* learned counts now (CM_LEARN_GROWTH) */
+    int learned_given;          /* compression saved as much as learned once */
+    uint64_t grew_ns;           /* when the program last grew CM_LEARN_GROWTH a second */
     uint64_t active_ns, active_since_ns, first_active_ns;
 };
 
@@ -1219,6 +1245,7 @@ static inline int cm_pace( struct cm_policy *policy, size_t free, size_t heap_fr
                            const struct cm_feedback *feedback, uint64_t now )
 {
     double g, demand, budget, time_left, age;
+    size_t learned;
     uint64_t dt;
 
     if (!policy->last_ns)
@@ -1252,15 +1279,21 @@ static inline int cm_pace( struct cm_policy *policy, size_t free, size_t heap_fr
     else if (g <= 1.0) time_left = 1e18;
     else time_left = (double)(free - CM_FLOOR) / g * CM_SECOND_NS;
     policy->time_left_ns = time_left;
+    /* What was learned counts on the climb only (CM_LEARN_GROWTH). */
+    if (policy->g_slow >= CM_LEARN_GROWTH) policy->grew_ns = now;
+    if (saved >= policy->learned) policy->learned_given = 1;
+    learned = policy->learned && (!policy->learned_given ||
+                                  (policy->grew_ns && now - policy->grew_ns < CM_LEARN_HOLD_NS)) ? policy->learned : 0;
+    policy->learning = learned != 0;
     policy->u = (policy->t_hi_ns - time_left) / (policy->t_hi_ns - CM_T_LO_NS);
     if (policy->u < 0) policy->u = 0;
     if (policy->u > 1) policy->u = 1;
     /* Slow growth near the end counts too, as a watermark of Linux's; a run
      * that ran short before raises it by what it learned. */
-    if (free < CM_LOW_MIN + policy->learned)
+    if (free < CM_LOW_MIN + learned)
     {
-        double low = free <= CM_FLOOR ? 1 : (double)(CM_LOW_MIN + policy->learned - free) /
-                                            (double)(CM_LOW_MIN + policy->learned - CM_FLOOR);
+        double low = free <= CM_FLOOR ? 1 : (double)(CM_LOW_MIN + learned - free) /
+                                            (double)(CM_LOW_MIN + learned - CM_FLOOR);
         if (low > policy->u) policy->u = low;
     }
     {
@@ -1292,7 +1325,7 @@ static inline int cm_pace( struct cm_policy *policy, size_t free, size_t heap_fr
         policy->active_since_ns = now;
         if (!policy->first_active_ns) policy->first_active_ns = now;
     }
-    else if (policy->background && time_left > policy->t_hi_ns && free > CM_OFF_FREE + policy->learned &&
+    else if (policy->background && time_left > policy->t_hi_ns && free > CM_OFF_FREE + learned &&
              heap_free >= CM_ARENAS_KEEP)
     {
         policy->background = 0;
@@ -1304,9 +1337,9 @@ static inline int cm_pace( struct cm_policy *policy, size_t free, size_t heap_fr
      * at full pressure. A program refused memory asks for none, and the earlier build's
      * pace by growth alone would then have done nothing at all with
      * Mewgenics stuck at 94 MB free (kswapd works up to its high mark). */
-    if (free < CM_OFF_FREE + policy->learned)
+    if (free < CM_OFF_FREE + learned)
     {
-        double gap = policy->u * (double)(CM_OFF_FREE + policy->learned - free) / cm_saved_share( policy );
+        double gap = policy->u * (double)(CM_OFF_FREE + learned - free) / cm_saved_share( policy );
         if (gap > budget) budget = gap;
     }
     if (policy->halved && policy->u < 1 && time_left >= CM_T_LO_NS) budget /= 2;
@@ -1318,10 +1351,10 @@ static inline int cm_pace( struct cm_policy *policy, size_t free, size_t heap_fr
      * and as long again before packing kept the compressor idle while ~700 MB
      * went. On a PC, memory a second old changed in 1-4 % of chunks over
      * the next two seconds: a second is enough. */
-    if (policy->learned && age > CM_PROBE_AGE_LOW_NS) age = CM_PROBE_AGE_LOW_NS;
+    if (learned && age > CM_PROBE_AGE_LOW_NS) age = CM_PROBE_AGE_LOW_NS;
     /* Touched after the probe, the wait doubles (MGLRU's refaults), outside a
      * rush: the earlier 2 s wait left 300-465 MB waiting on Mewgenics' load. */
-    policy->min_age_ns = (uint64_t)age << (policy->u >= CM_RUSH_U || (policy->learned && policy->background)
+    policy->min_age_ns = (uint64_t)age << (policy->u >= CM_RUSH_U || (learned && policy->background)
                                            ? 0 : policy->age_shift);
     if (policy->min_age_ns > CM_PROBE_AGE_MAX_NS) policy->min_age_ns = CM_PROBE_AGE_MAX_NS;
     policy->assist = policy->background && (time_left < CM_ASSIST_NS || free < CM_DIRECT_BELOW);
@@ -1332,7 +1365,7 @@ static inline int cm_pace( struct cm_policy *policy, size_t free, size_t heap_fr
      * works: Mewgenics once stayed at a pressure of 0.44 through its first
      * twenty seconds, under CM_RUSH_U, and left 380-430 MB of regions alone
      * while it could still make room. */
-    policy->rush = policy->u >= CM_RUSH_U || (policy->learned && policy->background);
+    policy->rush = policy->u >= CM_RUSH_U || (learned && policy->background);
     return policy->background;
 }
 
