@@ -1717,6 +1717,7 @@ static void runtime_report_interpreter(void)
         extern unsigned long long wine_nx_file_read_100ns __attribute__((weak));
         extern unsigned int wine_nx_syscalls __attribute__((weak));
         extern unsigned int wine_nx_audio_underruns __attribute__((weak));
+        extern void wine_nx_audio_report( char *buffer, size_t size ) __attribute__((weak));
         extern unsigned int wine_nx_sd_reads, wine_nx_sd_hits;
         extern unsigned long long wine_nx_sd_read_ns, wine_nx_sd_bytes;
         extern unsigned int wine_nx_sd_writes, wine_nx_sd_writes_held;
@@ -1960,6 +1961,12 @@ static void runtime_report_interpreter(void)
             char pool_stats[512];  /* ~380 characters with large counts */
             horizon_memory_pool_stats( pool_stats, sizeof(pool_stats) );
             log_line( "%s", pool_stats );
+            if (wine_nx_audio_report)
+            {
+                char audio_line[400];
+                wine_nx_audio_report( audio_line, sizeof(audio_line) );
+                if (audio_line[0]) log_line( "%s", audio_line );
+            }
             wine_nx_thread_report();
         }
         return;
