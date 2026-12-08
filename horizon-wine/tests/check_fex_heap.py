@@ -140,7 +140,7 @@ int main() {
   // first eight each, then powers of two.
   assert(!Heap::Allocate(10 << 20) && errno == ENOMEM);
   assert(traced.find("[FEXHEAP] FEX was refused 0 KB (allocation), refusal 1;") == 0);
-  assert(traced.find("(growth), refusal 2;") != std::string::npos);
+  assert(traced.find("(realloc), refusal 2;") != std::string::npos);
   assert(traced.find("[FEXHEAP] FEX was refused 10240 KB (allocation), refusal 3;") != std::string::npos);
   for (int i = 0; i < 13; i++) assert(!Heap::Allocate(64));
   size_t lines = 0;

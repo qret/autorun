@@ -300,6 +300,7 @@ static unsigned int runtime_memory_refusals;
 static int runtime_line_is_refusal( const char *line )
 {
     return !strncmp( line, "[VAFAIL]", 8 ) || !strncmp( line, "[VA] out of address space", 25 ) ||
+           !strncmp( line, "[FEXHEAP]", 9 ) ||
            (!strncmp( line, "[HMAP]", 6 ) && strstr( line, " failed" ) && strstr( line, "errno=12" ));
 }
 

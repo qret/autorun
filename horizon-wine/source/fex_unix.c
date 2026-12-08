@@ -137,8 +137,9 @@ static void note_fex_heap_refusal( size_t size, const char *what )
     char line[192];
 
     if (!wine_nx_runtime_trace || (n > 8 && (n & (n - 1)))) return;
-    snprintf( line, sizeof(line), "[FEXHEAP] FEX was refused %zu KB (%s), refusal %u; the heap's free memory "
-              "and largest piece: the last [MEMUSE]", size >> 10, what, n );
+    /* A refusal to runtime.c (runtime_line_is_refusal): [MEMUSE] follows. */
+    snprintf( line, sizeof(line), "[FEXHEAP] FEX was refused %zu KB (%s), refusal %u; the memory lines follow",
+              size >> 10, what, n );
     wine_nx_runtime_trace( line );
 }
 
@@ -161,7 +162,7 @@ static NTSTATUS heap_reallocate( void *args )
     pointer = realloc( (void *)(ULONG_PTR)p->pointer, p->size );
     if (!pointer)
     {
-        note_fex_heap_refusal( p->size, "growth" );
+        note_fex_heap_refusal( p->size, "realloc" );
         return STATUS_NO_MEMORY;
     }
     p->pointer = (ULONG_PTR)pointer;
