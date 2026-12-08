@@ -15,7 +15,7 @@ assert 'ProcessHeap' not in header and 'RtlAllocateHeap' not in header
 bootstrap = (crt / 'CRT.cpp').read_text().split('void InitCRTProcess()', 1)[1]
 assert bootstrap.index('HorizonInitialize()') < bootstrap.index('RunFuncArray(')
 unix = (horizon_wine / 'source/fex_unix.c').read_text()
-heap_bridge = unix[unix.index('static NTSTATUS heap_allocate('):unix.index('const unixlib_entry_t')]
+heap_bridge = unix[unix.index('static unsigned int fex_heap_refusals;'):unix.index('const unixlib_entry_t')]
 heap_bridge = heap_bridge.replace('*p = args;', '*p = static_cast<wine_nx_fex_heap*>(args);')
 fixture = r'''
 #include <atomic>
@@ -56,6 +56,9 @@ static void* host_calloc(size_t count, size_t size) {
   if (result) std::memset(result, 0, count * size);
   return result;
 }
+static std::string traced;
+static void trace_line(const char* line) { traced += line; traced += '\n'; }
+static void (*wine_nx_runtime_trace)(const char*) = trace_line;  // weak in the runtime
 #define malloc host_malloc
 #define realloc host_realloc
 #define calloc host_calloc
@@ -130,8 +133,19 @@ int main() {
   assert(Heap::PosixMemalign(&output, 1, 32) == EINVAL && output == reinterpret_cast<void*>(0x1234));
   assert(Heap::PosixMemalign(&output, 24, 32) == EINVAL && output == reinterpret_cast<void*>(0x1234));
   fail = true;
+  assert(traced.empty());
   assert(!Heap::Allocate(32) && errno == ENOMEM);
   assert(!Heap::Reallocate(p, 128) && errno == ENOMEM);
+  // A refusal is a line (10 MB for FEX's block map refused unseen), the
+  // first eight each, then powers of two.
+  assert(!Heap::Allocate(10 << 20) && errno == ENOMEM);
+  assert(traced.find("[FEXHEAP] FEX was refused 0 KB (allocation), refusal 1;") == 0);
+  assert(traced.find("(growth), refusal 2;") != std::string::npos);
+  assert(traced.find("[FEXHEAP] FEX was refused 10240 KB (allocation), refusal 3;") != std::string::npos);
+  for (int i = 0; i < 13; i++) assert(!Heap::Allocate(64));
+  size_t lines = 0;
+  for (char c : traced) lines += c == '\n';
+  assert(lines == 9 && traced.find("refusal 16;") != std::string::npos && traced.find("refusal 9;") == std::string::npos);
   for (size_t i = 0; i < 32; i++) assert(p[i] == 0x77);
   assert(Heap::PosixMemalign(&output, 64, 32) == ENOMEM && output == reinterpret_cast<void*>(0x1234));
   fail = false;

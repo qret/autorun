@@ -1,0 +1,22 @@
+--- a/FEXCore/Source/Interface/Core/LookupCache.h
++++ b/FEXCore/Source/Interface/Core/LookupCache.h
+@@ -90,7 +90,18 @@
+     fextl::vector<uint64_t> CodePages;
+   };
+
+-  fextl::robin_map<uint64_t, BlockEntry> BlockList;
++  // Grown in pieces of 4 KB rather than as one array that doubles. The plain
++  // map keeps its values in one vector: at 2^17 blocks the next one wanted
++  // 10 MB in one piece, beside the 5 MB it was copied from. A fragmented heap
++  // (Horizon: no page remapping to make room) refused it, the null it got was
++  // written through under this map's write lock, and the exception's filter,
++  // translated code itself, then waited for that lock in the same thread for
++  // good (Mewgenics after its first battle). The segmented map
++  // never asks for more than 4 KB a piece and a small table of pieces; a
++  // lookup that missed L1 and L2 costs one more indirection.
++  ankerl::unordered_dense::segmented_map<uint64_t, BlockEntry, std::hash<uint64_t>, std::equal_to<uint64_t>,
++                                         fextl::FEXAlloc<std::pair<uint64_t, BlockEntry>>>
++    BlockList;
+
+   fextl::map<uint64_t, fextl::vector<uint64_t>> CodePages;
+

@@ -1,6 +1,7 @@
 #include "config.h"
 #include <errno.h>
 #include <pthread.h>
+#include <stdio.h>
 #include <stdlib.h>
 #include "ntstatus.h"
 #define WIN32_NO_STATUS
@@ -18,6 +19,7 @@ extern int horizon_swap_exclude( const void *addr, size_t size );
 #else
 extern void horizon_cmem_exclude( const void *addr, size_t size );
 #endif
+extern void wine_nx_runtime_trace( const char *msg ) __attribute__((weak));
 static pthread_mutex_t allocation_lock = PTHREAD_MUTEX_INITIALIZER;
 
 static NTSTATUS unsupported( void *args )
@@ -122,6 +124,24 @@ static NTSTATUS flush( void *args )
     return STATUS_SUCCESS;
 }
 
+/* FEX's own heap (its maps, vectors, compile buffers) is the runtime's. FEX's
+ * containers do not check what they get: in one build, Mewgenics hung after its
+ * first battle when 10 MB for FEX's block map were refused here and nothing
+ * said so (fex/block-list-in-segments.patch). Each of the first eight
+ * refusals is a line, then every power of two. */
+static unsigned int fex_heap_refusals;
+
+static void note_fex_heap_refusal( size_t size, const char *what )
+{
+    unsigned int n = __atomic_add_fetch( &fex_heap_refusals, 1, __ATOMIC_RELAXED );
+    char line[192];
+
+    if (!wine_nx_runtime_trace || (n > 8 && (n & (n - 1)))) return;
+    snprintf( line, sizeof(line), "[FEXHEAP] FEX was refused %zu KB (%s), refusal %u; the heap's free memory "
+              "and largest piece: the last [MEMUSE]", size >> 10, what, n );
+    wine_nx_runtime_trace( line );
+}
+
 static NTSTATUS heap_allocate( void *args )
 {
     struct wine_nx_fex_heap *p = args;
@@ -129,6 +149,7 @@ static NTSTATUS heap_allocate( void *args )
     if (!p || !p->size || p->size > SIZE_MAX || p->zero > 1) return STATUS_INVALID_PARAMETER;
     pointer = p->zero ? calloc( 1, p->size ) : malloc( p->size );
     p->pointer = (ULONG_PTR)pointer;
+    if (!pointer) note_fex_heap_refusal( p->size, "allocation" );
     return pointer ? STATUS_SUCCESS : STATUS_NO_MEMORY;
 }
 
@@ -138,7 +159,11 @@ static NTSTATUS heap_reallocate( void *args )
     void *pointer;
     if (!p || !p->size || p->size > SIZE_MAX || p->zero) return STATUS_INVALID_PARAMETER;
     pointer = realloc( (void *)(ULONG_PTR)p->pointer, p->size );
-    if (!pointer) return STATUS_NO_MEMORY;
+    if (!pointer)
+    {
+        note_fex_heap_refusal( p->size, "growth" );
+        return STATUS_NO_MEMORY;
+    }
     p->pointer = (ULONG_PTR)pointer;
     return STATUS_SUCCESS;
 }

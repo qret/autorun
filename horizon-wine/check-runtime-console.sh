@@ -134,6 +134,7 @@ job 'TMPDIR="$build" python3 "$root/horizon-wine/tests/check_file_pages.py"'
 job 'TMPDIR="$build" python3 "$root/horizon-wine/tests/check_cmem.py"'
 job 'TMPDIR="$build" python3 "$root/horizon-wine/tests/check_cmem_locks.py"'
 job 'TMPDIR="$build" python3 "$root/horizon-wine/tests/check_fex_state_kept.py"'
+job 'TMPDIR="$build" python3 "$root/horizon-wine/tests/check_fex_block_list.py"'
 # Our FEX-2611 builds: no preserve_all, no 3DNow! in CPUID, as FEX-2609
 job 'TMPDIR="$build" python3 "$root/horizon-wine/tests/check_fex_build_options.py"'
 job 'TMPDIR="$build" python3 "$root/horizon-wine/tests/check_memory_report.py"'
