@@ -182,7 +182,11 @@ static ssize_t sd_cache_base_read( struct _reent *r, void *fd, char *ptr, size_t
  * request at an offset needs no lock: libnx sends it on whichever of its
  * sessions to the FS service is free. A refusal (a buffer the service cannot
  * map, a read past the end that libnx turns into 0) goes libnx's own way, at a
- * seek to offset, for its handling and its errno. */
+ * seek to offset, for its handling and its errno: under a lock of its own, as
+ * pread's seeks were before, or two such reads of one file would each read
+ * at the other's offset. */
+static pthread_mutex_t sd_cache_seek_mutex = PTHREAD_MUTEX_INITIALIZER;
+
 static long long sd_cache_card_read_at( struct _reent *r, void *fd, long long offset, char *buf, size_t size )
 {
     long long ret;
@@ -198,11 +202,17 @@ static long long sd_cache_card_read_at( struct _reent *r, void *fd, long long of
         if (R_SUCCEEDED( rc )) return (long long)out;
         __atomic_add_fetch( &wine_nx_sd_read_at_failed, 1, __ATOMIC_RELAXED );
     }
-    if ((saved = sd_cache_base->seek_r( r, fd, 0, SEEK_CUR )) == -1) return -1;
-    if (sd_cache_base->seek_r( r, fd, offset, SEEK_SET ) == -1) return -1;
+    pthread_mutex_lock( &sd_cache_seek_mutex );
+    if ((saved = sd_cache_base->seek_r( r, fd, 0, SEEK_CUR )) == -1 ||
+        sd_cache_base->seek_r( r, fd, offset, SEEK_SET ) == -1)
+    {
+        pthread_mutex_unlock( &sd_cache_seek_mutex );
+        return -1;
+    }
     ret = sd_cache_base_read( r, fd, buf, size );
     error = r->_errno;
     sd_cache_base->seek_r( r, fd, saved, SEEK_SET );
+    pthread_mutex_unlock( &sd_cache_seek_mutex );
     r->_errno = error;
     return ret;
 }

@@ -24818,7 +24818,7 @@ static size_t cmem_reclaim_locked( size_t size, BOOL may_probe )
     u64 start = armGetSystemTick(), deadline = start + armNsToTicks( FILE_PAGES_BUDGET_NS ), elapsed;
     uint64_t now = armTicksToNs( start );
     size_t freed = 0, got;
-    BOOL acute;
+    BOOL acute, rush;
 
     if (!cmem_active()) return 0;
     /* Copying segments together frees memory without unpacking anything, so
@@ -24834,9 +24834,14 @@ static size_t cmem_reclaim_locked( size_t size, BOOL may_probe )
         return freed;
     }
     /* A thread that needs memory now: what was unpacked lately may go too
-     * (cm_keep_over), as before. */
+     * (cm_keep_over), as before, and as in a rush whatever the pace
+     * learned: it learns from growth only, so a plateau leaves rush off
+     * more often than before, and an allocation that finds no room is a
+     * rush of its own. */
     acute = cmem->acute;
+    rush = cmem->rush;
     cmem->acute = 1;
+    cmem->rush = 1;
     while (freed < size && armGetSystemTick() < deadline)
     {
         if (cmem_pack_locked( CM_DIRECT_AGE_NS, now, &got ))
@@ -24850,6 +24855,7 @@ static size_t cmem_reclaim_locked( size_t size, BOOL may_probe )
         while (freed < size && armGetSystemTick() < deadline && cmem_pack_locked( 0, now, &got )) freed += got;
     }
     cmem->acute = acute;
+    cmem->rush = rush;
     elapsed = armGetSystemTick() - start;
     __atomic_add_fetch( &cmem_profile.direct_ticks, elapsed, __ATOMIC_RELAXED );
     file_pages_max( &cmem_profile.max_direct_ticks, elapsed );

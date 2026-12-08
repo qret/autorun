@@ -342,6 +342,11 @@ def wiring_error_of(t):
     if '    cmem->acute = 1;\n' not in reclaim or '    cmem->acute = acute;\n' not in reclaim or \
             reclaim.index('cmem->acute = 1;') > reclaim.index('cmem_pack_locked('):
         return 'a thread out of memory spares what was unpacked'
+    # learning from growth only leaves rush off on a plateau; a
+    # thread out of memory takes what a rush would, and puts rush back after.
+    if '    cmem->rush = 1;\n' not in reclaim or '    cmem->rush = rush;\n' not in reclaim or \
+            reclaim.index('cmem->rush = 1;') > reclaim.index('cmem_pack_locked('):
+        return 'a thread out of memory waits for a rush'
     if 'cmem_policy.background && cmem_policy.u >= CM_RUSH_U &&' not in function(h, 'static BOOL cmem_repack_one('):
         return 'packed again without want of memory'
     if 'paused = cmem_paused( now );' not in function(h, 'int horizon_cmem_report('):
@@ -648,6 +653,7 @@ wiring_mutants = {
     #
     'acute never set': ('horizon', '    cmem->acute = cmem_policy.assist || cmem_profile.free < CM_DIRECT_BELOW;\n', ''),
     'a thread out of memory not acute': ('horizon', '    cmem->acute = 1;\n', ''),
+    'a thread out of memory not in a rush': ('horizon', '    cmem->rush = 1;\n', ''),
     'packed again without want': ('horizon', 'cmem_policy.background && cmem_policy.u >= CM_RUSH_U &&\n            cm_can_accept',
                                   'cmem_policy.background &&\n            cm_can_accept'),
     'paused as noted': ('horizon', '        paused = cmem_paused( now );', '        paused = cm_paused( cmem, now );'),
