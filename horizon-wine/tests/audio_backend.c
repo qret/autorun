@@ -1,11 +1,23 @@
 /* Exercise the real backend with an audout ownership simulator. */
 #include <assert.h>
 #include <stdio.h>
-#include "../source/audio_unix.c"
+/* check-audio.sh builds mutants of the backend through NX_AUDIO_SOURCE. */
+#ifndef NX_AUDIO_SOURCE
+#define NX_AUDIO_SOURCE "../source/audio_unix.c"
+#endif
+#include NX_AUDIO_SOURCE
 
 static AudioOutBuffer *queued[NX_BUFFERS];
 static unsigned int queued_count, ready;
 static BOOL host_started;
+/* Timed audout for the pump model: a buffer plays from the end of the one
+ * before it (or from when it came, if audout had run dry) at 48 kHz. */
+static BOOL timed, sim_event;
+static UINT64 sim_now, queue_ends[NX_BUFFERS], last_end;
+u64 armGetSystemTick(void) { return sim_now; }
+u64 armTicksToNs(u64 ticks) { return ticks; }
+static char traced[256];
+void wine_nx_runtime_trace(const char *message) { snprintf(traced, sizeof(traced), "%s", message); }
 Result audoutInitialize(void) { return 0; }
 void audoutExit(void) { queued_count = ready = 0; host_started = FALSE; }
 Result audoutStartAudioOut(void) { host_started = TRUE; return 0; }
@@ -17,18 +29,24 @@ Result audoutAppendAudioOutBuffer(AudioOutBuffer *b)
     assert(!((UINT_PTR)b->buffer & 0xfff));
     assert(b->data_size <= b->buffer_size);
     for (i = 0; i < queued_count; i++) assert(queued[i] != b);
+    if (timed)
+    {
+        UINT64 start = last_end > sim_now ? last_end : sim_now;
+        last_end = queue_ends[queued_count] = start + b->data_size / 4 * 1000000000ull / NX_RATE;
+    }
     queued[queued_count++] = b;
     return 0;
 }
 Result audoutGetReleasedAudioOutBuffer(AudioOutBuffer **b, u32 *count)
 {
     *count = 0; *b = NULL;
-    if (ready && queued_count)
+    if (timed ? queued_count && queue_ends[0] <= sim_now : ready && queued_count)
     {
         unsigned int i;
         *b = queued[0]; *count = 1;
-        for (i = 0; i + 1 < queued_count; i++) queued[i] = queued[i + 1];
-        queued_count--; ready--;
+        for (i = 0; i + 1 < queued_count; i++) { queued[i] = queued[i + 1]; queue_ends[i] = queue_ends[i + 1]; }
+        queued_count--;
+        if (!timed) ready--;
     }
     return 0;
 }
@@ -44,7 +62,7 @@ NTSTATUS WINAPI NtAllocateVirtualMemory(HANDLE proc, void **p, ULONG_PTR bits, S
 }
 NTSTATUS WINAPI NtFreeVirtualMemory(HANDLE proc, void **p, SIZE_T *size, ULONG type)
 { (void)proc; (void)size; (void)type; free(*p); *p = NULL; return 0; }
-NTSTATUS WINAPI NtSetEvent(HANDLE event, LONG *state) { (void)event; (void)state; return 0; }
+NTSTATUS WINAPI NtSetEvent(HANDLE event, LONG *state) { (void)state; if (event == (HANDLE)7) sim_event = TRUE; return 0; }
 NTSTATUS WINAPI NtWaitForSingleObject(HANDLE h, BOOLEAN alert, const LARGE_INTEGER *time)
 { (void)h; (void)alert; (void)time; return 0; }
 NTSTATUS WINAPI NtClose(HANDLE h) { (void)h; return 0; }
@@ -213,6 +231,115 @@ static void test_pcm_channels(void)
         for (c = 0; c < 6; c++) assert(((short *)nx_stream(handle)->ring)[c] == expected[bits / 8 - 1]);
         nx_release_stream(&release); assert(release.result == S_OK);
     }
+}
+
+/* The pump against a client that refills like SDL's WASAPI backend: woken by
+ * its event, it writes one period when at most one period is left, after mixing
+ * for min_us..max_us. Returns the gaps audout had (it ran out while the stream
+ * played) in seconds of playback. */
+static unsigned int model_gaps(unsigned int seconds, unsigned int min_us, unsigned int max_us)
+{
+    WAVEFORMATEXTENSIBLE fmt = channel_format(2, 3, 32);
+    stream_handle handle = 0;
+    UINT32 channels = 0;
+    BYTE *data;
+    struct create_stream_params create = {.flow=eRender, .share=AUDCLNT_SHAREMODE_SHARED,
+        .flags=AUDCLNT_STREAMFLAGS_EVENTCALLBACK, .duration=0, .fmt=&fmt.Format, .channel_count=&channels,
+        .stream=&handle};
+    struct set_event_handle_params event = {.event=(HANDLE)7};
+    struct start_params start;
+    struct release_stream_params release;
+    struct get_current_padding_params padding_params;
+    UINT32 padding;
+    UINT64 end, next_tick, act_at = 0;
+    unsigned int gaps = 0, seed = 12345, wake_seed = 777, phase = 0, i;
+    BOOL dry = FALSE;
+
+    timed = TRUE; sim_event = FALSE; last_end = 0;
+    nx_create_stream(&create); assert(create.result == S_OK);
+    assert(strstr(traced, "[AUDIO] stream rate=48000 ch=2 bits=32 float event=1"));
+    event.stream = start.stream = release.stream = handle;
+    nx_set_event_handle(&event); assert(event.result == S_OK);
+    nx_start(&start); assert(start.result == S_OK);
+    padding_params = (struct get_current_padding_params){.stream=handle, .padding=&padding};
+    end = sim_now + seconds * 1000000000ull;
+    next_tick = sim_now;
+    for (; sim_now < end; sim_now += 100000)
+    {
+        /* The pump wakes up to 0.7 ms late, which also keeps its looks from
+         * falling in step with audout's buffers. */
+        if (sim_now >= next_tick)
+        {
+            wake_seed = wake_seed * 1103515245 + 12345;
+            next_tick = nx_timer_step(sim_now) + (wake_seed >> 8) % 8 * 100000;
+        }
+        if (!phase && sim_event) { sim_event = FALSE; phase = 1; act_at = sim_now + 300000; }
+        if (phase == 1 && sim_now >= act_at)
+        {
+            nx_get_current_padding(&padding_params);
+            if (padding <= NX_CHUNK)
+            {
+                seed = seed * 1103515245 + 12345;
+                phase = 2; act_at = sim_now + (min_us + (seed >> 8) % (max_us - min_us + 1)) * 1000ull;
+            }
+            else phase = 0;
+        }
+        if (phase == 2 && sim_now >= act_at)
+        {
+            struct get_render_buffer_params get = {.stream=handle, .frames=NX_CHUNK, .data=&data};
+            struct release_render_buffer_params put = {.stream=handle, .written_frames=NX_CHUNK};
+            nx_get_render_buffer(&get); assert(get.result == S_OK);
+            for (i = 0; i < NX_CHUNK * 2; i++) ((float *)data)[i] = .25f;
+            nx_release_render_buffer(&put); assert(put.result == S_OK);
+            phase = 0;
+        }
+        if (last_end && last_end < sim_now) { if (!dry) gaps++; dry = TRUE; }
+        else dry = FALSE;
+    }
+    nx_release_stream(&release); assert(release.result == S_OK && !active);
+    timed = FALSE;
+    printf("Audio model: %u-%u us to answer: %u gaps in %u s\n", min_us, max_us, gaps, seconds);
+    fflush(stdout);
+    return gaps;
+}
+
+/* [AUDIO] says whose a gap was: the pump's when frames waited in the ring. */
+static void test_gap_blame(void)
+{
+    WAVEFORMATEX fmt = {WAVE_FORMAT_PCM,2,48000,192000,4,16,0};
+    stream_handle handle = 0;
+    UINT32 channels = 0;
+    BYTE *data;
+    struct create_stream_params create = {.flow=eRender, .share=AUDCLNT_SHAREMODE_SHARED,
+        .duration=1000000, .fmt=&fmt, .channel_count=&channels, .stream=&handle};
+    struct get_render_buffer_params get = {.frames=(NX_BUFFERS + 2) * NX_CHUNK, .data=&data};
+    struct release_render_buffer_params put = {.written_frames=(NX_BUFFERS + 2) * NX_CHUNK};
+    struct start_params start;
+    struct release_stream_params release;
+    char line[400];
+
+    memset(&audio_stats, 0, sizeof(audio_stats)); memset(&audio_reported, 0, sizeof(audio_reported));
+    timed = TRUE; last_end = 0;
+    nx_create_stream(&create); assert(create.result == S_OK);
+    get.stream = put.stream = start.stream = release.stream = handle;
+    nx_start(&start); assert(start.result == S_OK);
+    nx_get_render_buffer(&get); assert(get.result == S_OK);
+    memset(data, 1, get.frames * 4);
+    nx_release_render_buffer(&put); assert(put.result == S_OK);
+    /* Handed over at once, as far as audout holds; two chunks wait in the ring. */
+    assert(queued_count == NX_BUFFERS && nx_stream(handle)->held - nx_stream(handle)->submitted == 2 * NX_CHUNK);
+    sim_now += 60000000;  /* the pump stalls past all four buffers */
+    nx_timer_step(sim_now);
+    assert(audio_stats.pump_late == 1 && !audio_stats.app_late && wine_nx_audio_underruns >= 1);
+    assert(queued_count == 2);
+    sim_now += 30000000;  /* now the client is late: nothing waits */
+    nx_timer_step(sim_now);
+    assert(audio_stats.pump_late == 1 && audio_stats.app_late == 1);
+    wine_nx_audio_report(line, sizeof(line));
+    assert(strstr(line, "[AUDIO] 10s:") && strstr(line, " gaps=2 pump_late=1 app_late=1 "));
+    wine_nx_audio_report(line, sizeof(line)); assert(!line[0]);
+    nx_release_stream(&release); assert(release.result == S_OK && !active);
+    timed = FALSE;
 }
 
 int main(void)
@@ -410,6 +537,16 @@ int main(void)
     }
     test_multichannel();
     test_pcm_channels();
+    /* A client 3-5 ms late on each period: the 5 ms pump broke the sound up. */
+    memset(&audio_stats, 0, sizeof(audio_stats));
+    assert(!model_gaps(2, 3000, 5000));
+    assert(!audio_stats.pump_late);
+    /* 5-6.5 ms: within the 10 ms a refill-at-one-period client has. */
+    assert(!model_gaps(2, 5000, 6500));
+    /* Past the last queued buffer no pump helps: the gaps are the client's. */
+    memset(&audio_stats, 0, sizeof(audio_stats));
+    assert(model_gaps(1, 11000, 12000) > 10 && audio_stats.app_late > 10 && !audio_stats.pump_late);
+    test_gap_blame();
     puts("Audio backend: playback, multichannel mixing, channel volumes and formats passed");
     return 0;
 }

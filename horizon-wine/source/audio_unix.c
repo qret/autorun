@@ -1,6 +1,7 @@
 /* Copyright 2026 Wine-NX contributors. LGPL-2.1-or-later.
  * Native audout backend behind the packaged winenxaudio.drv PE module.
  * Shared render clients mixed to stereo 48 kHz signed 16-bit PCM. */
+#include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <malloc.h>
@@ -21,6 +22,15 @@
  * NX_BUFFERS * NX_CHUNK frames (40 ms) between the mixer and silence. Two of
  * them (20 ms) broke up when a frame of the game overran its slice. */
 #define NX_BUFFERS 4
+/* The pump looks for played buffers every 2 ms and does its full round, events
+ * and part chunks included, every 5 ms. A client that refills only when one
+ * period is left (SDL's WASAPI backend) has the last queued buffer, 10 ms, to
+ * answer in: seeing a played buffer up to 5 ms late and then holding its answer
+ * until the next round took 5-10 ms of that, and the rest went to the client's
+ * own mixing, so a slow mix broke the sound up. 1 ms would give one more
+ * millisecond for twice the audout requests. */
+#define NX_TICK_NS 2000000
+#define NX_ROUND_NS 5000000
 #define NX_MAX_CHANNELS 8
 struct nx_audio_stream
 {
@@ -34,8 +44,20 @@ struct nx_audio_stream
     DWORD flags;
     unsigned int source_rate, source_channels, source_bits, source_tag, source_frame_bytes;
     unsigned int scratch_bytes, ring_channels;
+    UINT64 told_ns;  /* when a played buffer was signalled and not yet answered, for [AUDIO] */
     BOOL running, failed, direct_stereo;
 };
+/* [AUDIO]: whether a gap in playback was the pump's fault (frames waited in the
+ * ring while audout ran dry) or the client's (nothing to play), and how close
+ * clients come. Counted under audio_lock, reported every 10 s by the runtime. */
+static struct nx_audio_stats
+{
+    unsigned int streams, writes, events, released, pump_late, app_late, answers, late_ticks;
+    UINT64 written, answer_ns, answer_max_ns, margin_frames, margins, tick_late_max_ns;
+    unsigned int margin_min_frames;
+} audio_stats, audio_reported;
+static BOOL output_dry, release_unsignalled;
+static UINT64 nx_now_ns(void) { return armTicksToNs(armGetSystemTick()); }
 static pthread_mutex_t audio_lock = PTHREAD_MUTEX_INITIALIZER;
 static pthread_cond_t audio_cond = PTHREAD_COND_INITIALIZER;
 static struct nx_audio_stream *active;
@@ -45,6 +67,9 @@ static HANDLE audio_thread;
 static BOOL audio_quit, audio_closing, output_running;
 static BOOL initialized;
 static struct nx_audio_stream *nx_stream(stream_handle handle) { return (void *)(UINT_PTR)handle; }
+
+extern void wine_nx_runtime_trace(const char *message) __attribute__((weak));
+static unsigned int nx_source_capacity(const struct nx_audio_stream *s);
 
 static NTSTATUS nx_not_implemented(void *args) { (void)args; return STATUS_NOT_IMPLEMENTED; }
 static NTSTATUS nx_process_attach(void *args) { (void)args; return STATUS_SUCCESS; }
@@ -191,7 +216,7 @@ static NTSTATUS nx_create_stream(void *args)
     struct create_stream_params *p = args;
     struct nx_audio_stream *s;
     SIZE_T bytes;
-    unsigned int i;
+    unsigned int i, buffer_frames = 0;
     p->result = AUDCLNT_E_UNSUPPORTED_FORMAT;
     if (p->flow != eRender || !nx_format(p->fmt)) return STATUS_SUCCESS;
     p->result = AUDCLNT_E_EXCLUSIVE_MODE_NOT_ALLOWED;
@@ -235,8 +260,21 @@ static NTSTATUS nx_create_stream(void *args)
     *p->stream = (UINT_PTR)s;
     *p->channel_count = s->source_channels;
     p->result = S_OK;
+    buffer_frames = nx_source_capacity(s);
+    audio_stats.streams++;
 done:
     pthread_mutex_unlock(&audio_lock);
+    if (p->result == S_OK && wine_nx_runtime_trace)
+    {
+        char line[200];
+        snprintf(line, sizeof(line), "[AUDIO] stream rate=%u ch=%u bits=%u %s event=%u buffer=%u period=%u",
+                 p->fmt->nSamplesPerSec, p->fmt->nChannels, p->fmt->wBitsPerSample,
+                 nx_format_tag(p->fmt) == WAVE_FORMAT_IEEE_FLOAT ? "float" : "pcm",
+                 !!(p->flags & AUDCLNT_STREAMFLAGS_EVENTCALLBACK),
+                 buffer_frames,
+                 (unsigned int)((UINT64)NX_CHUNK * p->fmt->nSamplesPerSec / NX_RATE));
+        wine_nx_runtime_trace(line);
+    }
     return STATUS_SUCCESS;
 }
 unsigned int wine_nx_audio_underruns;
@@ -255,6 +293,7 @@ static void nx_reopen_output(void)
     audoutExit();
     initialized = R_SUCCEEDED(audoutInitialize());
     output_running = FALSE;
+    output_dry = release_unsignalled = FALSE;
     memset(output_frames, 0, sizeof(output_frames));
     for (s = active; s; s = s->next)
     {
@@ -271,14 +310,29 @@ static short nx_sample(int value)
     return value;
 }
 
-static void nx_pump(void)
+static unsigned int nx_queued_frames(void)
+{
+    unsigned int i, frames = 0;
+    for (i = 0; i < NX_BUFFERS; i++) frames += output_frames[i];
+    return frames;
+}
+
+static void nx_fail_all(void)
+{
+    struct nx_audio_stream *s;
+    for (s = active; s; s = s->next) s->failed = TRUE;
+}
+
+/* Takes back what audout has played. A dry queue while a stream plays is a gap:
+ * the pump's when frames were waiting in the ring, the client's when not. */
+static BOOL nx_reap(void)
 {
     AudioOutBuffer *released;
     struct nx_audio_stream *s;
     u32 count;
-    unsigned int i, j, frames, pending;
-    int mix[NX_CHUNK * 2];
-    if (R_FAILED(audoutGetReleasedAudioOutBuffer(&released, &count))) goto failed;
+    unsigned int i, frames;
+    BOOL any = FALSE;
+    if (R_FAILED(audoutGetReleasedAudioOutBuffer(&released, &count))) { nx_fail_all(); return FALSE; }
     while (count && released)
     {
         for (i = 0; i < NX_BUFFERS; i++) if (released == &output[i])
@@ -293,29 +347,54 @@ static void nx_pump(void)
                 s->read = (s->read + frames) % s->capacity;
                 s->frames[i] = 0;
             }
+            any = TRUE;
+            audio_stats.released++;
             break;
         }
-        if (R_FAILED(audoutGetReleasedAudioOutBuffer(&released, &count))) goto failed;
+        if (R_FAILED(audoutGetReleasedAudioOutBuffer(&released, &count))) { nx_fail_all(); return any; }
     }
-    if (output_running)
+    if (any) release_unsignalled = TRUE;
+    if (output_running && !output_dry && !nx_queued_frames())
     {
-        BOOL queued = FALSE;
-        for (i = 0; i < NX_BUFFERS; i++) if (output_frames[i]) { queued = TRUE; break; }
-        if (!queued) for (s = active; s; s = s->next)
+        BOOL playing = FALSE, waiting = FALSE;
+        for (s = active; s; s = s->next) if (s->running && s->played)
         {
-            if (s->running && s->played && s->held > s->submitted)
-            { wine_nx_audio_underruns++; break; }
+            playing = TRUE;
+            if (s->held > s->submitted) waiting = TRUE;
+        }
+        if (playing)
+        {
+            output_dry = TRUE;
+            if (waiting) audio_stats.pump_late++;
+            else audio_stats.app_late++;
+            __atomic_store_n(&wine_nx_audio_underruns, audio_stats.pump_late + audio_stats.app_late,
+                             __ATOMIC_RELAXED);
         }
     }
+    return any;
+}
+
+/* Mixes the streams' pending frames into free audout buffers. Between the 5 ms
+ * rounds (round = FALSE) only whole chunks go out, and only when every running
+ * stream has one: a part chunk or a stream left out would play as a gap. */
+static void nx_fill(BOOL round)
+{
+    struct nx_audio_stream *s;
+    unsigned int i, j, frames, pending;
+    BOOL short_stream;
+    int mix[NX_CHUNK * 2];
     for (i = 0; i < NX_BUFFERS; i++) if (!output_frames[i])
     {
         frames = 0;
+        short_stream = FALSE;
         for (s = active; s; s = s->next) if (s->running)
         {
             pending = s->held - s->submitted;
             if (pending > frames) frames = pending;
+            if (pending < NX_CHUNK) short_stream = TRUE;
         }
         if (!frames) break;
+        if (!round && short_stream) break;
         if (frames > NX_CHUNK) frames = NX_CHUNK;
         memset(mix, 0, frames * 2 * sizeof(mix[0]));
         for (s = active; s; s = s->next) if (s->running)
@@ -352,36 +431,114 @@ static void nx_pump(void)
         if (R_FAILED(audoutAppendAudioOutBuffer(&output[i])))
         {
             for (s = active; s; s = s->next) s->frames[i] = 0;
-            goto failed;
+            nx_fail_all();
+            return;
         }
         output_frames[i] = frames;
+        output_dry = FALSE;
         for (s = active; s; s = s->next) s->submitted += s->frames[i];
     }
-    return;
-failed:
-    for (s = active; s; s = s->next) s->failed = TRUE;
 }
+
+static void nx_pump(void)
+{
+    nx_reap();
+    nx_fill(TRUE);
+}
+
+/* One look of the pump at now_ns, audio_lock held; returns when to look next.
+ * Every round signals the clients as before; a played buffer seen between
+ * rounds signals them at once, so the time to answer starts when it is played. */
+static UINT64 nx_timer_step(UINT64 now_ns)
+{
+    static UINT64 next_round;
+    struct nx_audio_stream *s;
+    BOOL round = !next_round || now_ns >= next_round;
+    if (round)
+    {
+        next_round = next_round && next_round + NX_ROUND_NS > now_ns ? next_round + NX_ROUND_NS : now_ns + NX_ROUND_NS;
+    }
+    if (output_running)
+    {
+        if (round || nx_queued_frames()) nx_reap();
+        nx_fill(round);
+        if (round || release_unsignalled)
+        {
+            for (s = active; s; s = s->next) if (s->running && s->event)
+            {
+                if (release_unsignalled && !s->told_ns) s->told_ns = now_ns;
+                NtSetEvent(s->event, NULL);
+                audio_stats.events++;
+            }
+            release_unsignalled = FALSE;
+        }
+    }
+    return now_ns + NX_TICK_NS < next_round ? now_ns + NX_TICK_NS : next_round;
+}
+
+static void nx_note_tick(UINT64 late_ns)
+{
+    if (late_ns > audio_stats.tick_late_max_ns) audio_stats.tick_late_max_ns = late_ns;
+    if (late_ns > 1000000) audio_stats.late_ticks++;
+}
+
 static void nx_timer_loop(void *args)
 {
-    struct nx_audio_stream *s;
     LARGE_INTEGER delay;
+    UINT64 wake = 0, now, late = 0;
 
     (void)args;
     svcSetThreadPriority(CUR_THREAD_HANDLE, 0x38);
-    delay.QuadPart = -50000;
     for (;;)
     {
         pthread_mutex_lock(&audio_lock);
         if (audio_quit) { pthread_mutex_unlock(&audio_lock); break; }
-        if (output_running)
-        {
-            nx_pump();
-            for (s = active; s; s = s->next) if (s->running && s->event) NtSetEvent(s->event, NULL);
-        }
+        if (output_running) nx_note_tick(late);
+        now = nx_now_ns();
+        wake = nx_timer_step(now);
         pthread_mutex_unlock(&audio_lock);
+        now = nx_now_ns();
+        /* At least 0.25 ms, so a late round cannot turn into a spin. */
+        delay.QuadPart = -(LONGLONG)((wake > now + 250000 ? wake - now : 250000) / 100);
         NtDelayExecution(FALSE, &delay);
+        now = nx_now_ns();
+        late = now > wake ? now - wake : 0;
     }
 }
+/* The [AUDIO] line since the last call, or an empty string when no stream wrote
+ * and none ran dry. Called by the runtime every 10 s, never by the pump. */
+void wine_nx_audio_report(char *buffer, size_t size)
+{
+    struct nx_audio_stats now, last;
+    unsigned int gaps, margins;
+    pthread_mutex_lock(&audio_lock);
+    now = audio_stats;
+    last = audio_reported;
+    audio_reported = audio_stats;
+    audio_stats.answer_max_ns = audio_stats.tick_late_max_ns = 0;
+    audio_stats.margin_min_frames = 0;
+    audio_stats.margins = audio_stats.margin_frames = 0;
+    audio_reported.margins = audio_reported.margin_frames = 0;
+    pthread_mutex_unlock(&audio_lock);
+    if (size) buffer[0] = 0;
+    gaps = (now.pump_late - last.pump_late) + (now.app_late - last.app_late);
+    if (!size || (now.writes == last.writes && !gaps)) return;
+    margins = (unsigned int)now.margins;
+    snprintf(buffer, size, "[AUDIO] 10s: streams=%u writes=%u frames=%llu events=%u released=%u gaps=%u "
+             "pump_late=%u app_late=%u margin_min_ms=%.1f margin_avg_ms=%.1f answers=%u answer_avg_us=%llu "
+             "answer_max_us=%llu tick_late_max_us=%llu late_ticks=%u",
+             now.streams, now.writes - last.writes, (unsigned long long)(now.written - last.written),
+             now.events - last.events, now.released - last.released, gaps,
+             now.pump_late - last.pump_late, now.app_late - last.app_late,
+             margins ? now.margin_min_frames * 1000.0 / NX_RATE : 0.0,
+             margins ? now.margin_frames * 1000.0 / NX_RATE / margins : 0.0,
+             now.answers - last.answers,
+             now.answers > last.answers ?
+                 (unsigned long long)((now.answer_ns - last.answer_ns) / (now.answers - last.answers) / 1000) : 0,
+             (unsigned long long)(now.answer_max_ns / 1000), (unsigned long long)(now.tick_late_max_ns / 1000),
+             now.late_ticks - last.late_ticks);
+}
+
 static NTSTATUS nx_release_stream(void *args)
 {
     struct release_stream_params *p = args;
@@ -472,6 +629,7 @@ static NTSTATUS nx_reset(void *args)
         else
         {
             s->read = s->held = s->submitted = 0;
+            s->told_ns = 0;
             memset(s->frames, 0, sizeof(s->frames));
             s->played = s->written = s->converted = 0;
             p->result = initialized ? S_OK : AUDCLNT_E_DEVICE_INVALIDATED;
@@ -529,6 +687,26 @@ static NTSTATUS nx_release_render_buffer(void *args)
     {
         UINT64 converted = nx_converted_frames(s, s->written + p->written_frames);
         unsigned int out_frames = converted - s->converted;
+        /* What audout still had when the client answered: its margin. The
+         * buffer playing counts whole, so this is at most a chunk high. */
+        if (output_running && s->running && p->written_frames)
+        {
+            unsigned int queued;
+            UINT64 now = nx_now_ns();
+            nx_reap();
+            queued = nx_queued_frames();
+            if (!audio_stats.margins || queued < audio_stats.margin_min_frames) audio_stats.margin_min_frames = queued;
+            audio_stats.margin_frames += queued;
+            audio_stats.margins++;
+            if (s->told_ns)
+            {
+                UINT64 answer = now > s->told_ns ? now - s->told_ns : 0;
+                audio_stats.answer_ns += answer;
+                audio_stats.answers++;
+                if (answer > audio_stats.answer_max_ns) audio_stats.answer_max_ns = answer;
+                s->told_ns = 0;
+            }
+        }
         if (out_frames > s->capacity - s->held)
         {
             s->locked = 0;
@@ -569,6 +747,12 @@ static NTSTATUS nx_release_render_buffer(void *args)
         s->converted = converted;
         s->locked = 0;
         p->result = S_OK;
+        if (p->written_frames)
+        {
+            audio_stats.writes++;
+            audio_stats.written += p->written_frames;
+        }
+        if (output_running && s->running && out_frames) nx_fill(FALSE);  /* hand over at once */
     }
 release_done:
     pthread_mutex_unlock(&audio_lock);
