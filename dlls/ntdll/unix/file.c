@@ -3563,6 +3563,7 @@ static NTSTATUS find_file_in_dir( int root_fd, char *unix_name, int pos, const W
 #ifdef __SWITCH__
     unsigned long long scan_start;
     unsigned int scan_entries = 0;
+    int stat_errno = 0;
 #endif
 
     /* try a shortcut for this directory */
@@ -3573,6 +3574,9 @@ static NTSTATUS find_file_in_dir( int root_fd, char *unix_name, int pos, const W
     {
         unix_name[pos + ret] = 0;
         if (!fstatat( root_fd, unix_name, &st, 0 )) return STATUS_SUCCESS;
+#ifdef __SWITCH__
+        stat_errno = errno;
+#endif
     }
     if (check_case) goto not_found;  /* we want an exact match */
 #ifdef __SWITCH__
@@ -3590,7 +3594,10 @@ static NTSTATUS find_file_in_dir( int root_fd, char *unix_name, int pos, const W
 #endif
 
 #ifdef __SWITCH__
-    if (!is_name_8_dot_3 && horizon_sd_ignores_case( unix_name, name, length ))
+    /* Only a name the card said is not there: a file it would not stat for
+     * another reason (EIO for one held open for writing) is still looked for
+     * through the directory, as before. */
+    if (!is_name_8_dot_3 && stat_errno == ENOENT && horizon_sd_ignores_case( unix_name, name, length ))
     {
         __atomic_add_fetch( &wine_nx_name_skips, 1, __ATOMIC_RELAXED );
         goto not_found;

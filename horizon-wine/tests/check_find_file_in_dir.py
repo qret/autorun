@@ -89,6 +89,8 @@ static const char *card[32];
 static int card_dirs[32];
 static unsigned int card_count, dir_reads, probes, clock_ticks;
 static char probed[256];
+/* A file the card will not stat (EIO: held open for writing elsewhere). */
+static const char *card_busy;
 
 static int ascii_fold_equal( const char *a, const char *b, int fold )
 {
@@ -123,6 +125,7 @@ static int test_fstatat( int fd, const char *path, struct stat *st, int flags )
     (void)flags;
     full_path( fd, path, full );
     if ((i = card_find( full )) < 0) { errno = ENOENT; return -1; }
+    if (card_busy && card[i] == card_busy) { errno = EIO; return -1; }
     memset( st, 0, sizeof(*st) );
     st->st_mode = card_dirs[i] ? S_IFDIR : S_IFREG;
     return 0;
@@ -325,6 +328,14 @@ int main( int argc, char **argv )
         printf( "%s\n", report );
         assert( strstr( report, "case=ignored name_misses=2006 name_skips=2000 dir_scans=5 " ) );
         assert( strstr( report, " scan_found=3" ) && strstr( report, " scan_ms=5 " ) );
+        /* A name the card would not stat for another reason than "not there"
+         * is still looked for through the directory, and found. */
+        card_busy = DATA "/save.dat";
+        add( card_busy, 0 );
+        before = dir_reads;
+        assert( lookup( AT_FDCWD, DATA, "save.dat", path ) == STATUS_SUCCESS && ends( path, "/data/save.dat" ) );
+        assert( dir_reads == before + 1 );
+        card_busy = NULL;
     }
     else if (!strcmp( mode, "keeps" ))
     {
@@ -386,8 +397,10 @@ try:
                                    find),
         'probed on every lookup': (swap(horizon_block, 'pthread_once( &horizon_sd_case_once, horizon_sd_case_probe );',
                                         'horizon_sd_case_probe();'), find),
-        'hashed short names skipped': (horizon_block, swap(find, 'if (!is_name_8_dot_3 && horizon_sd_ignores_case(',
-                                                           'if (horizon_sd_ignores_case(')),
+        'hashed short names skipped': (horizon_block, swap(find, 'if (!is_name_8_dot_3 && stat_errno == ENOENT && horizon_sd_ignores_case(',
+                                                           'if (stat_errno == ENOENT && horizon_sd_ignores_case(')),
+        'any failed stat taken for a missing name': (horizon_block, swap(find, 'stat_errno == ENOENT && horizon_sd_ignores_case(',
+                                                                         '(stat_errno || 1) && horizon_sd_ignores_case(')),
         'skips not counted': (horizon_block, swap(find, '        __atomic_add_fetch( &wine_nx_name_skips, 1, __ATOMIC_RELAXED );\n', '')),
         'a search that found nothing not counted': (horizon_block, swap(find, '    horizon_dir_scan_done( scan_start, scan_entries, FALSE );\n', '')),
         'the directory read for every missing name': (swap(horizon_block, 'return __atomic_load_n( &wine_nx_sd_case, __ATOMIC_ACQUIRE ) == HORIZON_SD_CASE_IGNORED;',
