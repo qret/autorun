@@ -666,6 +666,53 @@ static BOOL is_valid_dpi_awareness_context( UINT context, UINT dpi )
     return FALSE;
 }
 
+/* The process's DPI awareness context, asked of win32u once and kept here.
+ *
+ * GetClientRect, GetWindowRect, MapWindowPoints and the like pass the
+ * thread's DPI to win32u, and a thread without a context of its own takes
+ * the process's: a syscall of its own, NtUserGetProcessDpiAwarenessContext,
+ * before each of theirs. A game that asks its window's size thousands of
+ * times a frame (SDL's WIN_GetWindowSizeInPixels, Mewgenics in battle) paid
+ * for two syscalls where one does.
+ *
+ * win32u sets the process's context once: NtUserSetProcessDpiAwarenessContext
+ * is an InterlockedCompareExchange from 0, and a second one is refused with
+ * ERROR_ACCESS_DENIED. So a context once set never changes. Before that it
+ * reads as NTUSER_DPI_UNAWARE, which may still become another, so every
+ * setter of this process forgets the kept value: the ones below
+ * (SetProcessDpiAwarenessContext, SetProcessDPIAware), and win32u's own
+ * (sysparams_init, the AppCompatFlags) runs in NtUserInitializeClientPfnArrays,
+ * before any of user32's. The lock keeps a value asked before a set from
+ * being kept after it; a value already kept is read without it. */
+static RTL_SRWLOCK process_dpi_lock = RTL_SRWLOCK_INIT;
+static LONG process_dpi_context; /* 0 until asked */
+
+static UINT get_process_dpi_awareness_context(void)
+{
+    UINT context = ReadAcquire( &process_dpi_context );
+
+    if (context) return context;
+    RtlAcquireSRWLockExclusive( &process_dpi_lock );
+    if (!(context = process_dpi_context))
+    {
+        context = NtUserGetProcessDpiAwarenessContext( GetCurrentProcess() );
+        WriteRelease( &process_dpi_context, context );
+    }
+    RtlReleaseSRWLockExclusive( &process_dpi_lock );
+    return context;
+}
+
+static BOOL set_process_dpi_awareness_context( UINT context )
+{
+    BOOL ret;
+
+    RtlAcquireSRWLockExclusive( &process_dpi_lock );
+    ret = NtUserSetProcessDpiAwarenessContext( context, 0 );
+    WriteRelease( &process_dpi_context, 0 );
+    RtlReleaseSRWLockExclusive( &process_dpi_lock );
+    return ret;
+}
+
 /* keep in sync with win32u */
 UINT set_thread_dpi_awareness_context( UINT context )
 {
@@ -678,7 +725,7 @@ UINT set_thread_dpi_awareness_context( UINT context )
         return 0;
     }
 
-    if (!(prev = info->dpi_context)) prev = NtUserGetProcessDpiAwarenessContext( GetCurrentProcess() ) | NTUSER_DPI_CONTEXT_FLAG_PROCESS;
+    if (!(prev = info->dpi_context)) prev = get_process_dpi_awareness_context() | NTUSER_DPI_CONTEXT_FLAG_PROCESS;
     if (NTUSER_DPI_CONTEXT_GET_FLAGS( context ) & NTUSER_DPI_CONTEXT_FLAG_PROCESS) info->dpi_context = 0;
     else info->dpi_context = context;
 
@@ -691,7 +738,7 @@ UINT set_thread_dpi_awareness_context( UINT context )
 BOOL WINAPI SetProcessDpiAwarenessContext( DPI_AWARENESS_CONTEXT context )
 {
     UINT value = get_ntuser_dpi_context( context );
-    return NtUserSetProcessDpiAwarenessContext( value, 0 );
+    return set_process_dpi_awareness_context( value );
 }
 
 /**********************************************************************
@@ -767,7 +814,7 @@ BOOL WINAPI IsValidDpiAwarenessContext( DPI_AWARENESS_CONTEXT context )
 BOOL WINAPI SetProcessDPIAware(void)
 {
     TRACE("\n");
-    NtUserSetProcessDpiAwarenessContext( NTUSER_DPI_SYSTEM_AWARE, 0 );
+    set_process_dpi_awareness_context( NTUSER_DPI_SYSTEM_AWARE );
     return TRUE;
 }
 
@@ -806,7 +853,7 @@ DPI_AWARENESS_CONTEXT WINAPI GetThreadDpiAwarenessContext(void)
     struct ntuser_thread_info *info = NtUserGetThreadInfo();
 
     if (info->dpi_context) return ULongToHandle( info->dpi_context );
-    return ULongToHandle( NtUserGetProcessDpiAwarenessContext( GetCurrentProcess() ) );
+    return ULongToHandle( get_process_dpi_awareness_context() );
 }
 
 /**********************************************************************
