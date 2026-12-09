@@ -82,8 +82,11 @@ mutants = {
     'rush by pressure alone': ('    policy->rush = policy->u >= CM_RUSH_U || (learned && policy->background);',
                                '    policy->rush = policy->u >= CM_RUSH_U;'),
     # what was learned held for good, Mewgenics' level packed and unpacked 4 GB
-    'learned for good': ('    learned = policy->learned && (!policy->learned_given ||',
-                         '    learned = policy->learned && (1 ||'),
+    'learned for good': ('              ((!policy->learned_given &&\n', '              (1 || (!policy->learned_given &&\n'),
+    # not given in full, what was learned held on a plateau, 80 s of Mewgenics' load
+    'learned held on a plateau until given': (
+        '                (!policy->first_active_ns || now - policy->first_active_ns < CM_LEARN_FIRST_NS)) ||\n',
+        '                1) ||\n'),
     'learned never again on growth': ('    if (policy->g_slow >= CM_LEARN_GROWTH) policy->grew_ns = now;\n', ''),
     'learned off from the start': ('    if (saved >= policy->learned) policy->learned_given = 1;',
                                    '    policy->learned_given = 1;'),

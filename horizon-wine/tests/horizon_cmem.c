@@ -707,6 +707,34 @@ static void test_pace(void)
             cm_pace( &policy, (size_t)(1200 - 4 * i) << 20, (size_t)(1200 - 4 * i) << 20, saved, &feedback, t );
         assert( policy.learning && policy.background && policy.rush );
     }
+    /* Not given in full and the program no longer growing,
+     * what was learned counts for the first minute of compression only.
+     * Mewgenics once stood at 1531 MB saved of 1536 learned and the
+     * background aimed at 2176 MB free for 80 s of no growth. */
+    cm_pace_init( &policy, t, 0 );
+    policy.learned = (size_t)1536 << 20;
+    {
+        unsigned long long saved = 0;
+        uint64_t first;
+
+        for (i = 0; i < 300; i++, t += CM_SAMPLE_NS)   /* 30 s at 300 MB free, saving 40 MB/s: it grows */
+            cm_pace( &policy, (size_t)300 << 20, (size_t)300 << 20, saved += (unsigned long long)4 << 20,
+                     &feedback, t );
+        first = policy.first_active_ns;
+        assert( first && policy.learning && policy.background && !policy.learned_given );
+        for (i = 0; i < 250; i++, t += CM_SAMPLE_NS)   /* 25 s on a plateau, 1200 MB saved */
+            cm_pace( &policy, (size_t)300 << 20, (size_t)300 << 20, saved, &feedback, t );
+        assert( t - first < CM_LEARN_FIRST_NS && policy.learning );   /* the head start holds */
+        for (i = 0; i < 150; i++, t += CM_SAMPLE_NS)
+            cm_pace( &policy, (size_t)300 << 20, (size_t)300 << 20, saved, &feedback, t );
+        /* Past the first minute and 20 s with no growth: the usual watermarks only. */
+        assert( !policy.learned_given && !policy.learning && policy.background );
+        /* It grows again: back within seconds, given or not. */
+        for (i = 0; i < 100; i++, t += CM_SAMPLE_NS)
+            cm_pace( &policy, (size_t)300 << 20, (size_t)300 << 20, saved += (unsigned long long)4 << 20,
+                     &feedback, t );
+        assert( policy.learning );
+    }
     cm_pace_init( &policy, t, 0 );
     for (i = 0; i < 50; i++, t += CM_SAMPLE_NS)
         cm_pace( &policy, (size_t)480 << 20, (size_t)480 << 20, 0, &feedback, t );

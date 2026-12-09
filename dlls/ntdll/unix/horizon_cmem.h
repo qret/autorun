@@ -1151,6 +1151,14 @@ static inline void cm_expire( struct cm_store *store, uint64_t now, unsigned int
  * back, a quarter of a core of the game's threads unpacking. */
 #define CM_LEARN_GROWTH         (16.0 * 1048576)
 #define CM_LEARN_HOLD_NS        (UINT64_C(20) * CM_SECOND_NS)
+/* Until it saved as much, what was learned counted on a plateau too, and on
+ * In Mewgenics it never quite did: growth under 16 MB/s from 107 s, 1531
+ * MB saved of the 1536 learned, and the background aimed at 2176 MB free
+ * until 189 s, packing 26.5 MB/s, much of which came back; 9.4 MB/s
+ * once it stopped. Now that holds for the first minute of compression only,
+ * the head start of a load; after it, growth alone (CM_LEARN_GROWTH) brings
+ * it back. */
+#define CM_LEARN_FIRST_NS       (UINT64_C(60) * CM_SECOND_NS)
 
 /* What the caller counts, since the game started, for the feedback. */
 struct cm_feedback
@@ -1282,8 +1290,10 @@ static inline int cm_pace( struct cm_policy *policy, size_t free, size_t heap_fr
     /* What was learned counts on the climb only (CM_LEARN_GROWTH). */
     if (policy->g_slow >= CM_LEARN_GROWTH) policy->grew_ns = now;
     if (saved >= policy->learned) policy->learned_given = 1;
-    learned = policy->learned && (!policy->learned_given ||
-                                  (policy->grew_ns && now - policy->grew_ns < CM_LEARN_HOLD_NS)) ? policy->learned : 0;
+    learned = policy->learned &&
+              ((!policy->learned_given &&
+                (!policy->first_active_ns || now - policy->first_active_ns < CM_LEARN_FIRST_NS)) ||
+               (policy->grew_ns && now - policy->grew_ns < CM_LEARN_HOLD_NS)) ? policy->learned : 0;
     policy->learning = learned != 0;
     policy->u = (policy->t_hi_ns - time_left) / (policy->t_hi_ns - CM_T_LO_NS);
     if (policy->u < 0) policy->u = 0;
