@@ -34,6 +34,9 @@
 struct glaiel_value
 {
     const char *key, *value;
+    /* Added to a file that has no line of it: a key the game asks for only
+     * when it needs it, and so never writes back before. */
+    int add;
 };
 
 /* Half-size textures (texture_scale_big/small 0.5), atlases of 2048 instead
@@ -41,12 +44,21 @@ struct glaiel_value
  * of 200: 5958 -> 4120 MB on a PC, 564 -> 384 MB of video memory. */
 static const struct glaiel_value glaiel_values[] =
 {
-    { "antialias", "0" },
-    { "curve_resolution", "2" },
-    { "soundeffect_cache_size_mb", "64" },
-    { "texture_atlas_size", "2048" },
-    { "texture_scale_big", "0.5" },
-    { "texture_scale_small", "0.5" },
+    { "antialias", "0", 0 },
+    { "curve_resolution", "2", 0 },
+    { "soundeffect_cache_size_mb", "64", 0 },
+    /* A warning of the game (its function at 0x9522c0, "WARNING") made the
+     * window again, twice, and with it the OpenGL context, when the screen
+     * mode is borderless: a white level of Mewgenics came after one
+     * The warning asks this key, with
+     * one p; suppress_errors, of the game's errors, stays the game's. The
+     * game's file has no line of it (a PC's): added. The
+     * warning's text is then not shown, and not in [DIALOG]; Mesa's log of
+     * a shader that failed is in logs/mesa.txt (runtime_opengl_diagnostics). */
+    { "supress_errors", "true", 1 },
+    { "texture_atlas_size", "2048", 0 },
+    { "texture_scale_big", "0.5", 0 },
+    { "texture_scale_small", "0.5", 0 },
 };
 #define GLAIEL_VALUE_COUNT (sizeof(glaiel_values) / sizeof(glaiel_values[0]))
 
@@ -142,7 +154,8 @@ static inline void glaiel_done_keys( const char *text, size_t size, int *done )
 /* The settings text with each of glaiel_values not done yet set where the
  * file has its key: the line becomes "key value" with its own ending. A
  * key the file does not have is left for a later start, unless the file is
- * being made (create), when it gets a CRLF line at the end. set[] tells
+ * being made (create) or the key is one to add, when it gets a CRLF line at
+ * the end (after one ending the last line, if it had none). set[] tells
  * which keys were set now, whether or not their line changed. Returns how
  * many lines changed, or -1 when the result would not fit in limit bytes. */
 static inline int glaiel_settings_edit( const char *text, size_t size, int create, const int *done, int *set,
@@ -171,12 +184,14 @@ static inline int glaiel_settings_edit( const char *text, size_t size, int creat
         if (!glaiel_append( out, out_size, limit, line, n ) ||
             !glaiel_append( out, out_size, limit, text + body_end, stop - body_end )) return -1;
     }
-    for (i = 0; create && i < GLAIEL_VALUE_COUNT; i++)
+    for (i = 0; i < GLAIEL_VALUE_COUNT; i++)
     {
         char line[128];
         int n;
 
-        if (done[i] || set[i]) continue;
+        if (done[i] || set[i] || !(create || glaiel_values[i].add)) continue;
+        if (*out_size && out[*out_size - 1] != '\n' && !glaiel_append( out, out_size, limit, "\r\n", 2 ))
+            return -1;
         n = snprintf( line, sizeof(line), "%s %s\r\n", glaiel_values[i].key, glaiel_values[i].value );
         if (n < 0 || (size_t)n >= sizeof(line) || !glaiel_append( out, out_size, limit, line, n )) return -1;
         set[i] = 1;

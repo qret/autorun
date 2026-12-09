@@ -49,12 +49,14 @@ static const char sample_set[] =
     "ui_statusbar_scale 1\r\n"
     "window__width -1\r\n"
     "zcontrolbinding_cancel_0_buttonid 4\r\n"
-    "zcontrolbinding_hspell1_numbindings 1\r\n";
+    "zcontrolbinding_hspell1_numbindings 1\r\n"
+    "supress_errors true\r\n";
 /* A new settings.txt, and autorun-defaults.txt with every key, in the table's order. */
 static const char all_crlf[] =
     "antialias 0\r\n"
     "curve_resolution 2\r\n"
     "soundeffect_cache_size_mb 64\r\n"
+    "supress_errors true\r\n"
     "texture_atlas_size 2048\r\n"
     "texture_scale_big 0.5\r\n"
     "texture_scale_small 0.5\r\n";
@@ -95,7 +97,7 @@ static void test_values(void)
 {
     static const char *const wanted[][2] = {
         { "antialias", "0" }, { "curve_resolution", "2" }, { "soundeffect_cache_size_mb", "64" },
-        { "texture_atlas_size", "2048" }, { "texture_scale_big", "0.5" }, { "texture_scale_small", "0.5" },
+        { "supress_errors", "true" }, { "texture_atlas_size", "2048" }, { "texture_scale_big", "0.5" }, { "texture_scale_small", "0.5" },
     };
 
     CHECK( COUNT == sizeof(wanted) / sizeof(wanted[0]) );
@@ -174,43 +176,49 @@ static void test_edit(void)
 {
     int done[COUNT] = { 0 };
 
-    /* The six values set in place, every other line and every CRLF kept. */
-    CHECK( edit( sample, 0, none, GLAIEL_LIMIT ) == 6 && set_count() == 6 );
+    /* The six values set in place, every other line and every CRLF kept;
+     * supress_errors, which the game's file has not, added at the end. */
+    CHECK( edit( sample, 0, none, GLAIEL_LIMIT ) == 7 && set_count() == 7 );
     CHECK( !strcmp( out, sample_set ) );
     /* Already as wanted: no line changes, yet each key counts as set. */
-    CHECK( edit( sample_set, 0, none, GLAIEL_LIMIT ) == 0 && set_count() == 6 );
+    CHECK( edit( sample_set, 0, none, GLAIEL_LIMIT ) == 0 && set_count() == 7 );
     CHECK( !strcmp( out, sample_set ) );
     /* A key set before stays as the player left it, factory value or not. */
     done[index_of( "texture_scale_big" )] = done[index_of( "antialias" )] = 1;
-    CHECK( edit( sample, 0, done, GLAIEL_LIMIT ) == 4 && set_count() == 4 );
+    CHECK( edit( sample, 0, done, GLAIEL_LIMIT ) == 5 && set_count() == 5 );
     CHECK( !set[index_of( "texture_scale_big" )] && !set[index_of( "antialias" )] );
     CHECK( strstr( out, "\r\ntexture_scale_big 1\r\n" ) && strstr( out, "\r\nantialias 4\r\n" ) );
     CHECK( strstr( out, "\r\ntexture_scale_small 0.5\r\n" ) && strstr( out, "\r\ncurve_resolution 2\r\n" ) );
-    /* A file without some keys: only those it has, nothing added. */
-    CHECK( edit( "vsync true\r\ntexture_scale_big 1\r\nMasterVolume 80\r\n", 0, none, GLAIEL_LIMIT ) == 1 );
-    CHECK( set_count() == 1 && set[index_of( "texture_scale_big" )] );
-    CHECK( !strcmp( out, "vsync true\r\ntexture_scale_big 0.5\r\nMasterVolume 80\r\n" ) );
-    CHECK( edit( "", 0, none, GLAIEL_LIMIT ) == 0 && set_count() == 0 && !*out );
+    /* A file without some keys: only those it has, and the one to add. */
+    CHECK( edit( "vsync true\r\ntexture_scale_big 1\r\nMasterVolume 80\r\n", 0, none, GLAIEL_LIMIT ) == 2 );
+    CHECK( set_count() == 2 && set[index_of( "texture_scale_big" )] && set[index_of( "supress_errors" )] );
+    CHECK( !strcmp( out, "vsync true\r\ntexture_scale_big 0.5\r\nMasterVolume 80\r\nsupress_errors true\r\n" ) );
+    CHECK( edit( "", 0, none, GLAIEL_LIMIT ) == 1 && set_count() == 1 && !strcmp( out, "supress_errors true\r\n" ) );
+    done[index_of( "supress_errors" )] = 1;
+    CHECK( edit( "", 0, done, GLAIEL_LIMIT ) == 0 && set_count() == 0 && !*out );
+    done[index_of( "supress_errors" )] = 0;
     /* A file being made: a CRLF line for each key not set before. */
-    CHECK( edit( "", 1, none, GLAIEL_LIMIT ) == 6 && set_count() == 6 );
+    CHECK( edit( "", 1, none, GLAIEL_LIMIT ) == 7 && set_count() == 7 );
     CHECK( !strcmp( out, all_crlf ) );
-    CHECK( edit( "", 1, done, GLAIEL_LIMIT ) == 4 && set_count() == 4 );
+    CHECK( edit( "", 1, done, GLAIEL_LIMIT ) == 5 && set_count() == 5 );
     CHECK( !strstr( out, "antialias" ) && !strstr( out, "texture_scale_big" ) && strstr( out, "texture_scale_small" ) );
-    /* LF lines keep LF; the last line keeps having no ending. */
-    CHECK( edit( "vsync true\nantialias 4\ntexture_scale_small 1", 0, none, GLAIEL_LIMIT ) == 2 );
-    CHECK( !strcmp( out, "vsync true\nantialias 0\ntexture_scale_small 0.5" ) );
+    /* LF lines keep LF; a last line with no ending gets one before the key added. */
+    CHECK( edit( "vsync true\nantialias 4\ntexture_scale_small 1", 0, none, GLAIEL_LIMIT ) == 3 );
+    CHECK( !strcmp( out, "vsync true\nantialias 0\ntexture_scale_small 0.5\r\nsupress_errors true\r\n" ) );
     /* Keys that only begin like ours, or end like them, are not ours. */
     CHECK( edit( "antialias_mode 4\r\nxantialias 4\r\ntexture_scale_big2 1\r\ntexture_scale 1\r\n", 0, none,
-                 GLAIEL_LIMIT ) == 0 && set_count() == 0 );
-    CHECK( !strcmp( out, "antialias_mode 4\r\nxantialias 4\r\ntexture_scale_big2 1\r\ntexture_scale 1\r\n" ) );
+                 GLAIEL_LIMIT ) == 1 && set_count() == 1 );
+    CHECK( !strcmp( out, "antialias_mode 4\r\nxantialias 4\r\ntexture_scale_big2 1\r\ntexture_scale 1\r\n"
+                         "supress_errors true\r\n" ) );
     /* Spaces before the key, another value after it, a key twice, a key alone: each set. */
     CHECK( edit( " antialias 4\r\nantialias\t4 extra\r\nantialias 0\r\ntexture_atlas_size\r\n", 0, none,
-                 GLAIEL_LIMIT ) == 3 );
-    CHECK( !strcmp( out, "antialias 0\r\nantialias 0\r\nantialias 0\r\ntexture_atlas_size 2048\r\n" ) );
+                 GLAIEL_LIMIT ) == 4 );
+    CHECK( !strcmp( out, "antialias 0\r\nantialias 0\r\nantialias 0\r\ntexture_atlas_size 2048\r\n"
+                         "supress_errors true\r\n" ) );
     /* No room: refused, not cut short. */
     CHECK( edit( sample, 0, none, strlen( sample ) ) == -1 );
     CHECK( edit( "", 1, none, strlen( all_crlf ) - 1 ) == -1 );
-    CHECK( edit( "", 1, none, strlen( all_crlf ) ) == 6 );
+    CHECK( edit( "", 1, none, strlen( all_crlf ) ) == 7 );
 }
 
 static void test_player_folder( const char *base )
@@ -227,7 +235,7 @@ static void test_player_folder( const char *base )
     write_text( path, sample );
     memset( &result, 0, sizeof(result) );
     CHECK( glaiel_settings_folder( folder, &result ) );
-    CHECK( result.set == 6 && result.changed == 6 && result.kept == 0 && !result.made );
+    CHECK( result.set == 7 && result.changed == 7 && result.kept == 0 && !result.made );
     read_file( path, text, sizeof(text) );
     CHECK( !strcmp( text, sample_set ) );
     read_file( defaults, text, sizeof(text) );
@@ -242,41 +250,42 @@ static void test_player_folder( const char *base )
                       "texture_atlas_size 2048\r\ntexture_scale_big 0.75\r\ntexture_scale_small 0.5\r\n" );
     memset( &result, 0, sizeof(result) );
     CHECK( glaiel_settings_folder( folder, &result ) );
-    CHECK( result.set == 0 && result.changed == 0 && result.kept == 6 );
+    CHECK( result.set == 0 && result.changed == 0 && result.kept == 7 && !strstr( text, "supress" ) );
     read_file( path, text, sizeof(text) );
     CHECK( strstr( text, "\r\nantialias 4\r\n" ) && strstr( text, "\r\ntexture_scale_big 0.75\r\n" ) );
     read_file( defaults, text, sizeof(text) );
     CHECK( !strcmp( text, all_crlf ) );
 
     /* autorun-defaults.txt from before a key was added to the table, its
-     * last line without an ending: only the new key is set. */
+     * last line without an ending: only the new keys are set. */
     write_text( path, sample );
     write_text( defaults, "antialias 0\r\nsoundeffect_cache_size_mb 64\r\ntexture_atlas_size 2048\r\n"
                           "texture_scale_big 0.5\r\ntexture_scale_small 0.5" );
     memset( &result, 0, sizeof(result) );
     CHECK( glaiel_settings_folder( folder, &result ) );
-    CHECK( result.set == 1 && result.changed == 1 && result.kept == 5 );
+    CHECK( result.set == 2 && result.changed == 2 && result.kept == 5 );
     read_file( path, text, sizeof(text) );
     CHECK( strstr( text, "\r\ncurve_resolution 2\r\n" ) && strstr( text, "\r\nantialias 4\r\n" ) &&
            strstr( text, "\r\ntexture_scale_big 1\r\n" ) );
     read_file( defaults, text, sizeof(text) );
     CHECK( !strcmp( text, "antialias 0\r\nsoundeffect_cache_size_mb 64\r\ntexture_atlas_size 2048\r\n"
-                          "texture_scale_big 0.5\r\ntexture_scale_small 0.5\r\ncurve_resolution 2\r\n" ) );
+                          "texture_scale_big 0.5\r\ntexture_scale_small 0.5\r\ncurve_resolution 2\r\n"
+                          "supress_errors true\r\n" ) );
 
-    /* A key the file does not have yet waits for the game to write it. */
+    /* A key the file does not have yet waits for the game to write it; the one to add does not. */
     write_text( defaults, "" );
     write_text( path, "MasterVolume 80\r\nantialias 4\r\n" );
     memset( &result, 0, sizeof(result) );
     CHECK( glaiel_settings_folder( folder, &result ) );
-    CHECK( result.set == 1 );
+    CHECK( result.set == 2 );
     read_file( path, text, sizeof(text) );
-    CHECK( !strcmp( text, "MasterVolume 80\r\nantialias 0\r\n" ) );
+    CHECK( !strcmp( text, "MasterVolume 80\r\nantialias 0\r\nsupress_errors true\r\n" ) );
     read_file( defaults, text, sizeof(text) );
-    CHECK( !strcmp( text, "antialias 0\r\n" ) );
+    CHECK( !strcmp( text, "antialias 0\r\nsupress_errors true\r\n" ) );
     write_text( path, sample );
     memset( &result, 0, sizeof(result) );
     CHECK( glaiel_settings_folder( folder, &result ) );
-    CHECK( result.set == 5 && result.kept == 1 );
+    CHECK( result.set == 5 && result.kept == 2 );
     read_file( path, text, sizeof(text) );
     CHECK( strstr( text, "\r\nantialias 4\r\n" ) && strstr( text, "\r\ntexture_atlas_size 2048\r\n" ) );
 
@@ -287,7 +296,7 @@ static void test_player_folder( const char *base )
     CHECK( !exists( text ) );
     memset( &result, 0, sizeof(result) );
     CHECK( glaiel_settings_folder( folder, &result ) );
-    CHECK( result.set == 5 && result.made == 1 && result.kept == 1 );
+    CHECK( result.set == 6 && result.made == 1 && result.kept == 1 );
     read_file( path, text, sizeof(text) );
     CHECK( !strstr( text, "texture_scale_big" ) && starts( text, "antialias 0\r\n" ) );
     CHECK( !rename( path, defaults ) );
@@ -302,7 +311,7 @@ static void test_player_folder( const char *base )
     write_text( text, sample );
     memset( &result, 0, sizeof(result) );
     CHECK( glaiel_settings_folder( folder, &result ) );
-    CHECK( result.set == 6 && !result.made && !exists( text ) );
+    CHECK( result.set == 7 && !result.made && !exists( text ) );
     read_file( path, text, sizeof(text) );
     CHECK( !strcmp( text, sample_set ) );
 
@@ -343,7 +352,7 @@ static void test_players( const char *base )
     snprintf( path, sizeof(path), "%s/Glaiel Games/Mewgenics/12345", appdata );
     write_text( path, "" );
     glaiel_settings( appdata, game, dir, &result );
-    CHECK( result.files == 2 && result.set == 12 && result.made == 1 && !result.failed );
+    CHECK( result.files == 2 && result.set == 14 && result.made == 1 && !result.failed );
     snprintf( path, sizeof(path), "%s/Glaiel Games/Mewgenics/76561198000000001/settings.txt", appdata );
     read_file( path, text, sizeof(text) );
     CHECK( !strcmp( text, sample_set ) );
@@ -358,7 +367,7 @@ static void test_players( const char *base )
     snprintf( path, sizeof(path), "%s/Glaiel Games/Mewgenics/76561197960271872", appdata );
     CHECK( !exists( path ) );
     glaiel_settings( appdata, game, dir, &result );
-    CHECK( result.files == 2 && result.set == 0 && result.kept == 12 && !result.failed && !result.made );
+    CHECK( result.files == 2 && result.set == 0 && result.kept == 14 && !result.failed && !result.made );
 
     /* No player yet, steam_emu.ini with its AccountId commented out: this
      * copy's folder on a PC, made. */
@@ -366,14 +375,14 @@ static void test_players( const char *base )
     snprintf( path, sizeof(path), "%s/steam_emu.ini", dir );
     write_text( path, "[Settings]\r\nAppId=686060\r\n#AccountId=0\r\n;AccountId=7\r\n" );
     glaiel_settings( appdata, game, dir, &result );
-    CHECK( result.files == 1 && result.set == 6 && result.made && !result.failed );
+    CHECK( result.files == 1 && result.set == 7 && result.made && !result.failed );
     CHECK( !strcmp( result.last, "76561197960271872" ) );
     snprintf( path, sizeof(path), "%s/Glaiel Games/Mewgenics/76561197960271872/settings.txt", appdata );
     read_file( path, text, sizeof(text) );
     CHECK( !strcmp( text, all_crlf ) );
     /* Started again: that folder is now the player's, nothing to set. */
     glaiel_settings( appdata, game, dir, &result );
-    CHECK( result.files == 1 && result.set == 0 && result.kept == 6 && !result.made );
+    CHECK( result.files == 1 && result.set == 0 && result.kept == 7 && !result.made );
 
     /* An AccountId that is set gives the folder; one that is not a number does not. */
     snprintf( appdata, sizeof(appdata), "%s/account", base );

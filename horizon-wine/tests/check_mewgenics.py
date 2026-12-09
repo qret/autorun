@@ -76,8 +76,8 @@ mutants = {
                                     '!strncasecmp( glaiel_basename( target ), glaiel_games[i].executable, 9 )'),
     'any data file taken': ('found = !strcasecmp( entry->d_name, game->data );',
                             'found = !strncasecmp( entry->d_name, game->data, 14 );'),
-    'full texture size': ('{ "texture_scale_big", "0.5" }', '{ "texture_scale_big", "1" }'),
-    'sound cache left out': ('    { "soundeffect_cache_size_mb", "64" },\n', ''),
+    'full texture size': ('{ "texture_scale_big", "0.5", 0 }', '{ "texture_scale_big", "1", 0 }'),
+    'sound cache left out': ('    { "soundeffect_cache_size_mb", "64", 0 },\n', ''),
     'key matched by its start': ('        if (key_end - key == strlen( glaiel_values[i].key ) &&\n'
                                  '            !memcmp( text + key, glaiel_values[i].key, key_end - key )) break;',
                                  '        if (!strncmp( text + key, glaiel_values[i].key,\n'
@@ -86,15 +86,19 @@ mutants = {
                             '!glaiel_append( out, out_size, limit, "\\n", stop > body_end )'),
     'player\'s choice set again': ('        if (i == GLAIEL_VALUE_COUNT || done[i])\n',
                                    '        if (i == GLAIEL_VALUE_COUNT)\n'),
-    'key set before made again': ('        if (done[i] || set[i]) continue;', '        if (set[i]) continue;'),
+    'key set before made again': ('        if (done[i] || set[i] || !(create', '        if (set[i] || !(create'),
     'defaults file not read': ('    glaiel_done_keys( marks, marks_size, done );\n', ''),
     'defaults file not written': ('    ok = !added || glaiel_write( defaults, marks, marks_size );', '    ok = !added || 1;'),
     'equal value not remembered': ('memcmp( text + start, line, n )) changed++;\n',
                                    'memcmp( text + start, line, n )) changed++;\n        else set[i] = 0;\n'),
-    'missing keys added': ('    for (i = 0; create && i < GLAIEL_VALUE_COUNT; i++)',
-                           '    for (i = 0; (create || 1) && i < GLAIEL_VALUE_COUNT; i++)'),
-    'missing file not made': ('    for (i = 0; create && i < GLAIEL_VALUE_COUNT; i++)',
-                              '    for (i = 0; 0 && create && i < GLAIEL_VALUE_COUNT; i++)'),
+    'missing keys added': ('!(create || glaiel_values[i].add)) continue;', '!(create || 1)) continue;'),
+    'missing file not made': ('!(create || glaiel_values[i].add)) continue;',
+                              '!((0 && create) || glaiel_values[i].add)) continue;'),
+    # the warning's key, which the game's file has not, never set
+    'supress_errors not added': ('!(create || glaiel_values[i].add)) continue;', '!create) continue;'),
+    'supress_errors with two p': ('{ "supress_errors", "true", 1 },', '{ "suppress_errors", "true", 1 },'),
+    'added onto a last line with no ending': ("        if (*out_size && out[*out_size - 1] != '\\n' && ",
+                                              '        if (0 && '),
     'defaults line run on': ('        if (marks_size && marks[marks_size - 1] != \'\\n\' && '
                              '!glaiel_append( marks, &marks_size, GLAIEL_LIMIT, "\\r\\n", 2 ))\n'
                              '            goto done;\n', ''),

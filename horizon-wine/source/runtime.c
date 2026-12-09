@@ -4206,7 +4206,8 @@ static void runtime_mewgenics_settings( const char *target )
     glaiel_settings( WINE_USER_DIR "/AppData/Roaming", game, dir, &result );
     log_line( "[GAME] %s: settings.txt in %u player folder(s), last %s: %u key(s) set now%s, %u line(s) changed, "
               "%u key(s) set before and left to the player%s; texture_scale_big/small 0.5, texture_atlas_size 2048, "
-              "curve_resolution 2, antialias 0, soundeffect_cache_size_mb 64 (" GLAIEL_DEFAULTS "); "
+              "curve_resolution 2, antialias 0, soundeffect_cache_size_mb 64, supress_errors true (a warning "
+              "does not make the window again) (" GLAIEL_DEFAULTS "); "
               "game-config=0 turns it off", game->folder, result.files, result.last[0] ? result.last : "none",
               result.set, result.made ? " (file made)" : "", result.changed, result.kept,
               result.failed ? ", some not read or written" : "" );
