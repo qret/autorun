@@ -1107,6 +1107,11 @@ NTSTATUS WINAPI NtReleaseSemaphore( HANDLE handle, ULONG count, ULONG *previous 
 
     TRACE( "handle %p, count %u, prev_count %p\n", handle, count, previous );
 
+    /* A count of zero or below, as Windows says (Wine 3e182735ea, where the
+     * count is a LONG by then; this tree still has 11.18's ULONG). */
+    if ((LONG)count <= 0)
+        return STATUS_INVALID_PARAMETER;
+
     if ((ret = inproc_release_semaphore( handle, count, previous )) != STATUS_NOT_IMPLEMENTED)
         return ret;
 
