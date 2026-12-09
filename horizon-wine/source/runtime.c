@@ -1440,7 +1440,7 @@ void wine_nx_input_take( struct input_snapshot *out )
     pointer_cursor_take_motion( &wine_nx_pointer, &out->dx, &out->dy );
     input_key_edges_take( &runtime_key_edges, &edges );
     out->key_count = input_key_events( &edges, runtime_keys_delivered, out->keys );
-    out->key_count = input_key_repeats( edges.held, runtime_key_repeat, armTicksToNs( armGetSystemTick() ),
+    out->key_count = input_key_repeats( &edges, runtime_key_repeat, armTicksToNs( armGetSystemTick() ),
                                         runtime_key_repeat_due, out->keys, out->key_count );
     out->wheel = runtime_wheel[0];
     out->hwheel = runtime_wheel[1];

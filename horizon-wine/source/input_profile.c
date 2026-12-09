@@ -336,14 +336,19 @@ int input_key_modifier( unsigned int code )
 /* Windows repeats a held key; nothing does it here, so a game that scrolls on
  * WM_KEYDOWN moved once per stick push. Only keys of a source with its repeat
  * flag repeat: a repeated hotkey such as F1 or P would toggle again. */
-unsigned int input_key_repeats( const uint64_t held[INPUT_KEY_WORDS], const uint64_t repeat[INPUT_KEY_WORDS],
+/* A key let go and pressed again between two takes is held again at both, with
+ * pressed and released set: it waits the delay anew, as a fresh press. */
+unsigned int input_key_repeats( const struct input_key_edges *edges, const uint64_t repeat[INPUT_KEY_WORDS],
                                 uint64_t now_ns, uint64_t due[INPUT_KEY_WORDS * 64],
                                 struct input_key_event events[INPUT_KEY_EVENT_MAX], unsigned int count )
 {
     for (unsigned int code = 1; code < INPUT_KEY_WORDS * 64; code++)
     {
-        if (!(held[code / 64] & repeat[code / 64] & (1ull << (code % 64)))) due[code] = 0;
-        else if (!due[code]) due[code] = now_ns + INPUT_KEY_REPEAT_DELAY_NS;
+        uint64_t bit = 1ull << (code % 64);
+
+        if (!(edges->held[code / 64] & repeat[code / 64] & bit)) due[code] = 0;
+        else if (!due[code] || ((edges->pressed[code / 64] | edges->released[code / 64]) & bit))
+            due[code] = now_ns + INPUT_KEY_REPEAT_DELAY_NS;
         else if (now_ns >= due[code] && count < INPUT_KEY_EVENT_MAX)
         {
             due[code] = now_ns + INPUT_KEY_REPEAT_INTERVAL_NS;

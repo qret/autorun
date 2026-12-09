@@ -74,7 +74,7 @@ void input_map_keys( const struct input_profile *profile, const struct input_pad
 void input_key_edges_update( struct input_key_edges *edges, const uint64_t held[INPUT_KEY_WORDS] );
 void input_key_edges_take( struct input_key_edges *edges, struct input_key_edges *out );
 int input_key_modifier( unsigned int code );
-unsigned int input_key_repeats( const uint64_t held[INPUT_KEY_WORDS], const uint64_t repeat[INPUT_KEY_WORDS],
+unsigned int input_key_repeats( const struct input_key_edges *edges, const uint64_t repeat[INPUT_KEY_WORDS],
                                 uint64_t now_ns, uint64_t due[INPUT_KEY_WORDS * 64],
                                 struct input_key_event events[INPUT_KEY_EVENT_MAX], unsigned int count );
 

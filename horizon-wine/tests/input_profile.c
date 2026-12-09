@@ -142,23 +142,37 @@ static void transitions( void )
 
 static void repeats( void )
 {
-    uint64_t keys[INPUT_KEY_WORDS] = {0}, repeat[INPUT_KEY_WORDS] = {0}, due[INPUT_KEY_WORDS * 64] = {0};
+    struct input_key_edges keys = {0};
+    uint64_t repeat[INPUT_KEY_WORDS] = {0}, due[INPUT_KEY_WORDS * 64] = {0};
     struct input_key_event events[INPUT_KEY_EVENT_MAX];
-    keys[0] = 1ull << 0x25;
-    keys[1] = 1ull << (0x41 - 64);
+    const uint64_t t0 = 1000, pause = INPUT_KEY_REPEAT_DELAY_NS, step = INPUT_KEY_REPEAT_INTERVAL_NS;
+    keys.held[0] = keys.pressed[0] = 1ull << 0x25;
+    keys.held[1] = keys.pressed[1] = 1ull << (0x41 - 64);
     repeat[0] = 1ull << 0x25;
-    assert(!input_key_repeats(keys,repeat,1000,due,events,0));
-    assert(!input_key_repeats(keys,repeat,1000+INPUT_KEY_REPEAT_DELAY_NS-1,due,events,0));
-    assert(input_key_repeats(keys,repeat,1000+INPUT_KEY_REPEAT_DELAY_NS,due,events,0)==1);
+    assert(!input_key_repeats(&keys,repeat,t0,due,events,0));
+    keys.pressed[0] = keys.pressed[1] = 0;
+    assert(!input_key_repeats(&keys,repeat,t0+pause-1,due,events,0));
+    assert(input_key_repeats(&keys,repeat,t0+pause,due,events,0)==1);
     assert(events[0].code==0x25 && events[0].down);
-    assert(!input_key_repeats(keys,repeat,1000+INPUT_KEY_REPEAT_DELAY_NS+1,due,events,0));
-    assert(input_key_repeats(keys,repeat,1000+INPUT_KEY_REPEAT_DELAY_NS+INPUT_KEY_REPEAT_INTERVAL_NS,due,events,0)==1);
-    keys[0] = 0;
-    assert(!input_key_repeats(keys,repeat,1000000000000ull,due,events,0) && !due[0x25]);
-    keys[0] = 1ull << 0x25;
+    assert(!input_key_repeats(&keys,repeat,t0+pause+1,due,events,0));
+    assert(input_key_repeats(&keys,repeat,t0+pause+step,due,events,0)==1);
+    /* Let go and pressed again within one take: held at both, the delay anew. */
+    keys.pressed[0] = keys.released[0] = 1ull << 0x25;
+    assert(!input_key_repeats(&keys,repeat,t0+pause+2*step,due,events,0));
+    keys.pressed[0] = keys.released[0] = 0;
+    assert(!input_key_repeats(&keys,repeat,t0+2*pause+2*step-1,due,events,0));
+    assert(input_key_repeats(&keys,repeat,t0+2*pause+2*step,due,events,0)==1);
+    /* Pressed again only (the release taken a frame before): the same. */
+    keys.pressed[0] = 1ull << 0x25;
+    assert(!input_key_repeats(&keys,repeat,t0+2*pause+3*step,due,events,0));
+    keys.pressed[0] = 0;
+    assert(!input_key_repeats(&keys,repeat,t0+3*pause+3*step-1,due,events,0));
+    keys.held[0] = 0;
+    assert(!input_key_repeats(&keys,repeat,1000000000000ull,due,events,0) && !due[0x25]);
+    keys.held[0] = 1ull << 0x25;
     repeat[0] = 0;
-    assert(!input_key_repeats(keys,repeat,2000000000000ull,due,events,0));
-    assert(!input_key_repeats(keys,repeat,3000000000000ull,due,events,0));
+    assert(!input_key_repeats(&keys,repeat,2000000000000ull,due,events,0));
+    assert(!input_key_repeats(&keys,repeat,3000000000000ull,due,events,0));
 }
 
 static void repeat_flag( void )
