@@ -1730,7 +1730,8 @@ static int runtime_format_vk( char *buffer, size_t size, const struct runtime_vk
  * blocks compiled and jit_ms= the time in it; l1_miss= lookups translated
  * code could not end in its thread's L1 and took to FEX's C code -- L2 is
  * off by default, so each searched the block map (L3); rlock_ms= the time
- * taking the lookup cache's lock for them, wlock_ms= for new blocks; smc=
+ * taking the lookup cache's lock for them, timed in one of 64 and scaled
+ * back here (WINE_NX_FEX_STAT_READ_LOCK_SAMPLE), wlock_ms= for new blocks; smc=
  * code found written over; f80= x87 operations in 80-bit soft-float helpers
  * (full precision, or what the reduced path cannot take); sigbus= unaligned
  * atomics fixed up; exc_ms= time in FEX's exception entry. over= the seconds
@@ -1752,7 +1753,7 @@ static int runtime_format_fexstat( char *buffer, size_t size, const uint64_t *no
                     "rlock_ms=%llu.%llu wlock_ms=%llu.%llu smc=%llu f80=%llu sigbus=%llu exc_ms=%llu.%llu",
                     over, threads, (unsigned long long)d[WINE_NX_FEX_STAT_JIT_COUNT],
                     TENTHS_MS( d[WINE_NX_FEX_STAT_JIT_TIME] ), (unsigned long long)d[WINE_NX_FEX_STAT_CACHE_MISS],
-                    TENTHS_MS( d[WINE_NX_FEX_STAT_CACHE_READ_LOCK_TIME] ),
+                    TENTHS_MS( d[WINE_NX_FEX_STAT_CACHE_READ_LOCK_TIME] * WINE_NX_FEX_STAT_READ_LOCK_SAMPLE ),
                     TENTHS_MS( d[WINE_NX_FEX_STAT_CACHE_WRITE_LOCK_TIME] ),
                     (unsigned long long)d[WINE_NX_FEX_STAT_SMC], (unsigned long long)d[WINE_NX_FEX_STAT_FLOAT_FALLBACK],
                     (unsigned long long)d[WINE_NX_FEX_STAT_SIGBUS], TENTHS_MS( d[WINE_NX_FEX_STAT_SIGNAL_TIME] ) );

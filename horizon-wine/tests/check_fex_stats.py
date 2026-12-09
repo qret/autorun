@@ -78,6 +78,15 @@ def text_error(t):
         return 'no [FEXSTAT] line after [PROGRESS]'
     if 'extern int wine_nx_fex_stats_total( uint64_t *total, unsigned int *refused ) __attribute__((weak));' not in report:
         return 'the runtime does not read the totals weakly'
+    # A miss is counted always, its read lock timed in one of
+    # HorizonReadLockSample only; the runtime scales by the same number.
+    lookup = added(patch, 'FEXCore/Source/Interface/Core/LookupCache.h')
+    if not re.search(r'Thread->ThreadStats && \(Thread->ThreadStats->AccumulatedCacheMissCount & '
+                     r'\(FEXCore::SHMStats::HorizonReadLockSample - 1\)\) \?\n\s*nullptr :', lookup):
+        return 'the read lock is timed on every miss'
+    if 'static_assert(FEXCore::SHMStats::HorizonReadLockSample == WINE_NX_FEX_STAT_READ_LOCK_SAMPLE);' not in \
+            added(patch, 'Source/Windows/Common/SHMStats.cpp'):
+        return 'FEX does not check its sample against the runtime\'s'
     return None
 
 
@@ -294,7 +303,7 @@ int main() {
   now[WINE_NX_FEX_STAT_JIT_COUNT] = 1234;
   now[WINE_NX_FEX_STAT_JIT_TIME] = 19200ull * 567 + 1920 * 8 + 5;  // 567.8 ms
   now[WINE_NX_FEX_STAT_CACHE_MISS] = 98765;
-  now[WINE_NX_FEX_STAT_CACHE_READ_LOCK_TIME] = 1920 * 3;           // 0.3 ms
+  now[WINE_NX_FEX_STAT_CACHE_READ_LOCK_TIME] = 1920 * 3;           // 0.3 ms in one of 64: 19.2
   now[WINE_NX_FEX_STAT_CACHE_WRITE_LOCK_TIME] = 19200ull * 12;     // 12.0 ms
   now[WINE_NX_FEX_STAT_SMC] = 2;
   now[WINE_NX_FEX_STAT_FLOAT_FALLBACK] = 4567;
@@ -302,7 +311,7 @@ int main() {
   now[WINE_NX_FEX_STAT_SIGNAL_TIME] = 1919;                        // 0.0 ms
   now[WINE_NX_FEX_STAT_DISK_CACHE_HIT] = 77;
   int len = runtime_format_fexstat(line, sizeof(line), now, prev, 23, 0, 10);
-  const std::string first = "[FEXSTAT] over=10s threads=23 jit=1234 jit_ms=567.8 l1_miss=98765 rlock_ms=0.3 "
+  const std::string first = "[FEXSTAT] over=10s threads=23 jit=1234 jit_ms=567.8 l1_miss=98765 rlock_ms=19.2 "
                             "wlock_ms=12.0 smc=2 f80=4567 sigbus=1 exc_ms=0.0";
   if (line != first) { fprintf(stderr, "got: %s\n", line); abort(); }
   assert(len == (int)first.size());
@@ -335,6 +344,10 @@ def host_error(t, name):
     total = function(unix, 'int wine_nx_fex_stats_total(')
     stats = unix[unix.index('#define FEX_STATS_THREADS'):unix.index(total) + len(total)]
     shm = shmstats.replace('#pragma once', '')
+    # The sample, as the patch adds it to FEXCore's SHMStats.h (unless the tree has it already).
+    sample = added(patch, 'FEXCore/include/FEXCore/Utils/SHMStats.h')
+    if 'HorizonReadLockSample' not in shm:
+        shm = shm.replace('} // namespace FEXCore::SHMStats', sample + '\n} // namespace FEXCore::SHMStats')
     fmt = function(t['runtime'], 'static int runtime_format_fexstat(')
     # C's void * to a pointer, as C++ will not take it
     cplus = lambda text: re.sub(r'struct (\w+) \*p = args;', r'struct \1 *p = static_cast<struct \1 *>(args);', text)
@@ -349,7 +362,7 @@ def host_error(t, name):
     tree.mkdir()
     (tree / 'stats.cpp').write_text(source)
     arch = '-DARCHITECTURE_arm64=1' if platform.machine() in ('aarch64', 'arm64') else '-DARCHITECTURE_x86_64=1'
-    built = subprocess.run([cxx, '-std=c++20', '-g', arch, '-Wall', '-Wextra', '-Werror', '-Wno-unused-parameter',
+    built = subprocess.run([cxx, '-std=c++20', '-g', arch, '-DFEX_HORIZON_CACHE_TEST', '-Wall', '-Wextra', '-Werror', '-Wno-unused-parameter',
                             '-Wno-unused-function', '-Wno-unused-const-variable', '-Wno-invalid-offsetof', '-Wno-missing-field-initializers',
                             '-Wno-c99-designator', '-Wno-gnu-zero-variadic-macro-arguments',
                             '-fsanitize=address,undefined', '-fno-sanitize-recover=all', '-pthread',
@@ -400,10 +413,13 @@ mutants = {
     'a line before FEX counted': ('unix', '    threads = stats_named ? (int)stats_count : -1;', '    threads = (int)stats_count;', False),
     'counters out of FEX\'s order': ('unixlib', '    WINE_NX_FEX_STAT_SMC,\n    WINE_NX_FEX_STAT_FLOAT_FALLBACK,\n',
                                      '    WINE_NX_FEX_STAT_FLOAT_FALLBACK,\n    WINE_NX_FEX_STAT_SMC,\n', True),
+    'the read lock timed on every miss': ('patch', ' ?\n+          nullptr :\n', ' ?\n+          &Thread->ThreadStats->AccumulatedCacheReadLockTime :\n', False),
+    'the sample not scaled back': ('runtime', ' * WINE_NX_FEX_STAT_READ_LOCK_SAMPLE ),', ' ),', False),
+    'FEX and the runtime sample apart': ('unixlib', '#define WINE_NX_FEX_STAT_READ_LOCK_SAMPLE 64\n', '#define WINE_NX_FEX_STAT_READ_LOCK_SAMPLE 32\n', True),
     'milliseconds off by ten': ('runtime', '(unsigned long long)((ticks) / 19200)', '(unsigned long long)((ticks) / 1920)', False),
     'the last line not kept': ('runtime', '    memcpy( last, now, sizeof(*last) * WINE_NX_FEX_STAT_COUNT );\n', '', False),
-    'read and write lock swapped': ('runtime', '                    TENTHS_MS( d[WINE_NX_FEX_STAT_CACHE_READ_LOCK_TIME] ),\n                    TENTHS_MS( d[WINE_NX_FEX_STAT_CACHE_WRITE_LOCK_TIME] ),',
-                                    '                    TENTHS_MS( d[WINE_NX_FEX_STAT_CACHE_WRITE_LOCK_TIME] ),\n                    TENTHS_MS( d[WINE_NX_FEX_STAT_CACHE_READ_LOCK_TIME] ),', False),
+    'read and write lock swapped': ('runtime', '                    TENTHS_MS( d[WINE_NX_FEX_STAT_CACHE_READ_LOCK_TIME] * WINE_NX_FEX_STAT_READ_LOCK_SAMPLE ),\n                    TENTHS_MS( d[WINE_NX_FEX_STAT_CACHE_WRITE_LOCK_TIME] ),',
+                                    '                    TENTHS_MS( d[WINE_NX_FEX_STAT_CACHE_WRITE_LOCK_TIME] ),\n                    TENTHS_MS( d[WINE_NX_FEX_STAT_CACHE_READ_LOCK_TIME] * WINE_NX_FEX_STAT_READ_LOCK_SAMPLE ),', False),
 }
 def mutant(i, key, old, new):
     mutated = dict(texts)

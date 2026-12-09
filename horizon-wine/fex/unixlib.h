@@ -54,5 +54,9 @@ enum wine_nx_fex_stat
     WINE_NX_FEX_STAT_COUNT
 };
 struct wine_nx_fex_thread_stats { uint32_t next, tid; uint64_t counters[WINE_NX_FEX_STAT_COUNT]; };
+/* WINE_NX_FEX_STAT_CACHE_READ_LOCK_TIME is timed in one lookup of this many
+ * (FEXCore::SHMStats::HorizonReadLockSample, which FEX checks against it);
+ * the misses themselves are all counted. */
+#define WINE_NX_FEX_STAT_READ_LOCK_SAMPLE 64
 
 #endif

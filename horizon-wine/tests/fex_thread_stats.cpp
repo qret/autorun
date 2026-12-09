@@ -21,6 +21,8 @@
 #include <sys/mman.h>
 
 static_assert(sizeof(FEXCore::SHMStats::ThreadStats) == sizeof(wine_nx_fex_thread_stats));
+// The read lock is timed in the lookups the runtime scales by.
+static_assert(FEXCore::SHMStats::HorizonReadLockSample == WINE_NX_FEX_STAT_READ_LOCK_SAMPLE);
 #define AT(Field, Index)                                    \
   static_assert(offsetof(FEXCore::SHMStats::ThreadStats, Field) == \
                 offsetof(wine_nx_fex_thread_stats, counters) + (Index) * sizeof(uint64_t))
@@ -91,20 +93,33 @@ int main() {
   counted->ThreadStats = stats;
   const auto* view = reinterpret_cast<const wine_nx_fex_thread_stats*>(stats);
 
-  // Lookups: each one that misses L1 counts once, and takes the read lock.
+  // Lookups: each one that misses L1 counts once; the read lock it takes is
+  // timed in one of HorizonReadLockSample, the one whose count before it is a
+  // multiple of the sample. From 1, the next 63 are not timed at all.
   auto& cache = *counted->LookupCache;
   const uint64_t block = 0x31001000;
   const std::array<uint64_t, 1> pages {block & ~4095ULL};
   cache.AddBlockMapping(counted, block, pages, reinterpret_cast<void*>(0x12340));
-  const unsigned lookups = 20000;
-  for (unsigned i = 0; i < lookups; ++i) {
+  const auto lookup = [&] {
     evict_l1(cache, block);
     check(cache.FindBlock(counted, block) == 0x12340, "lookup returned the wrong block");
+  };
+  stats->AccumulatedCacheMissCount = 1;
+  for (unsigned i = 1; i < FEXCore::SHMStats::HorizonReadLockSample; ++i) {
+    lookup();
   }
-  check(view->counters[WINE_NX_FEX_STAT_CACHE_MISS] == lookups, "an L1 miss was not counted once");
+  check(view->counters[WINE_NX_FEX_STAT_CACHE_MISS] == FEXCore::SHMStats::HorizonReadLockSample, "an L1 miss was not counted once");
+  check(view->counters[WINE_NX_FEX_STAT_CACHE_READ_LOCK_TIME] == 0, "a lookup between samples was timed");
+  const unsigned lookups = FEXCore::SHMStats::HorizonReadLockSample * 400;
+  for (unsigned i = 0; i < lookups; ++i) {
+    lookup();
+  }
+  check(view->counters[WINE_NX_FEX_STAT_CACHE_MISS] == FEXCore::SHMStats::HorizonReadLockSample + lookups,
+        "an L1 miss was not counted once");
+  check(view->counters[WINE_NX_FEX_STAT_CACHE_READ_LOCK_TIME] > 0, "no sampled lookup was timed");
+  stats->AccumulatedCacheMissCount = lookups;
   check(cache.FindBlock(counted, block) == 0x12340, "L1 lookup failed");
   check(view->counters[WINE_NX_FEX_STAT_CACHE_MISS] == lookups, "an L1 hit was counted");
-  check(view->counters[WINE_NX_FEX_STAT_CACHE_READ_LOCK_TIME] > 0, "no time taking the read lock");
   auto& other = *uncounted->LookupCache;
   for (unsigned i = 0; i < 100; ++i) {
     evict_l1(other, block);

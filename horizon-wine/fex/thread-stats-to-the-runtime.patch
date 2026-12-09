@@ -2,8 +2,13 @@ FEX's per-thread counters to the runtime's log. With FEX_PROFILESTATS on,
 FEXCore counts in a block per thread (FEXCore::SHMStats::ThreadStats):
 blocks compiled and the time, lookups that missed L1 and went to the C code,
 the time taken by the lookup cache's locks, SMC, x87 in 80-bit helpers,
-SIGBUS. Upstream, StatAlloc hands those blocks out of a shared memory file
-for MangoHud (the unixlib's GetSHMStatsVMA); Horizon has no such file and
+SIGBUS. A miss is always counted (a plain add in the thread's own block),
+but the read lock it takes is timed only once in 64 (HorizonReadLockSample,
+LookupCache::FindBlock): upstream times every miss with two ISB-fenced
+counter reads and an exclusive-monitor add, more than much of the lookup
+itself on the A57; the runtime scales the sample back. Upstream, StatAlloc
+hands those blocks out of a shared memory file for MangoHud (the unixlib's
+GetSHMStatsVMA); Horizon has no such file and
 the runtime's table has no such entry (4 is unsupported), so no thread was
 ever counted. Here each thread's block is FEX's own memory, two cache lines
 of its own, named to the runtime when the thread starts
@@ -14,8 +19,42 @@ it waits for the next thread. FEX asks for the calls with their own version
 (WINE_NX_FEX_ABI_STATS) and counts nothing when an older runtime refuses
 it. Ours (Autorun). MIT, as the files it changes.
 
+diff --git a/FEXCore/Source/Interface/Core/LookupCache.h b/FEXCore/Source/Interface/Core/LookupCache.h
+index 391d485..cae5b6b 100644
+--- a/FEXCore/Source/Interface/Core/LookupCache.h
++++ b/FEXCore/Source/Interface/Core/LookupCache.h
+@@ -187,6 +187,11 @@ public:
+     uintptr_t HostPtr {};
+     {
+       std::optional<FEXCore::SHMStats::AccumulationBlock<uint64_t>> LockTime(
++#if defined(FEX_HORIZON) || defined(FEX_HORIZON_CACHE_TEST)
++        // Timed once in HorizonReadLockSample misses (SHMStats.h); counted always.
++        Thread->ThreadStats && (Thread->ThreadStats->AccumulatedCacheMissCount & (FEXCore::SHMStats::HorizonReadLockSample - 1)) ?
++          nullptr :
++#endif
+         Thread->ThreadStats ? &Thread->ThreadStats->AccumulatedCacheReadLockTime : nullptr);
+       auto lk = Shared->AcquireReadLock();
+       LockTime.reset();
+diff --git a/FEXCore/include/FEXCore/Utils/SHMStats.h b/FEXCore/include/FEXCore/Utils/SHMStats.h
+index c5844fe..c8f3ad1 100644
+--- a/FEXCore/include/FEXCore/Utils/SHMStats.h
++++ b/FEXCore/include/FEXCore/Utils/SHMStats.h
+@@ -112,4 +112,13 @@ private:
+     }                                                               \
+   } while (0)
+ 
++#if defined(FEX_HORIZON) || defined(FEX_HORIZON_CACHE_TEST)
++// A lookup that misses L1 is timed taking the cache's read lock only once in
++// this many (LookupCache::FindBlock): two counter reads, each behind an ISB
++// that empties the pipeline, and an exclusive-monitor add would cost more on
++// the A57 than much of the lookup itself. The runtime scales the sum back
++// ([FEXSTAT] rlock_ms; fex/unixlib.h, WINE_NX_FEX_STAT_READ_LOCK_SAMPLE).
++inline constexpr uint64_t HorizonReadLockSample = 64;
++#endif
++
+ } // namespace FEXCore::SHMStats
 diff --git a/Source/Windows/Common/SHMStats.cpp b/Source/Windows/Common/SHMStats.cpp
-index 623642a..a438b93 100644
+index 623642a..c7cb720 100644
 --- a/Source/Windows/Common/SHMStats.cpp
 +++ b/Source/Windows/Common/SHMStats.cpp
 @@ -11,6 +11,12 @@
@@ -45,7 +84,7 @@ index 623642a..a438b93 100644
    auto Result = UnixLib::AllocateSHMSlots(Base, FEXCore::Utils::FEX_PAGE_SIZE, MAX_STATS_SIZE);
  
    if (Result.SHMBase) {
-@@ -37,7 +50,78 @@ StatAlloc::StatAlloc(FEXCore::SHMStats::AppType AppType) {
+@@ -37,7 +50,81 @@ StatAlloc::StatAlloc(FEXCore::SHMStats::AppType AppType) {
  }
  
  StatAlloc::~StatAlloc() {
@@ -71,6 +110,9 @@ index 623642a..a438b93 100644
 +WINE_NX_FEX_STAT_AT(AccumulatedCacheWriteLockTime, WINE_NX_FEX_STAT_CACHE_WRITE_LOCK_TIME);
 +WINE_NX_FEX_STAT_AT(AccumulatedJITCount, WINE_NX_FEX_STAT_JIT_COUNT);
 +#undef WINE_NX_FEX_STAT_AT
++// The lookups FEX times the read lock in are the ones the runtime scales by.
++static_assert(FEXCore::SHMStats::HorizonReadLockSample == WINE_NX_FEX_STAT_READ_LOCK_SAMPLE);
++static_assert(!(WINE_NX_FEX_STAT_READ_LOCK_SAMPLE & (WINE_NX_FEX_STAT_READ_LOCK_SAMPLE - 1)));
 +
 +FEXCore::SHMStats::ThreadStats* StatAlloc::AllocateSlot(uint32_t TID) {
 +  if (!RuntimeTakesStats) {

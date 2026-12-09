@@ -108,8 +108,10 @@ static const struct nx_fex_option nx_fex_options[NX_FEX_OPTION_COUNT] =
       "Spreads 16-byte aligned jump targets over the JIT L1 cache instead of one slot in 16. Fork FEX only.",
       1, 1, 2, { "0", "1" }, { "0 - Off", "1 - On" } },
     /* On by default: FEX already tests for the counters at each of these
-     * places; on, each adds an add to the thread's own counters, and a slow
-     * block lookup two reads of the counter more. [FEXSTAT] is then in every
+     * places; on, each adds an add to the thread's own counters. A slow
+     * block lookup times its lock only once in 64 (two ISB-fenced reads of
+     * the counter and an atomic add; HorizonReadLockSample in
+     * fex/thread-stats-to-the-runtime.patch). [FEXSTAT] is then in every
      * a user's log without a setting changed (source/fex_unix.c, runtime.c). */
     { NX_FEX_PROFILE_STATS, "FEX_PROFILESTATS",
       "Counts FEX's compiles, slow block lookups, lookup-lock time, SMC and x87 helpers per thread for the [FEXSTAT] log line.",
