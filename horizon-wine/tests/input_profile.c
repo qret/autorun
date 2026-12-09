@@ -242,6 +242,23 @@ static void repeat_flag( void )
         input_profile_defaults(&p,1);
         input_profile_apply(&p,&old);
         assert(!(p.repeat & 1u << 18) && (p.repeat & 1u << 14));
+        /* Asked of the stick in keys.txt, config/keys.txt silent on it: the
+         * second file does not put the D-pad's flag back. */
+        {
+            struct launcher_kv config = {0};
+            assert(input_repeat_save(&old,18,1) && input_repeat_save(&old,14,-1));
+            launcher_kv_set(&config,"mouse-speed","100");
+            input_profile_defaults(&p,1);
+            input_profile_apply(&p,&old);
+            input_profile_apply(&p,&config);
+            assert((p.repeat & 1u << 18) && !(p.repeat & 1u << 14) && (p.repeat_set & 1u << 18));
+            /* Neither file asks it of the stick: the D-pad's, in both. */
+            assert(input_repeat_save(&old,18,-1));
+            input_profile_defaults(&p,1);
+            input_profile_apply(&p,&old);
+            input_profile_apply(&p,&config);
+            assert(!(p.repeat & 1u << 18) && !p.repeat_set);
+        }
     }
 }
 

@@ -138,17 +138,18 @@ void input_profile_apply( struct input_profile *p, const struct launcher_kv *kv 
         if (launcher_kv_get( kv, name, value, sizeof(value) ) && input_binding_parse( &p->keys[i], value, 0 ) &&
             i >= 16 && i < 20) p->left_inherit &= ~(1u << (i - 16));
         snprintf( name, sizeof(name), "repeat.%s", input_sources[i].name );
+        if (launcher_kv_get( kv, name, value, sizeof(value) )) p->repeat_set |= 1u << i;
         if (setting( kv, name, !!(p->repeat & (1u << i)), 0, 1 )) p->repeat |= 1u << i;
         else p->repeat &= ~(1u << i);
     }
     /* A left stick with no keys of its own gives the D-pad's, hotkeys as often
-     * as not, and repeats them as the D-pad does, unless asked of it. */
+     * as not, and repeats them as the D-pad does, unless asked of it -- in
+     * this file or one applied before (keys.txt, then config/keys.txt). */
     for (unsigned int i = 0; i < 4; i++)
         if (p->left_inherit & (1u << i))
         {
             p->keys[16 + i] = p->keys[12 + i];
-            snprintf( name, sizeof(name), "repeat.%s", input_sources[16 + i].name );
-            if (launcher_kv_get( kv, name, value, sizeof(value) )) continue;
+            if (p->repeat_set & (1u << (16 + i))) continue;
             p->repeat = (p->repeat & ~(1u << (16 + i))) | ((p->repeat >> (12 + i) & 1u) << (16 + i));
         }
     p->mode = setting( kv, "input-mode", p->mode, INPUT_CONTROLLER, INPUT_KEYBOARD_MOUSE );

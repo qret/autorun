@@ -43,6 +43,7 @@ struct input_profile
     int mode, deadzone[2], keyboard_auto;
     unsigned int left_inherit;
     unsigned int repeat;   /* bit per source: its keys repeat while held, as on a keyboard */
+    unsigned int repeat_set;   /* bit per source: repeat.<SOURCE> given by a file applied so far */
     int mouse_speed;   /* percent of the built-in cursor speed; 100 is the default */
 };
 struct input_pad { uint64_t buttons; int axis[4]; };
