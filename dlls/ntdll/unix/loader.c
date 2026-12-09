@@ -1400,10 +1400,29 @@ NTSTATUS load_builtin( struct pe_mapping_info *pe_mapping, USHORT machine,
          * name may be the one asked for (C:\windows\syswow64\...) or the
          * fork's own folder (fork-dlls\syswow64\...): both end the same. */
         extern struct horizon_fork_dlls horizon_fork_dlls;
+        extern void wine_nx_runtime_trace( const char *msg ) __attribute__((weak));
+        static unsigned int said;
+        int index = horizon_fork_dlls_find_nt( &horizon_fork_dlls, (const unsigned short *)pe_mapping->nt_name.Buffer,
+                                               pe_mapping->nt_name.Length / sizeof(WCHAR) );
 
-        if (horizon_fork_dlls_find_nt( &horizon_fork_dlls, (const unsigned short *)pe_mapping->nt_name.Buffer,
-                                       pe_mapping->nt_name.Length / sizeof(WCHAR) ) >= 0)
+        if (index >= 0)
+        {
+            unsigned int bit = 1u << index;
+
+            /* "from fork-dlls" (file.c) says the file was opened; this, once
+             * a module, that it is the one mapped and run, not swapped for
+             * the DLL repository's builtin (earlier builds opened combase.dll and
+             * others and ran the DLL repository's). */
+            if (!(__atomic_fetch_or( &said, bit, __ATOMIC_RELAXED ) & bit) && &wine_nx_runtime_trace)
+            {
+                char line[128];
+
+                snprintf( line, sizeof(line), "[FORKDLL] %s kept: the fork's module runs",
+                          horizon_fork_dlls.dlls[index].path );
+                wine_nx_runtime_trace( line );
+            }
             return STATUS_IMAGE_ALREADY_LOADED;
+        }
     }
 #endif
 

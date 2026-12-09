@@ -185,31 +185,52 @@ static inline int horizon_fork_dlls_find( const struct horizon_fork_dlls *set, c
  * ending a folder, the ntdll.dll with the heap traps never ran either: Wine
  * mapped the DLL repository's in its place, which its crash at that one's
  * ntdll+0x9B88C and the traps' silence showed. A
- * slash ends a folder as well. */
+ * slash ends a folder as well.
+ *
+ * Every module the open redirects has such a name on the Switch: a module
+ * opened by its Windows name gets its Unix path for the section's name (the
+ * [REG] DllOverrides lines say sdmc:/switch/wine/drive_c/windows/system32/
+ * user32). Once only system32/ntdll.dll was kept so, and
+ * combase.dll, dinput8.dll, dinput.dll and wow64.dll, opened from fork-dlls,
+ * never ran: the DLL repository's builtin took their place
+ * From now on every module of the list is kept by its Unix path too
+ * from fork-dlls itself only: a file of the same name
+ * elsewhere, such as the DLL repository's opened for writing, is not the
+ * fork's, and the line load_builtin writes names the file that runs. */
+
+/* Whether the folder before name[start - 1], the slash that opens system32 or
+ * syswow64, is fork-dlls itself: where horizon_fork_dll_redirect (file.c)
+ * puts the module it opens. */
+static inline int horizon_fork_dlls_in_folder( const unsigned short *name, size_t start )
+{
+    static const char folder[] = HORIZON_FORK_DLLS_FOLDER;
+    size_t len = sizeof(folder) - 1, i;
+
+    if (start < len + 1) return 0;
+    for (i = 0; i < len; i++)
+    {
+        unsigned short c = name[start - 1 - len + i];
+
+        if (c >= 0x80 || horizon_fork_dlls_lower( (char)c ) != folder[i]) return 0;
+    }
+    return start == len + 1 || name[start - 2 - len] == '/';
+}
+
 static inline int horizon_fork_dlls_find_nt( const struct horizon_fork_dlls *set, const unsigned short *name,
                                              size_t len )
 {
     size_t start, slashes = 0;
     unsigned int i;
 
-    int unix_name = 0;
-
     if (!set || !set->count || !name) return -1;
     for (start = len; start; start--)
         if ((name[start - 1] == '\\' || name[start - 1] == '/') && ++slashes == 2) break;
     if (slashes != 2) return -1;
-    unix_name = name[start - 1] == '/';
+    if (name[start - 1] == '/' && !horizon_fork_dlls_in_folder( name, start )) return -1;
     for (i = 0; i < set->count; i++)
     {
         const char *want = set->dlls[i].path;
         size_t at = start;
-
-        /* By its Unix path only ntdll.dll, for now: every fork module
-         * opened so never ran before -- combase.dll, dinput8.dll, dinput.dll
-         * and wow64.dll were the DLL repository's all along (an earlier review,
-         * -- and letting them run at last is a change for every
-         * game, to be made and tested apart. */
-        if (unix_name && strcmp( want, "system32/ntdll.dll" )) continue;
 
         while (*want && at < len)
         {

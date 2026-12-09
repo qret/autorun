@@ -27,9 +27,19 @@ out="$horizon_wine/build-fork-dlls"
 # as the DLL repository's) carries the heap traps (dlls/ntdll/heap.c,
 # HEAPTRAP); the runtime maps it for a 64-bit game with
 # fork-ntdll.txt in its folder only (runtime.c, runtime_prepare_arm64ec).
+# user32.dll, ARM64X for 64-bit games and i386 for 32-bit ones, asks the
+# process's DPI awareness context once instead of before every GetClientRect
+# (dlls/user32/sysparams.c, get_process_dpi_awareness_context), for every
+# game. load_builtin keeps every module here by its Unix path
+# (horizon_fork_dlls.h, horizon_fork_dlls_find_nt); before, only ntdll.dll
+# ran and the others were the DLL repository's. user32.dll
+# talks to win32u through include/ntuser.h, which the DLL repository's
+# win32u.dll is checked against (iface:win32u.dll, check_dll_store_features.py).
 modules="system32:dlls/wow64/aarch64-windows/wow64.dll:fex
 system32:dlls/combase/aarch64-windows/combase.dll:
 system32:dlls/ntdll/aarch64-windows/ntdll.dll:
+system32:dlls/user32/aarch64-windows/user32.dll:
+syswow64:dlls/user32/i386-windows/user32.dll:
 syswow64:dlls/dinput8/i386-windows/dinput8.dll:
 syswow64:dlls/dinput/i386-windows/dinput.dll:"
 

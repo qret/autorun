@@ -92,6 +92,16 @@ unix_loader = (root / 'dlls/ntdll/unix/loader.c').read_text()
 builtin = function(unix_loader, 'NTSTATUS load_builtin( struct pe_mapping_info *pe_mapping')
 assert builtin.index('horizon_fork_dlls_find_nt( &horizon_fork_dlls,') < builtin.index('return STATUS_IMAGE_ALREADY_LOADED;') < \
     builtin.index('if (pe_mapping->image.wine_builtin)')
+# The log says once a module that the fork's module is the one kept and
+# run, where the loader keeps it (the others have no runtime_image_is_file).
+assert builtin.index('horizon_fork_dlls_find_nt( &horizon_fork_dlls,') < \
+    builtin.index('"[FORKDLL] %s kept: the fork\'s module runs"') < \
+    builtin.index('wine_nx_runtime_trace( line );') < builtin.index('return STATUS_IMAGE_ALREADY_LOADED;')
+assert 'if (!(__atomic_fetch_or( &said, bit, __ATOMIC_RELAXED ) & bit) && &wine_nx_runtime_trace)' in builtin
+# Both user32.dll builds are in the list the build writes.
+build_script = (root / 'horizon-wine/tools/build-fork-dlls.sh').read_text()
+assert 'system32:dlls/user32/aarch64-windows/user32.dll:\n' in build_script
+assert 'syswow64:dlls/user32/i386-windows/user32.dll:\n' in build_script
 assert arm64ec.index('log_line( "[AMD64] ARM64EC ntdll=%p status=%08x", ntdll, status );') < \
     arm64ec.index('if (runtime_image_is_file( ntdll, WINE_NX_SHARED_ROOT "/" HORIZON_FORK_DLLS_FOLDER "/system32/ntdll.dll",')
 load = function(loader, 'static void load_arm64ec_module')
@@ -304,20 +314,43 @@ int main( void )
         assert( horizon_fork_dlls_find_nt( &set, NT("\\??\\C:\\windows\\syswow64\\dinput8.dll.bak") ) < 0 );
         assert( horizon_fork_dlls_find_nt( &set, NT("\\??\\C:\\windows\\syswow64\\dinput.dll") ) < 0 );
         assert( horizon_fork_dlls_find_nt( &set, NT("dinput8.dll") ) < 0 );
-        /* By its Unix path only system32/ntdll.dll is a fork module, for now
-         * the others never ran so and are left as they were. */
-        assert( horizon_fork_dlls_find_nt( &set, NT("sdmc:/switch/wine/fork-dlls/syswow64/dinput8.dll") ) < 0 );
-        assert( horizon_fork_dlls_find_nt( &set, NT("sdmc:/switch/wine/fork-dlls/system32/wow64.dll") ) < 0 );
+        /* By its Unix path too: every module the
+         * open redirects has its Unix path for the section's name, and from
+         * In earlier builds all but ntdll.dll were swapped for the DLL repository's
+         * builtin -- combase.dll, dinput8.dll, dinput.dll and wow64.dll never
+         * ran. From fork-dlls itself only. */
+        assert( horizon_fork_dlls_find_nt( &set, NT("sdmc:/switch/wine/fork-dlls/syswow64/dinput8.dll") ) == 1 );
+        assert( horizon_fork_dlls_find_nt( &set, NT("sdmc:/switch/wine/fork-dlls/system32/wow64.dll") ) == 0 );
         assert( horizon_fork_dlls_find_nt( &set, NT("sdmc:/switch/wine/fork-dlls/system32/dinput8.dll") ) < 0 );
         assert( horizon_fork_dlls_find_nt( &set, NT("sdmc:/switch/wine/drive_c/game/dinput8.dll") ) < 0 );
-        /* ...and system32/ntdll.dll is (it was swapped for the DLL
-         * repository's), by its Unix path as by an NT one. */
         {
             static const char list3[] = "commit ab\nsystem32/wow64.dll 4096 fex\nsystem32/ntdll.dll 4096\n";
             assert( !horizon_fork_dlls_parse( list3, sizeof(list3) - 1, &set ) );
             assert( horizon_fork_dlls_find_nt( &set, NT("sdmc:/switch/wine/fork-dlls/system32/ntdll.dll") ) == 1 );
-            assert( horizon_fork_dlls_find_nt( &set, NT("sdmc:/switch/wine/fork-dlls/system32/wow64.dll") ) < 0 );
+            assert( horizon_fork_dlls_find_nt( &set, NT("sdmc:/switch/wine/fork-dlls/system32/wow64.dll") ) == 0 );
             assert( horizon_fork_dlls_find_nt( &set, NT("\\??\\C:\\windows\\system32\\ntdll.dll") ) == 1 );
+        }
+        {
+            static const char list4[] = "commit ab\nsystem32/combase.dll 4096\nsystem32/user32.dll 4096\n"
+                                        "syswow64/user32.dll 4096\nsyswow64/dinput8.dll 4096\n"
+                                        "syswow64/dinput.dll 4096\n";
+            assert( !horizon_fork_dlls_parse( list4, sizeof(list4) - 1, &set ) );
+            assert( horizon_fork_dlls_find_nt( &set, NT("sdmc:/switch/wine/fork-dlls/system32/combase.dll") ) == 0 );
+            assert( horizon_fork_dlls_find_nt( &set, NT("sdmc:/switch/wine/fork-dlls/system32/user32.dll") ) == 1 );
+            assert( horizon_fork_dlls_find_nt( &set, NT("sdmc:/switch/wine/fork-dlls/syswow64/user32.dll") ) == 2 );
+            assert( horizon_fork_dlls_find_nt( &set, NT("sdmc:/switch/wine/fork-dlls/syswow64/dinput8.dll") ) == 3 );
+            assert( horizon_fork_dlls_find_nt( &set, NT("sdmc:/switch/wine/fork-dlls/syswow64/dinput.dll") ) == 4 );
+            assert( horizon_fork_dlls_find_nt( &set, NT("sdmc:/switch/wine/Fork-DLLs/System32/USER32.DLL") ) == 1 );
+            assert( horizon_fork_dlls_find_nt( &set, NT("fork-dlls/system32/user32.dll") ) == 1 );
+            assert( horizon_fork_dlls_find_nt( &set, NT("\\??\\C:\\windows\\system32\\user32.dll") ) == 1 );
+            /* The DLL repository's file, or one of a game's, is not the fork's. */
+            assert( horizon_fork_dlls_find_nt( &set, NT("sdmc:/switch/wine/drive_c/windows/system32/user32.dll") ) < 0 );
+            assert( horizon_fork_dlls_find_nt( &set, NT("sdmc:/switch/wine/drive_c/windows/system32/combase.dll") ) < 0 );
+            assert( horizon_fork_dlls_find_nt( &set, NT("sdmc:/switch/wine/xfork-dlls/system32/user32.dll") ) < 0 );
+            assert( horizon_fork_dlls_find_nt( &set, NT("sdmc:/switch/wine/fork-dllsx/system32/user32.dll") ) < 0 );
+            assert( horizon_fork_dlls_find_nt( &set, NT("sdmc:/game/system32/user32.dll") ) < 0 );
+            assert( horizon_fork_dlls_find_nt( &set, NT("sdmc:/switch/wine/fork-dlls/system32/user32.dll.bak") ) < 0 );
+            assert( horizon_fork_dlls_find_nt( &set, NT("sdmc:/switch/wine/fork-dlls/system32/dinput.dll") ) < 0 );
         }
 #undef NT
         assert( !horizon_fork_dlls_parse( list, sizeof(list) - 1, &set ) );
@@ -541,9 +574,16 @@ mutants = [
      "++slashes == 1) break;\n    if (slashes != 1)"),
     # the fork's ntdll.dll, mapped by its Unix path, swapped for the builtin
     ('a Unix path is no fork module', 'HEADER', " || name[start - 1] == '/')", ')'),
-    ('every fork module by its Unix path (before: ntdll.dll only)', 'HEADER',
-     'if (unix_name && strcmp( want, "system32/ntdll.dll" )) continue;',
-     'if (unix_name && 0 && strcmp( want, "system32/ntdll.dll" )) continue;'),
+    # by its Unix path only ntdll.dll was kept, and the others never ran (now all of them run)
+    ('the old filter back: only ntdll.dll by its Unix path', 'HEADER',
+     "        size_t at = start;\n",
+     '        size_t at = start;\n\n        if (name[start - 1] == \'/\' && strcmp( want, "system32/ntdll.dll" )) continue;\n'),
+    ('a Unix path kept from any folder', 'HEADER',
+     "    if (name[start - 1] == '/' && !horizon_fork_dlls_in_folder( name, start )) return -1;\n", ''),
+    ('fork-dlls as the end of a longer folder name', 'HEADER',
+     "return start == len + 1 || name[start - 2 - len] == '/';", 'return 1;'),
+    ('a folder compared with its case', 'HEADER',
+     'horizon_fork_dlls_lower( (char)c ) != folder[i]', '(char)c != folder[i]'),
     ('an open that deletes counts as reading', 'HEADER', "0x00010000u /* DELETE */ | ", ''),
     ('a list without a commit is taken', 'HEADER', '    if (!set->commit[0]) goto bad;\n', ''),
     ('a module of another size is taken', 'PREPARE', ' || (unsigned long long)st.st_size != dll->size', ''),
