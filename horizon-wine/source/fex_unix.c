@@ -3,6 +3,7 @@
 #include <pthread.h>
 #include <stdio.h>
 #include <stdlib.h>
+#include <string.h>
 #include "ntstatus.h"
 #define WIN32_NO_STATUS
 #include "windef.h"
@@ -32,7 +33,8 @@ static NTSTATUS query( void *args )
 {
     struct wine_nx_fex_query *p = args;
     if (!p || p->size != sizeof(*p) ||
-        (p->version != WINE_NX_FEX_ABI_VERSION && p->version != WINE_NX_FEX_ABI_KEEP_MEMORY))
+        (p->version != WINE_NX_FEX_ABI_VERSION && p->version != WINE_NX_FEX_ABI_KEEP_MEMORY &&
+         p->version != WINE_NX_FEX_ABI_STATS))
         return STATUS_REVISION_MISMATCH;
     return wine_nx_fex_exception_attach() ? STATUS_NO_MEMORY : STATUS_SUCCESS;
 }
@@ -66,6 +68,92 @@ static NTSTATUS keep_memory( void *args )
     horizon_cmem_exclude( (const void *)(uintptr_t)p->address, p->size );
 #endif
     return STATUS_SUCCESS;
+}
+
+/* FEX's counters, a block of FEX's own memory for each thread it runs while
+ * FEX_PROFILESTATS is on (FEXCore::SHMStats::ThreadStats): blocks compiled
+ * and the time, lookups that missed L1, the time taken by the lookup cache's
+ * locks, SMC, x87 in 80-bit helpers, SIGBUS. FEX's own way out is a file in
+ * shared memory for MangoHud (StatAlloc, its unixlib's GetSHMStatsVMA), which
+ * Horizon has not: entries 4 and 5 below stay unsupported, so the DLL
+ * repository's FEX keeps no counters. Ours names each thread's block here
+ * (fex/thread-stats-to-the-runtime.patch) and takes it back when the thread
+ * ends; runtime.c reads the sum every 10 s for [FEXSTAT]. An ended thread's
+ * counts go to the ended threads' sum, so every total only grows. */
+#define FEX_STATS_THREADS 512
+static pthread_mutex_t stats_lock = PTHREAD_MUTEX_INITIALIZER;
+static struct wine_nx_fex_thread_stats *stats_threads[FEX_STATS_THREADS];
+static unsigned int stats_count, stats_refused;
+static uint64_t stats_ended[WINE_NX_FEX_STAT_COUNT];
+static int stats_named;
+
+/* The owner thread adds without a lock (each its own block): a counter read
+ * here is the one before or after an add, never a torn one. */
+static void stats_add( uint64_t *total, const struct wine_nx_fex_thread_stats *thread )
+{
+    unsigned int i;
+
+    for (i = 0; i < WINE_NX_FEX_STAT_COUNT; i++) total[i] += __atomic_load_n( &thread->counters[i], __ATOMIC_RELAXED );
+}
+
+static NTSTATUS stats_attach( void *args )
+{
+    struct wine_nx_fex_stats *p = args;
+    NTSTATUS status = STATUS_NO_MEMORY;
+
+    if (!p || !p->address || (p->address & 7) || p->size != sizeof(struct wine_nx_fex_thread_stats))
+        return STATUS_INVALID_PARAMETER;
+    pthread_mutex_lock( &stats_lock );
+    stats_named = 1;
+    /* Full: that thread runs uncounted (FEX takes a refusal as no block). */
+    if (stats_count < FEX_STATS_THREADS)
+    {
+        stats_threads[stats_count++] = (struct wine_nx_fex_thread_stats *)(uintptr_t)p->address;
+        status = STATUS_SUCCESS;
+    }
+    else stats_refused++;
+    pthread_mutex_unlock( &stats_lock );
+    return status;
+}
+
+/* FEX keeps the block after this (its thread may still count a lock or two on
+ * its way out) and gives it to a later thread; it is not read from here on. */
+static NTSTATUS stats_detach( void *args )
+{
+    struct wine_nx_fex_stats *p = args;
+    NTSTATUS status = STATUS_INVALID_PARAMETER;
+    unsigned int i;
+
+    if (!p) return status;
+    pthread_mutex_lock( &stats_lock );
+    for (i = 0; i < stats_count; i++)
+    {
+        if ((uintptr_t)stats_threads[i] != p->address) continue;
+        stats_add( stats_ended, stats_threads[i] );
+        stats_threads[i] = stats_threads[--stats_count];
+        status = STATUS_SUCCESS;
+        break;
+    }
+    pthread_mutex_unlock( &stats_lock );
+    return status;
+}
+
+/* For [FEXSTAT] (runtime.c): every counter summed over the threads FEX counts
+ * now and the ended ones; the threads counted now, and in *refused those that
+ * found no room. -1 while FEX has never named a block: FEX_PROFILESTATS off,
+ * Box64, or a FEX without the patch. */
+int wine_nx_fex_stats_total( uint64_t total[WINE_NX_FEX_STAT_COUNT], unsigned int *refused )
+{
+    unsigned int i;
+    int threads;
+
+    pthread_mutex_lock( &stats_lock );
+    memcpy( total, stats_ended, sizeof(stats_ended) );
+    for (i = 0; i < stats_count; i++) stats_add( total, stats_threads[i] );
+    threads = stats_named ? (int)stats_count : -1;
+    *refused = stats_refused;
+    pthread_mutex_unlock( &stats_lock );
+    return threads;
 }
 
 static NTSTATUS allocate( void *args )
@@ -182,7 +270,7 @@ const unixlib_entry_t wine_nx_fex_unix_funcs[] =
 {
     unsupported, unsupported, unsupported, unsupported, unsupported, unsupported, unsupported,
     query, allocate, release, flush, attach_thread, heap_allocate, heap_reallocate, heap_free, protect_code,
-    keep_memory
+    keep_memory, stats_attach, stats_detach
 };
 
 C_ASSERT( sizeof(struct wine_nx_fex_query) == 8 );
@@ -190,3 +278,5 @@ C_ASSERT( sizeof(struct wine_nx_fex_memory) == 24 );
 C_ASSERT( sizeof(struct wine_nx_fex_heap) == 24 );
 C_ASSERT( sizeof(struct wine_nx_fex_protection) == 16 );
 C_ASSERT( sizeof(struct wine_nx_fex_range) == 16 );
+C_ASSERT( sizeof(struct wine_nx_fex_stats) == 16 );
+C_ASSERT( sizeof(struct wine_nx_fex_thread_stats) == 112 );

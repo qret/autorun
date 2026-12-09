@@ -27,8 +27,9 @@
 # no longer share one L1 slot in 16, FEX_L1SPREADALIGNED=0 turns it off), and
 # keeps FEX's thread state and call-ret stack out of compressed memory
 # (fex/thread-state-never-compressed.patch, fex_unix.c keep_memory); the
-# window build takes only the three above and the block map in pieces
-# (fex/block-list-in-segments.patch, below).
+# window build takes only the three above, the block map in pieces
+# (fex/block-list-in-segments.patch) and the counters for the log
+# (fex/thread-stats-to-the-runtime.patch), below.
 # --arm64ec builds the ARM64EC FEX for 64-bit games, libarm64ecfex-fork.dll
 # (runtime.c, runtime_fex_arm64ec_fork), from the fork's checkout and patches
 # (Carafe builds only the WoW64 one; this is ours). The DLL repository's
@@ -55,6 +56,10 @@ fixes="$fixes $horizon_wine/fex/invalidation-skips-memory-without-code.patch"
 # doubles -- 10 MB in one piece at 2^17 blocks, refused by a fragmented heap,
 # hung Mewgenics after its first battle (fex/block-list-in-segments.patch).
 fixes="$fixes $horizon_wine/fex/block-list-in-segments.patch"
+# Ours: FEX's per-thread counters (FEX_PROFILESTATS) reach the runtime,
+# which sums them for [FEXSTAT] every 10 s; upstream hands them out through a
+# shared memory file Horizon has not (fex/thread-stats-to-the-runtime.patch).
+fixes="$fixes $horizon_wine/fex/thread-stats-to-the-runtime.patch"
 if [ "$fork" = 1 ]; then
     source_dir="${WINE_NX_FEX_FORK_DIR:-$horizon_wine/toolchains/fex-2611-fork}"
     build="${WINE_NX_FEX_FORK_BUILD_DIR:-$horizon_wine/toolchains/build-fex-2611-fork}"

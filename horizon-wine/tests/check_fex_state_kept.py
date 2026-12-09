@@ -231,7 +231,7 @@ int main( void )
 
     assert( asked( 3, 8 ) == STATUS_SUCCESS && attached == 1 );
     assert( asked( WINE_NX_FEX_ABI_KEEP_MEMORY, 8 ) == STATUS_SUCCESS && attached == 2 );
-    assert( asked( 2, 8 ) == STATUS_REVISION_MISMATCH && asked( WINE_NX_FEX_ABI_KEEP_MEMORY + 1, 8 ) ==
+    assert( asked( 2, 8 ) == STATUS_REVISION_MISMATCH && asked( WINE_NX_FEX_ABI_STATS + 1, 8 ) ==
             STATUS_REVISION_MISMATCH && asked( 3, 16 ) == STATUS_REVISION_MISMATCH && attached == 2 );
 
     /* CreateThread: the thread state, then the program's own block beside it */
@@ -359,7 +359,7 @@ mutants = {
                                  '+  (void)Thread->CallRetStackBase;\n'),
     'keep asks the wrong entry': ('patch', 'Call(WINE_NX_FEX_KEEP_MEMORY, &Args);', 'Call(WINE_NX_FEX_PROTECT_CODE, &Args);'),
     'not in the fork builds': ('build', '    patches="$patches $horizon_wine/fex/thread-state-never-compressed.patch"\n', ''),
-    'keep_memory not in the table': ('unix', 'protect_code,\n    keep_memory\n', 'protect_code\n'),
+    'keep_memory not in the table': ('unix', 'protect_code,\n    keep_memory, ', 'protect_code,\n    '),
     'keep_memory marks the program\'s': ('unix', '    horizon_cmem_exclude( (const void *)(uintptr_t)p->address, p->size );\n#endif',
                                          '    horizon_cmem_track( (const void *)(uintptr_t)p->address, p->size );\n#endif'),
     'keep_memory takes a wrapping range': ('unix', ' || p->address + p->size < p->address)', ')'),
@@ -367,7 +367,7 @@ mutants = {
     'exclude marks nothing': ('horizon', '    cmem_mark( addr, size, PAGE_OUT_KEEP );\n', ''),
     # M1: a FEX newer than the runtime
     'the DLL repository\'s FEX refused': ('unix', '(p->version != WINE_NX_FEX_ABI_VERSION && ', '('),
-    'the entry never granted': ('unix', ' && p->version != WINE_NX_FEX_ABI_KEEP_MEMORY))', '))'),
+    'the entry never granted': ('unix', ' && p->version != WINE_NX_FEX_ABI_KEEP_MEMORY &&\n', ' &&\n'),
     'the version bumped for the entry': ('unixlib', '#define WINE_NX_FEX_ABI_VERSION 3\n', '#define WINE_NX_FEX_ABI_VERSION 4\n'),
     'FEX keeps without the runtime\'s word': ('patch', '+  if (!KeepMemory || !Pointer || !Size) return;', '+  if (!Pointer || !Size) return;'),
     'FEX asks the old version for the entry': ('patch', '+  wine_nx_fex_query Keep {WINE_NX_FEX_ABI_KEEP_MEMORY, sizeof(Keep)};',

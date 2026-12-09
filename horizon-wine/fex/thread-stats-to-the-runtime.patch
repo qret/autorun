@@ -1,0 +1,173 @@
+FEX's per-thread counters to the runtime's log. With FEX_PROFILESTATS on,
+FEXCore counts in a block per thread (FEXCore::SHMStats::ThreadStats):
+blocks compiled and the time, lookups that missed L1 and went to the C code,
+the time taken by the lookup cache's locks, SMC, x87 in 80-bit helpers,
+SIGBUS. Upstream, StatAlloc hands those blocks out of a shared memory file
+for MangoHud (the unixlib's GetSHMStatsVMA); Horizon has no such file and
+the runtime's table has no such entry (4 is unsupported), so no thread was
+ever counted. Here each thread's block is FEX's own memory, two cache lines
+of its own, named to the runtime when the thread starts
+(WINE_NX_FEX_STATS_ATTACH, fex_unix.c) and taken back when it ends
+(WINE_NX_FEX_STATS_DETACH); runtime.c sums them every 10 s for [FEXSTAT]. A
+block is never freed: the ending thread may still count on its way out, so
+it waits for the next thread. FEX asks for the calls with their own version
+(WINE_NX_FEX_ABI_STATS) and counts nothing when an older runtime refuses
+it. Ours (Autorun). MIT, as the files it changes.
+
+diff --git a/Source/Windows/Common/SHMStats.cpp b/Source/Windows/Common/SHMStats.cpp
+index 623642a..a438b93 100644
+--- a/Source/Windows/Common/SHMStats.cpp
++++ b/Source/Windows/Common/SHMStats.cpp
+@@ -11,6 +11,12 @@
+ #include <winternl.h>
+ #include <winnt.h>
+ #include <wine/debug.h>
++#ifdef FEX_HORIZON
++#include <FEXCore/Utils/AllocatorHooks.h>
++#include "unixlib.h"
++#include <cstddef>
++#include <cstring>
++#endif
+ 
+ namespace FEX::Windows {
+ uint32_t StatAlloc::FrontendAllocateSlots(uint32_t NewSize) {
+@@ -26,6 +32,13 @@ uint32_t StatAlloc::FrontendAllocateSlots(uint32_t NewSize) {
+ }
+ 
+ StatAlloc::StatAlloc(FEXCore::SHMStats::AppType AppType) {
++#ifdef FEX_HORIZON
++  // Only a runtime with the two calls takes this version; an older one's
++  // table of calls ends before them. Refused, no thread is counted.
++  wine_nx_fex_query Args {WINE_NX_FEX_ABI_STATS, sizeof(Args)};
++  RuntimeTakesStats = UnixLib::Call(static_cast<FEXUnixLibFunctions>(WINE_NX_FEX_QUERY), &Args) == STATUS_SUCCESS;
++  return;
++#endif
+   auto Result = UnixLib::AllocateSHMSlots(Base, FEXCore::Utils::FEX_PAGE_SIZE, MAX_STATS_SIZE);
+ 
+   if (Result.SHMBase) {
+@@ -37,7 +50,78 @@ StatAlloc::StatAlloc(FEXCore::SHMStats::AppType AppType) {
+ }
+ 
+ StatAlloc::~StatAlloc() {
++#ifndef FEX_HORIZON
+   UnixLib::DeleteSHMStatsFile();
++#endif
+ }
+ 
++#ifdef FEX_HORIZON
++// The runtime reads a block as fex/unixlib.h has it: each counter it sums
++// must be where FEX counts it.
++static_assert(sizeof(FEXCore::SHMStats::ThreadStats) == sizeof(wine_nx_fex_thread_stats));
++#define WINE_NX_FEX_STAT_AT(Field, Index)                                                                                \
++  static_assert(offsetof(FEXCore::SHMStats::ThreadStats, Field) ==                                                       \
++                offsetof(wine_nx_fex_thread_stats, counters) + (Index) * sizeof(uint64_t))
++WINE_NX_FEX_STAT_AT(AccumulatedJITTime, WINE_NX_FEX_STAT_JIT_TIME);
++WINE_NX_FEX_STAT_AT(AccumulatedSignalTime, WINE_NX_FEX_STAT_SIGNAL_TIME);
++WINE_NX_FEX_STAT_AT(AccumulatedSIGBUSCount, WINE_NX_FEX_STAT_SIGBUS);
++WINE_NX_FEX_STAT_AT(AccumulatedSMCCount, WINE_NX_FEX_STAT_SMC);
++WINE_NX_FEX_STAT_AT(AccumulatedFloatFallbackCount, WINE_NX_FEX_STAT_FLOAT_FALLBACK);
++WINE_NX_FEX_STAT_AT(AccumulatedCacheMissCount, WINE_NX_FEX_STAT_CACHE_MISS);
++WINE_NX_FEX_STAT_AT(AccumulatedCacheReadLockTime, WINE_NX_FEX_STAT_CACHE_READ_LOCK_TIME);
++WINE_NX_FEX_STAT_AT(AccumulatedCacheWriteLockTime, WINE_NX_FEX_STAT_CACHE_WRITE_LOCK_TIME);
++WINE_NX_FEX_STAT_AT(AccumulatedJITCount, WINE_NX_FEX_STAT_JIT_COUNT);
++#undef WINE_NX_FEX_STAT_AT
++
++FEXCore::SHMStats::ThreadStats* StatAlloc::AllocateSlot(uint32_t TID) {
++  if (!RuntimeTakesStats) {
++    return nullptr;
++  }
++
++  FEXCore::SHMStats::ThreadStats* Slot {};
++  {
++    std::scoped_lock Lock(SlotLock);
++    if (!FreeSlots.empty()) {
++      Slot = FreeSlots.back();
++      FreeSlots.pop_back();
++    }
++  }
++  // Two cache lines of its own: a thread counts in its block without a lock,
++  // and a line shared with another thread's block would bounce between cores
++  // on every count.
++  if (!Slot) {
++    Slot = static_cast<FEXCore::SHMStats::ThreadStats*>(FEXCore::Allocator::aligned_alloc(64, 128));
++    if (!Slot) {
++      return nullptr;
++    }
++  }
++  memset(Slot, 0, sizeof(*Slot));
++  Slot->TID.store(TID, std::memory_order_relaxed);
++
++  wine_nx_fex_stats Args {reinterpret_cast<uintptr_t>(Slot), sizeof(*Slot), TID};
++  if (UnixLib::Call(static_cast<FEXUnixLibFunctions>(WINE_NX_FEX_STATS_ATTACH), &Args) != STATUS_SUCCESS) {
++    std::scoped_lock Lock(SlotLock);
++    FreeSlots.push_back(Slot);
++    return nullptr;
++  }
++  return Slot;
++}
++
++void StatAlloc::DeallocateSlot(FEXCore::SHMStats::ThreadStats* AllocatedSlot) {
++  if (!AllocatedSlot) {
++    return;
++  }
++
++  // The runtime adds the block to its sum of ended threads and reads it no
++  // more. It is kept, not freed: the thread still points at it and may count
++  // a lock or two on its way out (DestroyThread clears its caches), with
++  // atomic adds that a later thread's zeroing cannot tear.
++  wine_nx_fex_stats Args {reinterpret_cast<uintptr_t>(AllocatedSlot), sizeof(*AllocatedSlot),
++                          AllocatedSlot->TID.load(std::memory_order_relaxed)};
++  UnixLib::Call(static_cast<FEXUnixLibFunctions>(WINE_NX_FEX_STATS_DETACH), &Args);
++  std::scoped_lock Lock(SlotLock);
++  FreeSlots.push_back(AllocatedSlot);
++}
++#endif
++
+ } // namespace FEX::Windows
+diff --git a/Source/Windows/Common/SHMStats.h b/Source/Windows/Common/SHMStats.h
+index 786efc2..e72a4e9 100644
+--- a/Source/Windows/Common/SHMStats.h
++++ b/Source/Windows/Common/SHMStats.h
+@@ -2,6 +2,10 @@
+ #pragma once
+ 
+ #include "Common/SHMStats.h"
++#ifdef FEX_HORIZON
++#include <FEXCore/fextl/vector.h>
++#include <mutex>
++#endif
+ 
+ namespace FEX::Windows {
+ class StatAlloc final : public FEX::SHMStats::StatAllocBase {
+@@ -9,6 +13,13 @@ public:
+   StatAlloc(FEXCore::SHMStats::AppType AppType);
+   virtual ~StatAlloc();
+ 
++#ifdef FEX_HORIZON
++  // Horizon has no shared memory file for MangoHud (the unixlib's
++  // GetSHMStatsVMA): each thread counts in a block of FEX's own memory that
++  // is named to the runtime, which sums them for its log ([FEXSTAT]).
++  FEXCore::SHMStats::ThreadStats* AllocateSlot(uint32_t TID);
++  void DeallocateSlot(FEXCore::SHMStats::ThreadStats* AllocatedSlot);
++#else
+   FEXCore::SHMStats::ThreadStats* AllocateSlot(uint32_t TID) {
+     return StatAllocBase::AllocateSlot(TID);
+   }
+@@ -20,9 +31,17 @@ public:
+ 
+     StatAllocBase::DeallocateSlot(AllocatedSlot);
+   }
++#endif
+ 
+ private:
+   uint32_t FrontendAllocateSlots(uint32_t NewSize) override;
++#ifdef FEX_HORIZON
++  // Whether the runtime has the calls (WINE_NX_FEX_ABI_STATS).
++  bool RuntimeTakesStats {};
++  std::mutex SlotLock;
++  // Blocks of threads that ended, for later threads: never freed.
++  fextl::vector<FEXCore::SHMStats::ThreadStats*> FreeSlots;
++#endif
+ };
+ 
+ } // namespace FEX::Windows
