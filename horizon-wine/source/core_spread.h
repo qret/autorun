@@ -172,6 +172,20 @@ static inline int nx_spread_roomiest( const struct nx_spread_core *cores, int ex
     return best;
 }
 
+/* The least busy of cores 0-2 read from the kernel, room or none, but the
+ * cores in `led`; -1 if none is read. */
+static inline int nx_spread_least( const struct nx_spread_core *cores, unsigned int led )
+{
+    int c, best = -1;
+
+    for (c = 0; c < NX_SPREAD_CORE3; c++)
+    {
+        if ((led & (1u << c)) || !cores[c].known) continue;
+        if (best < 0 || cores[c].busy < cores[best].busy) best = c;
+    }
+    return best;
+}
+
 static inline int nx_spread_movable( const struct nx_spread_thread *thread )
 {
     return !thread->fixed && !thread->hold;
@@ -189,17 +203,25 @@ static inline enum nx_spread_kind nx_spread_want( const struct nx_spread_core *c
 
     move->kind = NX_SPREAD_NONE;
 
-    /* 1. A worker taken off core 3 whose core has filled up with others' work
-     * goes where there is room, or back to core 3: the program's own threads
-     * come first on cores 0-2. Alone on a full core it stays; core 3 would
-     * give it less. */
+    /* 1. A graphics worker taken off core 3 whose core has filled up with
+     * others' work goes where there is room, or back to core 3: the program's
+     * own threads come first on cores 0-2. Alone on a full core it stays;
+     * core 3 would give it less, and a full core 3 next to nothing.
+     *
+     * A graphics worker only: a thread spilled onto core 3 and brought back
+     * is one of the program's own. A review found the chain: the
+     * mixer spilled, came back by rule 2 marked `spread`, and this rule sent
+     * it to core 3 as it would a graphics worker -- not marked `spilled`, so
+     * no rule looked at it again, and it stayed at priority 63 under the
+     * system with core 1 10% busy and core 3 100%. */
     for (i = 0; i < count; i++)
     {
         const struct nx_spread_thread *t = &threads[i];
         const struct nx_spread_core *core;
         unsigned int others;
 
-        if (!t->spread || t->helper || !nx_spread_movable( t ) || t->core < 0 || t->core >= NX_SPREAD_CORE3) continue;
+        if (!t->graphics || !t->spread || t->helper || !nx_spread_movable( t ) || t->core < 0 ||
+            t->core >= NX_SPREAD_CORE3) continue;
         core = &cores[t->core];
         others = core->busy > t->load ? core->busy - t->load : 0;
         if (!core->known || core->busy < NX_SPREAD_FULL || others < NX_SPREAD_ROOM) continue;
@@ -211,7 +233,7 @@ static inline enum nx_spread_kind nx_spread_want( const struct nx_spread_core *c
             move->to = to;
             return move->kind;
         }
-        if (four)
+        if (four && !(cores[NX_SPREAD_CORE3].known && cores[NX_SPREAD_CORE3].busy >= NX_SPREAD_CORE3_FULL))
         {
             move->kind = NX_SPREAD_BACK_CORE3;
             move->to = NX_SPREAD_CORE3;
@@ -222,16 +244,24 @@ static inline enum nx_spread_kind nx_spread_want( const struct nx_spread_core *c
     /* 2. A graphics worker on core 3 that the game waits on, or one the system
      * leaves too little of core 3, to the roomiest of cores 0-2 but the main
      * thread's: the heaviest such worker first. A thread spilled onto core 3
-     * goes back the same way, but only once core 3 is full. */
+     * -- any of the program's threads there that is not a graphics worker --
+     * goes back the same way, but only once core 3 is full; and then to the
+     * least busy of cores 0-2 if none has room. At priority 63 under the
+     * system it gets what a full core 3 leaves, under a tenth of a core, and
+     * FMOD's mixer in Mafia II needed 42-66% of one: starved, the sound
+     * would crackle. On cores 0-2 at 59 it shares a core by turns of 10 ms,
+     * as it did before it spilled; with core 3 full rule 2b, which wants room
+     * there, does not spill it again. */
     for (i = 0; four && i < count; i++)
     {
         const struct nx_spread_thread *t = &threads[i];
         int waited, full = cores[NX_SPREAD_CORE3].known && cores[NX_SPREAD_CORE3].busy >= NX_SPREAD_CORE3_FULL;
 
-        if ((!t->graphics && !t->spilled) || !t->helper || t->core != NX_SPREAD_CORE3 || !nx_spread_movable( t ))
-            continue;
+        if (!t->helper || t->core != NX_SPREAD_CORE3 || !nx_spread_movable( t )) continue;
         waited = t->graphics ? t->load >= NX_SPREAD_WAITED || (full && t->load >= NX_SPREAD_LIGHT) : full;
-        if (!waited || (to = nx_spread_roomiest( cores, -1, led, t->load )) < 0) continue;
+        if (!waited) continue;
+        if ((to = nx_spread_roomiest( cores, -1, led, t->load )) < 0 &&
+            (t->graphics || (to = nx_spread_least( cores, led )) < 0)) continue;
         if (move->kind != NX_SPREAD_NONE && threads[move->thread].load >= t->load) continue;
         move->kind = NX_SPREAD_OFF_CORE3;
         move->thread = i;

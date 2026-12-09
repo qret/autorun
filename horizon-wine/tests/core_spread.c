@@ -488,8 +488,9 @@ static void spill( void )
     struct nx_spread_state state;
     struct nx_spread_move move;
     struct nx_spread_core cores[NX_SPREAD_CORES];
+    enum nx_spread_kind kind = NX_SPREAD_NONE;
     char line[300];
-    unsigned int r;
+    unsigned int r, i;
 
     /* Cores 0-2 full, core 3 81.6% free: FMOD's mixer spills onto core 3 --
      * not the renderer (it would leave core 3 less than NX_SPREAD_ROOM), not
@@ -548,6 +549,72 @@ static void spill( void )
      * heaviest that fit. */
     mafia2( &w, 60 );
     no_moves_for( &w, &state, 6 );
+
+    /* Spilled, brought back (marked spread as a graphics
+     * worker is), then its core 2 fills up with no room on cores 0-2. Rule 1
+     * sent it back to core 3 unmarked, and nothing brought it back after:
+     * 5, 1, 2, then NONE with core 1 10% busy and core 3 100%. Now rule 1
+     * leaves it -- a thread of the program, not a graphics worker -- and with
+     * room on core 3 it is spilled again, marked. */
+    mafia2( &w, 400 );
+    memset( &state, 0, sizeof(state) );
+    assert( round_of( &w, &state, &move ) == NX_SPREAD_NONE );
+    assert( round_of( &w, &state, &move ) == NX_SPREAD_SPILL && move.thread == 1 );
+    w.extra[3] = 520;
+    w.threads[7].load = 100;
+    for (r = 0; r < 12 && (kind = round_of( &w, &state, &move )) == NX_SPREAD_NONE; r++);
+    assert( kind == NX_SPREAD_OFF_CORE3 && move.thread == 1 && w.threads[1].core == 2 && w.threads[1].spread );
+    w.extra[3] = 184;
+    w.extra[0] = 945 - 538;
+    w.threads[7].load = 668;
+    for (r = 0; r < 12 && (kind = round_of( &w, &state, &move )) == NX_SPREAD_NONE; r++);
+    assert( kind == NX_SPREAD_SPILL && move.thread == 1 && w.threads[1].spilled && w.threads[1].helper );
+
+    /* One left on core 3 unmarked all the same (a build before the fix, or a
+     * flag lost) is a thread of the program there: back once core 3 fills. */
+    mafia2( &w, 400 );
+    w.threads[1].core = 3;
+    w.threads[1].helper = 1;
+    w.extra[0] = 945 - 538;
+    w.extra[3] = 1000;
+    for (i = 2; i < 7; i++) w.threads[i].load = 0;  /* core 1 10% busy */
+    w.extra[1] = 100;
+    memset( &state, 0, sizeof(state) );
+    for (r = 0; r < 4 && (kind = round_of( &w, &state, &move )) == NX_SPREAD_NONE; r++);
+    assert( kind == NX_SPREAD_OFF_CORE3 && move.thread == 1 && move.to == 1 );
+
+    /* Core 3 full and no room on cores 0-2: a spilled thread starves at 63
+     * under the system (a mixer would crackle), so it goes back to the least
+     * busy of cores 0-2, never the main thread's; a graphics worker waits
+     * for room as before. The main thread's core 0 is the least busy here
+     * (90.0% against 90.8% and 92.0%): core 1 it is. */
+    mafia2( &w, 400 );
+    w.threads[1].core = 3;
+    w.threads[1].helper = w.threads[1].spilled = 1;
+    w.extra[0] = 900 - 538;
+    w.extra[3] = 950 - 400;
+    memset( &state, 0, sizeof(state) );
+    assert( round_of( &w, &state, &move ) == NX_SPREAD_NONE );
+    assert( round_of( &w, &state, &move ) == NX_SPREAD_OFF_CORE3 && move.thread == 1 && move.to == 1 );
+    mafia2( &w, 400 );
+    w.threads[1].core = 0;
+    w.threads[2].core = 3;
+    w.threads[2].helper = 1;
+    w.threads[2].spread = 0;
+    w.extra[1] = 908 - 106 - 77 - 54 - 31;
+    w.extra[3] = 950 - 382;
+    no_moves_for( &w, &state, 6 );
+
+    /* Nor is a graphics worker sent back to a core 3 the system has filled:
+     * dxvk-cs off core 3, its core 1 at 98%, no room on cores 0-2, core 3 95%. */
+    mafia2( &w, 400 );
+    w.extra[1] = 980 - 382 - 106 - 77 - 54 - 31;
+    w.extra[3] = 950;
+    memset( &state, 0, sizeof(state) );
+    no_moves_for( &w, &state, 6 );
+    w.extra[3] = 184;
+    assert( round_of( &w, &state, &move ) == NX_SPREAD_NONE );
+    assert( round_of( &w, &state, &move ) == NX_SPREAD_BACK_CORE3 && move.thread == 2 );
 }
 
 int main(void)
