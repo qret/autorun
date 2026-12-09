@@ -79,7 +79,19 @@ header_mutants = {
                                       'if (c == except || (led & (1u << c)) ||'),
     'alone on a full core sent back': (' || others < NX_SPREAD_ROOM) continue;',
                                        ' || others + 1000 < NX_SPREAD_ROOM) continue;'),
-    'a light worker leaves core 3': ('waited = t->load >= NX_SPREAD_WAITED ||', 'waited = t->load >= NX_SPREAD_LIGHT ||'),
+    'a light worker leaves core 3': ('waited = t->graphics ? t->load >= NX_SPREAD_WAITED ||',
+                                     'waited = t->graphics ? t->load >= NX_SPREAD_LIGHT ||'),
+    # Spilling onto core 3 (Mafia II).
+    'the main thread spilled': ('if (t->main || t->graphics || t->helper ||', 'if (t->graphics || t->helper ||'),
+    'a graphics worker spilled': ('if (t->main || t->graphics || t->helper ||', 'if (t->main || t->helper ||'),
+    'spilled with a core 0-2 not full': ('if (!cores[c].known || cores[c].busy < NX_SPREAD_SATURATED) break;',
+                                         'if (!cores[c].known) break;'),
+    'spilled without room kept on core 3': ('nx_spread_room( &cores[NX_SPREAD_CORE3] ) < t->load + NX_SPREAD_ROOM',
+                                            'nx_spread_room( &cores[NX_SPREAD_CORE3] ) < t->load'),
+    'a light thread spilled': ('t->load < NX_SPREAD_SPILL_MIN', 't->load < NX_SPREAD_LIGHT'),
+    'spilled without four-cores': ('    if (four && cores[NX_SPREAD_CORE3].known)\n', '    if (cores[NX_SPREAD_CORE3].known)\n'),
+    'a spilled thread never comes back': ('(!t->graphics && !t->spilled) || !t->helper', '!t->graphics || !t->helper'),
+    'a spilled thread back before core 3 is full': (' : full;\n', ' : 1;\n'),
     'core 3 full not seen': ('cores[NX_SPREAD_CORE3].busy >= NX_SPREAD_CORE3_FULL',
                              'cores[NX_SPREAD_CORE3].busy >= 1001'),
     'core 3 used without four-cores': ('    for (i = 0; four && i < count; i++)', '    for (i = 0; i < count; i++)'),
@@ -345,7 +357,7 @@ int main(int argc, char **argv)
         for (r = 0; r < 20; r++) round_of(978, 610, 61, 400);
         assert(moves() == 1 && h_mask[0] == 1);
         assert(logged("[CORES] busy over 10 s: 0 97.8% 1 61.0% 2 6.1% 3 40.0%; moves: 1 off core 3, 0 back, "
-                      "0 over, 0 apart"));
+                      "0 over, 0 apart, 0 spilled"));
         assert(visits[0] && visits[1] && visits[2] && visits[3]);
     }
     else if (!strcmp(scenario, "back-to-core-3"))
@@ -513,8 +525,8 @@ profile_mutants = {
     'renamed worker back to core 3': ('if (!thread->spread && (moved = offload_thread_locked( thread )))',
                                       'if ((moved = offload_thread_locked( thread )))'),
     'priority 63 kept off core 3': (
-        'if ((done = restore_thread_locked( thread, move.to, 1u << move.to ))) thread->spread = 1;',
-        'if ((done = !svcSetThreadCoreMask( thread->handle, move.to, 1u << move.to ))) thread->spread = 1;'),
+        'if ((done = restore_thread_locked( thread, move.to, 1u << move.to )))',
+        'if ((done = !svcSetThreadCoreMask( thread->handle, move.to, 1u << move.to )))'),
     'holds never run down': ('        if (registry[i].spread_hold) registry[i].spread_hold--;\n', ''),
     'peaks not kept': ('    nx_spread_remember( &spread_state, spread_cores );\n', ''),
     'the main thread not told': ('        t->main = thread->main;\n', ''),

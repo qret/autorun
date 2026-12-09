@@ -75,7 +75,8 @@ static void apply( struct world *w, const struct nx_spread_move *move )
     struct nx_spread_thread *t = &w->threads[move->thread];
 
     t->core = move->to;
-    if (move->kind == NX_SPREAD_OFF_CORE3) { t->helper = 0; t->spread = 1; }
+    if (move->kind == NX_SPREAD_OFF_CORE3) { t->helper = 0; t->spread = 1; t->spilled = 0; }
+    if (move->kind == NX_SPREAD_SPILL) { t->helper = 1; t->spread = 0; t->spilled = 1; }
     if (move->kind == NX_SPREAD_BACK_CORE3) { t->helper = 1; t->spread = 0; }
     t->hold = NX_SPREAD_HOLD;
 }
@@ -393,7 +394,7 @@ static void ours_from_threads_line( struct nx_spread_ours *ours, const char *lin
  * on each core, our time on no known core, the frames a second. */
 static void diagnostics( void )
 {
-    static const unsigned int none[5];
+    static const unsigned int none[NX_SPREAD_KINDS];
     const unsigned long long ten = 10 * NX_SPREAD_TICK_HZ, span[NX_SPREAD_CORES] = { ten, ten, ten, ten };
     const unsigned int seen[NX_SPREAD_CORES] = { 1, 1, 1, 0 }, split[NX_SPREAD_CORES] = { 3, 0, 1, 0 };
     struct nx_spread_core cores[NX_SPREAD_CORES];
@@ -411,7 +412,7 @@ static void diagnostics( void )
     len = nx_spread_cores_line( line, sizeof(line), cores, 4, 10, 1, none );
     nx_spread_other_line( line, sizeof(line), len, cores, span, &ours, 4, ten, nx_spread_fps_tenths( 0, ten ) );
     assert( !strcmp( line, "[CORES] busy over 10 s: 0 99.9% 1 1.0% 2 0.9% 3 8.6%; moves: 0 off core 3, 0 back, "
-                           "0 over, 0 apart; other 0 0.3% 1 0.3% 2 0.9% 3 8.6%; fps=0.0" ) );
+                           "0 over, 0 apart, 0 spilled; other 0 0.3% 1 0.3% 2 0.9% 3 8.6%; fps=0.0" ) );
 
     /* Made up: the main thread free on 0-2 and seen on 0 and 2 alike, a
      * thread on core 1 busier than the core was over the same 10 s (readings
@@ -454,13 +455,108 @@ static void diagnostics( void )
     assert( nx_spread_fps_tenths( 5, 0 ) == 0 && nx_spread_fps_tenths( 1, ten ) == 1 );
 }
 
+/* Mafia II, an earlier build: minutes of
+ * [CORES] 0 94.5% 1 90.8% 2 92.0% 3 18.4% at 17-19 frames a second, and
+ * [THREADS] 108w:Render thread 66.8% 144w (FMOD's mixer) 55.6%
+ * 4w:MafiaMainThread 53.8% 124w:dxvk-cs 38.2% 96w 11.2% 80w:Worker#1 10.6%
+ * 44w 7.7% 100w 7.2% 84w:TMWorker 5.4% 120w:dxvk-queue 3.1%. Laid out on one
+ * core each as the balancer had them, the rest of each core's share unlisted.
+ * dxvk-cs left core 3 at the start, when the system took 66% of it. */
+static void mafia2( struct world *w, unsigned int fmod )
+{
+    world_init( w, 1 );
+    add( w, 4, "MafiaMainThread", 0, 538, 0 );
+    add( w, 144, "", 0, fmod, 0 );
+    add( w, 124, "dxvk-cs", 1, 382, 1 );
+    w->threads[2].spread = 1;
+    add( w, 80, "Worker#1", 1, 106, 0 );
+    add( w, 44, "", 1, 77, 0 );
+    add( w, 84, "TMWorker", 1, 54, 0 );
+    add( w, 120, "dxvk-queue", 1, 31, 0 );
+    add( w, 108, "Render thread", 2, 668, 0 );
+    add( w, 96, "", 2, 112, 0 );
+    add( w, 100, "", 2, 72, 0 );
+    w->extra[0] = 945 - 538 - fmod;
+    w->extra[1] = 908 - 382 - 106 - 77 - 54 - 31;
+    w->extra[2] = 920 - 668 - 112 - 72;
+    w->extra[3] = 184;
+}
+
+static void spill( void )
+{
+    struct world w;
+    struct nx_spread_state state;
+    struct nx_spread_move move;
+    struct nx_spread_core cores[NX_SPREAD_CORES];
+    char line[300];
+    unsigned int r;
+
+    /* Cores 0-2 full, core 3 81.6% free: FMOD's mixer spills onto core 3 --
+     * not the renderer (it would leave core 3 less than NX_SPREAD_ROOM), not
+     * the main thread (heavier, and it fits), not dxvk-cs. Confirmed first. */
+    mafia2( &w, 400 );
+    memset( &state, 0, sizeof(state) );
+    assert( round_of( &w, &state, &move ) == NX_SPREAD_NONE );
+    assert( round_of( &w, &state, &move ) == NX_SPREAD_SPILL );
+    assert( move.thread == 1 && move.from == 0 && move.to == 3 );
+    assert( w.threads[1].helper && w.threads[1].spilled && w.threads[1].core == 3 );
+    mafia2( &w, 400 );
+    cores_of( &w, cores );
+    nx_spread_describe( line, sizeof(line), &move, &w.threads[1], w.names[1], cores, 1 );
+    assert( !strcmp( line, "[BALANCE] spill 144w 0->3 40.0%: cores 0-2 94.5% 90.8% 92.0% busy, core 3 81.6% "
+                           "free, priority 63 (#1)" ) );
+
+    /* One is enough: core 0 has room now, and nothing else spills or moves;
+     * nor does the mixer come back while core 3 is not full, room on core 2
+     * as there may be. */
+    mafia2( &w, 400 );
+    w.threads[1].core = 3;
+    w.threads[1].helper = w.threads[1].spilled = 1;
+    w.extra[0] = 945 - 538 - 400;
+    w.threads[7].load = 100;
+    memset( &state, 0, sizeof(state) );
+    for (r = 0; r < 12; r++) assert( round_of( &w, &state, &move ) == NX_SPREAD_NONE );
+
+    /* The system fills core 3 (90%+): back to a core of 0-2 with room, never
+     * the main thread's; the line says it was spilled. */
+    w.extra[3] = 520;
+    w.threads[7].load = 100;  /* the renderer eases off: core 2 has room */
+    memset( &state, 0, sizeof(state) );
+    assert( round_of( &w, &state, &move ) == NX_SPREAD_NONE );
+    assert( round_of( &w, &state, &move ) == NX_SPREAD_OFF_CORE3 && move.thread == 1 && move.to == 2 );
+    assert( !w.threads[1].helper && !w.threads[1].spilled );
+    w.threads[1].spilled = 1;
+    cores_of( &w, cores );
+    nx_spread_describe( line, sizeof(line), &move, &w.threads[1], w.names[1], cores, 2 );
+    assert( strstr( line, "[BALANCE] spread 144w 3->2 40.0%: spilled, back at priority 63, core 3 " ) );
+
+    /* Not while one of cores 0-2 has room (core 1 at 70%), not without core 3
+     * (four-cores=0), not onto a core 3 that would keep less than its room. */
+    mafia2( &w, 400 );
+    w.extra[1] = 700 - 382 - 106 - 77 - 54 - 31;
+    no_moves_for( &w, &state, 6 );
+    mafia2( &w, 400 );
+    w.four = 0;
+    w.extra[3] = 0;
+    no_moves_for( &w, &state, 6 );
+    mafia2( &w, 400 );
+    w.extra[3] = 450;  /* 55% free: 40% + 20% does not fit, the rest are under 20% */
+    no_moves_for( &w, &state, 6 );
+
+    /* The main thread is never spilled, nor a graphics worker: with the mixer
+     * light, the main thread (53.8%) and dxvk-cs (38.2%) would be the
+     * heaviest that fit. */
+    mafia2( &w, 60 );
+    no_moves_for( &w, &state, 6 );
+}
+
 int main(void)
 {
     struct world w;
     struct nx_spread_state state;
     struct nx_spread_move move;
     struct nx_spread_core cores[NX_SPREAD_CORES];
-    unsigned int moves[5] = { 0, 2, 1, 0, 3 }, r;
+    unsigned int moves[NX_SPREAD_KINDS] = { 0, 2, 1, 0, 3, 1 }, r;
     char line[300];
 
     /* TDU: wined3d_cs, 43.7% at priority 63 beside the system on core 3, while
@@ -671,7 +767,7 @@ int main(void)
     cores[3].known = 0;
     nx_spread_cores_line( line, sizeof(line), cores, 4, 10, 1, moves );
     assert( !strcmp( line, "[CORES] busy over 10 s: 0 96.4% 1 5.2% 2 6.1% 3 ?; moves: 2 off core 3, 1 back, "
-                           "0 over, 3 apart" ) );
+                           "0 over, 3 apart, 1 spilled" ) );
     nx_spread_cores_line( line, sizeof(line), cores, 3, 10, 0, moves );
     assert( !strcmp( line, "[CORES] busy over 10 s: 0 96.4% 1 5.2% 2 6.1%; thread spread off" ) );
 
@@ -701,10 +797,12 @@ int main(void)
 
     old_logs();
     diagnostics();
+    spill();
 
     puts( "thread spread: TDU's and The Forest's graphics workers off core 3, back when cores 0-2 fill, "
           "CloverPit's workers apart, the main thread never moved, no move before it is confirmed or while held; "
           "nothing to move in DmC's black screen, no worker sent to the main thread's core; "
-          "[CORES] other, unplaced and fps from DmC's lines and made-up ones" );
+          "[CORES] other, unplaced and fps from DmC's lines and made-up ones; Mafia II's FMOD mixer spills onto "
+          "core 3 while cores 0-2 are full and comes back when the system fills it" );
     return 0;
 }

@@ -79,6 +79,7 @@ struct nx_prof_thread
     int helper;
     int migratable;
     int spread;                 /* a graphics worker taken off core 3 (core_spread.h) */
+    int spilled;                /* a busy thread put on core 3 while cores 0-2 were full (core_spread.h) */
     int main;                   /* the game's main thread: the first Wine thread registered */
     unsigned int spread_hold;   /* balancer rounds before it moves again */
     int boost;                  /* who sets its priority now (horizon_sync_lock.h) */
@@ -296,7 +297,8 @@ void wine_nx_thread_configure_spread( int enabled )
 {
     spread_enabled = enabled;
     wine_nx_runtime_trace( enabled ? "[CORES] thread spread on: graphics workers leave core 3 while cores 0-2 have "
-                                     "room, busy neighbours are moved apart"
+                                     "room, busy neighbours are moved apart, a busy thread spills onto core 3 "
+                                     "while cores 0-2 are full"
                                    : "[CORES] thread spread off (thread-spread=0)" );
 }
 
@@ -2005,7 +2007,7 @@ void wine_nx_thread_affinity_fixed( void )
 
 static struct nx_spread_core spread_cores[NX_SPREAD_CORES];
 static struct nx_spread_state spread_state;
-static unsigned int spread_moves[NX_SPREAD_APART + 1];
+static unsigned int spread_moves[NX_SPREAD_KINDS];
 
 /* The kernel gives a core's idle tick count only to a thread running on that
  * core (svcGetInfo InfoType_IdleTickCount; libnx: "only usable with current
@@ -2169,6 +2171,7 @@ static void spread_round_locked( const unsigned int *loads, char *line, size_t s
         t->graphics = nx_thread_graphics_worker( thread->name );
         t->helper = thread->helper;
         t->spread = thread->spread;
+        t->spilled = thread->spilled;
         t->fixed = thread->fixed || thread->migratable;
         t->main = thread->main;
         t->hold = thread->spread_hold;
@@ -2185,10 +2188,21 @@ static void spread_round_locked( const unsigned int *loads, char *line, size_t s
     {
     case NX_SPREAD_OFF_CORE3:
         /* Its priority from before core 3, on the one core. */
-        if ((done = restore_thread_locked( thread, move.to, 1u << move.to ))) thread->spread = 1;
+        if ((done = restore_thread_locked( thread, move.to, 1u << move.to )))
+        {
+            thread->spread = 1;
+            thread->spilled = 0;
+        }
         break;
     case NX_SPREAD_BACK_CORE3:
         if ((done = offload_thread_locked( thread ) > 0)) thread->spread = 0;
+        break;
+    case NX_SPREAD_SPILL:
+        if ((done = offload_thread_locked( thread ) > 0))
+        {
+            thread->spread = 0;
+            thread->spilled = 1;
+        }
         break;
     default:
         done = R_SUCCEEDED( svcSetThreadCoreMask( thread->handle, move.to, 1u << move.to ) );
