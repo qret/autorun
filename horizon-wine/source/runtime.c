@@ -878,6 +878,10 @@ extern int horizon_wow64_suspend_enabled;          /* dlls/ntdll/unix/horizon.c 
 static int runtime_four_cores;
 /* thread-spread=0 in the game's settings: the balancer alone (core_spread.h). */
 static int runtime_thread_spread;
+/* Shared cores (core_place.h): on unless shared-cores is false in
+ * config/settings.json, for every game, or shared-cores=0 in a game's
+ * settings, for that one. */
+static int runtime_shared_cores_all = 1, runtime_shared_cores;
 /* lock-boost=0 in the game's settings: lock waits at the threads' own priority
  * (horizon_sync_lock.h, thread_profile.c). */
 static int runtime_lock_boost;
@@ -6696,6 +6700,8 @@ int main( int argc, char **argv )
                   wine_nx_nouveau_skip_clean ? "off" : clean_alternates ? "alternating from 60 s, 30 s off/30 s on" : "on" );
     if (!config_bool( "core-balancing", 1, "no-balance.txt", 1 )) wine_nx_balance_enabled = 0;
     log_line( "[INIT] core balancing %s", wine_nx_balance_enabled ? "on" : "off" );
+    runtime_shared_cores_all = wine_nx_config_bool( &runtime_config, "shared-cores", 1 );
+    log_line( "[INIT] shared cores (shared-cores in settings.json): %s", runtime_shared_cores_all ? "on" : "off" );
     runtime_profile = config_bool( "profiler", 0, "profile.txt", 0 );
     if (!config_bool( "display-devices", 1, "no-display-devices.txt", 1 )) wine_nx_display_devices = 0;
     log_line( "[INIT] display devices %s", wine_nx_display_devices ? "registered" : "off" );
@@ -6931,6 +6937,7 @@ int main( int argc, char **argv )
         runtime_cpu_chosen = 0;
         runtime_four_cores = 1;
         runtime_thread_spread = 1;
+        runtime_shared_cores = 1;
         runtime_lock_boost = 1;
         runtime_targeted_wakes = 1;
         runtime_xmm_guard = 2;
@@ -6976,6 +6983,7 @@ int main( int argc, char **argv )
 
             runtime_four_cores = settings.four_cores;
             runtime_thread_spread = settings.thread_spread;
+            runtime_shared_cores = settings.shared_cores;
             runtime_lock_boost = settings.lock_boost;
             runtime_targeted_wakes = settings.targeted_wakes;
             runtime_nvk_cached = settings.nvk_cached_commands;
@@ -7308,6 +7316,7 @@ int main( int argc, char **argv )
               horizon_fast_sync_enabled ? "Horizon queued waits" : "Standard" );
     wine_nx_thread_configure_cores( runtime_four_cores );
     wine_nx_thread_configure_spread( runtime_thread_spread );
+    wine_nx_thread_configure_shared( runtime_shared_cores_all && runtime_shared_cores );
     wine_nx_lock_boost_configure( runtime_lock_boost );
     /* Only now, for the game: the launcher and anything run before it waited
      * with every change waking every waiter, as they always did. */

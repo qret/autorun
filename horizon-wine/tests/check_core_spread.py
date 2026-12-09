@@ -210,6 +210,7 @@ fixture = r'''
 #include <string.h>
 #include "thread_profile.h"
 #include "core_spread.h"
+#include "core_place.h"
 #include "horizon_sync_lock.h"
 typedef uint64_t u64;
 typedef uint32_t u32, Handle, Result;
@@ -571,11 +572,13 @@ profile_mutants = {
     'renamed worker back to core 3': ('if (!thread->spread && (moved = offload_thread_locked( thread )))',
                                       'if ((moved = offload_thread_locked( thread )))'),
     'priority 63 kept off core 3': (
-        'if ((done = restore_thread_locked( thread, move.to, 1u << move.to )))',
+        'if ((done = restore_thread_locked( thread, move.to,\n'
+        '                                           spread_state.shared ? spread_state.shared : 1u << move.to )))',
         'if ((done = !svcSetThreadCoreMask( thread->handle, move.to, 1u << move.to )))'),
     'holds never run down': ('        if (registry[i].spread_hold) registry[i].spread_hold--;\n', ''),
     'peaks not kept': ('    nx_spread_remember( &spread_state, spread_cores );\n', ''),
-    'the main thread not told': ('        t->main = thread->main;\n', ''),
+    'the main thread not told': ('        t->main = thread->main;\n        t->hold = thread->spread_hold;\n',
+                                 '        t->hold = thread->spread_hold;\n'),
     # [CORES] other and fps.
     'our threads not counted': ('    spread_ours( &ours );\n', '    if (0) spread_ours( &ours );\n'),
     'the first round counted': ('    if (!rounds) memset( &ours, 0, sizeof(ours) );\n', ''),

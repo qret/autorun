@@ -118,6 +118,12 @@ struct nx_spread_state
     unsigned int id, confirm;
     int to;
     unsigned int peak[NX_SPREAD_CORES];
+    /* Shared cores (core_place.h): the cores of 0-2 the program's threads
+     * share, 0 while they are pinned. Then the kernel lays them out over
+     * those cores itself: no thread is moved over or apart, a thread's core
+     * is where it was seen most, and the cores no thread is moved to are the
+     * own cores, the shared ones' complement. */
+    unsigned int shared;
 };
 
 /* Every round, whether or not a move is looked for: each core's peak is this
@@ -192,13 +198,15 @@ static inline int nx_spread_movable( const struct nx_spread_thread *thread )
 }
 
 /* The move this round's numbers call for, before any confirming. four: the
- * graphics workers may use core 3 (four-cores). Returns its kind. */
-static inline enum nx_spread_kind nx_spread_want( const struct nx_spread_core *cores, int four,
-                                                  const struct nx_spread_thread *threads, unsigned int count,
-                                                  struct nx_spread_move *move )
+ * graphics workers may use core 3 (four-cores); shared: see nx_spread_state.
+ * Returns its kind. */
+static inline enum nx_spread_kind nx_spread_want_shared( const struct nx_spread_core *cores, int four,
+                                                         unsigned int shared,
+                                                         const struct nx_spread_thread *threads, unsigned int count,
+                                                         struct nx_spread_move *move )
 {
     unsigned int crowd[NX_SPREAD_CORE3] = {0}, sum[NX_SPREAD_CORE3] = {0}, i, best_crowd = 0;
-    unsigned int led = nx_spread_led( threads, count );
+    unsigned int led = shared ? 7u & ~shared : nx_spread_led( threads, count );
     int top[NX_SPREAD_CORE3] = { -1, -1, -1 }, main = -1, c, from = -1, pick = -1, to;
 
     move->kind = NX_SPREAD_NONE;
@@ -229,6 +237,7 @@ static inline enum nx_spread_kind nx_spread_want( const struct nx_spread_core *c
         move->from = t->core;
         if ((to = nx_spread_roomiest( cores, t->core, led, t->load )) >= 0)
         {
+            if (shared) continue;  /* the kernel takes it there */
             move->kind = NX_SPREAD_OVER;
             move->to = to;
             return move->kind;
@@ -297,11 +306,13 @@ static inline enum nx_spread_kind nx_spread_want( const struct nx_spread_core *c
         }
     }
 
-    /* 3. Busy threads sharing one of cores 0-2 while another has room: the
+    /* 3. Busy threads sharing one of cores 0-2 while another has room (the
+     * kernel's own work while cores are shared): the
      * heaviest of them but the one that leads its core moves, never the
      * busiest thread but the graphics workers (the game's main thread, or
      * whichever thread draws). Only to a core with at least two busy threads fewer, so that
      * the move cannot simply be made back, and not to the main thread's core. */
+    if (shared) return NX_SPREAD_NONE;
     for (i = 0; i < count; i++)
     {
         const struct nx_spread_thread *t = &threads[i];
@@ -345,6 +356,13 @@ static inline enum nx_spread_kind nx_spread_want( const struct nx_spread_core *c
     return move->kind;
 }
 
+static inline enum nx_spread_kind nx_spread_want( const struct nx_spread_core *cores, int four,
+                                                  const struct nx_spread_thread *threads, unsigned int count,
+                                                  struct nx_spread_move *move )
+{
+    return nx_spread_want_shared( cores, four, 0, threads, count, move );
+}
+
 /* One round: the move to make now, once it has been wanted NX_SPREAD_CONFIRM
  * rounds running, or NX_SPREAD_NONE. The caller holds the moved thread for
  * NX_SPREAD_HOLD rounds. */
@@ -352,7 +370,7 @@ static inline enum nx_spread_kind nx_spread_step( struct nx_spread_state *state,
                                                   int four, const struct nx_spread_thread *threads,
                                                   unsigned int count, struct nx_spread_move *move )
 {
-    enum nx_spread_kind kind = nx_spread_want( cores, four, threads, count, move );
+    enum nx_spread_kind kind = nx_spread_want_shared( cores, four, state->shared, threads, count, move );
 
     if (kind == NX_SPREAD_NONE)
     {

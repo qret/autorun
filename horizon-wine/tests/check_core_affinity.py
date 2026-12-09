@@ -95,6 +95,11 @@ static void spread_measure(void) {}
 static void spread_round_locked(const unsigned int *loads, char *line, size_t size) {
     (void)loads; (void)size; line[0] = 0;
 }
+/* Shared cores run in tests/check_core_place.py: off here, the balancer's. */
+static unsigned int place_shared_mask;
+static void place_round_locked(const unsigned int *loads, char *line, char *own, size_t size) {
+    (void)loads; (void)size; line[0] = own[0] = 0;
+}
 '''
 test = r'''
 int main(void) {

@@ -37,6 +37,7 @@ extern void wine_nx_thread_unregister( void ) __attribute__((weak));
 extern void wine_nx_thread_affinity_fixed( void ) __attribute__((weak));
 extern void wine_nx_thread_set_name( unsigned int tid, const char *name ) __attribute__((weak));
 extern void wine_nx_thread_set_affinity( unsigned int tid, unsigned int mask ) __attribute__((weak));
+extern unsigned int wine_nx_thread_shared_cores( void ) __attribute__((weak));
 extern __thread int horizon_suspend_pending;
 /* Raised around the creation of a thread the program needs: its Windows
  * threads and the server's threads that serve them (horizon.c). */

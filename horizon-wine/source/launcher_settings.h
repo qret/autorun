@@ -201,6 +201,10 @@ struct launcher_settings
     /* Thread spreading (core_spread.h): graphics workers off core 3 while
      * cores 0-2 have room, busy neighbours moved apart. thread-spread=0 off. */
     int thread_spread;
+    /* Shared cores (core_place.h): once frames flow the program's threads
+     * share cores 0-2, a busy one has a core of its own, a frame guard pins
+     * them again if that draws fewer frames. shared-cores=0 off. */
+    int shared_cores;
     /* The lock boost (dlls/ntdll/unix/horizon_sync_lock.h): a thread waiting for a
      * lock at priority 58 instead of 59. lock-boost=0 off. */
     int lock_boost;
@@ -464,6 +468,7 @@ static inline void launcher_settings_read( const struct launcher_kv *kv, struct 
     settings->fex = !settings->cpu_chosen || strcasecmp( value, "box64" );
     settings->four_cores = launcher_setting_state( kv, "four-cores" ) != 0;
     settings->thread_spread = launcher_setting_state( kv, "thread-spread" ) != 0;
+    settings->shared_cores = launcher_setting_state( kv, "shared-cores" ) != 0;
     settings->lock_boost = launcher_setting_state( kv, "lock-boost" ) != 0;
     settings->targeted_wakes = launcher_setting_state( kv, "targeted-wakes" ) != 0;
     settings->address_space = -1;
@@ -569,6 +574,7 @@ static inline int launcher_settings_write( struct launcher_kv *kv, const struct 
            launcher_kv_set( kv, "cpu", !settings->cpu_chosen ? NULL : settings->fex ? "fex" : "box64" ) &&
            launcher_kv_set( kv, "four-cores", settings->four_cores ? NULL : "0" ) &&
            launcher_kv_set( kv, "thread-spread", settings->thread_spread ? NULL : "0" ) &&
+           launcher_kv_set( kv, "shared-cores", settings->shared_cores ? NULL : "0" ) &&
            launcher_kv_set( kv, "lock-boost", settings->lock_boost ? NULL : "0" ) &&
            launcher_kv_set( kv, "targeted-wakes", settings->targeted_wakes ? NULL : "0" ) &&
            launcher_kv_set( kv, "address-space", settings->address_space < 0 ? NULL :

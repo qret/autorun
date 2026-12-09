@@ -116,6 +116,21 @@ static void test_settings( const char *dir )
     load_text( &kv, "thread-spread=maybe\n" );
     launcher_settings_read( &kv, &settings );
     assert( settings.thread_spread );
+    /* Shared cores the same way, on their own key: on unless shared-cores=0,
+     * which is kept and leaves thread spreading on. */
+    load_text( &kv, "" );
+    launcher_settings_read( &kv, &settings );
+    assert( settings.shared_cores && launcher_settings_write( &kv, &settings ) && !strstr( kv.text, "shared-cores" ) );
+    load_text( &kv, "shared-cores=0\n" );
+    launcher_settings_read( &kv, &settings );
+    assert( !settings.shared_cores && settings.thread_spread && launcher_settings_write( &kv, &settings ) );
+    launcher_settings_read( &kv, &back );
+    assert( !back.shared_cores && strstr( kv.text, "shared-cores=0" ) && !strstr( kv.text, "thread-spread" ) );
+    settings.shared_cores = 1;
+    assert( launcher_settings_write( &kv, &settings ) && !strstr( kv.text, "shared-cores=" ) );
+    load_text( &kv, "shared-cores=off\nthread-spread=0\n" );
+    launcher_settings_read( &kv, &settings );
+    assert( !settings.shared_cores && !settings.thread_spread );
     /* The lock boost the same way: on unless lock-boost=0, which is kept. */
     load_text( &kv, "" );
     launcher_settings_read( &kv, &settings );
@@ -439,6 +454,7 @@ static void test_settings( const char *dir )
     settings.fex = settings.four_cores = settings.fork_dlls = settings.registry_fill = settings.dialog_ok = 1;
     settings.game_config = 1;
     settings.thread_spread = settings.lock_boost = settings.targeted_wakes = settings.file_pages = 1;
+    settings.shared_cores = 1;
     settings.compress_memory = 1;
     settings.address_space = -1;
     settings.vsync = settings.lsfg_performance = settings.lsfg_flow = 1;
@@ -462,6 +478,7 @@ static void test_settings( const char *dir )
     settings.fex = settings.four_cores = settings.fork_dlls = settings.registry_fill = settings.dialog_ok = 1;
     settings.game_config = 1;
     settings.thread_spread = settings.lock_boost = settings.targeted_wakes = settings.file_pages = 1;
+    settings.shared_cores = 1;
     settings.compress_memory = 1;
     settings.address_space = -1;
     settings.d3d = LAUNCHER_D3D_DXVK;

@@ -96,6 +96,10 @@ job '"${CC:-clang}" $flags "$root/horizon-wine/tests/thread_profile.c" -o "$buil
 job 'python3 "$root/horizon-wine/tests/check_core_affinity.py"'
 job '"${CC:-clang}" $flags -I"$root/horizon-wine/source" "$root/horizon-wine/tests/core_spread.c" -o "$build/core_spread" && "$build/core_spread"'
 job 'TMPDIR="$build" python3 "$root/horizon-wine/tests/check_core_spread.py"'
+# Shared cores, placement v2 (core_place.h): the guard, own cores, the runtime's part, the new
+# thread's first core, the setting, and their mutants
+job '"${CC:-clang}" $flags -I"$root/horizon-wine/source" "$root/horizon-wine/tests/core_place.c" -o "$build/core_place" && "$build/core_place"'
+job 'TMPDIR="$build" python3 "$root/horizon-wine/tests/check_core_place.py"'
 # Where a thread runs ([THREADS] @ideal[seen]), the kernel's count by core.
 job 'TMPDIR="$build" python3 "$root/horizon-wine/tests/check_thread_cores.py"'
 job 'TMPDIR="$build" python3 "$root/horizon-wine/tests/check_shader_affinity.py"'

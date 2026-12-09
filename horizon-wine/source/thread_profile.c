@@ -28,6 +28,7 @@
 
 #include "thread_profile.h"
 #include "core_spread.h"
+#include "core_place.h"
 #include "horizon_sync_lock.h"
 
 #define NX_PROF_MAX_THREADS  128
@@ -100,6 +101,11 @@ struct nx_prof_thread
     unsigned int core_reported[NX_PROF_CORES];  /* core_seen at the last [THREADS] line */
     unsigned int core_measured[NX_PROF_CORES];  /* ... and at the last round of spread_measure */
     uint64_t cores_ticks;       /* its tick count at the last round of spread_measure */
+    int seen_core;              /* the core it was seen on most in the last round, -1 (spread_ours) */
+    /* Shared cores (core_place.h): its smoothed load and runs, and its own
+     * core plus one, 0 for none. */
+    unsigned int place_smooth, place_high, place_low, place_hold;
+    int place_own;
 };
 
 /* horizon.c: a moved Wine thread's server connection thread follows it. */
@@ -2028,6 +2034,16 @@ static struct nx_spread_core spread_cores[NX_SPREAD_CORES];
 static struct nx_spread_state spread_state;
 static unsigned int spread_moves[NX_SPREAD_KINDS];
 
+/* Shared cores (core_place.h): the guard's mode, under the registry's lock;
+ * the shared cores while the program's threads share them, 0 while pinned,
+ * read without it by horizon_pin_current_thread for a new thread; the last
+ * round's frames and ticks (spread_measure). OFF until the game is
+ * configured (wine_nx_thread_configure_shared): the launcher stays pinned. */
+static struct nx_place_state place_state;
+static unsigned int place_shared_mask, place_owned_mask;
+static unsigned int place_frames;
+static u64 place_ticks;
+
 /* The kernel gives a core's idle tick count only to a thread running on that
  * core (svcGetInfo InfoType_IdleTickCount; libnx: "only usable with current
  * thread's core"). The calling thread goes there on a one-core mask, reads it
@@ -2068,12 +2084,14 @@ static void spread_ours( struct nx_spread_ours *ours )
 
         if (!thread->handle || !(ticks = thread_ticks( thread->handle ))) continue;
         if (R_FAILED( svcGetThreadCoreMask( &core, &mask, thread->handle ) )) mask = 0;
+        thread->seen_core = -1;
         for (c = 0; c < NX_SPREAD_CORES; c++)
         {
             unsigned int looks = __atomic_load_n( &thread->core_seen[c], __ATOMIC_RELAXED );
 
             seen[c] = looks - thread->core_measured[c];
             thread->core_measured[c] = looks;
+            if (seen[c] && (thread->seen_core < 0 || seen[c] > seen[thread->seen_core])) thread->seen_core = (int)c;
         }
         nx_spread_place( ours, ticks > thread->cores_ticks ? ticks - thread->cores_ticks : 0, mask, seen );
         thread->cores_ticks = ticks;
@@ -2094,12 +2112,13 @@ static void spread_measure( void )
     static u64 last_idle[NX_SPREAD_CORES], last_when[NX_SPREAD_CORES], sum_idle[NX_SPREAD_CORES];
     static unsigned long long sum_span[NX_SPREAD_CORES];
     static struct nx_spread_ours ours;
-    static u64 frames_when;
-    static unsigned int rounds, unread, frames_last;
+    static u64 frames_when, round_when;
+    static unsigned int rounds, unread, frames_last, round_frames;
     struct nx_spread_core shown[NX_SPREAD_CORES];
     unsigned int c, count = four_cores_enabled ? NX_SPREAD_CORES : NX_SPREAD_CORE3, read = 0, frames = 0;
     u64 process_mask, mask, idle, when, window = 0, now;
     char line[NX_PROF_LINE];
+    enum nx_place_mode mode;
     long fps = -1;
     s32 core;
 
@@ -2133,9 +2152,14 @@ static void spread_measure( void )
     if (&wine_nx_frames_now) frames = wine_nx_frames_now();
     if (!frames_when)
     {
-        frames_when = now;
-        frames_last = frames;
+        frames_when = round_when = now;
+        frames_last = round_frames = frames;
     }
+    /* The round's own, for the frame guard of shared cores. */
+    place_frames = &wine_nx_frames_now ? frames - round_frames : 0;
+    place_ticks = &wine_nx_frames_now ? now - round_when : 0;
+    round_frames = frames;
+    round_when = now;
     /* Every round, so that a core's peak fades at the same pace whether or not
      * the rules run. */
     nx_spread_remember( &spread_state, spread_cores );
@@ -2152,10 +2176,18 @@ static void spread_measure( void )
         shown[c].busy = nx_spread_busy( sum_idle[c], 0, sum_span[c] );
         if (sum_span[c] > window) window = sum_span[c];
     }
-    nx_spread_other_line( line, sizeof(line),
-                          nx_spread_cores_line( line, sizeof(line), shown, count, NX_SPREAD_LOG_ROUNDS * 2,
-                                                spread_enabled && wine_nx_balance_enabled, spread_moves ),
-                          shown, sum_span, &ours, count, window, fps );
+    pthread_mutex_lock( &registry_mutex );
+    mode = place_state.mode;
+    pthread_mutex_unlock( &registry_mutex );
+    nx_place_cores_line( line, sizeof(line),
+                         nx_spread_other_line( line, sizeof(line),
+                                               nx_spread_cores_line( line, sizeof(line), shown, count,
+                                                                     NX_SPREAD_LOG_ROUNDS * 2,
+                                                                     spread_enabled && wine_nx_balance_enabled,
+                                                                     spread_moves ),
+                                               shown, sum_span, &ours, count, window, fps ),
+                         mode, __atomic_load_n( &place_shared_mask, __ATOMIC_RELAXED ),
+                         __atomic_load_n( &place_owned_mask, __ATOMIC_RELAXED ) );
     wine_nx_runtime_trace( line );
     memset( &ours, 0, sizeof(ours) );
     for (c = 0; c < NX_SPREAD_CORES; c++) sum_idle[c] = sum_span[c] = 0;
@@ -2177,6 +2209,7 @@ static void spread_round_locked( const unsigned int *loads, char *line, size_t s
     s32 core;
 
     line[0] = 0;
+    spread_state.shared = place_shared_mask;
     for (i = 0; i < NX_PROF_MAX_THREADS; i++)
     {
         struct nx_spread_thread *t = &threads[count];
@@ -2196,6 +2229,9 @@ static void spread_round_locked( const unsigned int *loads, char *line, size_t s
         t->hold = thread->spread_hold;
         if (R_SUCCEEDED( svcGetThreadCoreMask( &core, &mask, thread->handle ) ) && mask && !(mask & (mask - 1)))
             t->core = __builtin_ctzll( mask );
+        /* Free on the shared cores: where it was seen most. */
+        else if (spread_state.shared && thread->seen_core >= 0 && thread->seen_core < NX_SPREAD_CORE3)
+            t->core = thread->seen_core;
         for (j = 0; j < NX_PROF_MAX_THREADS; j++)
             if (registry[j].handle && registry[j].kind == 's' && registry[j].tid == thread->tid) t->load += loads[j];
         owner[count++] = i;
@@ -2206,8 +2242,10 @@ static void spread_round_locked( const unsigned int *loads, char *line, size_t s
     switch (move.kind)
     {
     case NX_SPREAD_OFF_CORE3:
-        /* Its priority from before core 3, on the one core. */
-        if ((done = restore_thread_locked( thread, move.to, 1u << move.to )))
+        /* Its priority from before core 3, on the one core, or on the shared
+         * ones while the program's threads share them. */
+        if ((done = restore_thread_locked( thread, move.to,
+                                           spread_state.shared ? spread_state.shared : 1u << move.to )))
         {
             thread->spread = 1;
             thread->spilled = 0;
@@ -2240,6 +2278,154 @@ static void spread_round_locked( const unsigned int *loads, char *line, size_t s
                         spread_moves[move.kind] );
 }
 
+/* Shared cores (core_place.h). After wine_nx_thread_configure_spread: they
+ * go with thread spreading and the balancer's rounds, which measure for them. */
+void wine_nx_thread_configure_shared( int enabled )
+{
+    const char *off = !enabled ? "shared-cores=0" : !wine_nx_balance_enabled ? "core balancing is off"
+                    : !spread_enabled ? "thread spread is off" : NULL;
+    char line[320];
+
+    pthread_mutex_lock( &registry_mutex );
+    memset( &place_state, 0, sizeof(place_state) );
+    place_state.mode = off ? NX_PLACE_OFF : NX_PLACE_WAIT;
+    __atomic_store_n( &place_shared_mask, 0, __ATOMIC_RELAXED );
+    __atomic_store_n( &place_owned_mask, 0, __ATOMIC_RELAXED );
+    pthread_mutex_unlock( &registry_mutex );
+    if (off) snprintf( line, sizeof(line), "[CORES] shared cores off (%s): each thread pinned to one core", off );
+    else snprintf( line, sizeof(line), "[CORES] shared cores on: once frames flow the game's threads share cores "
+                   "0-2 and one 75%%+ busy gets a core of its own; a frame guard pins them again if that draws "
+                   "fewer frames (shared-cores=0 turns it off)" );
+    wine_nx_runtime_trace( line );
+}
+
+/* horizon_pin_current_thread: the cores a new thread of the program shares,
+ * 0 while they are pinned. */
+unsigned int wine_nx_thread_shared_cores( void )
+{
+    return __atomic_load_n( &place_shared_mask, __ATOMIC_RELAXED );
+}
+
+/* The one core a thread is pinned to when shared cores end: where it was seen
+ * most, or its ideal core, or the next of the cores in turn. */
+static unsigned int place_one_core( unsigned int allowed, int seen, s32 ideal )
+{
+    static unsigned int turn;
+    unsigned int pick, c;
+
+    if (seen >= 0 && seen < NX_PLACE_CORES && (allowed & (1u << seen))) return 1u << seen;
+    if (ideal >= 0 && ideal < NX_PLACE_CORES && (allowed & (1u << ideal))) return 1u << ideal;
+    pick = turn++ % (unsigned int)__builtin_popcount( allowed );
+    for (c = 0; c < NX_PLACE_CORES; c++)
+        if ((allowed & (1u << c)) && !pick--) return 1u << c;
+    return allowed & -allowed;
+}
+
+/* A thread's cores set by the placement, its server connection thread
+ * following: its ideal core kept if it is one of them, else the first. The
+ * kernel moves a thread only if the core it runs on left its mask. */
+static int place_set_locked( struct nx_prof_thread *thread, u32 want, s32 ideal )
+{
+    if (ideal < 0 || ideal >= NX_PLACE_CORES || !(want & (1u << ideal))) ideal = __builtin_ctz( want );
+    if (R_FAILED( svcSetThreadCoreMask( thread->handle, ideal, want ) )) return 0;
+    if (thread->teb && &horizon_follow_thread_cores)
+        horizon_follow_thread_cores( (void *)(uintptr_t)thread->teb, want );
+    return 1;
+}
+
+/* One round of shared cores, with the loads the balancer has just measured,
+ * by registry slot: the guard, then while shared an own core given or taken
+ * back, and every movable thread's cores made what the placement says. On
+ * the way back to pinned each thread shared goes to one core. Writes the
+ * [PLACE] lines of what happened into line and own. */
+static void place_round_locked( const unsigned int *loads, char *line, char *own, size_t size )
+{
+    /* Off the flusher's stack: the registry's lock guards them. */
+    static struct nx_place_thread threads[NX_PROF_MAX_THREADS];
+    static unsigned int owner[NX_PROF_MAX_THREADS];
+    static u64 masks[NX_PROF_MAX_THREADS];
+    static s32 ideals[NX_PROF_MAX_THREADS];
+    unsigned int count = 0, allowed, owned, shared, i, j;
+    struct nx_place_change change;
+    enum nx_place_event event;
+    u64 process_mask;
+    int was, now;
+
+    line[0] = own[0] = 0;
+    if (place_state.mode == NX_PLACE_OFF ||
+        R_FAILED( svcGetInfo( &process_mask, InfoType_CoreMask, CUR_PROCESS_HANDLE, 0 ) ) ||
+        !(allowed = (unsigned int)process_mask & 7)) return;
+    for (i = 0; i < NX_PROF_MAX_THREADS; i++)
+    {
+        struct nx_prof_thread *thread = &registry[i];
+        struct nx_place_thread *t = &threads[count];
+
+        if (!thread->handle || thread->kind != 'w') continue;
+        memset( t, 0, sizeof(*t) );
+        t->id = thread->tid;
+        t->load = loads[i];
+        for (j = 0; j < NX_PROF_MAX_THREADS; j++)
+            if (registry[j].handle && registry[j].kind == 's' && registry[j].tid == thread->tid) t->load += loads[j];
+        t->smooth = thread->place_smooth;
+        t->high = thread->place_high;
+        t->low = thread->place_low;
+        t->hold = thread->place_hold;
+        t->own = thread->place_own - 1;
+        t->core = ideals[count] = -1;
+        if (R_FAILED( svcGetThreadCoreMask( &ideals[count], &masks[count], thread->handle ) )) masks[count] = 0;
+        if (masks[count] && !(masks[count] & (masks[count] - 1))) t->core = __builtin_ctzll( masks[count] );
+        t->seen = thread->seen_core < NX_PLACE_CORES ? thread->seen_core : -1;
+        t->pinned = thread->fixed;
+        /* Not one the program pinned, not on core 3 (core_spread.h has it),
+         * not compiling a pipeline on all cores for a moment. */
+        t->movable = masks[count] && !thread->fixed && !thread->helper &&
+                     thread->migratable != NX_SHADER_AFFINITY_PIPELINE;
+        t->candidate = t->movable && !thread->migratable && !nx_thread_graphics_worker( thread->name );
+        t->main = thread->main;
+        owner[count++] = i;
+    }
+    nx_place_observe( threads, count );
+    was = nx_place_sharing( place_state.mode );
+    event = nx_place_guard( &place_state, place_frames, place_ticks );
+    now = nx_place_sharing( place_state.mode );
+    nx_place_guard_line( line, size, event, &place_state );
+    if (now && nx_place_choose( &place_state, spread_cores, allowed,
+                                nx_place_fps( place_frames, place_ticks ) >= NX_PLACE_FLOW, threads, count,
+                                &change ) != NX_PLACE_KEEP)
+    {
+        struct nx_place_thread *t = &threads[change.thread];
+
+        t->own = change.kind == NX_PLACE_GIVE ? change.core : -1;
+        t->hold = NX_PLACE_HOLD;
+        nx_place_change_line( own, size, &change, t, registry[owner[change.thread]].name,
+                              allowed & ~nx_place_owned( threads, count ) );
+    }
+    /* Pinned, an own core means nothing: the balancer may move any thread. */
+    for (i = 0; !now && i < count; i++) threads[i].own = -1;
+    owned = nx_place_owned( threads, count );
+    shared = now ? allowed & ~owned : 0;
+    for (i = 0; i < count; i++)
+    {
+        struct nx_prof_thread *thread = &registry[owner[i]];
+        struct nx_place_thread *t = &threads[i];
+        u32 want = 0;
+
+        if (t->movable && now) want = t->own >= 0 ? 1u << t->own : shared;
+        /* Back to pinned: one core each, a shader worker's all of 0-2 as
+         * migrate_shader_locked gives them. */
+        else if (t->movable && was && (masks[i] & (masks[i] - 1)))
+            want = thread->migratable ? allowed : place_one_core( allowed, t->seen, ideals[i] );
+        if (want && want != masks[i]) place_set_locked( thread, want, ideals[i] );
+        thread->place_smooth = t->smooth;
+        thread->place_high = t->high;
+        thread->place_low = t->low;
+        thread->place_hold = t->hold;
+        thread->place_own = t->own + 1;
+    }
+    __atomic_store_n( &place_shared_mask, shared, __ATOMIC_RELAXED );
+    __atomic_store_n( &place_owned_mask, now ? owned : 0, __ATOMIC_RELAXED );
+}
+
 /* Threads start pinned round-robin (horizon_pin_current_thread), before anyone
  * knows which will be busy: in NFSU2 the Direct3D drawing thread shared its
  * core with a worker and server threads while another core idled, and the main
@@ -2251,15 +2437,17 @@ static void spread_round_locked( const unsigned int *loads, char *line, size_t s
 void wine_nx_thread_balance( void )
 {
     static u64 last;
+    /* Only the flusher calls this: the [PLACE] lines off its stack. */
+    static char place_line[320], own_line[320];
     struct nx_balance_thread balance[NX_PROF_MAX_THREADS];
     unsigned int loads[NX_PROF_MAX_THREADS], owner[NX_PROF_MAX_THREADS], core_ids[NX_BALANCE_MAX_CORES];
     unsigned int cores = 0, count = 0, before = 0, after = 0, i, j;
     u64 now = armGetSystemTick(), interval = last ? now - last : 0, process_mask, mask;
     char line[NX_PROF_LINE + 24], spread_line[NX_PROF_LINE];
-    int len, urgent = 0, moved = 0;
+    int len, urgent = 0, moved = 0, sharing;
 
     last = now;
-    spread_line[0] = 0;
+    spread_line[0] = place_line[0] = own_line[0] = 0;
     /* Outside the registry's lock: the thread visits every core. */
     spread_measure();
     if (!wine_nx_balance_enabled || R_FAILED( svcGetInfo( &process_mask, InfoType_CoreMask, CUR_PROCESS_HANDLE, 0 ) ))
@@ -2279,7 +2467,11 @@ void wine_nx_thread_balance( void )
         registry[i].balance_ticks = ticks;
         if (registry[i].spread_hold) registry[i].spread_hold--;
     }
-    for (i = 0; interval && cores > 1 && i < NX_PROF_MAX_THREADS; i++)
+    /* Shared cores first: while the threads share cores the kernel lays them
+     * out, and the balancer, which would pin every busy one, stays out. */
+    if (interval) place_round_locked( loads, place_line, own_line, sizeof(place_line) );
+    sharing = __atomic_load_n( &place_shared_mask, __ATOMIC_RELAXED ) != 0;
+    for (i = 0; interval && cores > 1 && !sharing && i < NX_PROF_MAX_THREADS; i++)
     {
         struct nx_prof_thread *thread = &registry[i];
         s32 core;
@@ -2305,6 +2497,8 @@ void wine_nx_thread_balance( void )
     {
         if (spread_enabled && interval) spread_round_locked( loads, spread_line, sizeof(spread_line) );
         pthread_mutex_unlock( &registry_mutex );
+        if (place_line[0]) wine_nx_runtime_trace( place_line );
+        if (own_line[0]) wine_nx_runtime_trace( own_line );
         if (spread_line[0]) wine_nx_runtime_trace( spread_line );
         return;
     }
@@ -2328,5 +2522,7 @@ void wine_nx_thread_balance( void )
                            balance[i].load % 10 );
     }
     pthread_mutex_unlock( &registry_mutex );
+    if (place_line[0]) wine_nx_runtime_trace( place_line );
+    if (own_line[0]) wine_nx_runtime_trace( own_line );
     wine_nx_runtime_trace( line );
 }

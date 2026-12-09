@@ -4442,12 +4442,32 @@ void horizon_pin_current_thread( ULONG_PTR requested_mask )
     if (!mask)
     {
         unsigned int count = horizon_get_processor_count();
+        ULONG_PTR shared = wine_nx_thread_shared_cores ? wine_nx_thread_shared_cores() & system_mask : 0;
 
         index = InterlockedIncrement( &next_core_index ) - 1;
-        mask = nth_core_mask( system_mask, index % count );
-    }
+        if (shared)
+        {
+            /* Shared cores (horizon-wine/source/core_place.h): the program's
+             * threads share these, and the kernel lays them out. But a new
+             * thread starts on the process's default core, and the kernel
+             * moves a thread only when the core it runs on leaves its mask
+             * (KThread::SetCoreMask): given the shared cores at once, every
+             * thread would start on core 0 -- the crowding pinning was for.
+             * So it goes to the next of them in turn first, then shares. */
+            ULONG_PTR first = nth_core_mask( shared, index % count_mask_bits( shared ) );
 
-    preferred = lowest_set_core( mask );
+            preferred = lowest_set_core( first );
+            svcSetThreadCoreMask( CUR_THREAD_HANDLE, preferred, (u32)first );
+            mask = shared;
+        }
+        else
+        {
+            mask = nth_core_mask( system_mask, index % count );
+            preferred = lowest_set_core( mask );
+        }
+    }
+    else preferred = lowest_set_core( mask );
+
     rc = svcSetThreadCoreMask( CUR_THREAD_HANDLE, preferred, (u32)mask );
     if (R_FAILED(rc))
     {

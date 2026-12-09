@@ -1,0 +1,580 @@
+#!/usr/bin/env python3
+"""Shared cores, thread placement v2 (horizon-wine/source/core_place.h;
+thread_profile.c place_round_locked, wine_nx_thread_configure_shared,
+wine_nx_thread_shared_cores, the spread's rules while shared in core_spread.h;
+dlls/ntdll/unix/horizon.c horizon_pin_current_thread; the setting
+shared-cores in launcher_settings.h, launcher.c, runtime.c).
+
+1. tests/core_place.c runs the guard and the own cores on numbers from the
+   logs (CloverPit, TDU, DmC's black screen, Mafia II, Megabonk, BALDI) and
+   the spread's rules while shared; each mutant of the two headers must fail.
+2. The runtime's part, compiled from thread_profile.c against the mocked
+   kernel of check_core_spread.py: pinned until frames flow, then the game's
+   threads share cores 0-2 and the main thread keeps its core for itself, a
+   thread the program pinned is not touched, the balancer stays out, a
+   graphics worker leaves core 3 for the shared cores, server connection
+   threads follow; frames falling a third send everyone back to one core and,
+   pinned doing better, keep them there; off by the setting, with thread
+   spread off, without frames. Each mutant of the source must fail it.
+3. horizon_pin_current_thread on a model of KThread::SetCoreMask (a thread
+   moves only when the core it runs on leaves its mask): a new thread while
+   shared goes to the next shared core in turn, then shares; one step would
+   leave every thread on core 0. Mutants must fail.
+4. The setting: on by default, shared-cores=0 kept (tests/launcher_settings.c
+   on mutants of the header), read by the runtime with shared-cores in
+   settings.json and handed over after thread spread; the launcher's switch.
+
+The scratch folders are left in a new temporary directory, named at the end."""
+from pathlib import Path
+from concurrent.futures import ThreadPoolExecutor
+import os
+import re
+import shutil
+import subprocess
+import tempfile
+
+root = Path(__file__).resolve().parents[2]
+hw = root / 'horizon-wine'
+place_h = (hw / 'source/core_place.h').read_text()
+spread_h = (hw / 'source/core_spread.h').read_text()
+test = (hw / 'tests/core_place.c').read_text()
+profile = (hw / 'source/thread_profile.c').read_text()
+horizon = (root / 'dlls/ntdll/unix/horizon.c').read_text()
+settings_h = (hw / 'source/launcher_settings.h').read_text()
+runtime = (hw / 'source/runtime.c').read_text(encoding='utf-8')
+launcher = (hw / 'source/launcher.c').read_text()
+spread_check = (hw / 'tests/check_core_spread.py').read_text()
+work = Path(tempfile.mkdtemp(prefix='core-place-'))
+cc = os.environ.get('CC') or shutil.which('clang') or 'cc'
+flags = ['-std=gnu11', '-Wall', '-Wextra', '-Werror', '-fsanitize=address,undefined', '-fno-omit-frame-pointer']
+pool = ThreadPoolExecutor(int(os.environ.get('CHECK_JOBS') or os.cpu_count() or 4))
+
+
+def build(name, sources, extra=()):
+    tree = work / name
+    tree.mkdir(parents=True, exist_ok=True)
+    for file, text in sources.items():
+        (tree / file).write_text(text)
+    exe = tree / 'test'
+    # A mutant may leave a variable or a parameter unused: a warning, not
+    # the failure it must show.
+    if not name.endswith('-original'):
+        extra = [*extra, '-Wno-unused-but-set-variable', '-Wno-unused-variable', '-Wno-unused-parameter',
+                 '-Wno-unused-function']
+    built = subprocess.run([cc, *flags, *extra, f'-I{tree}', f'-I{hw / "source"}', str(tree / 'test.c'), '-o',
+                            str(exe)], capture_output=True, text=True)
+    assert not built.returncode, f'{name} does not build:\n{built.stderr}'
+    return exe
+
+
+def mutate(text, old, new, name):
+    assert text.count(old) == 1, name
+    return text.replace(old, new)
+
+
+# 1. The rules.
+def rules(name, place, spread):
+    exe = build('rules-' + name, {'core_place.h': place, 'core_spread.h': spread, 'test.c': test})
+    return subprocess.run([str(exe)], capture_output=True, text=True, timeout=60)
+
+
+result = rules('original', place_h, spread_h)
+print(result.stdout, end='')
+assert result.returncode == 0, result.stderr
+
+place_mutants = {
+    # The guard.
+    'shared without frames': ('    if (nx_place_fps( frames, ticks ) < NX_PLACE_FLOW)\n', '    if (0)\n'),
+    'a frameless round kept in the window': ('        state->rounds = 0;\n        state->frames = state->ticks = 0;\n'
+                                             '        return NX_PLACE_NONE;\n', '        return NX_PLACE_NONE;\n'),
+    'the round of a change measured': ('    if (state->settle)\n', '    if (0)\n'),
+    'a short window': ('if (++state->rounds < NX_PLACE_SPAN)', 'if (++state->rounds < 2)'),
+    'pinned for good without a check': ('            state->dropped = fps;\n            return nx_place_check( state, 0 );',
+                                        '            state->dropped = fps;\n            state->mode = NX_PLACE_PINNED;\n'
+                                        '            return NX_PLACE_BACK;'),
+    'the first drop never checked': ('if (nx_place_under( fps, state->pinned, NX_PLACE_DROP ) && state->checks',
+                                     'if (0 && state->checks'),
+    'never pinned again for good': ('        if (nx_place_under( state->dropped, fps, NX_PLACE_WORSE ))\n',
+                                    '        if (0)\n'),
+    'pinned for good by the scene': ('        if (nx_place_under( state->dropped, fps, NX_PLACE_WORSE ))\n',
+                                     '        if (1)\n'),
+    'a drop while shared not checked': ('        if (nx_place_under( fps, before, NX_PLACE_DROP ) && state->since',
+                                        '        if (0 && state->since'),
+    'a drop against the last window only': (
+        'before = state->shared > state->earlier ? state->shared : state->earlier;', 'before = state->shared;'),
+    'checks without a gap': ('&& state->since >= NX_PLACE_GAP &&', '&&'),
+    'checks without end': ('state->since >= NX_PLACE_GAP &&\n            state->checks < NX_PLACE_CHECKS)',
+                           'state->since >= NX_PLACE_GAP)'),
+    'pinned for good by one side of a drop': (
+        '        if (nx_place_under( state->dropped, state->pinned, NX_PLACE_WORSE ) &&\n'
+        '            nx_place_under( fps, state->pinned, NX_PLACE_WORSE ))',
+        '        if (nx_place_under( fps, state->pinned, NX_PLACE_WORSE ))'),
+    'a drop never confirmed': ('            state->mode = NX_PLACE_CONFIRM;\n            return NX_PLACE_AGAIN;',
+                               '            state->mode = NX_PLACE_PINNED;\n            return NX_PLACE_BACK;'),
+    # The own cores.
+    'the load not smoothed': ('t->smooth = (t->smooth + t->load + 1) / 2;', 't->smooth = t->load;'),
+    'an own core on one busy round': ('t->high < NX_PLACE_OWN_ROUNDS) continue;', 't->high < 1) continue;'),
+    'an own core without frames': ('if (!flowing || !known ||', 'if ((0 && !flowing) || !known ||'),
+    'an own core for a pinned thread': ('if (!t->candidate || t->own >= 0 ||', 'if (t->own >= 0 ||'),
+    # Two own cores at most and one left shared say the same on three cores:
+    # either alone keeps the third, so the mutant drops both.
+    'a third own core, none shared': ('n < 2 || (unsigned int)__builtin_popcount( owned ) >= NX_PLACE_OWN_MAX',
+                                      'n < 1'),
+    'the rest not fitted': ('> NX_PLACE_FIT * (n - 1))', '> 100000)'),
+    'given back on one easy round': ('t->low >= NX_PLACE_FREE_ROUNDS) change->why', 't->low >= 1) change->why'),
+    'holds ignored': ('if (!t->candidate || t->own >= 0 || t->hold ||', 'if (!t->candidate || t->own >= 0 ||'),
+    'an own core kept by a thread pinned since': ('if (!t->candidate) change->why = NX_PLACE_UNPLACED;\n        else ',
+                                                  ''),
+    'never given back when crowded': ('state->full >= NX_PLACE_FREE_ROUNDS && (unsigned long long)',
+                                      'state->full >= 100000 && (unsigned long long)'),
+    'the heavier given back when crowded': ('(pick < 0 || t->smooth < threads[pick].smooth)) pick',
+                                            '(pick < 0 || t->smooth > threads[pick].smooth)) pick'),
+    'the core a pinned thread keeps given': ('avoid = ~shared | nx_place_taken( threads, count );',
+                                             'avoid = ~shared;'),
+    'not where it was seen': ('    else if (threads[pick].seen >= 0', '    else if (0 && threads[pick].seen >= 0'),
+    'the main thread not first among equals': ('(t->smooth == threads[pick].smooth && t->main)', '0'),
+}
+spread_mutants = {
+    'shared: moved over anyway': ('            if (shared) continue;  /* the kernel takes it there */\n', ''),
+    'shared: moved apart anyway': ('    if (shared) return NX_SPREAD_NONE;\n    for (i = 0; i < count; i++)',
+                                   '    for (i = 0; i < count; i++)'),
+    'shared: own cores taken': ('unsigned int led = shared ? 7u & ~shared : nx_spread_led( threads, count );',
+                                'unsigned int led = nx_spread_led( threads, count );'),
+    'shared: never told': ('nx_spread_want_shared( cores, four, state->shared, threads, count, move );',
+                           'nx_spread_want_shared( cores, four, 0, threads, count, move );'),
+}
+runs = {}
+for name, (old, new) in place_mutants.items():
+    runs[name] = pool.submit(rules, re.sub(r'\W+', '-', name), mutate(place_h, old, new, name), spread_h)
+for name, (old, new) in spread_mutants.items():
+    runs[name] = pool.submit(rules, re.sub(r'\W+', '-', name), place_h, mutate(spread_h, old, new, name))
+for name, run in runs.items():
+    assert run.result().returncode != 0, f'mutant survived: {name}'
+    print(f'mutant fails as it should: {name}')
+
+
+# 2. The runtime's part, on check_core_spread.py's mocked kernel.
+def quoted(name):
+    match = re.search(r"^" + name + r" = r'''(.*?)^'''", spread_check, re.S | re.M)
+    assert match, name
+    return match.group(1)
+
+
+fixture, globals_ = quoted('fixture'), quoted('globals_')
+scenarios = r'''
+static unsigned int frames, follows;
+static unsigned int followed[NX_PROF_MAX_THREADS];
+unsigned int wine_nx_frames_now(void) { return frames; }
+void horizon_follow_thread_cores(void *teb, unsigned int mask)
+{
+    followed[(uintptr_t)teb - 1] = mask;
+    follows++;
+}
+
+static void thread_at(int i, unsigned int tid, const char *name, s32 core, unsigned int permille)
+{
+    registry[i] = (struct nx_prof_thread){ .handle = 100 + i, .tid = tid, .kind = 'w', .teb = i + 1 };
+    snprintf(registry[i].name, sizeof(registry[i].name), "%s", name);
+    h_core[i] = core; h_mask[i] = 1u << core; h_prio[i] = 59;
+    registry[i].main = tid == 4;
+    load[i] = permille;
+}
+
+/* TDU-like: the main thread 95% on core 0, two workers, wined3d_cs light on
+ * core 3, and a thread the program pinned to core 1. */
+static void world(void)
+{
+    thread_at(0, 4, "", 0, 950);
+    thread_at(1, 40, "", 1, 300);
+    thread_at(2, 44, "", 2, 200);
+    thread_at(3, 20, "wined3d_cs", 3, 150);
+    registry[3].helper = 1;
+    registry[3].app_core = 1; registry[3].app_mask = 2; registry[3].app_priority = 59;
+    h_prio[3] = 63;
+    thread_at(4, 60, "", 1, 300);
+    registry[4].fixed = 1;
+    /* A shader worker, which the balancer leaves alone: all of 0-2 when
+     * pinned, as migrate_shader_locked has it. */
+    thread_at(5, 64, "", 2, 10);
+    registry[5].migratable = NX_SHADER_AFFINITY_WORKER;
+    h_mask[5] = 7;
+}
+
+/* Two seconds at fps frames a second, then the balancer's call. */
+static void round_of(unsigned int fps, unsigned int b0, unsigned int b1, unsigned int b2, unsigned int b3)
+{
+    const unsigned int busy[4] = { b0, b1, b2, b3 };
+    u64 span = 2000ull * 19200;
+    unsigned int c, i;
+
+    now_tick += span;
+    frames += fps * 2;
+    for (c = 0; c < 4; c++) idle_ticks[c] += span * (1000 - busy[c]) / 1000;
+    for (i = 0; i < NX_PROF_MAX_THREADS; i++) if (registry[i].handle) h_ticks[i] += span * load[i] / 1000;
+    wine_nx_thread_balance();
+    assert(self_core == 1 && self_mask == 7);
+}
+
+static int logged(const char *text)
+{
+    unsigned int i;
+    for (i = 0; i < nlines; i++) if (strstr(lines[i], text)) return 1;
+    return 0;
+}
+
+static unsigned int counted(const char *text)
+{
+    unsigned int i, n = 0;
+    for (i = 0; i < nlines; i++) n += !!strstr(lines[i], text);
+    return n;
+}
+
+static int one_core(u64 mask) { return mask && !(mask & (mask - 1)) && mask < 8; }
+
+/* Pinned until the guard has 10 s of frames: the round it shares. */
+static unsigned int until_shared(unsigned int fps)
+{
+    unsigned int r;
+
+    for (r = 1; r <= 20 && !wine_nx_thread_shared_cores(); r++)
+    {
+        assert(one_core(h_mask[1]) && one_core(h_mask[2]));
+        round_of(fps, 950, 600, 300, 400);
+    }
+    return r - 1;
+}
+
+int main(int argc, char **argv)
+{
+    const char *scenario = argc > 1 ? argv[1] : "";
+    unsigned int r, busiest;
+
+    world();
+    if (!strcmp(scenario, "shared"))
+    {
+        wine_nx_thread_configure_shared(1);
+        assert(logged("[CORES] shared cores on: once frames flow"));
+        wine_nx_thread_balance();
+        assert(until_shared(30) == NX_PLACE_SPAN);
+        assert(logged("[PLACE] shared cores on: 30.0 fps pinned over 10 s"));
+        /* The main thread, 75%+ for three rounds, keeps core 0 for itself
+         * in the same round; the rest share 1 and 2. */
+        assert(logged("[PLACE] own core 0 for 4w"));
+        assert(wine_nx_thread_shared_cores() == 6);
+        assert(h_mask[0] == 1 && h_mask[1] == 6 && h_mask[2] == 6 && h_mask[5] == 6);
+        assert(followed[1] == 6 && followed[2] == 6);
+        /* Not the program's pinned thread, nor the worker on core 3. */
+        assert(h_mask[4] == 2 && h_mask[3] == 8 && h_prio[3] == 63);
+        /* The worker becomes waited on: off core 3, onto the shared cores. */
+        load[3] = 437;
+        busiest = counted("[BALANCE] busiest");
+        for (r = 0; r < 4 && !logged("[BALANCE] spread 20w:wined3d_cs 3->"); r++)
+            round_of(30, 950, 600, 300, 837);
+        assert(logged("[BALANCE] spread 20w:wined3d_cs 3->2") && h_mask[3] == 6 && h_prio[3] == 59);
+        for (r = 0; r < 20; r++) round_of(30, 950, 900, 900, 300);
+        assert(logged("[PLACE] guard: shared 30.0 fps against 30.0 pinned: kept"));
+        assert(logged("; placement shared 1+2, own 0"));
+        /* The balancer, which pins every busy thread free on several cores,
+         * stays out while they share. */
+        assert(counted("[BALANCE] busiest") == busiest);
+        assert(h_mask[0] == 1 && h_mask[1] == 6 && h_mask[2] == 6 && h_mask[4] == 2);
+    }
+    else if (!strcmp(scenario, "back"))
+    {
+        wine_nx_thread_configure_shared(1);
+        wine_nx_thread_balance();
+        until_shared(30);
+        /* A third fewer frames shared: one core each again to compare. */
+        for (r = 0; r < 10 && wine_nx_thread_shared_cores(); r++) round_of(20, 950, 600, 300, 400);
+        assert(logged("[PLACE] guard: shared 20.0 fps against 30.0 pinned: pinned for 10 s to compare"));
+        assert(!wine_nx_thread_shared_cores());
+        assert(one_core(h_mask[0]) && one_core(h_mask[1]) && one_core(h_mask[2]) && h_mask[4] == 2);
+        assert(h_mask[5] == 7);
+        assert(one_core(followed[1]) && one_core(followed[2]));
+        /* Pinned does as well as before: pinned for the rest of the run. */
+        for (r = 0; r < 40; r++) round_of(30, 950, 600, 300, 400);
+        assert(logged("[PLACE] guard: pinned again 30.0 fps, 30.0 before, against 20.0 shared: pinned for the rest"));
+        assert(!wine_nx_thread_shared_cores() && one_core(h_mask[1]) && one_core(h_mask[2]));
+        assert(logged("; placement pinned (the guard)"));
+    }
+    else if (!strcmp(scenario, "off"))
+    {
+        wine_nx_thread_configure_shared(0);
+        assert(logged("[CORES] shared cores off (shared-cores=0)"));
+        wine_nx_thread_balance();
+        for (r = 0; r < 20; r++) round_of(30, 950, 600, 300, 400);
+        assert(!wine_nx_thread_shared_cores() && !logged("[PLACE]") && one_core(h_mask[1]));
+        assert(!logged("; placement"));
+    }
+    else if (!strcmp(scenario, "spread-off"))
+    {
+        wine_nx_thread_configure_spread(0);
+        wine_nx_thread_configure_shared(1);
+        assert(logged("[CORES] shared cores off (thread spread is off)"));
+        wine_nx_thread_balance();
+        for (r = 0; r < 20; r++) round_of(30, 950, 600, 300, 400);
+        assert(!wine_nx_thread_shared_cores() && !logged("[PLACE]"));
+    }
+    else if (!strcmp(scenario, "no-frames"))
+    {
+        wine_nx_thread_configure_shared(1);
+        wine_nx_thread_balance();
+        for (r = 0; r < 20; r++) round_of(0, 999, 150, 40, 300);
+        assert(!wine_nx_thread_shared_cores() && !logged("[PLACE]") && one_core(h_mask[1]));
+        assert(logged("; placement pinned, measuring"));
+    }
+    else return 2;
+    puts(scenario);
+    return 0;
+}
+'''
+
+
+def definition(source, name):
+    match = re.search(r'^(?:static )?(?:int|void|Result|unsigned int|ULONG_PTR) ' + re.escape(name) + r'\([^;{]*\)\s*\{',
+                      source, re.M)
+    assert match, name
+    pos, depth = match.end(), 1
+    while depth:
+        depth += (source[pos] == '{') - (source[pos] == '}')
+        pos += 1
+    return source[match.start():pos] + '\n'
+
+
+def section(source, start, end):
+    begin = source.index(start)
+    return source[begin:source.index(end, begin)]
+
+
+def runtime_part(name, source):
+    text = fixture + section(source, 'enum nx_shader_affinity', '/* horizon.c:') + globals_
+    text += ''.join(definition(source, f) for f in (
+        '__wrap_svcSetThreadCoreMask', 'wine_nx_thread_configure_spread', 'offload_claimed_locked',
+        'offload_thread_locked', 'restore_claimed_locked', 'restore_thread_locked', 'migrate_shader_locked',
+        'wine_nx_thread_set_name'))
+    text += section(source, '/* Thread spreading (core_spread.h): how idle', '/* Threads start pinned round-robin')
+    text += definition(source, 'wine_nx_thread_balance') + scenarios
+    exe = build('runtime-' + name, {'test.c': text}, ['-pthread', f'-I{root / "dlls/ntdll/unix"}'])
+    failed = []
+    for scenario in ('shared', 'back', 'off', 'spread-off', 'no-frames'):
+        result = subprocess.run([str(exe), scenario], capture_output=True, text=True, timeout=60)
+        if result.returncode:
+            failed.append((scenario, result.stderr.strip().splitlines()[-1:] if result.stderr else ''))
+    return failed
+
+
+failed = runtime_part('original', profile)
+assert not failed, f'the runtime part fails: {failed}'
+print('runtime: pinned until 10 s of frames, then shared with the main thread on its own core, the program\'s '
+      'pinned thread and core 3 left alone, the balancer out, a graphics worker off core 3 onto the shared cores, '
+      'connection threads following; pinned again on a drop and for good when pinned does better; off by the '
+      'setting, with thread spread off, without frames')
+profile_mutants = {
+    'the balancer pins shared threads': ('interval && cores > 1 && !sharing && i <', 'interval && cores > 1 && (!sharing || 1) && i <'),
+    'the cores never set': ('        if (want && want != masks[i]) place_set_locked( thread, want, ideals[i] );\n', ''),
+    'not one core each again': ('        else if (t->movable && was && (masks[i] & (masks[i] - 1)))',
+                                '        else if (0 && t->movable && was && (masks[i] & (masks[i] - 1)))'),
+    'connection threads not told': ('    if (thread->teb && &horizon_follow_thread_cores)\n'
+                                    '        horizon_follow_thread_cores( (void *)(uintptr_t)thread->teb, want );\n',
+                                    ''),
+    'the shared cores not published': ('__atomic_store_n( &place_shared_mask, shared, __ATOMIC_RELAXED );',
+                                       '__atomic_store_n( &place_shared_mask, 0, __ATOMIC_RELAXED );'),
+    'a pinned thread moved': ('t->movable = masks[count] && !thread->fixed && !thread->helper &&',
+                              't->movable = masks[count] && !thread->helper &&'),
+    'a worker on core 3 moved': ('t->movable = masks[count] && !thread->fixed && !thread->helper &&',
+                                 't->movable = masks[count] && !thread->fixed &&'),
+    'on with thread spread off': (': !spread_enabled ? "thread spread is off" : NULL;', ': NULL;'),
+    'on with the setting off': ('const char *off = !enabled ? "shared-cores=0"', 'const char *off = 0 ? "shared-cores=0"'),
+    'frames of the whole run': ('place_frames = &wine_nx_frames_now ? frames - round_frames : 0;',
+                                'place_frames = &wine_nx_frames_now ? frames : 0;'),
+    'the spread not told': ('    spread_state.shared = place_shared_mask;\n', ''),
+    'a worker off core 3 onto one core while shared': (
+        'spread_state.shared ? spread_state.shared : 1u << move.to )))', '1u << move.to )))'),
+    'the guard never run': ('    if (interval) place_round_locked( loads, place_line, own_line, sizeof(place_line) );\n',
+                            ''),
+    'the [PLACE] lines not written': ('        if (place_line[0]) wine_nx_runtime_trace( place_line );\n'
+                                      '        if (own_line[0]) wine_nx_runtime_trace( own_line );\n'
+                                      '        if (spread_line[0])', '        if (spread_line[0])'),
+    'the placement not in [CORES]': ('                         mode, __atomic_load_n( &place_shared_mask',
+                                     '                         NX_PLACE_OFF, __atomic_load_n( &place_shared_mask'),
+}
+runs = {name: pool.submit(runtime_part, re.sub(r'\W+', '-', name), mutate(profile, old, new, name))
+        for name, (old, new) in profile_mutants.items()}
+for name in profile_mutants:
+    assert runs[name].result(), f'mutant survived: runtime, {name}'
+    print(f'mutant fails as it should: runtime, {name}')
+
+# 3. horizon_pin_current_thread on a model of the kernel.
+pin_fixture = r'''
+#include <assert.h>
+#include <stdio.h>
+#include <string.h>
+typedef unsigned long ULONG_PTR;
+typedef int LONG;
+typedef unsigned int u32, Handle, Result;
+typedef int s32;
+#define InterlockedIncrement(p) (++*(p))
+#define CUR_THREAD_HANDLE 0
+#define R_FAILED(r) (!!(r))
+#define WARN(...) ((void)0)
+#define TRACE(...) ((void)0)
+static LONG next_core_index;
+static ULONG_PTR horizon_get_system_affinity_mask(void) { return 7; }
+static unsigned int horizon_get_processor_count(void) { return 3; }
+/* KThread::SetCoreMask: a thread moves only when the core it runs on leaves
+ * its mask, to its ideal core. A new thread runs on core 0. */
+static int active;
+static u32 thread_mask = 15;
+static Result svcSetThreadCoreMask(Handle h, s32 core, u32 mask)
+{
+    assert(!h && mask && mask < 8 && (core < 0 || (mask & (1u << core))));
+    if (!(mask & (1u << active))) active = core;
+    thread_mask = mask;
+    return 0;
+}
+struct horizon_pipe { unsigned int client_cores; };
+static struct horizon_pipe pipe;
+static struct { int request_fd; } data;
+#define get_thread_data() (&data)
+static struct horizon_pipe *horizon_pipe_from_fd(int fd) { (void)fd; return &pipe; }
+static unsigned int shared;
+static unsigned int shared_cores(void) { return shared; }
+static unsigned int (*wine_nx_thread_shared_cores)(void) = shared_cores;
+static int fixed;
+static void affinity_fixed(void) { fixed++; }
+static void (*wine_nx_thread_affinity_fixed)(void) = affinity_fixed;
+'''
+pin_main = r'''
+int main(void)
+{
+    static const int cores[4] = { 1, 2, 1, 2 };
+    int i;
+
+    /* Shared 1+2 (core 0 the main thread's own): each new thread on the
+     * next of them in turn, then sharing both; its connection thread too. */
+    shared = 6;
+    for (i = 0; i < 4; i++)
+    {
+        active = 0;
+        thread_mask = 15;
+        horizon_pin_current_thread(0);
+        assert(active == cores[i] && thread_mask == 6 && pipe.client_cores == 6);
+    }
+    /* Pinned: one core each in turn, as the authors had it. */
+    shared = 0;
+    for (i = 0; i < 3; i++)
+    {
+        active = 0;
+        horizon_pin_current_thread(0);
+        assert(thread_mask == 1u << ((4 + i) % 3) && active == (4 + i) % 3 && pipe.client_cores == thread_mask);
+    }
+    /* All of 0-2 shared (no own core yet): core 0, where a new thread
+     * starts, is in the mask, so the kernel would leave every thread there;
+     * the first step spreads them in turn. */
+    shared = 7;
+    for (i = 0; i < 3; i++)
+    {
+        int want = next_core_index % 3;
+
+        active = 0;
+        horizon_pin_current_thread(0);
+        assert(active == want && thread_mask == 7 && pipe.client_cores == 7);
+    }
+    /* The program's own affinity stays the program's, shared or not. */
+    shared = 6;
+    active = 0;
+    horizon_pin_current_thread(1);
+    assert(thread_mask == 1 && active == 0 && fixed == 1);
+    puts("pin");
+    return 0;
+}
+'''
+
+
+def pin_part(name, source):
+    text = pin_fixture + ''.join(definition(source, f) for f in (
+        'lowest_set_core', 'nth_core_mask', 'count_mask_bits', 'horizon_pin_current_thread')) + pin_main
+    tree = work / ('pin-' + name)
+    tree.mkdir(parents=True, exist_ok=True)
+    (tree / 'test.c').write_text(text)
+    built = subprocess.run([cc, '-std=gnu11', '-Wall', '-Wextra', '-Werror', '-Wno-unused-function',
+                            '-fsanitize=address,undefined', str(tree / 'test.c'), '-o', str(tree / 'test')],
+                           capture_output=True, text=True)
+    assert not built.returncode, f'pin {name} does not build:\n{built.stderr}'
+    return subprocess.run([str(tree / 'test')], capture_output=True, text=True, timeout=60).returncode
+
+
+assert pin_part('original', horizon) == 0, 'horizon_pin_current_thread fails'
+print('pin: a new thread while shared goes to the next shared core, then shares; pinned as before otherwise')
+pin_mutants = {
+    'one step': ('            svcSetThreadCoreMask( CUR_THREAD_HANDLE, preferred, (u32)first );\n', ''),
+    'the shared cores ignored': ('        if (shared)\n        {\n            /* Shared cores',
+                                 '        if (0)\n        {\n            /* Shared cores'),
+    'all of 0-2 while shared': ('            mask = shared;\n', '            mask = system_mask;\n'),
+}
+for name, (old, new) in pin_mutants.items():
+    assert pin_part(re.sub(r'\W+', '-', name), mutate(horizon, old, new, name)) != 0, f'mutant survived: pin, {name}'
+    print(f'mutant fails as it should: pin, {name}')
+
+
+# 4. The setting.
+def settings_test(name, text):
+    tree = work / ('settings-' + name)
+    (tree / 'source').mkdir(parents=True)
+    (tree / 'tests').mkdir()
+    (tree / 'source/launcher_settings.h').write_text(text)
+    shutil.copy(hw / 'source/dxvk_releases.h', tree / 'source/dxvk_releases.h')
+    shutil.copy(hw / 'tests/launcher_settings.c', tree / 'tests/launcher_settings.c')
+    subprocess.run([cc, '-std=gnu11', '-Wall', '-Wextra', '-Werror', '-O1', '-g',
+                    str(tree / 'tests/launcher_settings.c'), '-o', str(tree / 'settings')], check=True)
+    return subprocess.run([str(tree / 'settings')], capture_output=True, text=True, timeout=60).returncode
+
+
+def setting_checks(runtime, launcher):
+    default = runtime.index('        runtime_shared_cores = 1;\n')
+    read = runtime.index('            runtime_shared_cores = settings.shared_cores;\n')
+    spread = runtime.index('    wine_nx_thread_configure_spread( runtime_thread_spread );\n')
+    shared = runtime.index('    wine_nx_thread_configure_shared( runtime_shared_cores_all && runtime_shared_cores );\n')
+    assert default < runtime.index('launcher_settings_read( &kv, &settings );', default) < read < spread < shared
+    config = runtime.index('    runtime_shared_cores_all = wine_nx_config_bool( &runtime_config, "shared-cores", 1 );\n')
+    assert config < shared
+    assert 'static int runtime_shared_cores_all = 1, runtime_shared_cores;' in runtime
+    assert 'ADD_ROW( ROW_SHARED_CORES, SECTION_EMULATION, "Shared cores",' in launcher
+    assert 'p->settings.shared_cores = action == UI_ACTION_RESET ? 1 : !p->settings.shared_cores;' in launcher
+    assert '    p->settings.shared_cores = 1;' in launcher
+
+
+assert settings_test('original', settings_h) == 0, 'the settings host test fails'
+setting_checks(runtime, launcher)
+settings_mutants = {
+    'off by default': ('launcher_setting_state( kv, "shared-cores" ) != 0',
+                       'launcher_setting_state( kv, "shared-cores" ) == 1'),
+    'never read': ('settings->shared_cores = launcher_setting_state( kv, "shared-cores" ) != 0;',
+                   'settings->shared_cores = 1;'),
+    'never written': ('launcher_kv_set( kv, "shared-cores", settings->shared_cores ? NULL : "0" ) &&', ''),
+    'on written too': ('settings->shared_cores ? NULL : "0"', 'settings->shared_cores ? "1" : "0"'),
+    'thread spread turned off with it': ('settings->shared_cores = launcher_setting_state( kv, "shared-cores" ) != 0;',
+                                         'settings->shared_cores = launcher_setting_state( kv, "shared-cores" ) != 0;'
+                                         ' if (!settings->shared_cores) settings->thread_spread = 0;'),
+}
+runs = {name: pool.submit(settings_test, re.sub(r'\W+', '-', name), mutate(settings_h, old, new, name))
+        for name, (old, new) in settings_mutants.items()}
+for name in settings_mutants:
+    assert runs[name].result() != 0, f'mutant survived: settings, {name}'
+    print(f'mutant fails as it should: settings, {name}')
+runtime_mutants = {
+    'the setting not taken': ('            runtime_shared_cores = settings.shared_cores;\n', ''),
+    'never handed over': ('    wine_nx_thread_configure_shared( runtime_shared_cores_all && runtime_shared_cores );\n',
+                          ''),
+    'off by default': ('        runtime_shared_cores = 1;\n', '        runtime_shared_cores = 0;\n'),
+    'settings.json not read': ('    runtime_shared_cores_all = wine_nx_config_bool( &runtime_config, "shared-cores", 1 );\n',
+                               ''),
+}
+for name, (old, new) in runtime_mutants.items():
+    try:
+        setting_checks(mutate(runtime, old, new, name), launcher)
+    except (AssertionError, ValueError):
+        print(f'mutant fails as it should: runtime, {name}')
+        continue
+    raise AssertionError(f'mutant survived: runtime, {name}')
+print(f'Shared cores check passed; scratch in {work}')
