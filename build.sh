@@ -98,6 +98,10 @@ fi
 # the launcher downloads (tools/build-dxvk-sarek.sh); a built one is kept.
 step "Building DXVK Sarek"
 sh "$hw/tools/build-dxvk-sarek.sh"
+# DXVK with our patches, a version of its own a game's profile can pick
+# (tools/build-dxvk.sh); built again only when a patch changes.
+step "Building DXVK with our patches"
+sh "$hw/tools/build-dxvk.sh"
 
 if [ "$dlls" = 1 ]; then
     step "Building the DLL repository's changed DLLs"

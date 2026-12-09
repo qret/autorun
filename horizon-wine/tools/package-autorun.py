@@ -447,16 +447,18 @@ else:
         shutil.copy2(fork_dlls / 'fork-dlls.txt', stage / 'fork-dlls/fork-dlls.txt')
     else:
         print('fork-dlls not built; games use the DLL repository\'s modules only')
-# Our builds of DXVK Sarek releases (tools/build-dxvk-sarek.sh), each a version
-# of its own, <release>-autorun, where the launcher installs a downloaded
-# release: it lists them beside the releases and never picks them by itself
-# (LAUNCHER_DXVK_OWN_SUFFIX, source/launcher_settings.h). The releases are not
-# in the package; the launcher downloads them as before.
-def stage_own_dxvk(builds, stage, licenses):
+# Our builds of DXVK Sarek releases (tools/build-dxvk-sarek.sh) and of DXVK
+# with our patches (tools/build-dxvk.sh), each a version of its own,
+# <release>-autorun, where the launcher installs a downloaded release: it
+# lists them beside the releases and never picks them by itself
+# (LAUNCHER_DXVK_OWN_SUFFIX, source/launcher_settings.h), though a game's
+# profile may (games/profiles.h). The releases are not in the package; the
+# launcher downloads them as before.
+def stage_own_dxvk(builds, stage, licenses, folders=('dxvk-sarek', 'dxvk-sarek64'), license='DXVK-Sarek-zlib.txt'):
     staged = []
     for own in sorted(p for p in builds.glob('*-autorun') if (p / 'build-info.txt').is_file()):
         info = (own / 'build-info.txt').read_text()
-        for arch, folder in (('x32', 'dxvk-sarek'), ('x64', 'dxvk-sarek64')):
+        for arch, folder in zip(('x32', 'x64'), folders):
             destination = stage / 'drive_c' / folder / 'versions' / own.name
             destination.mkdir(parents=True, exist_ok=True)
             modules = sorted((own / arch).glob('*.dll'))
@@ -467,7 +469,7 @@ def stage_own_dxvk(builds, stage, licenses):
             (destination / 'release.ini').write_text(
                 f'version={own.name}\n' + ''.join(f'{key}={value}\n' for key, value in
                                                  (line.split(' ', 1) for line in info.splitlines()[1:4])))
-        shutil.copy2(own / 'DXVK-Sarek-zlib.txt', licenses / 'DXVK-Sarek-zlib.txt')
+        shutil.copy2(own / license, licenses / license)
         staged.append(own.name)
     return staged
 
@@ -477,6 +479,11 @@ for name in own_dxvk:
     print(f'DXVK Sarek {name} staged')
 if not own_dxvk:
     print('DXVK Sarek not built; games use the releases the launcher downloads')
+own_dxvk = stage_own_dxvk(horizon_wine / 'toolchains/build-dxvk', stage, licenses, ('dxvk', 'dxvk64'), 'DXVK-zlib.txt')
+for name in own_dxvk:
+    print(f'DXVK {name} staged')
+if not own_dxvk:
+    print('DXVK not built with our patches; a game whose profile names one keeps its own DXVK')
 # The in-app updater installs only an archive with this file in it
 # (FORK_MARKER, source/autorun_install.c): the authors' runtime has no alias
 # window and would undo this fork's.

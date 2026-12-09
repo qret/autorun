@@ -1,0 +1,102 @@
+#!/bin/sh
+# DXVK built from source with Autorun's patches, beside the releases the
+# launcher downloads (source/dxvk_releases.c). Each version is the authors'
+# tagged commit with the patches in horizon-wine/patches/dxvk-<version>/
+# applied in name order, built the way their release is
+# (package-release.sh: meson release build, stripped, mingw-w64 GCC) in the
+# Steam Runtime sniper SDK pinned by digest, the image our DXVK Sarek builds
+# use (tools/build-dxvk-sarek.sh) and the one the authors' own CI builds in.
+# The patches go on as a commit tagged v<version>-autorun, so the version the
+# DLLs log (git describe) is that and never the release's.
+# The package ships them as versions of their own, <version>-autorun, in
+# drive_c/dxvk{,64}/versions (tools/package-autorun.py): the launcher lists
+# them beside the downloaded releases, which they never replace, and a game's
+# profile can pick one (games/profiles.h).
+#   sh horizon-wine/tools/build-dxvk.sh [OUT]
+# OUT (default horizon-wine/toolchains/build-dxvk) gets
+# <version>-autorun/{x32,x64}/*.dll, the license and build-info.txt; a version
+# whose build-info.txt names the same commit, image and patches is not built
+# again. Needs Docker and git; the checkouts are in WINE_NX_DXVK_SOURCES
+# (default horizon-wine/toolchains), each one this script's own: it resets it
+# to the tag before every build.
+set -eu
+horizon_wine="$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)"
+out="${1:-$horizon_wine/toolchains/build-dxvk}"
+sources="${WINE_NX_DXVK_SOURCES:-$horizon_wine/toolchains}"
+repository=https://github.com/doitsujin/dxvk.git
+# registry.gitlab.steamos.cloud/proton/sniper/sdk:latest as of 2026-08-18
+# (SteamRT 3.0.20250519, mingw-w64 GCC 14.2.0, meson 1.0.1, glslang).
+image=registry.gitlab.steamos.cloud/proton/sniper/sdk@sha256:dc2f8bea9277e7f81993e5cef545259536e158b045f4f9b9ad6befeb373f7874
+# Version, then the commit its tag names.
+versions='3.1.1 b1a1c99ab52b687cf950d62c88bc2fa316b41663'
+# The patch commit's author and dates are fixed: the same patches make the
+# same commit.
+stamp='2026-12-09T00:00:00Z'
+
+for tool in docker git sha256sum; do
+    command -v "$tool" >/dev/null || { echo "Missing $tool." >&2; exit 1; }
+done
+mkdir -p "$out" "$sources"
+out="$(CDPATH= cd -- "$out" && pwd)"
+echo "$versions" | while read -r version commit; do
+    label="$version-autorun"
+    patches="$horizon_wine/patches/dxvk-$version"
+    info="$out/$label/build-info.txt"
+    # One line for each patch, its name and SHA-256, in the order applied.
+    patch_lines="$(cd "$patches" && for p in *.patch; do
+        if [ -f "$p" ]; then echo "patch $p $(sha256sum < "$p" | cut -d' ' -f1)"; fi
+    done)"
+    [ -n "$patch_lines" ] || { echo "$patches has no patches." >&2; exit 1; }
+    if [ -f "$info" ] && grep -qx "commit $commit" "$info" && grep -qx "image $image" "$info" &&
+       [ "$(grep '^patch ' "$info")" = "$patch_lines" ]; then
+        echo "DXVK $label is built"
+        continue
+    fi
+    src="$sources/dxvk-$version"
+    if [ ! -d "$src/.git" ]; then
+        git clone --quiet --branch "v$version" --recurse-submodules "$repository" "$src"
+    fi
+    actual="$(git -C "$src" rev-parse "v$version^{commit}")"
+    [ "$actual" = "$commit" ] || { echo "$src has v$version at $actual, not $commit." >&2; exit 1; }
+    # Back to the tag, whatever an earlier build left: this checkout is ours.
+    git -C "$src" checkout --quiet --force --detach "$commit"
+    git -C "$src" clean --quiet -fdx
+    git -C "$src" submodule update --init --quiet
+    [ -z "$(git -C "$src" status --porcelain)" ] || { echo "$src has changes the tag does not." >&2; exit 1; }
+    for p in "$patches"/*.patch; do
+        git -C "$src" apply --index --whitespace=nowarn "$p"
+    done
+    GIT_AUTHOR_NAME=Autorun GIT_AUTHOR_EMAIL=autorun@invalid GIT_AUTHOR_DATE="$stamp" \
+    GIT_COMMITTER_NAME=Autorun GIT_COMMITTER_EMAIL=autorun@invalid GIT_COMMITTER_DATE="$stamp" \
+        git -C "$src" commit --quiet --no-verify -m "Autorun patches for v$version"
+    # Annotated, as git describe without --tags reads only those.
+    GIT_COMMITTER_NAME=Autorun GIT_COMMITTER_EMAIL=autorun@invalid GIT_COMMITTER_DATE="$stamp" \
+        git -C "$src" tag --force --annotate --message "v$label" "v$label" >/dev/null
+    described="$(git -C "$src" describe --dirty=+)"
+    [ "$described" = "v$label" ] || { echo "$src describes itself as $described, not v$label." >&2; exit 1; }
+    # Their package-release.sh in the image: release build, stripped, both
+    # architectures, into a folder of the build output.
+    rm -rf "$out/$label.build"
+    mkdir -p "$out/$label.build"
+    docker run --rm -v "$src:/src:z" -v "$out/$label.build:/out:z" -w /src --user "$(id -u):$(id -g)" \
+        -e HOME=/tmp "$image" ./package-release.sh "$label" /out --no-package
+    built="$out/$label.build/dxvk-$label"
+    rm -rf "$out/$label.new"
+    mkdir -p "$out/$label.new/x32" "$out/$label.new/x64"
+    cp "$built"/x32/*.dll "$out/$label.new/x32/"
+    cp "$built"/x64/*.dll "$out/$label.new/x64/"
+    cp "$src/LICENSE" "$out/$label.new/DXVK-zlib.txt"
+    {
+        echo "version $label"
+        echo "source $repository v$version"
+        echo "commit $commit"
+        echo "image $image"
+        echo "$patch_lines"
+        (cd "$out/$label.new" && sha256sum x32/*.dll x64/*.dll)
+    } > "$out/$label.new/build-info.txt"
+    rm -rf "$out/$label.build"
+    # The finished version replaces the one before only when it is whole.
+    rm -rf "$out/$label"
+    mv "$out/$label.new" "$out/$label"
+    echo "DXVK $label built in $out/$label"
+done
