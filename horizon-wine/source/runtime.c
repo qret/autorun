@@ -2888,6 +2888,76 @@ static void runtime_report_dxvk_state_cache( const char *target )
                   "DXVK here before, or its file was removed", name );
 }
 
+/* Mesa's shader cache on the card (MESA_SHADER_CACHE_DIR, runtime setup), for a
+ * game on OpenGL: whether its shaders come from earlier runs or compile on this
+ * one. Mesa keeps <dir>/mesa_shader_cache/<xx>/<file> (or a database in one
+ * folder): files and bytes, three folders deep, RUNTIME_MESA_CACHE_MAX entries
+ * at most -- a stat each on the card, before the game starts. */
+#define RUNTIME_MESA_CACHE_DIR WINE_USER_DIR "/AppData/Local/mesa-shader-cache"
+#define RUNTIME_MESA_CACHE_MAX 1024
+static void runtime_mesa_cache_walk( const char *path, int depth, unsigned int *files, unsigned long long *bytes,
+                                     unsigned int *seen )
+{
+    DIR *dir = opendir( path );
+    struct dirent *entry;
+    struct stat st;
+    char child[512];
+
+    if (!dir) return;
+    while (*seen < RUNTIME_MESA_CACHE_MAX && (entry = readdir( dir )))
+    {
+        if (!strcmp( entry->d_name, "." ) || !strcmp( entry->d_name, ".." )) continue;
+        ++*seen;
+        if (snprintf( child, sizeof(child), "%s/%s", path, entry->d_name ) >= (int)sizeof(child) ||
+            stat( child, &st ))
+            continue;
+        if (S_ISDIR( st.st_mode ))
+        {
+            if (depth < 2) runtime_mesa_cache_walk( child, depth + 1, files, bytes, seen );
+        }
+        else
+        {
+            ++*files;
+            *bytes += (unsigned long long)st.st_size;
+        }
+    }
+    closedir( dir );
+}
+
+static void runtime_report_mesa_shader_cache(void)
+{
+    unsigned long long bytes = 0;
+    unsigned int files = 0, seen = 0;
+
+    runtime_mesa_cache_walk( RUNTIME_MESA_CACHE_DIR, 0, &files, &bytes, &seen );
+    if (!files)
+        log_line( "[MESA] shader cache: none -- this run compiles every shader and keeps them for the next "
+                  "(AppData/Local/mesa-shader-cache)" );
+    else
+        log_line( "[MESA] shader cache: %u file(s), %llu KB from earlier runs%s", files, bytes >> 10,
+                  seen >= RUNTIME_MESA_CACHE_MAX ? " (counted up to the first 1024 entries)" : "" );
+}
+
+/* A game known to draw with OpenGL (games/mewgenics.h, Tyler Glaiel's engine):
+ * Mesa's own text of a shader that did not compile or link, which the game's
+ * dialog leaves out -- the white screen of Mewgenics after "Error while
+ * compiling water_flow.shader". MESA_GLSL=errors has Mesa write the
+ * source and the compiler's log of such a shader; a release Mesa writes
+ * nothing of it unless MESA_DEBUG is set (mesa_log_if_debug), and then to its
+ * stderr, which this log does not get: MESA_LOG_FILE puts it in logs/mesa.txt,
+ * made only when Mesa has something to say. The player's own values win.
+ * Then the shader cache, beside DXVK's state cache line. */
+static void runtime_opengl_diagnostics( const char *target )
+{
+    if (!glaiel_target( target )) return;
+    setenv( "MESA_GLSL", "errors", 0 );
+    setenv( "MESA_DEBUG", "1", 0 );
+    setenv( "MESA_LOG_FILE", RUNTIME_LOGS "/mesa.txt", 0 );
+    log_line( "[MESA] OpenGL game: shaders that fail to compile or link written by Mesa to "
+              RUNTIME_LOGS "/mesa.txt (MESA_GLSL=%s MESA_DEBUG=%s)", getenv( "MESA_GLSL" ), getenv( "MESA_DEBUG" ) );
+    runtime_report_mesa_shader_cache();
+}
+
 static RTL_USER_PROCESS_PARAMETERS *runtime_create_process_params( const char *target,
                                                                    UNICODE_STRING *main_nt_name,
                                                                    char *dos_path, size_t dos_path_size )
@@ -7744,6 +7814,7 @@ int main( int argc, char **argv )
         runtime_gog_registry( target );
         runtime_registry_fill_prepare( target );
         runtime_mewgenics_settings( target );
+        runtime_opengl_diagnostics( target );
 
 #ifdef WINE_NX_AMD64
         if (target_machine == IMAGE_FILE_MACHINE_AMD64)
