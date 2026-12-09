@@ -20,7 +20,7 @@ fixture = r'''
 #include <stdio.h>
 #include <string.h>
 '''
-fixture += section(runtime, 'struct runtime_vk_counts', '/* Guest instruction throughput')
+fixture += section(runtime, 'struct runtime_vk_counts', '/* [FEXSTAT], after [PROGRESS]')
 fixture += section(driver, 'static size_t nx_dialog_quote(', '/* Whether the window\'s class')
 fixture += r'''
 int main(void)
