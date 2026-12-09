@@ -175,21 +175,21 @@ int main(void)
     assert(!wine_nx_fex_jit_create(16 * mb, &rx[1], &rw));
     assert(!wine_nx_fex_jit_create(32 * mb, &rx[2], &rw));
     for (unsigned int i = 3; i < 16; ++i) assert(!wine_nx_fex_jit_create(64 * mb, &rx[i], &rw));
-    /* 16 KB, 16, 32 and thirteen 64 MB chunks: an arena each, of the chunk's
-     * size and the least for 16 KB (no 32 MB arena for the 16 MB chunk
-     * after 16 KB, no 64 MB one for the 32 MB chunk). */
-    if (!(live == 16 && peak == 16 && backing_calls == 16 && least_calls == 2))
+    /* 16 KB, 16, 32 and thirteen 64 MB chunks: the 16 KB buffer's arena keeps
+     * 16 MB beside it, which the 16 MB chunk fills; each other chunk has an
+     * arena of its size (no 64 MB arena for the 32 MB chunk). */
+    if (!(live == 15 && peak == 15 && backing_calls == 15 && !least_calls))
         printf("live %u peak %u backing %u least %u\n", (unsigned)live, (unsigned)peak, (unsigned)backing_calls,
                (unsigned)least_calls);
-    assert(live == 16 && peak == 16 && backing_calls == 16 && least_calls == 2);
+    assert(live == 15 && peak == 15 && backing_calls == 15 && !least_calls);
     check_counts();
-    assert(wine_nx_fex_code_bytes(NULL, NULL) == 16 * mb + 16 * mb + 32 * mb + 13 * 64 * mb);
+    assert(wine_nx_fex_code_bytes(NULL, NULL) == 18 * mb + 32 * mb + 13 * 64 * mb);
     for (struct fex_jit_arena *arena = arenas; arena; arena = arena->next)
         assert(arena->size <= FEX_ARENA_MAX_SIZE);
     object_limit = live;
-    /* At the object limit a chunk still packs into an arena's free space: the
-     * 16 MB arena holding the 16 KB buffer has 16 MB less 16 KB left. */
-    assert(!wine_nx_fex_jit_create(8 * mb, &packed, &rw) && live == object_limit);
+    /* At the object limit a buffer still packs into an arena's free space: the
+     * 18 MB arena holding 16 KB and 16 MB has 2 MB less 16 KB left. */
+    assert(!wine_nx_fex_jit_create(mb, &packed, &rw) && live == object_limit);
     assert(wine_nx_fex_jit_create(64 * mb, &extra, &rw) == ENOMEM && !extra && !rw);
     assert(!wine_nx_fex_jit_close(packed));
     object_limit = 32;
@@ -220,20 +220,73 @@ int main(void)
     assert(!wine_nx_fex_jit_release() && !live && !reservation_size);
     /* Mewgenics' level asked for 32 MB more after 16 and got a
      * 64 MB arena, half of it empty, as the heap ran out. Each arena is what
-     * was asked for, to 2 MB; a chunk that fits in one's free space goes there. */
-    assert(!wine_nx_fex_jit_create(mb, &extra, &rw) && arenas->size == FEX_ARENA_FIRST_SIZE);
-    assert(!wine_nx_fex_jit_create(16 * mb, &rx[0], &rw) && arenas->size == 16 * mb && live == 2);
-    assert(!wine_nx_fex_jit_create(32 * mb, &rx[1], &rw) && arenas->size == 32 * mb && live == 3);
-    assert(!wine_nx_fex_jit_create(32 * mb, &rx[2], &rw) && arenas->size == 32 * mb && live == 4);
-    assert(!wine_nx_fex_jit_create(17 * mb, &rx[3], &rw) && arenas->size == 18 * mb && live == 5);
-    assert(!wine_nx_fex_jit_close(rx[1]) && live == 4);
-    assert(!wine_nx_fex_jit_create(16 * mb, &rx[1], &rw) && live == 5 && arenas->size == 16 * mb);
-    assert(!wine_nx_fex_jit_create(16 * mb, &rx[4], &rw) && live == 6 && arenas->size == 16 * mb);
+     * was asked for, to 2 MB; a chunk that fits in one's free space goes there,
+     * as the 16 MB chunk does beside a small buffer. */
+    assert(!wine_nx_fex_jit_create(mb, &extra, &rw) && arenas->size == 18 * mb && live == 1);
+    assert(!wine_nx_fex_jit_create(16 * mb, &rx[0], &rw) && live == 1);
+    assert(!wine_nx_fex_jit_create(32 * mb, &rx[1], &rw) && arenas->size == 32 * mb && live == 2);
+    assert(!wine_nx_fex_jit_create(32 * mb, &rx[2], &rw) && arenas->size == 32 * mb && live == 3);
+    assert(!wine_nx_fex_jit_create(17 * mb, &rx[3], &rw) && arenas->size == 18 * mb && live == 4);
+    assert(!wine_nx_fex_jit_close(rx[1]) && live == 3);
+    assert(!wine_nx_fex_jit_create(16 * mb, &rx[1], &rw) && live == 4 && arenas->size == 16 * mb);
+    assert(!wine_nx_fex_jit_create(16 * mb, &rx[4], &rw) && live == 5 && arenas->size == 16 * mb);
     check_counts();
-    assert(wine_nx_fex_code_bytes(NULL, NULL) == (16 + 16 + 32 + 18 + 16 + 16) * mb);
+    assert(wine_nx_fex_code_bytes(NULL, NULL) == (18 + 32 + 18 + 16 + 16) * mb);
     assert(!wine_nx_fex_jit_close(extra));
     for (unsigned int i = 0; i < 5; ++i) assert(!wine_nx_fex_jit_close(rx[i]));
     assert(!arenas && !live && !reservation_size);
+    /* FEX's chunks for its code cache limits of 256 and 512 MB (cache_policy.h,
+     * CodeCacheLimit), as code_storage.h's Allocate asks for them: 16 MB first,
+     * each next twice the one before within 16 to 64 MB, the last the rest of
+     * the limit -- 16, 32, 64, 64, 64, 16 and 16, 32, seven of 64, 16. The earlier build's
+     * doubled arenas held them and the dispatcher's 16 KB, wherever it came, in
+     * 6 and 10 arenas of 304 and 560 MB; exact ones took 7 and 11 when it came
+     * first, as it does (InitCore makes the dispatcher before any code). No
+     * more arenas than before wherever it comes, and a few MB above the limit:
+     * when it comes first, the 2 MB its own arena keeps; when none comes, the
+     * 2 MB each arena below 64 MB keeps for it (16, 32 and the last 16). The
+     * fakes take larger arenas here, so none is cut down to fit them. */
+    reservation_limit = map_limit = 2 * FEX_ARENA_MAX_SIZE;
+    for (unsigned int large = 0; large < 2; ++large)
+    {
+        const size_t limit = (large ? 512 : 256) * mb;
+        const unsigned int old_arenas = large ? 10 : 6;
+        size_t chunks[16], total = 16 * mb, chunk = 16 * mb, held;
+        unsigned int count = 0;
+
+        chunks[count++] = chunk;
+        while (limit - total >= 16 * mb)
+        {
+            chunk = chunk * 2 > FEX_ARENA_MAX_SIZE ? FEX_ARENA_MAX_SIZE : chunk * 2;
+            if (chunk > limit - total) chunk = limit - total;
+            chunks[count++] = chunk;
+            total += chunk;
+        }
+        assert(count == old_arenas && chunks[1] == 32 * mb && chunks[count - 1] == 16 * mb);
+        /* The 16 KB buffer before chunk "at", after the last, or (count + 1) none. */
+        for (unsigned int at = 0; at <= count + 1; ++at)
+        {
+            const size_t exact = !at ? limit + 2 * mb : at == count + 1 ? limit + 6 * mb : 0;
+            unsigned int handed = 0;
+            peak = live;
+            resource_failures = 0;
+            for (unsigned int i = 0; i <= count; ++i)
+            {
+                if (i == at) assert(!wine_nx_fex_jit_create(16384, &rx[handed++], &rw));
+                if (i < count) assert(!wine_nx_fex_jit_create(chunks[i], &rx[handed++], &rw));
+            }
+            check_counts();
+            held = wine_nx_fex_code_bytes(NULL, NULL);
+            if (peak > old_arenas || held > limit + 6 * mb || (exact && held != exact))
+                printf("limit %zu MB, 16 KB at %u: %u arenas of %zu MB\n", limit / mb, at, peak, held / mb);
+            assert(peak <= old_arenas && held <= limit + 6 * mb && (!exact || held == exact) && !resource_failures);
+            for (struct fex_jit_arena *arena = arenas; arena; arena = arena->next)
+                assert(arena->size <= FEX_ARENA_MAX_SIZE);
+            assert(!wine_nx_fex_jit_release() && !live && !reservation_size && !arenas);
+        }
+    }
+    reservation_limit = FEX_ARENA_MAX_SIZE + FEX_ARENA_LARGE_ALIGNMENT + 65536;
+    map_limit = FEX_ARENA_MAX_SIZE;
     for (unsigned int allocation = 1; allocation <= 2; ++allocation)
     {
         fail_metadata = allocation;
@@ -256,7 +309,7 @@ int main(void)
     fail_op = CodeMapOperation_MapSlave;
     fail_unmap = 1;
     assert(wine_nx_fex_jit_create(mb, &extra, &rw) == ENOMEM && !extra && !rw && live == 1);
-    assert(reservation_size == 2 * (FEX_ARENA_FIRST_SIZE + FEX_ARENA_LARGE_ALIGNMENT + 65536));
+    assert(reservation_size == 2 * (FEX_ARENA_FIRST_SIZE + 2 * FEX_ARENA_LARGE_ALIGNMENT + 65536));
     assert(!mappings && arenas && !arenas->ready && !arenas->users);
     check_counts();
     assert(!wine_nx_fex_jit_create(mb, &extra, &rw) && live == 2);
@@ -314,14 +367,15 @@ int main(void)
         assert(wine_nx_fex_jit_create(64 * mb, &extra, &rw) == ENOMEM);
         assert(wine_nx_fex_jit_create(32 * mb, &extra, &rw) == ENOMEM);
         assert(!wine_nx_fex_jit_create(16 * mb, &extra, &rw));
-        /* 64 and 32 MB refused once each: no 128 MB try above the largest chunk. */
-        assert(arenas->size == 16 * mb && live == 1 && resource_failures == 2);
+        /* 64 MB refused once, 32 with the 2 MB kept for a small buffer and
+         * without, 16 with: no 128 MB try above the largest chunk. */
+        assert(arenas->size == 16 * mb && live == 1 && resource_failures == 4);
         assert(!wine_nx_fex_jit_release() && !live && !reservation_size);
     }
     map_limit = FEX_ARENA_MAX_SIZE;
     address_limit = 0x100000000ULL;
     assert(!wine_nx_fex_jit_create(16 * mb, &extra, &rw));
-    assert(arenas->size == 16 * mb && arenas->reservation_size == 16 * mb + 2 * 65536);
+    assert(arenas->size == 18 * mb && arenas->reservation_size == 18 * mb + 2 * 65536);
     assert(!wine_nx_fex_jit_create(FEX_JIT_MAX_SIZE, &extra, &rw));
     assert(arenas->size == FEX_JIT_MAX_SIZE && arenas->reservation_size == FEX_JIT_MAX_SIZE + 2 * 65536);
     assert(!wine_nx_fex_jit_release() && !live && !reservation_size);

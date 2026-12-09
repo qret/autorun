@@ -54,13 +54,33 @@ mutants = {
                                       '    keep = !!wine_nx_native_ballast_keep;'),
     # an arena is the chunk asked for, to 2 MB, not twice it
     'arena twice the chunk, as before': (
-        '    if (capacity < FEX_ARENA_FIRST_SIZE) capacity = FEX_ARENA_FIRST_SIZE;\n',
+        '    if (capacity < FEX_ARENA_FIRST_SIZE) capacity += FEX_ARENA_FIRST_SIZE;\n'
+        '    else if (capacity < FEX_ARENA_MAX_SIZE && !small_buffer_held()) capacity += FEX_ARENA_LARGE_ALIGNMENT;\n',
         '    capacity = capacity < FEX_ARENA_MAX_SIZE / 2 ? capacity * 2 : FEX_ARENA_MAX_SIZE;\n'
+        '    if (capacity < FEX_ARENA_FIRST_SIZE) capacity = FEX_ARENA_FIRST_SIZE;\n'
+        '    (void)small_buffer_held;\n'),
+    # Exact arenas spent one more of Horizon's ten code memory objects than an earlier build
+    # on FEX's chunks and its dispatcher's 16 KB: 7 against 6 at 256 MB.
+    'arenas exact, one more than before': (
+        '    if (capacity < FEX_ARENA_FIRST_SIZE) capacity += FEX_ARENA_FIRST_SIZE;\n'
+        '    else if (capacity < FEX_ARENA_MAX_SIZE && !small_buffer_held()) capacity += FEX_ARENA_LARGE_ALIGNMENT;\n',
+        '    if (capacity < FEX_ARENA_FIRST_SIZE) capacity = FEX_ARENA_FIRST_SIZE;\n'
+        '    (void)small_buffer_held;\n'),
+    'no room for a chunk beside a small buffer': (
+        '    if (capacity < FEX_ARENA_FIRST_SIZE) capacity += FEX_ARENA_FIRST_SIZE;\n',
         '    if (capacity < FEX_ARENA_FIRST_SIZE) capacity = FEX_ARENA_FIRST_SIZE;\n'),
+    'no room for a small buffer that comes after the chunks': (
+        '    else if (capacity < FEX_ARENA_MAX_SIZE && !small_buffer_held()) capacity += FEX_ARENA_LARGE_ALIGNMENT;\n',
+        '    (void)small_buffer_held;\n'),
+    'room kept beside every chunk': ('!small_buffer_held()) capacity', '(small_buffer_held() || 1)) capacity'),
+    'room kept beside the largest chunk': ('    else if (capacity < FEX_ARENA_MAX_SIZE && ', '    else if ('),
+    'any buffer counted small': ('        if (mapping->size < FEX_ARENA_FIRST_SIZE) return 1;',
+                                 '        return 1;'),
     'every arena of the largest chunk': (
         '    size_t capacity = (size + FEX_ARENA_LARGE_ALIGNMENT - 1) & ~(size_t)(FEX_ARENA_LARGE_ALIGNMENT - 1);',
         '    size_t capacity = FEX_ARENA_MAX_SIZE;'),
-    'small buffers under the least arena': ('    if (capacity < FEX_ARENA_FIRST_SIZE) capacity = FEX_ARENA_FIRST_SIZE;\n', ''),
+    'small buffers under the least arena': ('    if (capacity < FEX_ARENA_FIRST_SIZE) capacity += FEX_ARENA_FIRST_SIZE;',
+                                            '    if (capacity < FEX_ARENA_FIRST_SIZE) {}'),
     'not to 2 MB': (
         '    size_t capacity = (size + FEX_ARENA_LARGE_ALIGNMENT - 1) & ~(size_t)(FEX_ARENA_LARGE_ALIGNMENT - 1);',
         '    size_t capacity = size;'),

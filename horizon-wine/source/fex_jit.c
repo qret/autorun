@@ -151,6 +151,18 @@ static int can_shrink_arena( Result result, const char *stage )
 }
 #endif
 
+/* Whether a buffer below FEX's least chunk is handed out: FEX's chunks are 16
+ * MB or more (code_storage.h, MinChunk); the one smaller buffer is its
+ * dispatcher's 16 KB (Dispatcher.cpp), made before any code. */
+static int small_buffer_held(void)
+{
+    const struct fex_jit_mapping *mapping;
+
+    for (mapping = mappings; mapping; mapping = mapping->next)
+        if (mapping->size < FEX_ARENA_FIRST_SIZE) return 1;
+    return 0;
+}
+
 /* An arena is the chunk asked for, to 2 MB, and no larger. They grew by
  * doubling, to 64 MB, but FEX's chunks double themselves (code_storage.h), and
  * a chunk asked for after a smaller one got an arena twice its size: earlier builds'
@@ -158,8 +170,18 @@ static int can_shrink_arena( Result result, const char *stage )
  * handed out, one 64 MB block of the heap for a 32 MB chunk, as the heap's
  * largest free piece fell from 112 to 2 MB and no frame came for 10 s
  * A chunk that fits in an arena's free space still
- * goes there (wine_nx_fex_jit_create); small buffers share one of 16 MB, the
- * least FEX asks for. */
+ * goes there (wine_nx_fex_jit_create).
+ *
+ * The doubled arenas had room to spare that the dispatcher's 16 KB or FEX's
+ * last chunk, the rest of its cache limit (16 MB of 256 or 512), went into,
+ * and Horizon has ten code memory objects for the whole system
+ * (box64_code_arena.h). Exact arenas took one more: 16 KB, then 16, 32, 64,
+ * 64, 64 and 16 MB were 7 arenas of 272 MB, against 6 of 304 before (11 of 528
+ * against 10 of 560 at 512 MB), and FEX, refused one, clears its code and
+ * translates again. So a small buffer's arena keeps 16 MB beside it, the
+ * least chunk, which FEX's first fills (6 arenas of 258 MB, 10 of 514); and
+ * while no small buffer is held, an arena below the largest chunk keeps 2 MB
+ * for one that comes later. */
 static struct fex_jit_arena *create_arena( size_t size )
 {
     struct fex_jit_arena *arena = calloc( 1, sizeof(*arena) );
@@ -169,7 +191,8 @@ static struct fex_jit_arena *create_arena( size_t size )
     unsigned int result = 0;
 #endif
 
-    if (capacity < FEX_ARENA_FIRST_SIZE) capacity = FEX_ARENA_FIRST_SIZE;
+    if (capacity < FEX_ARENA_FIRST_SIZE) capacity += FEX_ARENA_FIRST_SIZE;
+    else if (capacity < FEX_ARENA_MAX_SIZE && !small_buffer_held()) capacity += FEX_ARENA_LARGE_ALIGNMENT;
     if (!arena) return NULL;
 #ifdef __SWITCH__
     {
@@ -178,8 +201,8 @@ static struct fex_jit_arena *create_arena( size_t size )
 
         horizon_get_address_space_limits( &start, &limit );
         if ((uintptr_t)limit <= 0x100000000ULL) alignment = 65536;
-        /* Refused, a buffer smaller than the least arena asks again for half,
-         * down to its own size; a chunk is refused as it is. */
+        /* Refused, an arena asks again for half, down to the buffer's own
+         * size, the room beside it first; a chunk alone is refused as it is. */
         for (;;)
         {
             result = create_code_arena( arena, capacity, alignment, &stage );
