@@ -45,7 +45,6 @@ static struct fex_jit_mapping
     void *rx, *rw;
     size_t size, offset;
 } *mappings;
-static size_t next_arena_size = FEX_ARENA_FIRST_SIZE;
 static pthread_mutex_t mapping_lock = PTHREAD_MUTEX_INITIALIZER;
 static int close_arena( struct fex_jit_arena *arena );
 /* For [MEMUSE] (runtime.c), which reads them without the lock: the code
@@ -152,15 +151,25 @@ static int can_shrink_arena( Result result, const char *stage )
 }
 #endif
 
+/* An arena is the chunk asked for, to 2 MB, and no larger. They grew by
+ * doubling, to 64 MB, but FEX's chunks double themselves (code_storage.h), and
+ * a chunk asked for after a smaller one got an arena twice its size: earlier builds'
+ * Mewgenics went from 48 to 112 MB of arenas on entering a level with 48 MB
+ * handed out, one 64 MB block of the heap for a 32 MB chunk, as the heap's
+ * largest free piece fell from 112 to 2 MB and no frame came for 10 s
+ * A chunk that fits in an arena's free space still
+ * goes there (wine_nx_fex_jit_create); small buffers share one of 16 MB, the
+ * least FEX asks for. */
 static struct fex_jit_arena *create_arena( size_t size )
 {
     struct fex_jit_arena *arena = calloc( 1, sizeof(*arena) );
-    size_t capacity = size > next_arena_size ? size : next_arena_size;
+    size_t capacity = (size + FEX_ARENA_LARGE_ALIGNMENT - 1) & ~(size_t)(FEX_ARENA_LARGE_ALIGNMENT - 1);
 #ifdef __SWITCH__
     const char *stage = "metadata";
     unsigned int result = 0;
 #endif
 
+    if (capacity < FEX_ARENA_FIRST_SIZE) capacity = FEX_ARENA_FIRST_SIZE;
     if (!arena) return NULL;
 #ifdef __SWITCH__
     {
@@ -168,16 +177,13 @@ static struct fex_jit_arena *create_arena( size_t size )
         size_t alignment = FEX_ARENA_LARGE_ALIGNMENT;
 
         horizon_get_address_space_limits( &start, &limit );
-        if ((uintptr_t)limit <= 0x100000000ULL)
-        {
-            if (capacity > FEX_JIT_MAX_SIZE) capacity = FEX_JIT_MAX_SIZE;
-            alignment = 65536;
-        }
+        if ((uintptr_t)limit <= 0x100000000ULL) alignment = 65536;
+        /* Refused, a buffer smaller than the least arena asks again for half,
+         * down to its own size; a chunk is refused as it is. */
         for (;;)
         {
             result = create_code_arena( arena, capacity, alignment, &stage );
             if (R_SUCCEEDED(result) || arena->size || !can_shrink_arena( result, stage )) break;
-            next_arena_size = capacity / 2 < FEX_ARENA_FIRST_SIZE ? FEX_ARENA_FIRST_SIZE : capacity / 2;
             if (capacity == size) break;
             capacity = capacity / 2 < size ? size : capacity / 2;
             capacity = (capacity + 4095) & ~(size_t)4095;
@@ -223,7 +229,6 @@ static struct fex_jit_arena *create_arena( size_t size )
     arena->ready = 1;
     arena->next = arenas;
     arenas = arena;
-    next_arena_size = capacity < FEX_ARENA_MAX_SIZE / 2 ? capacity * 2 : FEX_ARENA_MAX_SIZE;
     return arena;
 }
 
@@ -353,7 +358,6 @@ static int close_mapping( struct fex_jit_mapping *mapping )
     if (close_arena( arena )) return EIO;
     *entry = next;
     free( arena );
-    if (!arenas) next_arena_size = FEX_ARENA_FIRST_SIZE;
     return 0;
 }
 
@@ -443,10 +447,6 @@ size_t wine_nx_fex_jit_release(void)
             *arena_entry = arena_next;
             free( arena );
         }
-    }
-    if (!arenas)
-    {
-        next_arena_size = FEX_ARENA_FIRST_SIZE;
     }
     pthread_mutex_unlock( &mapping_lock );
     return retained;

@@ -52,6 +52,18 @@ mutants = {
                                       '    keep = 0;'),
     'FEX stopped for want of 16 MB': ('    keep = size > FEX_ARENA_FIRST_SIZE && wine_nx_native_ballast_keep;',
                                       '    keep = !!wine_nx_native_ballast_keep;'),
+    # an arena is the chunk asked for, to 2 MB, not twice it
+    'arena twice the chunk, as before': (
+        '    if (capacity < FEX_ARENA_FIRST_SIZE) capacity = FEX_ARENA_FIRST_SIZE;\n',
+        '    capacity = capacity < FEX_ARENA_MAX_SIZE / 2 ? capacity * 2 : FEX_ARENA_MAX_SIZE;\n'
+        '    if (capacity < FEX_ARENA_FIRST_SIZE) capacity = FEX_ARENA_FIRST_SIZE;\n'),
+    'every arena of the largest chunk': (
+        '    size_t capacity = (size + FEX_ARENA_LARGE_ALIGNMENT - 1) & ~(size_t)(FEX_ARENA_LARGE_ALIGNMENT - 1);',
+        '    size_t capacity = FEX_ARENA_MAX_SIZE;'),
+    'small buffers under the least arena': ('    if (capacity < FEX_ARENA_FIRST_SIZE) capacity = FEX_ARENA_FIRST_SIZE;\n', ''),
+    'not to 2 MB': (
+        '    size_t capacity = (size + FEX_ARENA_LARGE_ALIGNMENT - 1) & ~(size_t)(FEX_ARENA_LARGE_ALIGNMENT - 1);',
+        '    size_t capacity = size;'),
     'arena freed still counted': ('    if (arena->backing) note_arena( arena->size, 0 );\n', ''),
     'arena counted before its block': ('    note_arena( size, 1 );\n', ''),
     'closed buffer still handed out': (
