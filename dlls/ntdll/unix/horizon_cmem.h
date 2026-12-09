@@ -1124,6 +1124,24 @@ static inline void cm_expire( struct cm_store *store, uint64_t now, unsigned int
 #define CM_DIRECT_BELOW         ((size_t)256 << 20)   /* ... the allocating thread helps below this */
 #define CM_ARENAS_KEEP          ((size_t)64 << 20)    /* the runtime's heap kept this much, whole */
 #define CM_FLOOR                ((size_t)128 << 20)   /* "out of memory": an arena, a 63 MB piece, the heap's arenas */
+/* The heap alone. free counts the page pool's free pages, and
+ * those serve the pool's 2 MB arenas only: Mesa, the driver and a backing
+ * over 2 MB take the heap, which a chunk compressed feeds only when its
+ * whole arena empties. Mewgenics' level saw 639 MB free against a mark of
+ * 594 and stopped compressing with 84-91 MB in the heap, its largest piece
+ * 16 MB, and a backing of 2-9 MB refused in the next run. Below CM_HEAP_LOW
+ * -- the floor's 128 MB, twice what CM_ARENAS_KEEP holds -- the heap
+ * presses too, up to CM_HEAP_U: under CM_RUSH_U, so the probe still waits
+ * and what was touched waits longer (age_shift), and no thread is made to
+ * help. Compression that saved CM_HEAP_TRY with the heap no better by an
+ * arena frees holes in arenas still in use, not arenas: it stops for
+ * CM_HEAP_RETRY_NS, rather than compress what comes back. */
+#define CM_HEAP_LOW             ((size_t)128 << 20)
+#define CM_HEAP_OFF             (CM_HEAP_LOW + ((size_t)32 << 20))   /* ... until the heap is back above this */
+#define CM_HEAP_U               0.3
+#define CM_HEAP_STEP            ((size_t)2 << 20)     /* an arena back in the heap: compression helps */
+#define CM_HEAP_TRY             ((unsigned long long)128 << 20)
+#define CM_HEAP_RETRY_NS        (UINT64_C(30) * CM_SECOND_NS)
 #define CM_SAMPLE_NS            (CM_SECOND_NS / 10)   /* the pace is looked at this often; a round of the background */
 #define CM_T_HI_NS              (UINT64_C(30) * CM_SECOND_NS)  /* pressure from this much time left ... */
 #define CM_T_LO_NS              (UINT64_C(8) * CM_SECOND_NS)   /* ... full at this much */
@@ -1191,6 +1209,15 @@ struct cm_policy
     int learned_given;          /* compression saved as much as learned once */
     uint64_t grew_ns;           /* when the program last grew CM_LEARN_GROWTH a second */
     uint64_t active_ns, active_since_ns, first_active_ns;
+    /* The heap alone (CM_HEAP_LOW): its pressure now, whether it is low
+     * (until CM_HEAP_OFF), the heap and the saving when it last gained an
+     * arena, and until when compression gave up on it. */
+    double heap_u;
+    int heap_low;
+    size_t heap_mark;
+    unsigned long long heap_saved_mark;
+    uint64_t heap_off_until_ns;
+    unsigned int heap_gave_up;  /* times, for the log */
 };
 
 static inline void cm_pace_init( struct cm_policy *policy, uint64_t now, double t_hi_ns )
@@ -1306,6 +1333,37 @@ static inline int cm_pace( struct cm_policy *policy, size_t free, size_t heap_fr
                                             (double)(CM_LOW_MIN + learned - CM_FLOOR);
         if (low > policy->u) policy->u = low;
     }
+    /* The heap alone, whatever the pool holds (CM_HEAP_LOW). */
+    policy->heap_low = heap_free < (policy->heap_low ? CM_HEAP_OFF : CM_HEAP_LOW);
+    policy->heap_u = 0;
+    if (!policy->heap_low || now < policy->heap_off_until_ns)
+    {
+        policy->heap_mark = heap_free;
+        policy->heap_saved_mark = saved;
+    }
+    else
+    {
+        /* An arena back, or what was saved unpacked again: counted from
+         * here. The program taking more of the heap lowers the mark only:
+         * compression is no more use for it. */
+        if (heap_free >= policy->heap_mark + CM_HEAP_STEP || saved < policy->heap_saved_mark)
+        {
+            policy->heap_mark = heap_free;
+            policy->heap_saved_mark = saved;
+        }
+        else if (heap_free < policy->heap_mark) policy->heap_mark = heap_free;
+        if (saved - policy->heap_saved_mark >= CM_HEAP_TRY)
+        {
+            policy->heap_off_until_ns = now + CM_HEAP_RETRY_NS;
+            policy->heap_gave_up++;
+        }
+        else
+        {
+            policy->heap_u = CM_HEAP_U * (double)(CM_HEAP_OFF - heap_free) / (double)(CM_HEAP_OFF - CM_ARENAS_KEEP);
+            if (policy->heap_u > CM_HEAP_U) policy->heap_u = CM_HEAP_U;
+            if (policy->heap_u > policy->u) policy->u = policy->heap_u;
+        }
+    }
     {
         /* What compression gives beyond the floor: the next run's head start. */
         double over = (double)saved - (free > CM_FLOOR ? (double)(free - CM_FLOOR) : 0);
@@ -1336,7 +1394,7 @@ static inline int cm_pace( struct cm_policy *policy, size_t free, size_t heap_fr
         if (!policy->first_active_ns) policy->first_active_ns = now;
     }
     else if (policy->background && time_left > policy->t_hi_ns && free > CM_OFF_FREE + learned &&
-             heap_free >= CM_ARENAS_KEEP)
+             heap_free >= CM_ARENAS_KEEP && !policy->heap_u)
     {
         policy->background = 0;
         policy->active_ns += now - policy->active_since_ns;
@@ -1350,6 +1408,11 @@ static inline int cm_pace( struct cm_policy *policy, size_t free, size_t heap_fr
     if (free < CM_OFF_FREE + learned)
     {
         double gap = policy->u * (double)(CM_OFF_FREE + learned - free) / cm_saved_share( policy );
+        if (gap > budget) budget = gap;
+    }
+    if (policy->heap_u)
+    {
+        double gap = policy->heap_u * (double)(CM_HEAP_OFF - heap_free) / cm_saved_share( policy );
         if (gap > budget) budget = gap;
     }
     if (policy->halved && policy->u < 1 && time_left >= CM_T_LO_NS) budget /= 2;

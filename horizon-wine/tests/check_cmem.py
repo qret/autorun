@@ -118,7 +118,23 @@ mutants = {
     # a clock behind the last look wraps dt to 2^64
     'time going back taken in': ('    if (now <= policy->last_ns) return policy->background;\n', ''),
     # stuck below the floor with no growth, the budget fell to nothing
-    'no watermark budget': ('        if (gap > budget) budget = gap;', '        (void)gap;'),
+    'no watermark budget': ('        if (gap > budget) budget = gap;\n    }\n    if (policy->heap_u)',
+                            '        (void)gap;\n    }\n    if (policy->heap_u)'),
+    # free counts the pool's pages, and the heap at 85 MB left compression stopped
+    'the heap alone ignored': ('            if (policy->heap_u > policy->u) policy->u = policy->heap_u;\n',
+                               '            policy->heap_u = 0;\n'),
+    'the heap does not keep the background on': ('heap_free >= CM_ARENAS_KEEP && !policy->heap_u)',
+                                                 'heap_free >= CM_ARENAS_KEEP)'),
+    'the heap stops at once above its mark': ('heap_free < (policy->heap_low ? CM_HEAP_OFF : CM_HEAP_LOW)',
+                                              'heap_free < CM_HEAP_LOW'),
+    # the heap pressing as a rush: what was touched compressed again at once
+    'the heap presses in a rush': [('            policy->heap_u = CM_HEAP_U * (double)', '            policy->heap_u = 1 * (double)'),
+                                   ('            if (policy->heap_u > CM_HEAP_U) policy->heap_u = CM_HEAP_U;\n', '')],
+    # holes freed in arenas still in use, compressed for ever
+    'the heap never given up': ('        if (saved - policy->heap_saved_mark >= CM_HEAP_TRY)',
+                                '        if (0 && saved - policy->heap_saved_mark >= CM_HEAP_TRY)'),
+    'the heap given up for good': ('            policy->heap_off_until_ns = now + CM_HEAP_RETRY_NS;',
+                                   '            policy->heap_off_until_ns = ~(uint64_t)0;'),
     # a run that ran short teaches nothing
     'learned ignored': ('    if (free < CM_LOW_MIN + learned)\n', '    if (free < CM_LOW_MIN)\n'),
     # what unpacks is handed on unchecked

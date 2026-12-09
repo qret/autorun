@@ -750,6 +750,48 @@ static void test_pace(void)
     cm_pace_init( &policy, t, 0 );
     for (i = 0; i < 50; i++, t += CM_SAMPLE_NS)
         assert( !cm_pace( &policy, (size_t)1200 << 20, (size_t)1200 << 20, 0, &feedback, t ) && !policy.budget );
+    /* Mewgenics' level, free above the mark by the pool's pages,
+     * the heap at 85 MB. The heap presses alone, every round, below a rush
+     * and with no thread made to help; on as arenas come back, until the
+     * heap is above CM_HEAP_OFF. */
+    {
+        unsigned long long saved = 0;
+        unsigned int working = 0;
+
+        cm_pace_init( &policy, t, 0 );
+        for (i = 0; i < 50; i++, t += CM_SAMPLE_NS)
+        {
+            cm_pace( &policy, (size_t)700 << 20, (size_t)85 << 20, saved += (unsigned long long)1 << 20, &feedback, t );
+            if (i >= 30 && policy.background && policy.budget) working++;
+        }
+        assert( working == 20 && policy.heap_u > 0 && policy.u <= CM_HEAP_U && !policy.rush && !policy.assist );
+        for (i = 0; i < 40; i++, t += CM_SAMPLE_NS)
+        {
+            size_t heap = ((size_t)85 + 2 * i) << 20;
+
+            cm_pace( &policy, (size_t)700 << 20, heap, saved += (unsigned long long)1 << 20, &feedback, t );
+            if (heap < CM_HEAP_OFF) assert( policy.background && policy.heap_u > 0 );
+        }
+        assert( !policy.background && !policy.budget && !policy.heap_u && !policy.heap_gave_up );
+        printf( "pace: the heap at 85 MB with 700 MB free presses until it is back above %zu MB\n", CM_HEAP_OFF >> 20 );
+
+        /* The heap no better while 128 MB is saved: holes in arenas in use,
+         * not arenas. Compression gives up for CM_HEAP_RETRY_NS, then tries again. */
+        cm_pace_init( &policy, t, 0 );
+        for (i = 0; i < 200 && !policy.heap_gave_up; i++, t += CM_SAMPLE_NS)
+            cm_pace( &policy, (size_t)700 << 20, (size_t)85 << 20, saved += (unsigned long long)1 << 20, &feedback, t );
+        assert( policy.heap_gave_up == 1 && !policy.heap_u && !policy.budget && i >= 128 && i < 140 );
+        for (i = 0; i < 200; i++, t += CM_SAMPLE_NS)
+        {
+            cm_pace( &policy, (size_t)700 << 20, (size_t)85 << 20, saved, &feedback, t );
+            if (i < 290) assert( !policy.heap_u );
+        }
+        for (i = 0; i < 120; i++, t += CM_SAMPLE_NS)
+            cm_pace( &policy, (size_t)700 << 20, (size_t)85 << 20, saved, &feedback, t );
+        assert( policy.heap_u > 0 && policy.background && policy.budget && policy.heap_gave_up == 1 );
+        printf( "pace: 128 MB saved with the heap no better: given up for %u s, then tried again\n",
+                (unsigned int)(CM_HEAP_RETRY_NS / CM_SECOND_NS) );
+    }
 
     /* The old numbers on the same trace: out of memory before 64 s whatever the data. */
     memset( &r, 0, sizeof(r) );
