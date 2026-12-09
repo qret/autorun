@@ -221,10 +221,11 @@ static void fex_exception_window_check( const void *dump )
         count = __atomic_add_fetch( &window_switches, 1, __ATOMIC_RELAXED );
         if (fex_window_sampled( count ))
         {
-            snprintf( line, sizeof(line), "[EXC] the fault's entry stopped for %llu us before its vector registers "
+            snprintf( line, sizeof(line), "[EXC] the fault's entry stopped for %llu.%llu us before its vector registers "
                       "were saved, pc=0x%llx: a switch there on a kernel before Atmosphere 1.12.2 gives v0-v7 and "
                       "v16-v31 back old (%u)",
-                      (unsigned long long)(ticks * 10 / 192), (unsigned long long)words[34], count );
+                      (unsigned long long)(ticks * 100 / 192 / 10), (unsigned long long)(ticks * 100 / 192 % 10),
+                      (unsigned long long)words[34], count );
             fex_window_trace( line );
         }
     }

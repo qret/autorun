@@ -316,7 +316,7 @@ static void check_slot( const char *how )
     save( dump, 0x324 );
     dump->padding = 200;
     entered( dump, 1 );
-    if (!strstr( trace, "[EXC] the fault's entry stopped for 10 us before its vector registers were saved, pc=0x7100001324" ) ||
+    if (!strstr( trace, "[EXC] the fault's entry stopped for 10.4 us before its vector registers were saved, pc=0x7100001324" ) ||
         !strstr( trace, "Atmosphere 1.12.2" ) || !resumed( dump ) || parked)
     {
         printf( "%s: a switch in the entry's window: line \"%s\" (parked %u)\n", how, trace, parked );
