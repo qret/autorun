@@ -54,7 +54,8 @@ static const struct game_profile *named( const char *name )
 int main(void)
 {
     const struct game_profile *witcher = named( "The Witcher" ), *dmc = named( "DmC: Devil May Cry" ),
-                              *styx = named( "Styx: Master of Shadows" ), *unity = named( "Unity on Mono" );
+                              *styx = named( "Styx: Master of Shadows" ), *unity = named( "Unity on Mono" ),
+                              *replaced = named( "Replaced" );
     char path[1024], *p;
     const char *tmp = getenv( "TMPDIR" );
 
@@ -120,6 +121,33 @@ int main(void)
     assert( !find( "Styx/Win64/StyxGame.exe" ) );
     assert( !find( "Styx/Binaries/Win64/witcher.exe" ) );
     assert( game_profile_fex_choice( styx, nx_fex_options + NX_FEX_TSO ) == 1 );
+
+    /* Replaced: Replaced.exe in the game's folder itself, beside
+     * Replaced_Data; an IL2CPP player, so not Unity on Mono either. */
+    folder( "Replaced" );
+    file( "Replaced/Replaced.exe" );
+    file( "Replaced/GameAssembly.dll" );
+    assert( !find( "Replaced/Replaced.exe" ) );
+    folder( "Replaced/Replaced_Data" );
+    assert( find( "Replaced/Replaced.exe" ) == replaced );
+    assert( find( "Replaced/REPLACED.EXE" ) == replaced );
+    snprintf( path, sizeof(path), "%s/Replaced\\Replaced.exe", root );
+    assert( game_profile_find( path ) == replaced );
+    assert( !find( "Replaced/Bin/Replaced.exe" ) );
+    assert( !find( "Replaced/Other.exe" ) );
+    assert( !find( "Replaced/xReplaced.exe" ) );
+    folder( "Replaced/Bin" );
+    assert( !find( "Replaced/Bin/Replaced.exe" ) );
+    /* A name that only ends in Replaced.exe, though <name less it>/Replaced_Data is there. */
+    folder( "Pre" );
+    folder( "Pre/x" );
+    folder( "Pre/x/Replaced_Data" );
+    assert( !find( "Pre/xReplaced.exe" ) );
+    /* Our DXVK 3.1.1 with the texture and chunk settings; FEX as Autorun has it. */
+    assert( !strcmp( replaced->dxvk_version, "3.1.1-autorun" ) );
+    assert( !strcmp( replaced->dxvk_conf, "d3d11.downscaleTextures = 1024\ndxvk.maxChunkSize = 32\n" ) );
+    assert( !replaced->box64 && !replaced->fex_option );
+    assert( game_profile_fex( replaced, 0, 1 ) );
 
     /* Unity on Mono: <game>.exe beside <game>_Data and Mono's runtime, as
      * BALDI and CloverPit are laid out; IL2CPP's players are left alone. */
@@ -235,15 +263,23 @@ int main(void)
         const struct game_profile *profile = game_profiles + i;
         int found = !profile->fex_option;
 
+        if (profile == replaced) assert( !profile->folders[0] );
+        else if (profile->program) assert( profile->folders[0] );
+
         assert( profile->name[0] && profile->why[0] );
-        assert( !profile->program || (profile->beside[0] && profile->folders[0]) );
+        assert( !profile->program || (profile->beside[0] && profile->folders) );
+        /* A DXVK of ours only, and its lines whole. */
+        assert( !profile->dxvk_version || (strlen( profile->dxvk_version ) > 8 &&
+                !strcmp( profile->dxvk_version + strlen( profile->dxvk_version ) - 8, "-autorun" )) );
+        assert( !profile->dxvk_conf || (profile->dxvk_version && profile->dxvk_conf[0] &&
+                profile->dxvk_conf[strlen( profile->dxvk_conf ) - 1] == '\n') );
         assert( profile->program || i == sizeof(game_profiles) / sizeof(game_profiles[0]) - 1 );
         for (int k = 0; k < NX_FEX_OPTION_COUNT && !found; k++)
             found = !strcmp( nx_fex_options[k].name, profile->fex_option ) &&
                     nx_fex_option_choice( nx_fex_options + k, profile->fex_value ) >= 0;
         assert( found );
     }
-    puts( "game profiles: The Witcher, DmC and Styx told by their folders, Unity on Mono by its runtime, "
-          "translator and FEX defaults passed" );
+    puts( "game profiles: The Witcher, DmC, Styx and Replaced told by their folders, Unity on Mono by its runtime, "
+          "translator, FEX and DXVK defaults passed" );
     return 0;
 }

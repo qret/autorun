@@ -7,7 +7,8 @@
  * the game's beside them, so another program of that name is left alone;
  * a Unity game on Mono by the runtime it carries (game_profile_unity_mono).
  * The launcher shows these defaults and the runtime takes them, writing a
- * [PROFILE] line for each. */
+ * [PROFILE] line for each. A profile's DXVK is the one exception: while it is
+ * tested it goes over the game's choice of DXVK version, said in the log. */
 
 #include <stdio.h>
 #include <string.h>
@@ -19,11 +20,19 @@ struct game_profile
 {
     const char *name;     /* the game, for the log */
     const char *program;  /* the program's file name, in any case; NULL for a Unity player on Mono */
-    const char *folders;  /* the folders it is in under the game's folder, '/' between them */
+    const char *folders;  /* the folders it is in under the game's folder, '/' between them; "" none */
     const char *beside;   /* a folder in the game's folder */
     int box64;            /* Box64 when no CPU translator is chosen for it */
     const char *fex_option, *fex_value;  /* a FEX option when the game's settings leave it out */
     const char *why;      /* for the log */
+    /* When the game's graphics go through DXVK (runtime.c, runtime_profile_dxvk):
+     * a version of the official DXVK in drive_c/dxvk{,64}/versions, one of
+     * our builds (LAUNCHER_DXVK_OWN_SUFFIX), taken over the game's choice if
+     * it is on the card, and lines for dxvk.conf, which go with it before the
+     * game's own dxvk.conf, so that one can still turn them off. NULL: the
+     * game's choice and nothing more. */
+    const char *dxvk_version;
+    const char *dxvk_conf;
 };
 
 static const struct game_profile game_profiles[] =
@@ -31,7 +40,7 @@ static const struct game_profile game_profiles[] =
     /* Box64 runs it; on FEX the guest's stack overflows as the opening video
      * ends. */
     { "The Witcher", "witcher.exe", "System", "Data", 1, NULL, NULL,
-      "the game's stack overflows on FEX after the opening video" },
+      "the game's stack overflows on FEX after the opening video", NULL, NULL },
     /* Its Unreal Engine 3 rendering thread reads through a null pointer
      * (exe+0x274b26) or calls a pure virtual function on the way to a level
      * with FEX_TSOENABLED=0, on our runtime and on Carafe's alike: every such
@@ -39,17 +48,26 @@ static const struct game_profile game_profiles[] =
      * for 3 to 25 minutes and another build once for 9. One earlier build
      * run with 1 fell before the logo; the game's settings can still say 0. */
     { "DmC: Devil May Cry", "DMC-DevilMayCry.exe", "Binaries/Win32", "DevilGame", 0,
-      "FEX_TSOENABLED", "1", "Unreal Engine 3's rendering thread needs x86 store order" },
+      "FEX_TSOENABLED", "1", "Unreal Engine 3's rendering thread needs x86 store order", NULL, NULL },
     /* The same engine's rendering thread reads through a null pointer, at
      * exe+0x402a9b, as the splash screen ends with FEX_TSOENABLED=0, and
      * loads its menu with 1. */
     { "Styx: Master of Shadows", "StyxGame.exe", "Binaries/Win64", "Engine", 0,
-      "FEX_TSOENABLED", "1", "Unreal Engine 3's rendering thread needs x86 store order" },
+      "FEX_TSOENABLED", "1", "Unreal Engine 3's rendering thread needs x86 store order", NULL, NULL },
+    /* Unity 6, IL2CPP, Direct3D 11, no quality settings. "New Game" ran out
+     * of memory on the console with about 3 GB taken, 1.1 GB of it Vulkan's
+     * The prologue's bundles hold some 270 MB of textures
+     * 1024 and larger that our DXVK 3.1.1 halves (d3d11.downscaleTextures),
+     * and its allocator then asks the driver for chunks of 32 MB at most
+     * instead of up to 256 MB (dxvk.maxChunkSize). */
+    { "Replaced", "Replaced.exe", "", "Replaced_Data", 0, NULL, NULL,
+      "its textures and DXVK's memory chunks did not fit the console's memory",
+      "3.1.1-autorun", "d3d11.downscaleTextures = 1024\ndxvk.maxChunkSize = 32\n" },
     /* Any Unity game whose scripts Mono compiles as it runs: with page
      * tracking FEX ran BALDI at 42-52 FPS instead of 3-7 and CloverPit at 28
      * instead of 1. Last, so a game's own profile wins. */
     { "Unity on Mono", NULL, NULL, NULL, 0, "FEX_SMCCHECKS", "mtrack",
-      "Mono's compiled code ran several times faster with page tracking" },
+      "Mono's compiled code ran several times faster with page tracking", NULL, NULL },
 };
 
 /* A file, not a folder, at <directory><name>. */
@@ -129,7 +147,9 @@ static inline const struct game_profile *game_profile_find( const char *target )
             if (game_profile_unity_mono( path )) return profile;
             continue;
         }
-        n = snprintf( suffix, sizeof(suffix), "/%s/%s", profile->folders, profile->program );
+        /* No folders: the program is in the game's folder itself. */
+        n = profile->folders[0] ? snprintf( suffix, sizeof(suffix), "/%s/%s", profile->folders, profile->program )
+                                : snprintf( suffix, sizeof(suffix), "/%s", profile->program );
         if (n < 0 || (size_t)n >= sizeof(suffix) || (size_t)n > length) continue;
         root = length - n;
         if (strcasecmp( path + root, suffix )) continue;

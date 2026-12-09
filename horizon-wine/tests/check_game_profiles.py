@@ -108,6 +108,33 @@ def runtime_checks(runtime, launcher, settings):
     assert 'option->default_choice' not in menu_body
     assert menu_body.count('fex_option_rows( rows, ids, ') == 2
     assert menu_body.count(', &kv, profile, ') == 2
+    # A profile's DXVK (runtime_profile_dxvk): taken only when that version
+    # is on the card, over the game's choice with a [PROFILE] line, its
+    # dxvk.conf lines after the launcher's and before the DXVK options of
+    # the game's settings and its own dxvk.conf, all before the version is
+    # resolved for the options and written to the file DXVK reads.
+    fn = runtime.index('static int runtime_profile_dxvk(')
+    body = runtime[fn:runtime.index('\n}\n', fn)]
+    installed = body.index('    if (!dxvk_release_installed( DXVK_SOURCE_OFFICIAL, RUNTIME_DIR, machine, profile->dxvk_version ))\n'
+                           '    {\n        log_line( "[PROFILE] %s: DXVK %s is not on the card;')
+    kept = body.index('        return 1;\n    }\n', installed)
+    over = body.index('        log_line( "[PROFILE] %s: DXVK %s over the game\'s choice, %s %s (%s)"', kept)
+    taken = body.index('    runtime_dxvk_source = DXVK_SOURCE_OFFICIAL;\n'
+                       '    snprintf( runtime_dxvk_version, sizeof(runtime_dxvk_version), "%s", profile->dxvk_version );\n', over)
+    lines = body.index('    if (!launcher_dxvk_config_add( conf, size, profile->dxvk_conf, strlen( profile->dxvk_conf ) )) return 0;\n',
+                       taken)
+    assert body.index('log_line( "[PROFILE] %s: dxvk.conf gets %s", profile->name, lines );', lines)
+    assert installed < kept < over < taken < lines
+    read = runtime.index('            memcpy( runtime_dxvk_version, settings.dxvk_version, sizeof(runtime_dxvk_version) );\n')
+    launcher_lines = runtime.index('                if (!launcher_dxvk_config( &settings, graphics.text, sizeof(graphics.text) ))\n', read)
+    profile = runtime.index('                    if (!runtime_profile_dxvk( game_profile_find( target ), machine,\n'
+                            '                                               graphics.text, sizeof(graphics.text) ))\n', launcher_lines)
+    resolve = runtime.index('                    dxvk_resolve_version( runtime_dxvk_source, RUNTIME_DIR, machine, runtime_dxvk_version, &selected );\n',
+                            profile)
+    options = runtime.index('dxvk_options_apply( &kv, runtime_dxvk_source, selected.version,', resolve)
+    game = runtime.index('                        strcpy( slash + 1, "dxvk.conf" );\n', options)
+    saved = runtime.index('launcher_kv_save( &graphics, WINE_USER_DIR "/AppData/Local/Autorun/dxvk.conf" )', game)
+    assert read < launcher_lines < profile < resolve < options < game < saved
 
 
 result = run('original', header)
@@ -146,6 +173,15 @@ mutants = {
     'Unity player\'s backslashes kept': ("path[i] = (target[i] == '\\\\') ? '/' : target[i];", 'path[i] = target[i];'),
     'Unity player any program': (
         '           game_profile_unity_mono( path );\n}', '           1;\n}'),
+    'Replaced in a folder of its own': ('"Replaced", "Replaced.exe", "", "Replaced_Data",',
+                                        '"Replaced", "Replaced.exe", "Bin", "Replaced_Data",'),
+    'Replaced without its data folder': ('"Replaced", "Replaced.exe", "", "Replaced_Data",',
+                                         '"Replaced", "Replaced.exe", "", "Data",'),
+    'Replaced with the release DXVK': ('"3.1.1-autorun", "d3d11.downscaleTextures', '"3.1.1", "d3d11.downscaleTextures'),
+    'Replaced textures kept': ('"d3d11.downscaleTextures = 1024\\n', '"d3d11.downscaleTextures = 0\\n'),
+    'Replaced chunks as DXVK has them': ('dxvk.maxChunkSize = 32\\n"', 'dxvk.maxChunkSize = 0\\n"'),
+    'no folders taken as any': (': snprintf( suffix, sizeof(suffix), "/%s", profile->program );',
+                                ': snprintf( suffix, sizeof(suffix), "%s", profile->program );'),
 }
 for name, (old, new) in mutants.items():
     assert header.count(old) == 1, name
@@ -172,6 +208,29 @@ source_mutants = {
     'FEX chosen written as nothing': (settings, 'settings',
         '!settings->cpu_chosen ? NULL : settings->fex ? "fex" : "box64"',
         'settings->fex ? NULL : "box64"'),
+    'a profile DXVK not on the card taken': (runtime, 'runtime',
+        '    if (!dxvk_release_installed( DXVK_SOURCE_OFFICIAL, RUNTIME_DIR, machine, profile->dxvk_version ))\n',
+        '    if (0)\n'),
+    'the game\'s DXVK kept silently': (runtime, 'runtime',
+        '        log_line( "[PROFILE] %s: DXVK %s over the game\'s choice, %s %s (%s)"',
+        '        log_line( "[PROFILE] %s: DXVK %s (%s %s, %s)"'),
+    'the profile\'s DXVK resolved too late': (runtime, 'runtime',
+        '                    if (!runtime_profile_dxvk( game_profile_find( target ), machine,\n'
+        '                                               graphics.text, sizeof(graphics.text) ))\n'
+        '                    {\n'
+        '                        log_line( "[DXVK] the game profile\'s settings exceed the configuration limit" );\n'
+        '                        return return_to_launcher();\n'
+        '                    }\n'
+        '                    dxvk_resolve_version( runtime_dxvk_source, RUNTIME_DIR, machine, runtime_dxvk_version, &selected );\n',
+        '                    dxvk_resolve_version( runtime_dxvk_source, RUNTIME_DIR, machine, runtime_dxvk_version, &selected );\n'
+        '                    if (!runtime_profile_dxvk( game_profile_find( target ), machine,\n'
+        '                                               graphics.text, sizeof(graphics.text) ))\n'
+        '                    {\n'
+        '                        log_line( "[DXVK] the game profile\'s settings exceed the configuration limit" );\n'
+        '                        return return_to_launcher();\n'
+        '                    }\n'),
+    'the profile\'s lines left out': (runtime, 'runtime',
+        '    if (!launcher_dxvk_config_add( conf, size, profile->dxvk_conf, strlen( profile->dxvk_conf ) )) return 0;\n', ''),
 }
 for name, (text, which, old, new) in source_mutants.items():
     assert text.count(old) == 1, name

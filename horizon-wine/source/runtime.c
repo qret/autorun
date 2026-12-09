@@ -2847,6 +2847,45 @@ static int runtime_folder_entries( const char *path )
     return count;
 }
 
+#ifdef WINE_NX_MESA_SWITCH
+/* A game's profile names a DXVK of ours and lines for dxvk.conf
+ * (games/profiles.h): the version goes over the one the game's settings
+ * choose, said in the log, but only when it is on the card for the program's
+ * machine, else the game keeps its own; the lines go with it, after the
+ * launcher's and before the game's own dxvk.conf, which can still turn them
+ * off, as later lines win. Returns 0 when the lines do not fit. */
+static int runtime_profile_dxvk( const struct game_profile *profile, USHORT machine, char *conf, size_t size )
+{
+    char lines[256];
+    size_t i;
+
+    if (!profile || !profile->dxvk_version) return 1;
+    if (!dxvk_release_installed( DXVK_SOURCE_OFFICIAL, RUNTIME_DIR, machine, profile->dxvk_version ))
+    {
+        log_line( "[PROFILE] %s: DXVK %s is not on the card; the game's DXVK and settings stay as they are",
+                  profile->name, profile->dxvk_version );
+        return 1;
+    }
+    if (runtime_dxvk_source != DXVK_SOURCE_OFFICIAL || strcmp( runtime_dxvk_version, profile->dxvk_version ))
+        log_line( "[PROFILE] %s: DXVK %s over the game's choice, %s %s (%s)", profile->name, profile->dxvk_version,
+                  runtime_dxvk_source == DXVK_SOURCE_SAREK ? "Sarek" :
+                  runtime_dxvk_source == DXVK_SOURCE_GPLASYNC ? "GPLAsync" : "DXVK",
+                  runtime_dxvk_version[0] ? runtime_dxvk_version : "newest", profile->why );
+    else
+        log_line( "[PROFILE] %s: DXVK %s, as the game's settings choose", profile->name, profile->dxvk_version );
+    runtime_dxvk_source = DXVK_SOURCE_OFFICIAL;
+    snprintf( runtime_dxvk_version, sizeof(runtime_dxvk_version), "%s", profile->dxvk_version );
+    if (!profile->dxvk_conf || !profile->dxvk_conf[0]) return 1;
+    if (!launcher_dxvk_config_add( conf, size, profile->dxvk_conf, strlen( profile->dxvk_conf ) )) return 0;
+    /* The lines on one line of the log. */
+    snprintf( lines, sizeof(lines), "%s", profile->dxvk_conf );
+    for (i = strlen( lines ); i && lines[i - 1] == '\n'; i--) lines[i - 1] = 0;
+    for (i = 0; lines[i]; i++) if (lines[i] == '\n') lines[i] = ';';
+    log_line( "[PROFILE] %s: dxvk.conf gets %s", profile->name, lines );
+    return 1;
+}
+#endif
+
 /* Whether DXVK finds its state cache, and if not, why: a game that compiles
  * its pipelines again stutters for its first minutes, and DXVK's own "No state
  * cache file found" leaves a fresh install, a first run and a cache removed by
@@ -7140,6 +7179,12 @@ int main( int argc, char **argv )
                     return return_to_launcher();
                 if (!runtime_target_machine( target, &machine ))
                 {
+                    if (!runtime_profile_dxvk( game_profile_find( target ), machine,
+                                               graphics.text, sizeof(graphics.text) ))
+                    {
+                        log_line( "[DXVK] the game profile's settings exceed the configuration limit" );
+                        return return_to_launcher();
+                    }
                     dxvk_resolve_version( runtime_dxvk_source, RUNTIME_DIR, machine, runtime_dxvk_version, &selected );
                     if (selected.installed && !dxvk_options_apply( &kv, runtime_dxvk_source, selected.version,
                                                                   graphics.text, sizeof(graphics.text) ))
