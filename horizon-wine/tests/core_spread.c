@@ -75,8 +75,8 @@ static void apply( struct world *w, const struct nx_spread_move *move )
     struct nx_spread_thread *t = &w->threads[move->thread];
 
     t->core = move->to;
-    if (move->kind == NX_SPREAD_OFF_CORE3) { t->helper = 0; t->spread = 1; t->spilled = 0; }
-    if (move->kind == NX_SPREAD_SPILL) { t->helper = 1; t->spread = 0; t->spilled = 1; }
+    if (move->kind == NX_SPREAD_OFF_CORE3) { t->helper = 0; t->spread = 1; t->spilled = 0; t->before = 0; }
+    if (move->kind == NX_SPREAD_SPILL) { t->helper = 1; t->spread = 0; t->spilled = 1; t->before = t->load; }
     if (move->kind == NX_SPREAD_BACK_CORE3) { t->helper = 1; t->spread = 0; }
     t->hold = NX_SPREAD_HOLD;
 }
@@ -500,7 +500,7 @@ static void spill( void )
     assert( round_of( &w, &state, &move ) == NX_SPREAD_NONE );
     assert( round_of( &w, &state, &move ) == NX_SPREAD_SPILL );
     assert( move.thread == 1 && move.from == 0 && move.to == 3 );
-    assert( w.threads[1].helper && w.threads[1].spilled && w.threads[1].core == 3 );
+    assert( w.threads[1].helper && w.threads[1].spilled && w.threads[1].core == 3 && w.threads[1].before == 400 );
     mafia2( &w, 400 );
     cores_of( &w, cores );
     nx_spread_describe( line, sizeof(line), &move, &w.threads[1], w.names[1], cores, 1 );
@@ -513,23 +513,41 @@ static void spill( void )
     mafia2( &w, 400 );
     w.threads[1].core = 3;
     w.threads[1].helper = w.threads[1].spilled = 1;
+    w.threads[1].before = 400;
     w.extra[0] = 945 - 538 - 400;
     w.threads[7].load = 100;
     memset( &state, 0, sizeof(state) );
     for (r = 0; r < 12; r++) assert( round_of( &w, &state, &move ) == NX_SPREAD_NONE );
-
-    /* The system fills core 3 (90%+): back to a core of 0-2 with room, never
-     * the main thread's; the line says it was spilled. */
+    /* Nor with core 3 92% busy, the mixer's 40% of it: it runs all it ran
+     * on cores 0-2 (a review: back and spilled again, round after
+     * round). */
     w.extra[3] = 520;
-    w.threads[7].load = 100;  /* the renderer eases off: core 2 has room */
+    for (r = 0; r < 12; r++) assert( round_of( &w, &state, &move ) == NX_SPREAD_NONE );
+
+    /* No idle on core 3, the system at 60% of it: the mixer still runs its
+     * 40%, so it stays. */
+    w.extra[3] = 600;
+    for (r = 0; r < 12; r++) assert( round_of( &w, &state, &move ) == NX_SPREAD_NONE );
+    /* Nor when it runs less there with idle left (core 3 94% busy): it
+     * wants less now, nothing takes it from it. */
+    w.extra[3] = 600;
+    w.threads[1].load = 340;
+    for (r = 0; r < 12; r++) assert( round_of( &w, &state, &move ) == NX_SPREAD_NONE );
+    w.threads[1].load = 400;
+
+    /* The system takes the rest of core 3, no idle left, and the mixer gets
+     * 30% there against its 40% before: back to a core of 0-2 with room,
+     * never the main thread's; the line says it was spilled. */
+    w.extra[3] = 700;
+    w.threads[1].load = 300;
     memset( &state, 0, sizeof(state) );
     assert( round_of( &w, &state, &move ) == NX_SPREAD_NONE );
     assert( round_of( &w, &state, &move ) == NX_SPREAD_OFF_CORE3 && move.thread == 1 && move.to == 2 );
-    assert( !w.threads[1].helper && !w.threads[1].spilled );
+    assert( !w.threads[1].helper && !w.threads[1].spilled && !w.threads[1].before );
     w.threads[1].spilled = 1;
     cores_of( &w, cores );
     nx_spread_describe( line, sizeof(line), &move, &w.threads[1], w.names[1], cores, 2 );
-    assert( strstr( line, "[BALANCE] spread 144w 3->2 40.0%: spilled, back at priority 63, core 3 " ) );
+    assert( strstr( line, "[BALANCE] spread 144w 3->2 30.0%: spilled, back at priority 63, core 3 " ) );
 
     /* Not while one of cores 0-2 has room (core 1 at 70%), not without core 3
      * (four-cores=0), not onto a core 3 that would keep less than its room. */
@@ -560,7 +578,8 @@ static void spill( void )
     memset( &state, 0, sizeof(state) );
     assert( round_of( &w, &state, &move ) == NX_SPREAD_NONE );
     assert( round_of( &w, &state, &move ) == NX_SPREAD_SPILL && move.thread == 1 );
-    w.extra[3] = 520;
+    w.extra[3] = 700;
+    w.threads[1].load = 300;
     w.threads[7].load = 100;
     for (r = 0; r < 12 && (kind = round_of( &w, &state, &move )) == NX_SPREAD_NONE; r++);
     assert( kind == NX_SPREAD_OFF_CORE3 && move.thread == 1 && w.threads[1].core == 2 && w.threads[1].spread );
@@ -591,8 +610,10 @@ static void spill( void )
     mafia2( &w, 400 );
     w.threads[1].core = 3;
     w.threads[1].helper = w.threads[1].spilled = 1;
+    w.threads[1].before = 400;
+    w.threads[1].load = 300;
     w.extra[0] = 900 - 538;
-    w.extra[3] = 950 - 400;
+    w.extra[3] = 1000 - 300;
     memset( &state, 0, sizeof(state) );
     assert( round_of( &w, &state, &move ) == NX_SPREAD_NONE );
     assert( round_of( &w, &state, &move ) == NX_SPREAD_OFF_CORE3 && move.thread == 1 && move.to == 1 );
@@ -604,6 +625,20 @@ static void spill( void )
     w.extra[1] = 908 - 106 - 77 - 54 - 31;
     w.extra[3] = 950 - 382;
     no_moves_for( &w, &state, 6 );
+
+    /* The system at 45% of core 3, the mixer wanting 50%
+     * and running all of it there (core 3 95% busy). It spills once and
+     * stays: before, 90% busy sent it back, core 3 emptied, and 2b spilled
+     * it again -- 12 moves in 80 rounds. */
+    mafia2( &w, 300 );
+    w.extra[3] = 450;
+    memset( &state, 0, sizeof(state) );
+    for (r = i = 0; r < 80; r++)
+    {
+        w.threads[1].load = w.threads[1].core == 3 ? 500 : 300;
+        i += round_of( &w, &state, &move ) != NX_SPREAD_NONE;
+    }
+    assert( i == 1 && w.threads[1].core == 3 );
 
     /* Nor is a graphics worker sent back to a core 3 the system has filled:
      * dxvk-cs off core 3, its core 1 at 98%, no room on cores 0-2, core 3 95%. */

@@ -81,6 +81,7 @@ struct nx_prof_thread
     int migratable;
     int spread;                 /* a graphics worker taken off core 3 (core_spread.h) */
     int spilled;                /* a busy thread put on core 3 while cores 0-2 were full (core_spread.h) */
+    unsigned int spill_load;    /* ... its load then: back from core 3 only when it gets less there */
     int main;                   /* the game's main thread: the first Wine thread registered */
     unsigned int spread_hold;   /* balancer rounds before it moves again */
     int boost;                  /* who sets its priority now (horizon_sync_lock.h) */
@@ -2224,6 +2225,7 @@ static void spread_round_locked( const unsigned int *loads, char *line, size_t s
         t->helper = thread->helper;
         t->spread = thread->spread;
         t->spilled = thread->spilled;
+        t->before = thread->spilled ? thread->spill_load : 0;
         t->fixed = thread->fixed || thread->migratable;
         t->main = thread->main;
         t->hold = thread->spread_hold;
@@ -2259,6 +2261,7 @@ static void spread_round_locked( const unsigned int *loads, char *line, size_t s
         {
             thread->spread = 0;
             thread->spilled = 1;
+            thread->spill_load = threads[move.thread].load;
         }
         break;
     default:

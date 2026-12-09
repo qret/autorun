@@ -47,7 +47,8 @@
  * spills onto core 3, at priority 63,
  * while every one of cores 0-2 is at least NX_SPREAD_SATURATED busy and core 3
  * keeps NX_SPREAD_ROOM after taking it; and it comes back to cores 0-2 once
- * the system fills core 3 (NX_SPREAD_CORE3_FULL), as a graphics worker does.
+ * it starves there: core 3 without idle (NX_SPREAD_STARVED) and the thread
+ * running less than it did when it spilled.
  */
 #ifndef WINE_NX_CORE_SPREAD_H
 #define WINE_NX_CORE_SPREAD_H
@@ -60,6 +61,7 @@
 #define NX_SPREAD_WAITED     300  /* a graphics worker this busy (thousandths) is waited on every frame */
 #define NX_SPREAD_CORE3_FULL 900  /* core 3 this busy: the system takes what the worker would run */
 #define NX_SPREAD_LIGHT      100  /* ... and a worker from this load leaves then */
+#define NX_SPREAD_STARVED    980  /* core 3 this busy: no idle left, a spilled thread may be starving */
 #define NX_SPREAD_ROOM       200  /* idle a core keeps after taking a thread */
 #define NX_SPREAD_FULL       950  /* a core this busy has no room left */
 #define NX_SPREAD_BUSY       50   /* a thread from 5% of a core counts as busy when neighbours are counted */
@@ -86,6 +88,7 @@ struct nx_spread_thread
     int helper;         /* on core 3 at priority 63 */
     int spread;         /* taken off core 3 by these rules */
     int spilled;        /* put on core 3 by NX_SPREAD_SPILL, not a graphics worker */
+    unsigned int before; /* a spilled thread's load when it spilled, or 0 */
     int fixed;          /* its cores chosen by the program, or a shader worker's */
     int main;           /* the game's main thread, the first Wine thread */
     unsigned int hold;  /* rounds before it may move again */
@@ -254,20 +257,30 @@ static inline enum nx_spread_kind nx_spread_want_shared( const struct nx_spread_
      * leaves too little of core 3, to the roomiest of cores 0-2 but the main
      * thread's: the heaviest such worker first. A thread spilled onto core 3
      * -- any of the program's threads there that is not a graphics worker --
-     * goes back the same way, but only once core 3 is full; and then to the
-     * least busy of cores 0-2 if none has room. At priority 63 under the
-     * system it gets what a full core 3 leaves, under a tenth of a core, and
-     * FMOD's mixer in Mafia II needed 42-66% of one: starved, the sound
-     * would crackle. On cores 0-2 at 59 it shares a core by turns of 10 ms,
-     * as it did before it spilled; with core 3 full rule 2b, which wants room
-     * there, does not spill it again. */
+     * goes back the same way, but only when it starves there: core 3 left no
+     * idle (NX_SPREAD_STARVED) and it runs less than it did on cores 0-2 when
+     * it spilled. Then to the least busy of cores 0-2 if none has room. At
+     * priority 63 under the system it gets what a full core 3 leaves, under
+     * a tenth of a core, and FMOD's mixer in Mafia II needed 42-66% of
+     * one: starved, the sound would crackle. On cores 0-2 at 59 it shares a
+     * core by turns of 10 ms, as it did before it spilled.
+     *
+     * Not merely once core 3 is 90% busy: the spilled thread makes much of
+     * that itself. A review had the system at 45% of core 3 and the
+     * mixer at 50%: core 3 95% busy, the mixer back, core 3 empty, spilled
+     * again 7 rounds on -- 12 moves in 80 rounds for a thread that ran all
+     * it wanted there. */
     for (i = 0; four && i < count; i++)
     {
         const struct nx_spread_thread *t = &threads[i];
         int waited, full = cores[NX_SPREAD_CORE3].known && cores[NX_SPREAD_CORE3].busy >= NX_SPREAD_CORE3_FULL;
+        int starved = cores[NX_SPREAD_CORE3].known && cores[NX_SPREAD_CORE3].busy >= NX_SPREAD_STARVED;
 
         if (!t->helper || t->core != NX_SPREAD_CORE3 || !nx_spread_movable( t )) continue;
-        waited = t->graphics ? t->load >= NX_SPREAD_WAITED || (full && t->load >= NX_SPREAD_LIGHT) : full;
+        /* One with no load from before (left there unmarked) comes back once
+         * core 3 has no idle. */
+        waited = t->graphics ? t->load >= NX_SPREAD_WAITED || (full && t->load >= NX_SPREAD_LIGHT)
+                             : starved && (!t->before || t->load < t->before);
         if (!waited) continue;
         if ((to = nx_spread_roomiest( cores, -1, led, t->load )) < 0 &&
             (t->graphics || (to = nx_spread_least( cores, led )) < 0)) continue;

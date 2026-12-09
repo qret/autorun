@@ -103,7 +103,14 @@ header_mutants = {
                                             '((to = nx_spread_least( cores, led )) < 0)'),
     'back onto the main thread\'s core': ('if ((led & (1u << c)) || !cores[c].known) continue;\n        if (best < 0 ||',
                                           'if ((0 & led) || !cores[c].known) continue;\n        if (best < 0 ||'),
-    'a spilled thread back before core 3 is full': (' : full;\n', ' : 1;\n'),
+    'a spilled thread back before core 3 is full': (': starved && (!t->before || t->load < t->before);', ': starved || 1;'),
+    # Back only when starving, or the mixer swings.
+    'a spilled thread back once core 3 is 90% busy': (': starved && (!t->before || t->load < t->before);',
+                                                      ': full || (0 && starved);'),
+    'back while it runs all it ran': (': starved && (!t->before || t->load < t->before);', ': starved;'),
+    'one left unmarked never back': (': starved && (!t->before || t->load < t->before);',
+                                     ': starved && t->load < t->before;'),
+    'starving at 90%': ('busy >= NX_SPREAD_STARVED;', 'busy >= NX_SPREAD_CORE3_FULL;'),
     'core 3 full not seen': ('full = cores[NX_SPREAD_CORE3].known && cores[NX_SPREAD_CORE3].busy >= NX_SPREAD_CORE3_FULL',
                              'full = cores[NX_SPREAD_CORE3].known && cores[NX_SPREAD_CORE3].busy >= 1001'),
     'core 3 used without four-cores': ('    for (i = 0; four && i < count; i++)', '    for (i = 0; i < count; i++)'),
@@ -501,13 +508,19 @@ int main(int argc, char **argv)
         assert(moves() == 1);
         assert(logged("[BALANCE] spill 144w 0->3 30.0%"));
         assert(h_mask[1] == 8 && h_prio[1] == 63 && registry[1].helper && registry[1].spilled && !registry[1].spread);
+        assert(registry[1].spill_load == 300);
         assert(h_mask[3] == 2 && h_mask[0] == 1);
         /* Still full: it stays, nothing else goes. */
         for (r = 0; r < NX_SPREAD_HOLD + 4; r++) round_of(950, 900, 920, 500);
         assert(moves() == 1 && h_mask[1] == 8);
-        /* Core 3 full, core 2 has room: back, at priority 59. */
+        /* Core 3 without idle, core 2 has room, but the mixer runs its 30%
+         * there as on core 0: it stays. */
         load[2] = 400;
-        for (r = 0; r < 6 && moves() == 1; r++) round_of(650, 900, 400, 950);
+        for (r = 0; r < 6; r++) round_of(650, 900, 400, 1000);
+        assert(moves() == 1 && h_mask[1] == 8);
+        /* It gets 15% there: back, at priority 59. */
+        load[1] = 150;
+        for (r = 0; r < 6 && moves() == 1; r++) round_of(650, 900, 400, 1000);
         assert(moves() == 2);
         assert(logged("[BALANCE] spread 144w 3->2"));
         assert(logged("spilled, back"));
@@ -593,6 +606,9 @@ profile_mutants = {
     'the mark kept after coming back': ('            thread->spread = 1;\n            thread->spilled = 0;\n',
                                         '            thread->spread = 1;\n'),
     'the balancer not told of a spill': ('        t->spilled = thread->spilled;\n', ''),
+    'the load at the spill not kept': ('            thread->spill_load = threads[move.thread].load;\n', ''),
+    'the balancer not told the load at the spill': (
+        '        t->before = thread->spilled ? thread->spill_load : 0;\n', ''),
 }
 for name, (old, new) in profile_mutants.items():
     assert profile.count(old) == 1, name
