@@ -1,0 +1,204 @@
+#!/usr/bin/env python3
+"""Our DXVK 3.1.1 patch (patches/dxvk-3.1.1, tools/build-dxvk.sh): smaller
+copies of large static textures (d3d11.downscaleTextures) and a limit on
+the memory allocator's chunks (dxvk.maxChunkSize), with Autorun's summary
+line in the log.
+
+The pure part of the downscaling, src/d3d11/d3d11_downscale.{h,cpp} as the
+patch adds them, is built on the host with tests/dxvk_downscale.cpp and run:
+which textures are picked, the box filter and sRGB, how the application's
+mips and regions map to the smaller texture, the byte counts. Mutants of it
+must fail the test. The rest of the patch, the device, context and allocator
+code that needs DXVK's build, is read from the patch: each hook must be
+there, and mutants of the patch text must fail these checks too.
+
+The scratch folders are left in a new temporary directory, named at the end."""
+from pathlib import Path
+import os
+import re
+import subprocess
+import tempfile
+
+root = Path(__file__).resolve().parents[2]
+hw = root / 'horizon-wine'
+patches = sorted((hw / 'patches/dxvk-3.1.1').glob('*.patch'))
+assert patches, 'no DXVK 3.1.1 patches'
+patch = ''.join(p.read_text(encoding='utf-8') for p in patches)
+test = (hw / 'tests/dxvk_downscale.cpp').read_text(encoding='utf-8')
+cxx = os.environ.get('WINE_NX_HOST_CXX', 'clang++')
+work = Path(tempfile.mkdtemp(prefix='dxvk-downscale-'))
+
+
+def new_files(text):
+    """The files the patch creates, path to content."""
+    files = {}
+    for block in re.split(r'(?m)^diff --git ', text)[1:]:
+        path = re.match(r'a/(\S+) b/', block).group(1)
+        if '\nnew file mode ' not in block.split('@@', 1)[0]:
+            continue
+        body = block.split('\n@@', 1)[1].split('\n', 1)[1]
+        files[path] = ''.join(line[1:] + '\n' for line in body.split('\n') if line.startswith('+'))
+    return files
+
+
+def added(text, path):
+    """The lines the patch adds to one file, as one text."""
+    for block in re.split(r'(?m)^diff --git ', text)[1:]:
+        if block.startswith(f'a/{path} '):
+            return ''.join(line[1:] + '\n' for line in block.split('\n')
+                           if line.startswith('+') and not line.startswith('+++'))
+    raise AssertionError(f'the patch does not change {path}')
+
+
+def run(name, header, source):
+    tree = work / name
+    tree.mkdir(parents=True)
+    (tree / 'd3d11_downscale.h').write_text(header)
+    (tree / 'd3d11_downscale.cpp').write_text(source)
+    (tree / 'dxvk_downscale.cpp').write_text(test)
+    build = subprocess.run([cxx, '-std=c++17', '-Wall', '-Wextra', '-Werror', '-O1', '-g',
+                            '-fsanitize=address,undefined', '-fno-sanitize-recover=all', f'-I{tree}',
+                            str(tree / 'dxvk_downscale.cpp'), str(tree / 'd3d11_downscale.cpp'),
+                            '-o', str(tree / 'test')], capture_output=True, text=True)
+    if build.returncode:
+        return build
+    env = dict(os.environ, ASAN_OPTIONS='detect_leaks=0')
+    return subprocess.run([str(tree / 'test')], env=env, capture_output=True, text=True, timeout=120)
+
+
+def patch_checks(text):
+    files = new_files(text)
+    assert {'src/d3d11/d3d11_downscale.h', 'src/d3d11/d3d11_downscale.cpp',
+            'src/dxvk/dxvk_autorun_stats.h', 'src/dxvk/dxvk_autorun_stats.cpp'} <= set(files), sorted(files)
+    assert "  'd3d11_downscale.cpp',\n" in added(text, 'src/d3d11/meson.build')
+    assert "  'dxvk_autorun_stats.cpp',\n" in added(text, 'src/dxvk/meson.build')
+    # The options, read from dxvk.conf.
+    assert 'config.getOption<int32_t>("d3d11.downscaleTextures", 0)' in added(text, 'src/d3d11/d3d11_options.cpp')
+    assert 'config.getOption<int32_t> ("dxvk.maxChunkSize",' in added(text, 'src/dxvk/dxvk_options.cpp')
+    # Texture creation: only with the option, the state kept, the smaller
+    # data uploaded, the savings counted; the plain integers checked
+    # against D3D11's values.
+    device = added(text, 'src/d3d11/d3d11_device.cpp')
+    assert 'if (unlikely(m_d3d11Options.downscaleTextures)) {\n' \
+           '      initialData = DownscaleTexture2D(m_d3d11Options.downscaleTextures,' in device
+    assert 'D3D11DownscaleMode mode = D3D11SelectDownscale(info, Threshold);' in device
+    assert '      pDesc->MipLevels -= 1u;\n      return pInitialData + 1u;' in device
+    assert 'pDesc->Width  /= 2u;\n    pDesc->Height /= 2u;' in device
+    assert '        common->SetDownscale(downscale);' in device
+    assert 'DxvkAutorunStats::textureDownscaled(before - after);' in device
+    assert '      m_initializer->InitTexture(texture->GetCommonTexture(), initialData);' in device
+    assert device.count('static_assert(d3d11_downscale::') == 9
+    # Views of a texture that lost mip 0 shift their mips.
+    assert '            if (*mostDetailed)\n              *mostDetailed -= 1u;\n' \
+           '            else if (*mipLevels != UINT(-1) && *mipLevels > 1u)\n              *mipLevels -= 1u;' in device
+    # Later writes go through the translation, each counted.
+    context = added(text, 'src/d3d11/d3d11_context.cpp')
+    assert 'if (unlikely(textureResource->IsDownscaled())) {\n        UpdateDownscaledTexture(' in context
+    assert 'if (unlikely(dstTexture->IsDownscaled() || srcTexture->IsDownscaled())) {\n' \
+           '        bool handled = CopyDownscaledSubresource(' in context
+    assert 'if (unlikely(dstTexture->IsDownscaled() || srcTexture->IsDownscaled())) {\n' \
+           '        CopyDownscaledResource(dstTexture, srcTexture);' in context
+    assert context.count('DxvkAutorunStats::textureWrite(handled);') == 3
+    assert '     || dstMip.scale != srcMip.scale)\n      return false;' in context
+    assert 'D3D11DownscaleBox2x2(pSrcData, SrcRowPitch, data.data(), pitch, w, h,' in context
+    assert 'if (!s_downscaledWriteLogged[uint32_t(Kind)].exchange(true))' in context
+    # The allocator: the limit a power of two from the smallest chunk, on
+    # both pools and on the host-visible device-local path, which otherwise
+    # takes chunks of up to 256 MB.
+    memory = added(text, 'src/dxvk/dxvk_memory.cpp')
+    assert '      m_maxChunkSize = DxvkMemoryPool::MinChunkSize;\n\n' \
+           '      while (m_maxChunkSize < DxvkMemoryPool::MaxChunkSize && 2u * m_maxChunkSize <= limit)\n' \
+           '        m_maxChunkSize *= 2u;' in memory
+    assert 'type.devicePool.maxChunkSize = std::min(type.devicePool.maxChunkSize, m_maxChunkSize);' in memory
+    assert 'type.mappedPool.maxChunkSize = std::min(type.mappedPool.maxChunkSize, m_maxChunkSize);' in memory
+    assert '          if (m_maxChunkSize)\n            maxChunkSize = std::min(maxChunkSize, m_maxChunkSize);' in memory
+    # Its numbers: counted with each device memory object, the line at each
+    # 64 MB more and when the device goes.
+    assert '    m_memoryObjects[type.index] += 1u;\n' in memory and 'reportAutorunMemory();' in memory
+    assert memory.count('m_memoryObjects[type.index] -= 1u;') + \
+        memory.count('m_memoryObjects[allocation->m_type->index] -= 1u;') == 2
+    assert '    if (allocated < m_nextMemoryReport)\n      return;' in memory
+    assert 'DxvkAutorunStats::log("device destroyed", &summary);' in memory
+    stats = files['src/dxvk/dxvk_autorun_stats.cpp']
+    assert 'constexpr static uint64_t ReportStep = 64ull << 20;' in files['src/dxvk/dxvk_autorun_stats.h']
+    assert 'DxvkAutorunStats::log("exit", nullptr);' in stats
+    assert 'allocator->getAutorunSummary(std::string(reason) != "exit")' in stats
+    assert 'if (s_nextReport.compare_exchange_weak(next, (saved / ReportStep + 1u) * ReportStep)) {' in stats
+    return files
+
+
+files = patch_checks(patch)
+header, source = files['src/d3d11/d3d11_downscale.h'], files['src/d3d11/d3d11_downscale.cpp']
+result = run('original', header, source)
+print(result.stdout, end='')
+assert result.returncode == 0, result.stdout + result.stderr
+
+mutants = {
+    'off when 0 ignored': ('    if (!threshold)\n      return D3D11DownscaleMode::None;\n', ''),
+    'arrays taken': ('if (info.arraySize != 1u || ', 'if ('),
+    'multisampled taken': ('info.sampleCount != 1u\n', 'false\n'),
+    'dynamic taken': ('(info.usage != UsageImmutable && info.usage != UsageDefault)', '(info.usage == 3u)'),
+    'default left out': ('(info.usage != UsageImmutable && info.usage != UsageDefault)', '(info.usage != UsageImmutable)'),
+    'no initial data taken': ('     || !info.hasInitialData\n', ''),
+    'render targets taken': ('info.bindFlags != BindShaderResource', '!(info.bindFlags & BindShaderResource)'),
+    'CPU access taken': ('     || info.cpuAccessFlags || info.miscFlags)', '     || info.miscFlags)'),
+    'misc flags taken': ('     || info.cpuAccessFlags || info.miscFlags)', '     || info.cpuAccessFlags)'),
+    'one side enough': ('if (info.width < threshold || info.height < threshold', 'if (info.width < threshold'),
+    'odd sides taken': ('     || !IsEven(info.width) || !IsEven(info.height))', ')'),
+    'single mip any format': ('if (info.mipLevels == 1u && D3D11DownscaleFilterable(info.format))', 'if (info.mipLevels == 1u)'),
+    'BGRX left out': ('      case FormatB8G8R8X8Unorm:\n', ''),
+    'sRGB as UNORM': ('    const SrgbTables* tables = srgb ? &GetSrgbTables() : nullptr;',
+                      '    const SrgbTables* tables = nullptr; (void)srgb;'),
+    'alpha as sRGB': ('if (tables && c < 3u) {', 'if (tables) {'),
+    'no rounding': ('dst[4u * x + c] = uint8_t((sum + 2u) >> 2);', 'dst[4u * x + c] = uint8_t(sum >> 2);'),
+    'source pitch ignored': ('auto row1 = row0 + srcPitch;', 'auto row1 = row0 + 8u * dstWidth;'),
+    'destination pitch ignored': ('+ size_t(y) * dstPitch;', '+ size_t(y) * 4u * dstWidth;'),
+    'sRGB in 8 bits': ('toLinear[i] = uint16_t(std::lround(l * 65535.0));', 'toLinear[i] = uint16_t(std::lround(l * 255.0) * 257);'),
+    'mip 0 mapped to mip 0 unscaled': ('D3D11DownscaleMip { 0u, 2u }', 'D3D11DownscaleMip { 0u, 1u }'),
+    'mips not shifted': ('D3D11DownscaleMip { appMip - 1u, 1u }', 'D3D11DownscaleMip { appMip, 1u }'),
+    'mip past the end taken': ('        if (appMip >= state.mipLevels)\n          return false;\n', ''),
+    'box mip 1 taken': ('        if (appMip)\n          return false;\n\n        *result = { 0u, 2u };',
+                        '        *result = { 0u, 2u };'),
+    'odd region halved': ('!IsEven(*x0) || !IsEven(*y0) || !IsEven(*x1) || !IsEven(*y1)', 'false'),
+    'blocks not checked': ('    if (nx0 % blockWidth || ny0 % blockHeight\n', '    if (false\n'),
+    'block end at the edge refused': ('(nx1 % blockWidth && nx1 != mipWidth)', '(nx1 % blockWidth)'),
+    'region past the mip taken': ('|| nx1 > mipWidth || ny1 > mipHeight)', ')'),
+    'blocks rounded down': ('((w + blockWidth - 1u) / blockWidth)', '(w / blockWidth)'),
+}
+for name, (old, new) in mutants.items():
+    assert source.count(old) == 1, name
+    result = run(name.replace(' ', '-'), header, source.replace(old, new))
+    assert result.returncode != 0, f'mutant survived: {name}'
+    print(f'mutant fails as it should: {name}')
+
+patch_mutants = {
+    'option not read': ('config.getOption<int32_t>("d3d11.downscaleTextures", 0)', 'config.getOption<int32_t>("d3d11.other", 0)'),
+    'chunk option not read': ('config.getOption<int32_t> ("dxvk.maxChunkSize",', 'config.getOption<int32_t> ("dxvk.other",'),
+    'downscaled always': ('if (unlikely(m_d3d11Options.downscaleTextures)) {', 'if (true) {'),
+    'mip 0 data uploaded': ('      return pInitialData + 1u;', '      return pInitialData;'),
+    'state not kept': ('        common->SetDownscale(downscale);\n', ''),
+    'original data uploaded': ('      m_initializer->InitTexture(texture->GetCommonTexture(), initialData);',
+                               '      m_initializer->InitTexture(texture->GetCommonTexture(), pInitialData);'),
+    'views not shifted': ('              *mostDetailed -= 1u;\n', ''),
+    'updates not translated': ('        UpdateDownscaledTexture(textureResource,', '        context->UpdateTexture(textureResource,'),
+    'copies of other scale': ('     || dstMip.scale != srcMip.scale)\n      return false;', '     )\n      return false;'),
+    'dropped writes logged each time': ('if (!s_downscaledWriteLogged[uint32_t(Kind)].exchange(true))', 'if (true)'),
+    'limit not a power of two': ('2u * m_maxChunkSize <= limit', 'm_maxChunkSize <= limit'),
+    'host-visible device-local unlimited': ('          if (m_maxChunkSize)\n            maxChunkSize = std::min(maxChunkSize, m_maxChunkSize);', ''),
+    'device pool unlimited': ('type.devicePool.maxChunkSize = std::min(type.devicePool.maxChunkSize, m_maxChunkSize);', ''),
+    'objects not counted': ('    m_memoryObjects[type.index] += 1u;\n', ''),
+    'memory line every allocation': ('    if (allocated < m_nextMemoryReport)\n      return;', ''),
+    'no line at exit': ('DxvkAutorunStats::log("exit", nullptr);', ''),
+    'exit waits for the lock': ('allocator->getAutorunSummary(std::string(reason) != "exit")', 'allocator->getAutorunSummary(true)'),
+}
+for name, (old, new) in patch_mutants.items():
+    # The lines are added ones: in the patch each starts with '+'.
+    old, new = old.replace('\n', '\n+'), new.replace('\n', '\n+')
+    assert patch.count(old) >= 1, name
+    try:
+        patch_checks(patch.replace(old, new))
+    except AssertionError:
+        print(f'mutant fails as it should: {name}')
+    else:
+        raise AssertionError(f'mutant survived: {name}')
+print(f'dxvk downscale check passed; scratch in {work}')

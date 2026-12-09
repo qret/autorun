@@ -180,6 +180,7 @@ job 'python3 "$root/horizon-wine/tests/check_frame_metrics.py"'
 job 'python3 "$root/horizon-wine/tests/check_d3dkmt_resources.py"'
 job 'python3 "$root/horizon-wine/tests/check_package_amd64.py"'
 job 'python3 "$root/horizon-wine/tests/check_dxvk_sarek_package.py"'
+job 'TMPDIR="$build" python3 "$root/horizon-wine/tests/check_dxvk_downscale.py"'
 job 'if [ -f "$root/horizon-wine/vendor/dxvk/src/dxvk/dxvk_device_info.cpp" ]; then python3 "$root/horizon-wine/tests/check_dxvk_requirements.py"; fi'
 
 export root build flags

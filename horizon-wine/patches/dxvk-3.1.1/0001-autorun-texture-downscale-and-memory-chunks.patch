@@ -1,0 +1,1501 @@
+Autorun: smaller copies of large static textures, a limit on memory chunks
+
+d3d11.downscaleTextures = N (0 off): a Texture2D with one layer, one
+sample, immutable or default usage with initial data, sampled only, no
+CPU access and no misc flags, both sides at least N and even, is created
+at half its size. Mipmapped ones lose mip 0 (mips 1..n-1 become the
+chain), single-mip RGBA8/BGRA8/BGRX8 ones are box-filtered 2x2, sRGB in
+linear light. GetDesc reports the smaller texture. Shader resource views
+shift their mips; UpdateSubresource, CopySubresourceRegion and
+CopyResource are translated to the smaller texture where texels match
+(halved regions filtered or copied at the same scale), otherwise dropped
+and the first of each kind logged with its parameters.
+
+dxvk.maxChunkSize = MB (0 as upstream): the largest chunk the memory
+allocator asks the driver for, rounded down to a power of two from 4 to
+256 MB, for every memory type, also on the host-visible device-local
+path that otherwise takes chunks of up to 256 MB. Resources too large
+for such a chunk get a dedicated allocation, as upstream does for
+resources too large for the default chunks.
+
+One summary line, "Autorun memory (...)", with the textures downscaled,
+the memory saved, later writes handled and dropped, and per kind of
+memory (device-local, host-visible) what was taken from the driver, what
+resources use, the memory objects (chunks and dedicated) and the largest
+one: each time the savings or the memory taken grow by 64 MB, when the
+device is destroyed and when the DLL is unloaded.
+
+Applied by horizon-wine/tools/build-dxvk.sh on v3.1.1 (b1a1c99a); the
+build logs its version as v3.1.1-autorun.
+
+diff --git a/src/d3d11/d3d11_context.cpp b/src/d3d11/d3d11_context.cpp
+index 487bcf58..0c0f1081 100644
+--- a/src/d3d11/d3d11_context.cpp
++++ b/src/d3d11/d3d11_context.cpp
+@@ -1,4 +1,7 @@
+ #include <algorithm>
++#include <atomic>
++
++#include "../dxvk/dxvk_autorun_stats.h"
+ 
+ #include "d3d11_context.h"
+ #include "d3d11_context_def.h"
+@@ -6,6 +9,70 @@
+ 
+ namespace dxvk {
+ 
++  namespace {
++
++    // A write to a downscaled texture that could not be translated is
++    // dropped; the first of each kind is logged with what it asked for.
++    enum class DownscaledWrite : uint32_t {
++      Update, CopyRegion, CopyResource, Count
++    };
++
++    std::atomic<bool> s_downscaledWriteLogged[uint32_t(DownscaledWrite::Count)] = { };
++
++    void LogDroppedDownscaledWrite(DownscaledWrite Kind, const std::string& Message) {
++      if (!s_downscaledWriteLogged[uint32_t(Kind)].exchange(true))
++        Logger::warn(str::format("D3D11: downscaled texture: ", Message, " (dropped; only the first is logged)"));
++    }
++
++    std::string DownscaleStateString(const D3D11DownscaleState& State) {
++      if (State.mode == D3D11DownscaleMode::None)
++        return "full size";
++
++      return str::format(State.width, "x", State.height, " with ", State.mipLevels,
++        State.mode == D3D11DownscaleMode::DropMip ? " mips, mip 0 dropped" : " mip, box filtered");
++    }
++
++    std::string BoxString(const D3D11_BOX* pBox) {
++      if (!pBox)
++        return "whole";
++
++      return str::format("(", pBox->left, ",", pBox->top, ",", pBox->front, ")-(",
++        pBox->right, ",", pBox->bottom, ",", pBox->back, ")");
++    }
++
++    // The mip, or for a full-size texture the subresource, that holds
++    // what the application calls Subresource, and at what scale.
++    bool MapDownscaledSubresource(
++            D3D11CommonTexture*         pTexture,
++            UINT                        Subresource,
++            D3D11DownscaleMip*          pResult) {
++      if (!pTexture->IsDownscaled()) {
++        *pResult = { Subresource, 1u };
++        return Subresource < pTexture->CountSubresources();
++      }
++
++      // One array layer: the subresource is the mip.
++      return D3D11DownscaleMapMip(pTexture->GetDownscale(), Subresource, pResult);
++    }
++
++    // The size of a subresource as the application sees it.
++    VkExtent3D AppSubresourceExtent(
++            D3D11CommonTexture*         pTexture,
++            UINT                        Subresource) {
++      if (!pTexture->IsDownscaled()) {
++        auto formatInfo = lookupFormatInfo(pTexture->GetPackedFormat());
++        auto layers = pTexture->GetSubresourceFromIndex(formatInfo->aspectMask, Subresource);
++        return pTexture->MipLevelExtent(layers.mipLevel);
++      }
++
++      const auto& state = pTexture->GetDownscale();
++      return VkExtent3D {
++        std::max(state.width  >> Subresource, 1u),
++        std::max(state.height >> Subresource, 1u), 1u };
++    }
++
++  }
++
+   template<typename ContextType>
+   D3D11CommonContext<ContextType>::D3D11CommonContext(
+           D3D11Device*            pParent,
+@@ -314,6 +381,21 @@ namespace dxvk {
+       auto dstTexture = GetCommonTexture(pDstResource);
+       auto srcTexture = GetCommonTexture(pSrcResource);
+ 
++      if (unlikely(dstTexture->IsDownscaled() || srcTexture->IsDownscaled())) {
++        bool handled = CopyDownscaledSubresource(dstTexture, DstSubresource, DstX, DstY, DstZ,
++          srcTexture, SrcSubresource, pSrcBox);
++
++        if (!handled) {
++          LogDroppedDownscaledWrite(DownscaledWrite::CopyRegion, str::format("CopySubresourceRegion to ",
++            DownscaleStateString(dstTexture->GetDownscale()), " subresource ", DstSubresource,
++            " at (", DstX, ",", DstY, ",", DstZ, ") from ", DownscaleStateString(srcTexture->GetDownscale()),
++            " subresource ", SrcSubresource, " box ", BoxString(pSrcBox)));
++        }
++
++        DxvkAutorunStats::textureWrite(handled);
++        return;
++      }
++
+       if (DstSubresource >= dstTexture->CountSubresources()
+        || SrcSubresource >= srcTexture->CountSubresources())
+         return;
+@@ -377,6 +459,11 @@ namespace dxvk {
+       auto dstTexture = GetCommonTexture(pDstResource);
+       auto srcTexture = GetCommonTexture(pSrcResource);
+ 
++      if (unlikely(dstTexture->IsDownscaled() || srcTexture->IsDownscaled())) {
++        CopyDownscaledResource(dstTexture, srcTexture);
++        return;
++      }
++
+       auto dstDesc = dstTexture->Desc();
+       auto srcDesc = srcTexture->Desc();
+ 
+@@ -4456,6 +4543,173 @@ namespace dxvk {
+   }
+ 
+ 
++  template<typename ContextType>
++  bool D3D11CommonContext<ContextType>::CopyDownscaledSubresource(
++          D3D11CommonTexture*               pDstTexture,
++          UINT                              DstSubresource,
++          UINT                              DstX,
++          UINT                              DstY,
++          UINT                              DstZ,
++          D3D11CommonTexture*               pSrcTexture,
++          UINT                              SrcSubresource,
++    const D3D11_BOX*                        pSrcBox) {
++    // Both sides in the application's terms first, then each scaled
++    // to the texture that exists. Texels only match if both sides are
++    // at the same scale: a full-size mip and a halved one cannot be
++    // copied into each other without filtering on the GPU.
++    D3D11DownscaleMip dstMip, srcMip;
++
++    if (!MapDownscaledSubresource(pDstTexture, DstSubresource, &dstMip)
++     || !MapDownscaledSubresource(pSrcTexture, SrcSubresource, &srcMip)
++     || dstMip.scale != srcMip.scale)
++      return false;
++
++    VkExtent3D srcAppExtent = AppSubresourceExtent(pSrcTexture, SrcSubresource);
++    VkExtent3D dstAppExtent = AppSubresourceExtent(pDstTexture, DstSubresource);
++
++    uint32_t sx0 = 0u, sy0 = 0u, sz0 = 0u;
++    uint32_t sx1 = srcAppExtent.width, sy1 = srcAppExtent.height, sz1 = srcAppExtent.depth;
++
++    if (pSrcBox) {
++      sx0 = pSrcBox->left;  sy0 = pSrcBox->top;    sz0 = pSrcBox->front;
++      sx1 = pSrcBox->right; sy1 = pSrcBox->bottom; sz1 = pSrcBox->back;
++    }
++
++    if (sx0 >= sx1 || sy0 >= sy1 || sz0 >= sz1
++     || DstX >= dstAppExtent.width || DstY >= dstAppExtent.height)
++      return false;
++
++    // What reaches past the destination is cut off, as D3D11 does.
++    uint32_t dx0 = DstX, dy0 = DstY;
++    uint32_t dx1 = std::min(DstX + (sx1 - sx0), dstAppExtent.width);
++    uint32_t dy1 = std::min(DstY + (sy1 - sy0), dstAppExtent.height);
++    sx1 = sx0 + (dx1 - dx0);
++    sy1 = sy0 + (dy1 - dy0);
++
++    auto dstFormatInfo = lookupFormatInfo(pDstTexture->GetPackedFormat());
++    auto srcFormatInfo = lookupFormatInfo(pSrcTexture->GetPackedFormat());
++
++    auto dstLayers = vk::makeSubresourceLayers(pDstTexture->GetSubresourceFromIndex(dstFormatInfo->aspectMask, dstMip.mip));
++    auto srcLayers = vk::makeSubresourceLayers(pSrcTexture->GetSubresourceFromIndex(srcFormatInfo->aspectMask, srcMip.mip));
++
++    VkExtent3D dstExtent = pDstTexture->MipLevelExtent(dstLayers.mipLevel);
++    VkExtent3D srcExtent = pSrcTexture->MipLevelExtent(srcLayers.mipLevel);
++
++    if (!D3D11DownscaleRegion(srcMip.scale, srcFormatInfo->blockSize.width, srcFormatInfo->blockSize.height,
++          srcExtent.width, srcExtent.height, &sx0, &sy0, &sx1, &sy1)
++     || !D3D11DownscaleRegion(dstMip.scale, dstFormatInfo->blockSize.width, dstFormatInfo->blockSize.height,
++          dstExtent.width, dstExtent.height, &dx0, &dy0, &dx1, &dy1))
++      return false;
++
++    CopyImage(
++      pDstTexture, &dstLayers, VkOffset3D { int32_t(dx0), int32_t(dy0), int32_t(DstZ) },
++      pSrcTexture, &srcLayers, VkOffset3D { int32_t(sx0), int32_t(sy0), int32_t(sz0) },
++      VkExtent3D { sx1 - sx0, sy1 - sy0, sz1 - sz0 });
++    return true;
++  }
++
++
++  template<typename ContextType>
++  void D3D11CommonContext<ContextType>::CopyDownscaledResource(
++          D3D11CommonTexture*               pDstTexture,
++          D3D11CommonTexture*               pSrcTexture) {
++    // D3D11 copies whole resources of the same description; compare
++    // the descriptions the application gave, then copy mip by mip.
++    auto appMips = [] (D3D11CommonTexture* pTexture) {
++      return pTexture->IsDownscaled() ? pTexture->GetDownscale().mipLevels : pTexture->Desc()->MipLevels;
++    };
++
++    uint32_t mips = appMips(pDstTexture);
++    bool handled = mips == appMips(pSrcTexture)
++      && pDstTexture->Desc()->ArraySize == 1u
++      && pSrcTexture->Desc()->ArraySize == 1u;
++
++    for (uint32_t i = 0; handled && i < mips; i++) {
++      // A dropped mip 0 lives on only as the smaller mip 1, which the
++      // next step fills from the source's mip 1.
++      if (!i && pDstTexture->GetDownscale().mode == D3D11DownscaleMode::DropMip
++       && !pSrcTexture->IsDownscaled())
++        continue;
++
++      handled = CopyDownscaledSubresource(pDstTexture, i, 0, 0, 0, pSrcTexture, i, nullptr);
++    }
++
++    if (!handled) {
++      LogDroppedDownscaledWrite(DownscaledWrite::CopyResource, str::format("CopyResource to ",
++        DownscaleStateString(pDstTexture->GetDownscale()), " (", pDstTexture->Desc()->ArraySize, " layers, ",
++        appMips(pDstTexture), " mips) from ", DownscaleStateString(pSrcTexture->GetDownscale()),
++        " (", pSrcTexture->Desc()->ArraySize, " layers, ", appMips(pSrcTexture), " mips)"));
++    }
++
++    DxvkAutorunStats::textureWrite(handled);
++  }
++
++
++  template<typename ContextType>
++  void D3D11CommonContext<ContextType>::UpdateDownscaledTexture(
++          D3D11CommonTexture*               pDstTexture,
++          UINT                              DstSubresource,
++    const D3D11_BOX*                        pDstBox,
++    const void*                             pSrcData,
++          UINT                              SrcRowPitch,
++          UINT                              SrcDepthPitch) {
++    auto context = static_cast<ContextType*>(this);
++
++    // An empty box is no write at all.
++    if (pDstBox && (pDstBox->left >= pDstBox->right
++                 || pDstBox->top >= pDstBox->bottom
++                 || pDstBox->front >= pDstBox->back))
++      return;
++
++    const auto& state = pDstTexture->GetDownscale();
++    auto format = pDstTexture->Desc()->Format;
++    auto formatInfo = lookupFormatInfo(pDstTexture->GetPackedFormat());
++
++    D3D11DownscaleMip mip;
++    bool handled = pSrcData && D3D11DownscaleMapMip(state, DstSubresource, &mip);
++
++    if (handled && mip.scale == 1u) {
++      // A mip that kept its size: only its index changed.
++      context->UpdateTexture(pDstTexture, mip.mip, pDstBox, pSrcData, SrcRowPitch, SrcDepthPitch);
++    } else if (handled) {
++      // Texels of a halved mip: filter them as the texture was.
++      VkExtent3D appExtent = AppSubresourceExtent(pDstTexture, DstSubresource);
++      VkExtent3D extent = pDstTexture->MipLevelExtent(mip.mip);
++
++      uint32_t x0 = 0u, y0 = 0u, x1 = appExtent.width, y1 = appExtent.height;
++
++      if (pDstBox) {
++        x0 = pDstBox->left;  y0 = pDstBox->top;
++        x1 = pDstBox->right; y1 = pDstBox->bottom;
++      }
++
++      handled = D3D11DownscaleFilterable(uint32_t(format))
++        && x1 <= appExtent.width && y1 <= appExtent.height
++        && D3D11DownscaleRegion(2u, formatInfo->blockSize.width, formatInfo->blockSize.height,
++             extent.width, extent.height, &x0, &y0, &x1, &y1);
++
++      if (handled) {
++        uint32_t w = x1 - x0, h = y1 - y0, pitch = 4u * w;
++        std::vector<uint8_t> data(size_t(pitch) * h);
++
++        D3D11DownscaleBox2x2(pSrcData, SrcRowPitch, data.data(), pitch, w, h,
++          D3D11DownscaleIsSrgb(uint32_t(format)));
++
++        D3D11_BOX box = { x0, y0, 0u, x1, y1, 1u };
++        context->UpdateTexture(pDstTexture, mip.mip, &box, data.data(), pitch, pitch * h);
++      }
++    }
++
++    if (!handled) {
++      LogDroppedDownscaledWrite(DownscaledWrite::Update, str::format("UpdateSubresource to ",
++        DownscaleStateString(state), ", format ", format, ", subresource ", DstSubresource,
++        ", box ", BoxString(pDstBox), ", row pitch ", SrcRowPitch));
++    }
++
++    DxvkAutorunStats::textureWrite(handled);
++  }
++
++
+   template<typename ContextType>
+   void D3D11CommonContext<ContextType>::CopyTiledResourceData(
+           ID3D11Resource*                   pResource,
+@@ -5822,6 +6076,12 @@ namespace dxvk {
+     } else {
+       D3D11CommonTexture* textureResource = GetCommonTexture(pDstResource);
+ 
++      if (unlikely(textureResource->IsDownscaled())) {
++        UpdateDownscaledTexture(textureResource,
++          DstSubresource, pDstBox, pSrcData, SrcRowPitch, SrcDepthPitch);
++        return;
++      }
++
+       context->UpdateTexture(textureResource,
+         DstSubresource, pDstBox, pSrcData, SrcRowPitch, SrcDepthPitch);
+     }
+diff --git a/src/d3d11/d3d11_context.h b/src/d3d11/d3d11_context.h
+index 666ae132..6002af24 100644
+--- a/src/d3d11/d3d11_context.h
++++ b/src/d3d11/d3d11_context.h
+@@ -958,6 +958,28 @@ namespace dxvk {
+             VkOffset3D                        SrcOffset,
+             VkExtent3D                        SrcExtent);
+ 
++    bool CopyDownscaledSubresource(
++            D3D11CommonTexture*               pDstTexture,
++            UINT                              DstSubresource,
++            UINT                              DstX,
++            UINT                              DstY,
++            UINT                              DstZ,
++            D3D11CommonTexture*               pSrcTexture,
++            UINT                              SrcSubresource,
++      const D3D11_BOX*                        pSrcBox);
++
++    void CopyDownscaledResource(
++            D3D11CommonTexture*               pDstTexture,
++            D3D11CommonTexture*               pSrcTexture);
++
++    void UpdateDownscaledTexture(
++            D3D11CommonTexture*               pDstTexture,
++            UINT                              DstSubresource,
++      const D3D11_BOX*                        pDstBox,
++      const void*                             pSrcData,
++            UINT                              SrcRowPitch,
++            UINT                              SrcDepthPitch);
++
+     void CopyTiledResourceData(
+             ID3D11Resource*                   pResource,
+       const D3D11_TILED_RESOURCE_COORDINATE*  pRegionCoordinate,
+diff --git a/src/d3d11/d3d11_device.cpp b/src/d3d11/d3d11_device.cpp
+index 97df7a07..9199312b 100644
+--- a/src/d3d11/d3d11_device.cpp
++++ b/src/d3d11/d3d11_device.cpp
+@@ -10,10 +10,12 @@
+ #include "../dxgi/dxgi_swapchain.h"
+ 
+ #include "../dxvk/dxvk_adapter.h"
++#include "../dxvk/dxvk_autorun_stats.h"
+ #include "../dxvk/dxvk_instance.h"
+ 
+ #include "d3d11_buffer.h"
+ #include "d3d11_class_linkage.h"
++#include "d3d11_downscale.h"
+ #include "d3d11_context_def.h"
+ #include "d3d11_context_imm.h"
+ #include "d3d11_device.h"
+@@ -37,6 +39,77 @@ namespace dxvk {
+   
+   constexpr uint32_t D3D11DXGIDevice::DefaultFrameLatency;
+ 
++  // d3d11_downscale.h works on plain integers; they must be D3D11's own.
++  static_assert(d3d11_downscale::UsageDefault        == uint32_t(D3D11_USAGE_DEFAULT));
++  static_assert(d3d11_downscale::UsageImmutable      == uint32_t(D3D11_USAGE_IMMUTABLE));
++  static_assert(d3d11_downscale::BindShaderResource  == uint32_t(D3D11_BIND_SHADER_RESOURCE));
++  static_assert(d3d11_downscale::FormatR8G8B8A8Unorm == uint32_t(DXGI_FORMAT_R8G8B8A8_UNORM));
++  static_assert(d3d11_downscale::FormatR8G8B8A8Srgb  == uint32_t(DXGI_FORMAT_R8G8B8A8_UNORM_SRGB));
++  static_assert(d3d11_downscale::FormatB8G8R8A8Unorm == uint32_t(DXGI_FORMAT_B8G8R8A8_UNORM));
++  static_assert(d3d11_downscale::FormatB8G8R8X8Unorm == uint32_t(DXGI_FORMAT_B8G8R8X8_UNORM));
++  static_assert(d3d11_downscale::FormatB8G8R8A8Srgb  == uint32_t(DXGI_FORMAT_B8G8R8A8_UNORM_SRGB));
++  static_assert(d3d11_downscale::FormatB8G8R8X8Srgb  == uint32_t(DXGI_FORMAT_B8G8R8X8_UNORM_SRGB));
++
++  /**
++   * \brief Halves a new 2D texture if d3d11.downscaleTextures picks it
++   *
++   * Changes the description to the smaller texture's and returns the
++   * initial data to create it with: the application's from mip 1 on
++   * when mip 0 is dropped, else the filtered copy in \c pStorage.
++   */
++  static const D3D11_SUBRESOURCE_DATA* DownscaleTexture2D(
++          uint32_t                    Threshold,
++          D3D11_COMMON_TEXTURE_DESC*  pDesc,
++    const D3D11_SUBRESOURCE_DATA*     pInitialData,
++          D3D11DownscaleState*        pState,
++          std::vector<uint8_t>*       pStorage,
++          D3D11_SUBRESOURCE_DATA*     pFiltered) {
++    D3D11DownscaleTextureInfo info;
++    info.width          = pDesc->Width;
++    info.height         = pDesc->Height;
++    info.mipLevels      = pDesc->MipLevels;
++    info.arraySize      = pDesc->ArraySize;
++    info.sampleCount    = pDesc->SampleDesc.Count;
++    info.usage          = uint32_t(pDesc->Usage);
++    info.bindFlags      = pDesc->BindFlags;
++    info.cpuAccessFlags = pDesc->CPUAccessFlags;
++    info.miscFlags      = pDesc->MiscFlags;
++    info.format         = uint32_t(pDesc->Format);
++    info.hasInitialData = pInitialData && pInitialData->pSysMem;
++
++    D3D11DownscaleMode mode = D3D11SelectDownscale(info, Threshold);
++
++    if (mode == D3D11DownscaleMode::None)
++      return pInitialData;
++
++    pState->mode      = mode;
++    pState->width     = pDesc->Width;
++    pState->height    = pDesc->Height;
++    pState->mipLevels = pDesc->MipLevels;
++
++    pDesc->Width  /= 2u;
++    pDesc->Height /= 2u;
++
++    if (mode == D3D11DownscaleMode::DropMip) {
++      // One array layer: the subresources are the mips in order,
++      // and mip 1 of the application's is exactly half of mip 0.
++      pDesc->MipLevels -= 1u;
++      return pInitialData + 1u;
++    }
++
++    uint32_t pitch = pDesc->Width * 4u;
++    pStorage->resize(size_t(pitch) * pDesc->Height);
++
++    D3D11DownscaleBox2x2(pInitialData->pSysMem, pInitialData->SysMemPitch,
++      pStorage->data(), pitch, pDesc->Width, pDesc->Height,
++      D3D11DownscaleIsSrgb(uint32_t(pDesc->Format)));
++
++    pFiltered->pSysMem          = pStorage->data();
++    pFiltered->SysMemPitch      = pitch;
++    pFiltered->SysMemSlicePitch = pitch * pDesc->Height;
++    return pFiltered;
++  }
++
+ 
+ 
+   D3D11Device::D3D11Device(
+@@ -239,10 +312,42 @@ namespace dxvk {
+     
+     if (!ppTexture2D)
+       return S_FALSE;
+-    
++
++    D3D11DownscaleState downscale;
++    D3D11_SUBRESOURCE_DATA filtered = { };
++    std::vector<uint8_t> storage;
++
++    const D3D11_SUBRESOURCE_DATA* initialData = pInitialData;
++
++    if (unlikely(m_d3d11Options.downscaleTextures)) {
++      initialData = DownscaleTexture2D(m_d3d11Options.downscaleTextures,
++        &desc, pInitialData, &downscale, &storage, &filtered);
++    }
++
+     try {
+       Com<D3D11Texture2D> texture = new D3D11Texture2D(this, &desc, nullptr, nullptr);
+-      m_initializer->InitTexture(texture->GetCommonTexture(), pInitialData);
++
++      if (unlikely(downscale.mode != D3D11DownscaleMode::None)) {
++        D3D11CommonTexture* common = texture->GetCommonTexture();
++        common->SetDownscale(downscale);
++
++        auto formatInfo = lookupFormatInfo(common->GetPackedFormat());
++        uint64_t before = D3D11DownscaleTextureBytes(downscale.width, downscale.height, downscale.mipLevels,
++          formatInfo->blockSize.width, formatInfo->blockSize.height, formatInfo->elementSize);
++        uint64_t after = D3D11DownscaleTextureBytes(desc.Width, desc.Height, desc.MipLevels,
++          formatInfo->blockSize.width, formatInfo->blockSize.height, formatInfo->elementSize);
++
++        if (!DxvkAutorunStats::hasTextures()) {
++          Logger::info(str::format("D3D11: d3d11.downscaleTextures = ", m_d3d11Options.downscaleTextures,
++            ": first texture ", downscale.width, "x", downscale.height, ", ", downscale.mipLevels,
++            " mips, format ", desc.Format, " -> ", desc.Width, "x", desc.Height, ", ", desc.MipLevels,
++            downscale.mode == D3D11DownscaleMode::DropMip ? " mips (mip 0 dropped)" : " mip (box filter)"));
++        }
++
++        DxvkAutorunStats::textureDownscaled(before - after);
++      }
++
++      m_initializer->InitTexture(texture->GetCommonTexture(), initialData);
+       *ppTexture2D = texture.ref();
+       return S_OK;
+     } catch (const DxvkError& e) {
+@@ -397,7 +502,34 @@ namespace dxvk {
+         return E_INVALIDARG;
+     } else {
+       desc = *pDesc;
+-      
++
++      // A view of a texture that lost mip 0 names the application's
++      // mips: shift them, so a view from mip 0 starts at the smaller
++      // copy of it and the view never reaches past the last mip.
++      if (resourceDesc.Dim == D3D11_RESOURCE_DIMENSION_TEXTURE2D) {
++        auto texture = GetCommonTexture(pResource);
++
++        if (unlikely(texture && texture->GetDownscale().mode == D3D11DownscaleMode::DropMip)) {
++          UINT* mostDetailed = nullptr;
++          UINT* mipLevels = nullptr;
++
++          if (desc.ViewDimension == D3D11_SRV_DIMENSION_TEXTURE2D) {
++            mostDetailed = &desc.Texture2D.MostDetailedMip;
++            mipLevels = &desc.Texture2D.MipLevels;
++          } else if (desc.ViewDimension == D3D11_SRV_DIMENSION_TEXTURE2DARRAY) {
++            mostDetailed = &desc.Texture2DArray.MostDetailedMip;
++            mipLevels = &desc.Texture2DArray.MipLevels;
++          }
++
++          if (mostDetailed) {
++            if (*mostDetailed)
++              *mostDetailed -= 1u;
++            else if (*mipLevels != UINT(-1) && *mipLevels > 1u)
++              *mipLevels -= 1u;
++          }
++        }
++      }
++
+       if (FAILED(D3D11ShaderResourceView::NormalizeDesc(pResource, &desc)))
+         return E_INVALIDARG;
+     }
+diff --git a/src/d3d11/d3d11_downscale.cpp b/src/d3d11/d3d11_downscale.cpp
+new file mode 100644
+index 00000000..1f69277f
+--- /dev/null
++++ b/src/d3d11/d3d11_downscale.cpp
+@@ -0,0 +1,221 @@
++#include <algorithm>
++#include <cmath>
++#include <cstring>
++
++#include "d3d11_downscale.h"
++
++namespace dxvk {
++
++  namespace {
++
++    // sRGB values to linear light in 16 bits and back. 16 bits keep the
++    // darkest steps apart (sRGB 1 is linear 20/65535), so decoding and
++    // encoding again gives every sRGB value back unchanged.
++    struct SrgbTables {
++      uint16_t toLinear[256];
++      uint8_t  toSrgb[65536];
++
++      SrgbTables() {
++        for (uint32_t i = 0; i < 256u; i++) {
++          double c = double(i) / 255.0;
++          double l = c <= 0.04045 ? c / 12.92 : std::pow((c + 0.055) / 1.055, 2.4);
++          toLinear[i] = uint16_t(std::lround(l * 65535.0));
++        }
++
++        for (uint32_t i = 0; i < 65536u; i++) {
++          double l = double(i) / 65535.0;
++          double c = l <= 0.0031308 ? l * 12.92 : 1.055 * std::pow(l, 1.0 / 2.4) - 0.055;
++          toSrgb[i] = uint8_t(std::lround(std::fmin(std::fmax(c, 0.0), 1.0) * 255.0));
++        }
++      }
++    };
++
++    const SrgbTables& GetSrgbTables() {
++      static const SrgbTables s_tables;
++      return s_tables;
++    }
++
++    bool IsEven(uint32_t value) {
++      return !(value & 1u);
++    }
++
++  }
++
++
++  bool D3D11DownscaleFilterable(uint32_t format) {
++    using namespace d3d11_downscale;
++
++    switch (format) {
++      case FormatR8G8B8A8Unorm:
++      case FormatR8G8B8A8Srgb:
++      case FormatB8G8R8A8Unorm:
++      case FormatB8G8R8X8Unorm:
++      case FormatB8G8R8A8Srgb:
++      case FormatB8G8R8X8Srgb:
++        return true;
++
++      default:
++        return false;
++    }
++  }
++
++
++  bool D3D11DownscaleIsSrgb(uint32_t format) {
++    using namespace d3d11_downscale;
++
++    return format == FormatR8G8B8A8Srgb
++        || format == FormatB8G8R8A8Srgb
++        || format == FormatB8G8R8X8Srgb;
++  }
++
++
++  D3D11DownscaleMode D3D11SelectDownscale(
++    const D3D11DownscaleTextureInfo&  info,
++          uint32_t                    threshold) {
++    using namespace d3d11_downscale;
++
++    if (!threshold)
++      return D3D11DownscaleMode::None;
++
++    // Anything the application may write to, read back, render to or
++    // share keeps its size: only data uploaded once and sampled qualifies.
++    if (info.arraySize != 1u || info.sampleCount != 1u
++     || (info.usage != UsageImmutable && info.usage != UsageDefault)
++     || !info.hasInitialData
++     || info.bindFlags != BindShaderResource
++     || info.cpuAccessFlags || info.miscFlags)
++      return D3D11DownscaleMode::None;
++
++    if (info.width < threshold || info.height < threshold
++     || !IsEven(info.width) || !IsEven(info.height))
++      return D3D11DownscaleMode::None;
++
++    if (info.mipLevels > 1u)
++      return D3D11DownscaleMode::DropMip;
++
++    if (info.mipLevels == 1u && D3D11DownscaleFilterable(info.format))
++      return D3D11DownscaleMode::Box2x2;
++
++    return D3D11DownscaleMode::None;
++  }
++
++
++  void D3D11DownscaleBox2x2(
++    const void*                       pSrc,
++          size_t                      srcPitch,
++          void*                       pDst,
++          size_t                      dstPitch,
++          uint32_t                    dstWidth,
++          uint32_t                    dstHeight,
++          bool                        srgb) {
++    const SrgbTables* tables = srgb ? &GetSrgbTables() : nullptr;
++
++    for (uint32_t y = 0; y < dstHeight; y++) {
++      auto row0 = reinterpret_cast<const uint8_t*>(pSrc) + size_t(2u * y) * srcPitch;
++      auto row1 = row0 + srcPitch;
++      auto dst  = reinterpret_cast<uint8_t*>(pDst) + size_t(y) * dstPitch;
++
++      for (uint32_t x = 0; x < dstWidth; x++) {
++        const uint8_t* a = row0 + 8u * x;
++        const uint8_t* b = row1 + 8u * x;
++
++        for (uint32_t c = 0; c < 4u; c++) {
++          if (tables && c < 3u) {
++            uint32_t sum = uint32_t(tables->toLinear[a[c]]) + tables->toLinear[a[c + 4u]]
++                         + tables->toLinear[b[c]] + tables->toLinear[b[c + 4u]];
++            dst[4u * x + c] = tables->toSrgb[(sum + 2u) >> 2];
++          } else {
++            uint32_t sum = uint32_t(a[c]) + a[c + 4u] + b[c] + b[c + 4u];
++            dst[4u * x + c] = uint8_t((sum + 2u) >> 2);
++          }
++        }
++      }
++    }
++  }
++
++
++  bool D3D11DownscaleMapMip(
++    const D3D11DownscaleState&        state,
++          uint32_t                    appMip,
++          D3D11DownscaleMip*          result) {
++    switch (state.mode) {
++      case D3D11DownscaleMode::None:
++        // Not downscaled: the caller checks the range itself.
++        *result = { appMip, 1u };
++        return true;
++
++      case D3D11DownscaleMode::DropMip:
++        if (appMip >= state.mipLevels)
++          return false;
++
++        // Mip 0 is gone; its texels exist only at half size, as mip 0
++        // of the smaller chain, which was the application's mip 1.
++        *result = appMip ? D3D11DownscaleMip { appMip - 1u, 1u } : D3D11DownscaleMip { 0u, 2u };
++        return true;
++
++      case D3D11DownscaleMode::Box2x2:
++        if (appMip)
++          return false;
++
++        *result = { 0u, 2u };
++        return true;
++    }
++
++    return false;
++  }
++
++
++  bool D3D11DownscaleRegion(
++          uint32_t                    scale,
++          uint32_t                    blockWidth,
++          uint32_t                    blockHeight,
++          uint32_t                    mipWidth,
++          uint32_t                    mipHeight,
++          uint32_t*                   x0,
++          uint32_t*                   y0,
++          uint32_t*                   x1,
++          uint32_t*                   y1) {
++    if (scale == 1u)
++      return true;
++
++    if (scale != 2u || !IsEven(*x0) || !IsEven(*y0) || !IsEven(*x1) || !IsEven(*y1))
++      return false;
++
++    uint32_t nx0 = *x0 / 2u, ny0 = *y0 / 2u;
++    uint32_t nx1 = *x1 / 2u, ny1 = *y1 / 2u;
++
++    if (nx0 >= nx1 || ny0 >= ny1 || nx1 > mipWidth || ny1 > mipHeight)
++      return false;
++
++    if (nx0 % blockWidth || ny0 % blockHeight
++     || (nx1 % blockWidth && nx1 != mipWidth)
++     || (ny1 % blockHeight && ny1 != mipHeight))
++      return false;
++
++    *x0 = nx0; *y0 = ny0;
++    *x1 = nx1; *y1 = ny1;
++    return true;
++  }
++
++
++  uint64_t D3D11DownscaleTextureBytes(
++          uint32_t                    width,
++          uint32_t                    height,
++          uint32_t                    mipLevels,
++          uint32_t                    blockWidth,
++          uint32_t                    blockHeight,
++          uint32_t                    blockBytes) {
++    uint64_t bytes = 0u;
++
++    for (uint32_t mip = 0; mip < mipLevels; mip++) {
++      uint64_t w = std::max(width  >> mip, 1u);
++      uint64_t h = std::max(height >> mip, 1u);
++
++      bytes += ((w + blockWidth - 1u) / blockWidth)
++             * ((h + blockHeight - 1u) / blockHeight) * blockBytes;
++    }
++
++    return bytes;
++  }
++
++}
+diff --git a/src/d3d11/d3d11_downscale.h b/src/d3d11/d3d11_downscale.h
+new file mode 100644
+index 00000000..78cb89af
+--- /dev/null
++++ b/src/d3d11/d3d11_downscale.h
+@@ -0,0 +1,167 @@
++#pragma once
++
++#include <cstddef>
++#include <cstdint>
++
++// Smaller copies of large static textures (d3d11.downscaleTextures).
++// Everything here works on plain integers and memory so that it builds
++// and can be tested without Windows or Vulkan headers; the device and
++// context code feeds it the D3D11 values, which d3d11_device.cpp checks
++// against the constants below.
++
++namespace dxvk {
++
++  /**
++   * \brief How a texture is made smaller when it is created
++   */
++  enum class D3D11DownscaleMode : uint32_t {
++    None    = 0, ///< Kept as the application created it
++    DropMip = 1, ///< Mip 0 dropped, mips 1..n-1 become mips 0..n-2
++    Box2x2  = 2, ///< Single mip filtered to half its width and height
++  };
++
++  namespace d3d11_downscale {
++    constexpr uint32_t UsageDefault        = 0u;   // D3D11_USAGE_DEFAULT
++    constexpr uint32_t UsageImmutable      = 1u;   // D3D11_USAGE_IMMUTABLE
++    constexpr uint32_t BindShaderResource  = 0x8u; // D3D11_BIND_SHADER_RESOURCE
++
++    constexpr uint32_t FormatR8G8B8A8Unorm = 28u;  // DXGI_FORMAT_R8G8B8A8_UNORM
++    constexpr uint32_t FormatR8G8B8A8Srgb  = 29u;  // DXGI_FORMAT_R8G8B8A8_UNORM_SRGB
++    constexpr uint32_t FormatB8G8R8A8Unorm = 87u;  // DXGI_FORMAT_B8G8R8A8_UNORM
++    constexpr uint32_t FormatB8G8R8X8Unorm = 88u;  // DXGI_FORMAT_B8G8R8X8_UNORM
++    constexpr uint32_t FormatB8G8R8A8Srgb  = 91u;  // DXGI_FORMAT_B8G8R8A8_UNORM_SRGB
++    constexpr uint32_t FormatB8G8R8X8Srgb  = 93u;  // DXGI_FORMAT_B8G8R8X8_UNORM_SRGB
++  }
++
++  /**
++   * \brief What the decision to downscale a texture depends on
++   *
++   * \c mipLevels is the normalized count, never 0.
++   */
++  struct D3D11DownscaleTextureInfo {
++    uint32_t width          = 0u;
++    uint32_t height         = 0u;
++    uint32_t mipLevels      = 0u;
++    uint32_t arraySize      = 0u;
++    uint32_t sampleCount    = 0u;
++    uint32_t usage          = 0u;
++    uint32_t bindFlags      = 0u;
++    uint32_t cpuAccessFlags = 0u;
++    uint32_t miscFlags      = 0u;
++    uint32_t format         = 0u;
++    bool     hasInitialData = false;
++  };
++
++  /**
++   * \brief What a downscaled texture was created as
++   *
++   * Kept with the texture so that later writes in the application's
++   * terms can be translated to the smaller texture.
++   */
++  struct D3D11DownscaleState {
++    D3D11DownscaleMode mode          = D3D11DownscaleMode::None;
++    uint32_t           width         = 0u; ///< Width the application asked for
++    uint32_t           height        = 0u; ///< Height the application asked for
++    uint32_t           mipLevels     = 0u; ///< Mip count the application asked for
++  };
++
++  /**
++   * \brief Where a mip of the application's texture lives
++   */
++  struct D3D11DownscaleMip {
++    uint32_t mip;   ///< Mip level of the texture that exists
++    uint32_t scale; ///< 1: the same texels, 2: half the width and height
++  };
++
++  /**
++   * \brief Whether a format can be box-filtered on the CPU
++   * \returns \c true for the 8-bit RGBA and BGRA formats
++   */
++  bool D3D11DownscaleFilterable(uint32_t format);
++
++  /**
++   * \brief Whether a filterable format stores colour as sRGB
++   */
++  bool D3D11DownscaleIsSrgb(uint32_t format);
++
++  /**
++   * \brief Decides whether and how a new texture is downscaled
++   *
++   * Only static textures qualify: one 2D image, not multisampled,
++   * immutable or default usage with initial data, sampled only, no
++   * CPU access and no misc flags, both sides at least \c threshold
++   * and even. Mipmapped ones lose mip 0 whatever their format; single
++   * mip ones are box-filtered if the format is filterable.
++   * \param [in] info Texture properties
++   * \param [in] threshold Smallest side to downscale, 0 to disable
++   */
++  D3D11DownscaleMode D3D11SelectDownscale(
++    const D3D11DownscaleTextureInfo&  info,
++          uint32_t                    threshold);
++
++  /**
++   * \brief Halves 32-bit RGBA or BGRA pixels with a 2x2 box filter
++   *
++   * Reads \c 2*dstWidth by \c 2*dstHeight pixels. With \c srgb the
++   * three colour channels are averaged as linear light and encoded
++   * again; alpha is always averaged as stored.
++   */
++  void D3D11DownscaleBox2x2(
++    const void*                       pSrc,
++          size_t                      srcPitch,
++          void*                       pDst,
++          size_t                      dstPitch,
++          uint32_t                    dstWidth,
++          uint32_t                    dstHeight,
++          bool                        srgb);
++
++  /**
++   * \brief Maps a mip of the application's texture to the real one
++   *
++   * \param [in] state How the texture was downscaled
++   * \param [in] appMip Mip level in the application's terms
++   * \param [out] result Mip of the texture that exists and its scale
++   * \returns \c false if the application's texture has no such mip
++   */
++  bool D3D11DownscaleMapMip(
++    const D3D11DownscaleState&        state,
++          uint32_t                    appMip,
++          D3D11DownscaleMip*          result);
++
++  /**
++   * \brief Scales a region of a mip down by \c scale
++   *
++   * The edges must be multiples of \c scale, and the scaled region
++   * must start on a block and end on a block or the mip's edge, so
++   * that the region covers whole texels or blocks of the smaller mip.
++   * \param [in] scale 1 or 2
++   * \param [in] blockWidth Format block width, 1 if uncompressed
++   * \param [in] blockHeight Format block height
++   * \param [in] mipWidth Width of the mip being written, scaled
++   * \param [in] mipHeight Height of the mip being written, scaled
++   * \param [in,out] x0, y0, x1, y1 Region, end exclusive
++   * \returns \c true if the region was scaled exactly
++   */
++  bool D3D11DownscaleRegion(
++          uint32_t                    scale,
++          uint32_t                    blockWidth,
++          uint32_t                    blockHeight,
++          uint32_t                    mipWidth,
++          uint32_t                    mipHeight,
++          uint32_t*                   x0,
++          uint32_t*                   y0,
++          uint32_t*                   x1,
++          uint32_t*                   y1);
++
++  /**
++   * \brief Bytes a mip chain of a 2D texture takes
++   */
++  uint64_t D3D11DownscaleTextureBytes(
++          uint32_t                    width,
++          uint32_t                    height,
++          uint32_t                    mipLevels,
++          uint32_t                    blockWidth,
++          uint32_t                    blockHeight,
++          uint32_t                    blockBytes);
++
++}
+diff --git a/src/d3d11/d3d11_options.cpp b/src/d3d11/d3d11_options.cpp
+index adf426d4..8959b718 100644
+--- a/src/d3d11/d3d11_options.cpp
++++ b/src/d3d11/d3d11_options.cpp
+@@ -29,6 +29,7 @@ namespace dxvk {
+     this->exposeDriverCommandLists = config.getOption<bool>("d3d11.exposeDriverCommandLists", true);
+     this->reproducibleCommandStream = config.getOption<bool>("d3d11.reproducibleCommandStream", false);
+     this->disableDirectImageMapping = config.getOption<bool>("d3d11.disableDirectImageMapping", false);
++    this->downscaleTextures     = uint32_t(std::max(config.getOption<int32_t>("d3d11.downscaleTextures", 0), 0));
+ 
+     // Clamp LOD bias so that people don't abuse this in unintended ways
+     this->samplerLodBias = dxvk::fclamp(this->samplerLodBias, -2.0f, 1.0f);
+diff --git a/src/d3d11/d3d11_options.h b/src/d3d11/d3d11_options.h
+index 3bf1e5ef..fed75948 100644
+--- a/src/d3d11/d3d11_options.h
++++ b/src/d3d11/d3d11_options.h
+@@ -102,6 +102,11 @@ namespace dxvk {
+     /// Some games are broken and ignore row pitch.
+     bool disableDirectImageMapping = false;
+ 
++    /// Smallest side of a static texture that is created at half
++    /// its size: mipmapped ones lose mip 0, single-mip RGBA8 and
++    /// BGRA8 ones are box-filtered. 0 disables this.
++    uint32_t downscaleTextures = 0;
++
+     /// Shader dump path
+     std::string shaderDumpPath;
+   };
+diff --git a/src/d3d11/d3d11_texture.h b/src/d3d11/d3d11_texture.h
+index 589603cf..55630304 100644
+--- a/src/d3d11/d3d11_texture.h
++++ b/src/d3d11/d3d11_texture.h
+@@ -8,6 +8,7 @@
+ #include "../d3d10/d3d10_texture.h"
+ 
+ #include "d3d11_device_child.h"
++#include "d3d11_downscale.h"
+ #include "d3d11_interfaces.h"
+ #include "d3d11_on_12.h"
+ #include "d3d11_resource.h"
+@@ -118,6 +119,32 @@ namespace dxvk {
+       return &m_desc;
+     }
+ 
++    /**
++     * \brief How the texture was downscaled
++     *
++     * \c Desc describes the texture as it exists; this keeps what
++     * the application asked for, to translate its later writes.
++     * \returns Downscale state, mode \c None if not downscaled
++     */
++    const D3D11DownscaleState& GetDownscale() const {
++      return m_downscale;
++    }
++
++    /**
++     * \brief Whether the texture was created smaller than asked for
++     */
++    bool IsDownscaled() const {
++      return m_downscale.mode != D3D11DownscaleMode::None;
++    }
++
++    /**
++     * \brief Records how the texture was downscaled
++     * \param [in] State What the application asked for
++     */
++    void SetDownscale(const D3D11DownscaleState& State) {
++      m_downscale = State;
++    }
++
+     /**
+      * \brief Retrieves D3D11 texture type
+      * \returns D3D11 resource dimension
+@@ -581,7 +608,8 @@ namespace dxvk {
+     D3D11_COMMON_TEXTURE_MAP_MODE m_mapMode;
+     DXGI_USAGE                    m_dxgiUsage;
+     VkFormat                      m_packedFormat;
+-    
++    D3D11DownscaleState           m_downscale;
++
+     Rc<DxvkImage>                 m_image;
+     small_vector<MappedBuffer, 6> m_buffers;
+     small_vector<MappedInfo, 6>   m_mapInfo;
+diff --git a/src/d3d11/meson.build b/src/d3d11/meson.build
+index af2b7b27..d2bd0e54 100644
+--- a/src/d3d11/meson.build
++++ b/src/d3d11/meson.build
+@@ -34,6 +34,7 @@ d3d11_src = [
+   'd3d11_cuda.cpp',
+   'd3d11_depth_stencil.cpp',
+   'd3d11_device.cpp',
++  'd3d11_downscale.cpp',
+   'd3d11_enums.cpp',
+   'd3d11_features.cpp',
+   'd3d11_fence.cpp',
+diff --git a/src/dxvk/dxvk_autorun_stats.cpp b/src/dxvk/dxvk_autorun_stats.cpp
+new file mode 100644
+index 00000000..59656532
+--- /dev/null
++++ b/src/dxvk/dxvk_autorun_stats.cpp
+@@ -0,0 +1,94 @@
++#include "dxvk_autorun_stats.h"
++#include "dxvk_device.h"
++
++#include "../util/log/log.h"
++#include "../util/util_string.h"
++
++namespace dxvk {
++
++  std::atomic<uint64_t> DxvkAutorunStats::s_textures      = { 0u };
++  std::atomic<uint64_t> DxvkAutorunStats::s_savedBytes    = { 0u };
++  std::atomic<uint64_t> DxvkAutorunStats::s_writesHandled = { 0u };
++  std::atomic<uint64_t> DxvkAutorunStats::s_writesSkipped = { 0u };
++  std::atomic<uint64_t> DxvkAutorunStats::s_nextReport    = { DxvkAutorunStats::ReportStep };
++
++  std::atomic<DxvkMemoryAllocator*> DxvkAutorunStats::s_allocator = { nullptr };
++
++  namespace {
++
++    // The line once more when the DLL is unloaded, as games rarely
++    // release their device. Created on first use, after the logger,
++    // so that it is destroyed before the logger is.
++    struct DxvkAutorunExitReport {
++      ~DxvkAutorunExitReport() {
++        DxvkAutorunStats::log("exit", nullptr);
++      }
++    };
++
++    void RegisterExitReport() {
++      static DxvkAutorunExitReport s_report;
++    }
++
++  }
++
++
++  void DxvkAutorunStats::textureDownscaled(uint64_t savedBytes) {
++    RegisterExitReport();
++
++    s_textures += 1u;
++    uint64_t saved = (s_savedBytes += savedBytes);
++    uint64_t next = s_nextReport.load();
++
++    while (saved >= next) {
++      if (s_nextReport.compare_exchange_weak(next, (saved / ReportStep + 1u) * ReportStep)) {
++        log("textures", nullptr);
++        break;
++      }
++    }
++  }
++
++
++  void DxvkAutorunStats::textureWrite(bool handled) {
++    if (handled)
++      s_writesHandled += 1u;
++    else
++      s_writesSkipped += 1u;
++  }
++
++
++  bool DxvkAutorunStats::hasTextures() {
++    return s_textures.load() != 0u;
++  }
++
++
++  void DxvkAutorunStats::log(const char* reason, const std::string* memory) {
++    std::string memoryPart;
++
++    if (memory) {
++      memoryPart = *memory;
++    } else if (auto allocator = s_allocator.load()) {
++      // At exit another thread may have been stopped holding the
++      // allocator's lock: then the line goes without its numbers.
++      memoryPart = allocator->getAutorunSummary(std::string(reason) != "exit");
++    }
++
++    if (memoryPart.empty())
++      memoryPart = "memory not counted";
++
++    Logger::info(str::format("Autorun memory (", reason, "): textures ",
++      s_textures.load(), " downscaled, ", s_savedBytes.load() >> 20, " MB saved, writes ",
++      s_writesHandled.load(), " handled, ", s_writesSkipped.load(), " skipped; ", memoryPart));
++  }
++
++
++  void DxvkAutorunStats::setAllocator(DxvkMemoryAllocator* allocator) {
++    RegisterExitReport();
++    s_allocator.store(allocator);
++  }
++
++
++  void DxvkAutorunStats::clearAllocator(DxvkMemoryAllocator* allocator) {
++    s_allocator.compare_exchange_strong(allocator, nullptr);
++  }
++
++}
+diff --git a/src/dxvk/dxvk_autorun_stats.h b/src/dxvk/dxvk_autorun_stats.h
+new file mode 100644
+index 00000000..8d092d7b
+--- /dev/null
++++ b/src/dxvk/dxvk_autorun_stats.h
+@@ -0,0 +1,78 @@
++#pragma once
++
++#include <atomic>
++#include <cstdint>
++#include <string>
++
++namespace dxvk {
++
++  class DxvkMemoryAllocator;
++
++  /**
++   * \brief Autorun's memory counters
++   *
++   * One summary line in the log for what d3d11.downscaleTextures saved
++   * and what the memory allocator holds, written each time either the
++   * savings or the memory taken from the driver grow by another
++   * \c ReportStep, when a device goes away and when the DLL is unloaded.
++   * Each DLL has its own copy; the counters live where the work happens,
++   * in d3d11.dll.
++   */
++  class DxvkAutorunStats {
++
++  public:
++
++    constexpr static uint64_t ReportStep = 64ull << 20;
++
++    /**
++     * \brief Counts a texture created smaller than asked for
++     * \param [in] savedBytes Bytes the full texture would have taken more
++     */
++    static void textureDownscaled(uint64_t savedBytes);
++
++    /**
++     * \brief Counts a later write to a downscaled texture
++     * \param [in] handled \c false if it had to be dropped
++     */
++    static void textureWrite(bool handled);
++
++    /**
++     * \brief Writes the summary line
++     *
++     * \param [in] reason What made it due, for the log
++     * \param [in] memory The allocator's part, or \c nullptr to ask the
++     *    allocator registered last, which must then not be locked by
++     *    the calling thread
++     */
++    static void log(const char* reason, const std::string* memory);
++
++    /**
++     * \brief Registers the allocator whose numbers the line shows
++     * \param [in] allocator The allocator
++     */
++    static void setAllocator(DxvkMemoryAllocator* allocator);
++
++    /**
++     * \brief Forgets an allocator that goes away
++     * \param [in] allocator The allocator, if it is the registered one
++     */
++    static void clearAllocator(DxvkMemoryAllocator* allocator);
++
++    /**
++     * \brief Whether any texture was downscaled yet
++     */
++    static bool hasTextures();
++
++  private:
++
++    static std::atomic<uint64_t> s_textures;
++    static std::atomic<uint64_t> s_savedBytes;
++    static std::atomic<uint64_t> s_writesHandled;
++    static std::atomic<uint64_t> s_writesSkipped;
++    static std::atomic<uint64_t> s_nextReport;
++
++    static std::atomic<DxvkMemoryAllocator*> s_allocator;
++
++  };
++
++}
+diff --git a/src/dxvk/dxvk_memory.cpp b/src/dxvk/dxvk_memory.cpp
+index fc18044d..3ff64485 100644
+--- a/src/dxvk/dxvk_memory.cpp
++++ b/src/dxvk/dxvk_memory.cpp
+@@ -4,6 +4,7 @@
+ 
+ #include "../util/util_bit.h"
+ 
++#include "dxvk_autorun_stats.h"
+ #include "dxvk_device.h"
+ #include "dxvk_memory.h"
+ #include "dxvk_sparse.h"
+@@ -745,6 +746,20 @@ namespace dxvk {
+     m_memTypeCount = memInfo.memoryTypeCount;
+     m_memHeapCount = memInfo.memoryHeapCount;
+ 
++    // dxvk.maxChunkSize: chunk sizes are powers of two, so the limit
++    // is too, and no smaller than the smallest chunk.
++    if (m_device->config().maxChunkSize > 0) {
++      VkDeviceSize limit = VkDeviceSize(m_device->config().maxChunkSize) << 20;
++      m_maxChunkSize = DxvkMemoryPool::MinChunkSize;
++
++      while (m_maxChunkSize < DxvkMemoryPool::MaxChunkSize && 2u * m_maxChunkSize <= limit)
++        m_maxChunkSize *= 2u;
++
++      Logger::info(str::format("Memory: chunks of at most ", m_maxChunkSize >> 20, " MB (dxvk.maxChunkSize)"));
++    }
++
++    m_nextMemoryReport = DxvkAutorunStats::ReportStep;
++
+     for (uint32_t i = 0; i < m_memHeapCount; i++) {
+       auto& heap = m_memHeaps[i];
+ 
+@@ -766,6 +781,11 @@ namespace dxvk {
+       type.devicePool.maxChunkSize = determineMaxChunkSize(type, false);
+       type.mappedPool.maxChunkSize = determineMaxChunkSize(type, true);
+ 
++      if (m_maxChunkSize) {
++        type.devicePool.maxChunkSize = std::min(type.devicePool.maxChunkSize, m_maxChunkSize);
++        type.mappedPool.maxChunkSize = std::min(type.mappedPool.maxChunkSize, m_maxChunkSize);
++      }
++
+       // Uncached system memory is going to be used for large temporary allocations
+       // during resource creation. Account for that by always using full-sized chunks.
+       if ((type.properties.propertyFlags & VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT)
+@@ -787,6 +807,11 @@ namespace dxvk {
+   DxvkMemoryAllocator::~DxvkMemoryAllocator() {
+     auto vk = m_device->vkd();
+ 
++    // What the device held at its end, for Autorun's log
++    std::string summary = getAutorunSummaryLocked();
++    DxvkAutorunStats::clearAllocator(this);
++    DxvkAutorunStats::log("device destroyed", &summary);
++
+     // Free all resources that are still queued up for relocation
+     // before destroying any allocator structures
+     m_relocations.clear();
+@@ -876,6 +901,11 @@ namespace dxvk {
+           maxChunkSize = std::min(maxChunkSize, type.heap->properties.size / MinAllocationsPerHeap);
+           maxChunkSize = std::max(maxChunkSize, selectedPool.maxChunkSize);
+ 
++          // dxvk.maxChunkSize holds here too: a resource too large
++          // for a chunk of that size gets an allocation of its own.
++          if (m_maxChunkSize)
++            maxChunkSize = std::min(maxChunkSize, m_maxChunkSize);
++
+           // Unlike on system memory heaps, we want to try and fit in multiple
+           // allocations into one chunk because these tend to get discarded often.
+           minResourcesPerChunk = std::clamp(uint32_t(maxChunkSize / size), 1u, 3u);
+@@ -1453,6 +1483,10 @@ namespace dxvk {
+       assignMemoryDebugName(result, type);
+ 
+     type.stats.memoryAllocated += size;
++
++    m_memoryObjects[type.index] += 1u;
++    m_largestMemory[type.index] = std::max(m_largestMemory[type.index], size);
++    reportAutorunMemory();
+     return result;
+   }
+ 
+@@ -1629,6 +1663,9 @@ namespace dxvk {
+     vk->vkFreeMemory(vk->device(), memory.memory, nullptr);
+ 
+     type.stats.memoryAllocated -= memory.size;
++
++    if (m_memoryObjects[type.index])
++      m_memoryObjects[type.index] -= 1u;
+   }
+ 
+ 
+@@ -1658,6 +1695,9 @@ namespace dxvk {
+         if (unlikely(allocation->m_flags.test(DxvkAllocationFlag::OwnsMemory))) {
+           // We free the actual allocation later, just update stats here.
+           allocation->m_type->stats.memoryAllocated -= allocation->m_size;
++
++          if (m_memoryObjects[allocation->m_type->index])
++            m_memoryObjects[allocation->m_type->index] -= 1u;
+         } else {
+           DxvkMemoryPool& pool = allocation->m_mapPtr
+             ? allocation->m_type->mappedPool
+@@ -2250,6 +2290,88 @@ namespace dxvk {
+   }
+ 
+ 
++  std::string DxvkMemoryAllocator::getAutorunSummary(bool wait) {
++    std::unique_lock<dxvk::mutex> lock(m_mutex, std::defer_lock);
++
++    if (wait)
++      lock.lock();
++    else if (!lock.try_lock())
++      return std::string();
++
++    return getAutorunSummaryLocked();
++  }
++
++
++  std::string DxvkMemoryAllocator::getAutorunSummaryLocked() const {
++    struct Kind {
++      VkDeviceSize allocated = 0u;
++      VkDeviceSize used      = 0u;
++      VkDeviceSize largest   = 0u;
++      uint32_t     objects   = 0u;
++      uint32_t     chunks    = 0u;
++    } kinds[2];
++
++    // Memory the CPU can map is host-visible here, even where it is
++    // device-local too, as on unified memory: that is where mapped
++    // pools, staging and upload buffers live.
++    for (uint32_t i = 0; i < m_memTypeCount; i++) {
++      const auto& type = m_memTypes[i];
++      auto& kind = kinds[(type.properties.propertyFlags & VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT) ? 1u : 0u];
++
++      kind.allocated += type.stats.memoryAllocated;
++      kind.used      += type.stats.memoryUsed;
++      kind.largest    = std::max(kind.largest, m_largestMemory[i]);
++      kind.objects   += m_memoryObjects[i];
++
++      for (const auto* pool : { &type.devicePool, &type.mappedPool }) {
++        for (const auto& chunk : pool->chunks)
++          kind.chunks += chunk.memory.memory ? 1u : 0u;
++      }
++    }
++
++    std::stringstream str;
++
++    for (uint32_t i = 0; i < 2u; i++) {
++      const auto& kind = kinds[i];
++
++      str << (i ? "; host-visible " : "device-local ")
++          << (kind.allocated >> 20) << " MB taken, " << (kind.used >> 20) << " MB used, "
++          << kind.objects << " blocks (" << kind.chunks << " chunks, "
++          << (kind.objects > kind.chunks ? kind.objects - kind.chunks : 0u) << " own), largest "
++          << (kind.largest >> 20) << " MB";
++    }
++
++    str << "; chunk limit ";
++
++    if (m_maxChunkSize)
++      str << (m_maxChunkSize >> 20) << " MB";
++    else
++      str << "default";
++
++    return str.str();
++  }
++
++
++  void DxvkMemoryAllocator::reportAutorunMemory() {
++    // Called with the lock held, each time device memory is allocated:
++    // the line once more for every ReportStep taken in all.
++    DxvkAutorunStats::setAllocator(this);
++
++    VkDeviceSize allocated = 0u;
++
++    for (uint32_t i = 0; i < m_memTypeCount; i++)
++      allocated += m_memTypes[i].stats.memoryAllocated;
++
++    if (allocated < m_nextMemoryReport)
++      return;
++
++    m_nextMemoryReport = (allocated / DxvkAutorunStats::ReportStep + 1u) * DxvkAutorunStats::ReportStep;
++
++    std::string summary = getAutorunSummaryLocked();
++    DxvkAutorunStats::log("memory", &summary);
++  }
++
++
+   DxvkSharedAllocationCacheStats DxvkMemoryAllocator::getAllocationCacheStats() const {
+     DxvkSharedAllocationCacheStats result = { };
+ 
+diff --git a/src/dxvk/dxvk_memory.h b/src/dxvk/dxvk_memory.h
+index a8e4486f..de8b6442 100644
+--- a/src/dxvk/dxvk_memory.h
++++ b/src/dxvk/dxvk_memory.h
+@@ -1278,6 +1278,18 @@ namespace dxvk {
+      */
+     void getAllocationStats(DxvkMemoryAllocationStats& stats);
+ 
++    /**
++     * \brief Memory taken from the driver, for Autorun's log line
++     *
++     * Per kind of memory, device-local and host-visible: what is
++     * allocated, what resources use of it, the device memory objects
++     * and the largest one so far, and the chunk size limit.
++     * \param [in] wait Whether to wait for the lock; without, an
++     *    empty string if another thread holds it
++     * \returns The allocator's part of the line
++     */
++    std::string getAutorunSummary(bool wait);
++
+     /**
+      * \brief Queries shared cache stats
+      *
+@@ -1389,6 +1401,15 @@ namespace dxvk {
+ 
+     uint64_t            m_nextCookie = 0u;
+ 
++    /// dxvk.maxChunkSize in bytes, 0 if not set
++    VkDeviceSize        m_maxChunkSize = 0u;
++
++    /// Device memory objects alive and the largest one
++    /// allocated so far, per memory type, for the log
++    std::array<uint32_t,     VK_MAX_MEMORY_TYPES> m_memoryObjects = { };
++    std::array<VkDeviceSize, VK_MAX_MEMORY_TYPES> m_largestMemory = { };
++    VkDeviceSize        m_nextMemoryReport = 0u;
++
+     alignas(CACHE_LINE_SIZE)
+     high_resolution_clock::time_point m_taskDeadline = { };
+     std::array<DxvkMemoryStats, VK_MAX_MEMORY_HEAPS> m_adapterHeapStats = { };
+@@ -1500,6 +1521,10 @@ namespace dxvk {
+ 
+     void logMemoryStats() const;
+ 
++    std::string getAutorunSummaryLocked() const;
++
++    void reportAutorunMemory();
++
+     uint32_t getMemoryTypeMask(
+             VkMemoryPropertyFlags properties) const;
+ 
+diff --git a/src/dxvk/dxvk_options.cpp b/src/dxvk/dxvk_options.cpp
+index 3d3342bb..4b374df2 100644
+--- a/src/dxvk/dxvk_options.cpp
++++ b/src/dxvk/dxvk_options.cpp
+@@ -5,6 +5,7 @@ namespace dxvk {
+   DxvkOptions::DxvkOptions(const Config& config) {
+     enableDebugUtils      = config.getOption<bool>    ("dxvk.enableDebugUtils",       false);
+     enableMemoryDefrag    = config.getOption<Tristate>("dxvk.enableMemoryDefrag",     Tristate::Auto);
++    maxChunkSize          = config.getOption<int32_t> ("dxvk.maxChunkSize",           0);
+     numCompilerThreads    = config.getOption<int32_t> ("dxvk.numCompilerThreads",     0);
+     enableGraphicsPipelineLibrary = config.getOption<Tristate>("dxvk.enableGraphicsPipelineLibrary", Tristate::Auto);
+     enableDescriptorHeap  = config.getOption<Tristate>("dxvk.enableDescriptorHeap",   Tristate::Auto);
+diff --git a/src/dxvk/dxvk_options.h b/src/dxvk/dxvk_options.h
+index bd16d671..16d833c8 100644
+--- a/src/dxvk/dxvk_options.h
++++ b/src/dxvk/dxvk_options.h
+@@ -17,6 +17,11 @@ namespace dxvk {
+     /// Enable memory defragmentation
+     Tristate enableMemoryDefrag = Tristate::Auto;
+ 
++    /// Largest chunk of device memory to allocate, in MB. Rounded
++    /// down to a power of two from 4 to 256; 0 keeps the default
++    /// sizes. Larger resources get allocations of their own.
++    int32_t maxChunkSize = 0;
++
+     /// Number of compiler threads
+     /// when using the state cache
+     int32_t numCompilerThreads = 0;
+diff --git a/src/dxvk/meson.build b/src/dxvk/meson.build
+index 6b12f95c..5bc8f313 100644
+--- a/src/dxvk/meson.build
++++ b/src/dxvk/meson.build
+@@ -31,6 +31,7 @@ dxvk_src = [
+   'dxvk_adapter.cpp',
+   'dxvk_allocator.cpp',
+   'dxvk_barrier.cpp',
++  'dxvk_autorun_stats.cpp',
+   'dxvk_buffer.cpp',
+   'dxvk_cmdlist.cpp',
+   'dxvk_compute.cpp',
