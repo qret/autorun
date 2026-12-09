@@ -36,6 +36,7 @@ WINE_DEFAULT_DEBUG_CHANNEL(wgl);
 extern void *wine_nx_gl_acquire_window( void );
 extern void wine_nx_gl_release_window( void );
 extern void wine_nx_runtime_trace( const char *msg ) __attribute__((weak));
+extern void wine_nx_frame_mark( void ) __attribute__((weak));
 
 static const struct egl_platform *egl;
 static const struct opengl_funcs *funcs;
@@ -348,6 +349,7 @@ static BOOL nx_drawable_swap( struct opengl_drawable *base )
     ret = funcs->p_eglSwapBuffers( egl->display, base->surface );
     __atomic_add_fetch( &wine_nx_gl_swap_time, horizon_interrupt_time() - start, __ATOMIC_RELAXED );
     __atomic_add_fetch( &wine_nx_gl_swaps, 1, __ATOMIC_RELAXED );
+    if (wine_nx_frame_mark) wine_nx_frame_mark();
     return ret;
 }
 

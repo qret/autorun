@@ -285,6 +285,28 @@ static int log_line_is_urgent( const char *line )
            !strncmp( line, "[LIFECYCLE] final", 17 ) || !strncmp( line, "[LIFECYCLE] verdict", 19 );
 }
 
+/* Frame pacing: the longest gap between two frames since the last
+ * [PROGRESS] line, and how many gaps were over 33 ms (under 30 frames a
+ * second) and over 100 ms (a hitch one sees). Frames a second over 10 s hide
+ * a stutter: a player reported Mewgenics' late battles by feel. Marked
+ * where a game gives its frame -- OpenGL's swap (winnx_opengl.c) and Vulkan's
+ * present (vulkan.c) -- so for every game; races between two presenters only
+ * blur a diagnostic. */
+static u64 frame_last_tick, frame_gap_max;
+static unsigned int frame_slow, frame_hitch;
+
+void wine_nx_frame_mark( void )
+{
+    u64 now = armGetSystemTick(), last = __atomic_exchange_n( &frame_last_tick, now, __ATOMIC_RELAXED ), gap;
+
+    if (!last || now <= last) return;
+    gap = now - last;
+    if (gap > __atomic_load_n( &frame_gap_max, __ATOMIC_RELAXED ))
+        __atomic_store_n( &frame_gap_max, gap, __ATOMIC_RELAXED );
+    if (gap > armNsToTicks( 33333333 )) __atomic_add_fetch( &frame_slow, 1, __ATOMIC_RELAXED );
+    if (gap > armNsToTicks( 100000000 )) __atomic_add_fetch( &frame_hitch, 1, __ATOMIC_RELAXED );
+}
+
 static void runtime_tick_std_streams(void);
 static void runtime_report_interpreter(void);
 static void runtime_report_memory( struct mallinfo *heap_out, unsigned long long *free_out );
@@ -1780,7 +1802,7 @@ static void runtime_report_interpreter(void)
                                      ? __atomic_load_n( &wine_nx_file_read_100ns, __ATOMIC_RELAXED ) / 10000 : 0;
         unsigned int syscalls = &wine_nx_syscalls ? __atomic_load_n( &wine_nx_syscalls, __ATOMIC_RELAXED ) : 0;
         char native[384] = "", gl[512] = "", vk[256] = "", clk[48] = "", audio[32] = "", systop[128] = "", usb[128] = "";
-        char sd[192] = "";
+        char sd[192] = "", pace[80] = "";
 
         if (!start) start = now;
         if (++calls % 2) return;
@@ -1963,10 +1985,18 @@ static void runtime_report_interpreter(void)
          * apart they say whether a run is reading a lot or reading the same
          * bytes again, which the request counts alone cannot. cache_mb is what
          * the cache holds, which follows the heap the game leaves free. */
+        {
+            u64 gap = __atomic_exchange_n( &frame_gap_max, 0, __ATOMIC_RELAXED );
+            unsigned int slow = __atomic_exchange_n( &frame_slow, 0, __ATOMIC_RELAXED );
+            unsigned int hitch = __atomic_exchange_n( &frame_hitch, 0, __ATOMIC_RELAXED );
+
+            if (gap) snprintf( pace, sizeof(pace), " frame_max_ms=%llu slow=%u hitch=%u",
+                               (unsigned long long)(armTicksToNs( gap ) / 1000000), slow, hitch );
+        }
         log_line( "[PROGRESS] %llus reads=%u read_ms=%llu read_mb=%llu sd_reads=%u sd_ms=%llu sd_mb=%llu "
                   "sd_writes=%u sd_write_ms=%llu writes_held=%u sd_stats=%u stat_hits=%u flushes=%u/%u/%u/%u/%u "
                   "cache_hits=%u cache_mb=%u syscalls=%u "
-                  "frames=%u heap_used_mb=%llu heap_free_mb=%llu%s%s%s%s%s%s%s%s",
+                  "frames=%u%s heap_used_mb=%llu heap_free_mb=%llu%s%s%s%s%s%s%s%s",
                   (unsigned long long)(armTicksToNs( now - start ) / 1000000000ull), reads, read_ms,
                   &wine_nx_file_read_bytes
                       ? __atomic_load_n( &wine_nx_file_read_bytes, __ATOMIC_RELAXED ) >> 20 : 0,
@@ -1980,7 +2010,7 @@ static void runtime_report_interpreter(void)
                   __atomic_load_n( &wine_nx_sd_stat_hits, __ATOMIC_RELAXED ),
                   wine_nx_sd_flush_jump, wine_nx_sd_flush_path, wine_nx_sd_flush_end,
                   wine_nx_sd_flush_close, wine_nx_sd_flush_timer,
-                  __atomic_load_n( &wine_nx_sd_hits, __ATOMIC_RELAXED ), wine_nx_sd_cache_mb(), syscalls, frames,
+                  __atomic_load_n( &wine_nx_sd_hits, __ATOMIC_RELAXED ), wine_nx_sd_cache_mb(), syscalls, frames, pace,
                   (unsigned long long)heap.uordblks >> 20, heap_free >> 20, clk, systop, native, gl, vk, audio, usb, sd );
         {
             extern void wine_nx_thread_report( void );

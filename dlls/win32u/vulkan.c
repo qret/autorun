@@ -125,6 +125,7 @@ static void nx_pace_present( uint64_t *previous )
 
 /* [NXVK] lines in the runtime's log: this build keeps no TRACE output. */
 extern void wine_nx_runtime_trace( const char *msg ) __attribute__((weak));
+extern void wine_nx_frame_mark( void ) __attribute__((weak));
 
 static void nx_vk_trace( const char *format, ... )
 {
@@ -4029,6 +4030,7 @@ static void nx_vk_note_present( const VkSwapchainKHR *client_swapchains, uint32_
     RECT client_rect = {0};
     HWND hwnd;
 
+    if (res == VK_SUCCESS && wine_nx_frame_mark) wine_nx_frame_mark();
     if (res == VK_SUCCESS && presents > 4 && presents % 1800) return;
     if (res != VK_SUCCESS && __atomic_add_fetch( &nx_present_logs, 1, __ATOMIC_RELAXED ) > 32) return;
     if (!count) return;
