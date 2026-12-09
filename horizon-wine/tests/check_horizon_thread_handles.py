@@ -100,6 +100,7 @@ helpers = '\n'.join(block(source, name) for name in (
     'static unsigned int horizon_server_find_typed_object_locked(',
     'static struct horizon_server_object *horizon_server_get_thread_locked(',
     'static unsigned int horizon_process_map_access(',
+    'static unsigned int horizon_server_check_process_handle(',
     'unsigned int horizon_query_process_affinity(',
     'static unsigned int horizon_server_duplicate_object_handle(',
     'static struct horizon_server_object *horizon_server_find_handle_object_locked(',
