@@ -213,6 +213,36 @@ static void repeat_flag( void )
     input_profile_apply(&p,&kv);
     input_map_keys(&p,&raw,&out);
     assert(held(out.keys,0x11) && !held(out.repeat,0x11));
+
+    /* A profile of old with no keys for the stick: it gives the D-pad's (3
+     * for left), and repeats as the D-pad does, not by the stick's default. */
+    {
+        struct launcher_kv old = {0};
+        launcher_kv_set(&old,"LLEFT","0");
+        input_profile_defaults(&p,1);
+        input_profile_apply(&p,&old);
+        assert(p.left_inherit == 1u << 2 && p.keys[18].code[0] == '3');
+        assert(!(p.repeat & 1u << 18) && (p.repeat & 1u << 16));
+        raw.axis[0] = -32767;
+        input_map_keys(&p,&raw,&out);
+        assert(held(out.keys,'3') && !held(out.repeat,'3'));
+        /* The D-pad's left asked to repeat: so does the stick. */
+        assert(input_repeat_save(&old,14,1));
+        input_profile_defaults(&p,1);
+        input_profile_apply(&p,&old);
+        assert((p.repeat & 1u << 18) && (p.repeat & 1u << 14));
+        input_map_keys(&p,&raw,&out);
+        assert(held(out.keys,'3') && held(out.repeat,'3'));
+        /* Asked of the stick itself: as asked. */
+        assert(input_repeat_save(&old,14,-1) && input_repeat_save(&old,18,1));
+        input_profile_defaults(&p,1);
+        input_profile_apply(&p,&old);
+        assert((p.repeat & 1u << 18) && !(p.repeat & 1u << 14));
+        assert(input_repeat_save(&old,18,0) && input_repeat_save(&old,14,1));
+        input_profile_defaults(&p,1);
+        input_profile_apply(&p,&old);
+        assert(!(p.repeat & 1u << 18) && (p.repeat & 1u << 14));
+    }
 }
 
 static void persistence( void )
