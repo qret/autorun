@@ -3453,6 +3453,97 @@ NTSTATUS WINAPI NtQueryDirectoryFile( HANDLE handle, HANDLE event, PIO_APC_ROUTI
 }
 
 
+#ifdef __SWITCH__
+/* A Windows path that is not there cost a read of the whole directory: the name
+ * might be on the disk in another case, and get_dir_case_sensitivity knows the
+ * file systems of Linux, macOS and BSD only, so on Horizon every directory was
+ * one that keeps case and find_file_in_dir compared the name with each entry.
+ * lookup_unix_name then looks for the name with '?' after it, a reparse point,
+ * and read the directory a second time. Mewgenics checks every resource for a
+ * mod's patch beside it (data/mutations/body.gon.patch and the like): 4,000 to
+ * 6,000 missing files a second in a fight, each two directory reads through the
+ * FS service on the system core, which ran 56-62% busy against 36-38% without
+ * them, at 15-40 fps where the next fight ran 40-60.
+ *
+ * FAT and exFAT ignore the case of a name (sd_stat_cache.h and sd_read_cache.h
+ * already take paths that differ only in ASCII case for the same file), so for a
+ * name of ASCII letters alone the stat find_file_in_dir starts with has already
+ * looked in every case. Names with other letters still go through the
+ * directory: whether the card folds them too is not known. The runtime's drive
+ * C:, opened once a process with its name in capitals, says whether the card
+ * does ignore case: if it does not open that way, directories are read as
+ * before. So are USB volumes (ums0:, which may be ext4), romfs: and a lookup
+ * relative to a directory handle. */
+enum { HORIZON_SD_CASE_UNTRIED, HORIZON_SD_CASE_IGNORED, HORIZON_SD_CASE_KEPT, HORIZON_SD_CASE_UNKNOWN };
+extern unsigned long long horizon_interrupt_time(void);
+static pthread_once_t horizon_sd_case_once = PTHREAD_ONCE_INIT;
+/* For the runtime's [FILES] line: what the probe found; names not there as
+ * given that a case-blind search was wanted for, and of those, the ones the
+ * card answered alone; directories read in search of a name, the entries and
+ * the time (100 ns) it took, and the names found that way in another case. */
+unsigned int wine_nx_sd_case;
+unsigned int wine_nx_name_misses, wine_nx_name_skips, wine_nx_dir_scans, wine_nx_dir_scan_found;
+unsigned long long wine_nx_dir_scan_entries, wine_nx_dir_scan_100ns;
+
+static void horizon_sd_case_probe(void)
+{
+    char upper[] = WINE_NX_RUNTIME_DRIVE_C;
+    unsigned int state = HORIZON_SD_CASE_UNKNOWN;
+    DIR *dir;
+    char *p;
+
+    /* After "sdmc:", whose device name newlib matches as it is written. */
+    for (p = upper + 5; *p; p++) if (*p >= 'a' && *p <= 'z') *p += 'A' - 'a';
+    if ((dir = opendir( upper )))
+    {
+        closedir( dir );
+        state = HORIZON_SD_CASE_IGNORED;
+    }
+    else if ((dir = opendir( WINE_NX_RUNTIME_DRIVE_C )))
+    {
+        closedir( dir );
+        state = HORIZON_SD_CASE_KEPT;
+    }
+    __atomic_store_n( &wine_nx_sd_case, state, __ATOMIC_RELEASE );
+}
+
+/* Whether a stat of name in dir has looked for it in every case already. */
+static BOOL horizon_sd_ignores_case( const char *dir, const WCHAR *name, int length )
+{
+    int i;
+
+    /* Relative to a directory handle, dir does not start with the device. */
+    if (strncmp( dir, "sdmc:", 5 ) || (dir[5] && dir[5] != '/')) return FALSE;
+    for (i = 0; i < length; i++) if (name[i] >= 0x80) return FALSE;
+    pthread_once( &horizon_sd_case_once, horizon_sd_case_probe );
+    return __atomic_load_n( &wine_nx_sd_case, __ATOMIC_ACQUIRE ) == HORIZON_SD_CASE_IGNORED;
+}
+
+static void horizon_dir_scan_done( unsigned long long start, unsigned int entries, BOOL found )
+{
+    __atomic_add_fetch( &wine_nx_dir_scans, 1, __ATOMIC_RELAXED );
+    __atomic_add_fetch( &wine_nx_dir_scan_entries, entries, __ATOMIC_RELAXED );
+    __atomic_add_fetch( &wine_nx_dir_scan_100ns, horizon_interrupt_time() - start, __ATOMIC_RELAXED );
+    if (found) __atomic_add_fetch( &wine_nx_dir_scan_found, 1, __ATOMIC_RELAXED );
+}
+
+/* The ntdll half of the runtime's [FILES] line. */
+void wine_nx_files_report( char *buffer, size_t size )
+{
+    static const char * const states[] = { "untried", "ignored", "kept", "unknown" };
+    unsigned int state = __atomic_load_n( &wine_nx_sd_case, __ATOMIC_ACQUIRE );
+
+    snprintf( buffer, size, "case=%s name_misses=%u name_skips=%u dir_scans=%u scan_ms=%llu scan_entries=%llu "
+              "scan_found=%u", states[state < 4 ? state : 3],
+              __atomic_load_n( &wine_nx_name_misses, __ATOMIC_RELAXED ),
+              __atomic_load_n( &wine_nx_name_skips, __ATOMIC_RELAXED ),
+              __atomic_load_n( &wine_nx_dir_scans, __ATOMIC_RELAXED ),
+              __atomic_load_n( &wine_nx_dir_scan_100ns, __ATOMIC_RELAXED ) / 10000,
+              __atomic_load_n( &wine_nx_dir_scan_entries, __ATOMIC_RELAXED ),
+              __atomic_load_n( &wine_nx_dir_scan_found, __ATOMIC_RELAXED ) );
+}
+#endif
+
 /***********************************************************************
  *           find_file_in_dir
  *
@@ -3469,6 +3560,10 @@ static NTSTATUS find_file_in_dir( int root_fd, char *unix_name, int pos, const W
     struct dirent *de;
     struct stat st;
     int fd, ret;
+#ifdef __SWITCH__
+    unsigned long long scan_start;
+    unsigned int scan_entries = 0;
+#endif
 
     /* try a shortcut for this directory */
 
@@ -3480,6 +3575,9 @@ static NTSTATUS find_file_in_dir( int root_fd, char *unix_name, int pos, const W
         if (!fstatat( root_fd, unix_name, &st, 0 )) return STATUS_SUCCESS;
     }
     if (check_case) goto not_found;  /* we want an exact match */
+#ifdef __SWITCH__
+    __atomic_add_fetch( &wine_nx_name_misses, 1, __ATOMIC_RELAXED );
+#endif
 
     if (pos > 1) unix_name[pos - 1] = 0;
     else unix_name[1] = 0;  /* keep the initial slash */
@@ -3491,6 +3589,13 @@ static NTSTATUS find_file_in_dir( int root_fd, char *unix_name, int pos, const W
     is_name_8_dot_3 = is_name_8_dot_3 && length >= 8 && name[4] == '~';
 #endif
 
+#ifdef __SWITCH__
+    if (!is_name_8_dot_3 && horizon_sd_ignores_case( unix_name, name, length ))
+    {
+        __atomic_add_fetch( &wine_nx_name_skips, 1, __ATOMIC_RELAXED );
+        goto not_found;
+    }
+#endif
     if (!is_name_8_dot_3 && !get_dir_case_sensitivity( root_fd, unix_name )) goto not_found;
 
     /* now look for it through the directory */
@@ -3543,6 +3648,9 @@ static NTSTATUS find_file_in_dir( int root_fd, char *unix_name, int pos, const W
     }
 #endif /* VFAT_IOCTL_READDIR_BOTH */
 
+#ifdef __SWITCH__
+    scan_start = horizon_interrupt_time();
+#endif
     if ((fd = openat( root_fd, unix_name, O_RDONLY )) == -1) return errno_to_status( errno );
     if (!(dir = fdopendir( fd )))
     {
@@ -3553,11 +3661,17 @@ static NTSTATUS find_file_in_dir( int root_fd, char *unix_name, int pos, const W
     unix_name[pos - 1] = '/';
     while ((de = readdir( dir )))
     {
+#ifdef __SWITCH__
+        scan_entries++;
+#endif
         ret = ntdll_umbstowcs( de->d_name, strlen(de->d_name), buffer, MAX_DIR_ENTRY_LEN );
         if (ret == length && !wcsnicmp( buffer, name, ret ))
         {
             strcpy( unix_name + pos, de->d_name );
             closedir( dir );
+#ifdef __SWITCH__
+            horizon_dir_scan_done( scan_start, scan_entries, TRUE );
+#endif
             return STATUS_SUCCESS;
         }
 
@@ -3571,11 +3685,17 @@ static NTSTATUS find_file_in_dir( int root_fd, char *unix_name, int pos, const W
             {
                 strcpy( unix_name + pos, de->d_name );
                 closedir( dir );
+#ifdef __SWITCH__
+                horizon_dir_scan_done( scan_start, scan_entries, TRUE );
+#endif
                 return STATUS_SUCCESS;
             }
         }
     }
     closedir( dir );
+#ifdef __SWITCH__
+    horizon_dir_scan_done( scan_start, scan_entries, FALSE );
+#endif
 
 not_found:
     unix_name[pos - 1] = 0;

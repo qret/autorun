@@ -2013,6 +2013,25 @@ static void runtime_report_interpreter(void)
                   __atomic_load_n( &wine_nx_sd_hits, __ATOMIC_RELAXED ), wine_nx_sd_cache_mb(), syscalls, frames, pace,
                   (unsigned long long)heap.uordblks >> 20, heap_free >> 20, clk, systop, native, gl, vk, audio, usb, sd );
         {
+            /* Looking up names that are not there (file.c, find_file_in_dir):
+             * whether the card ignores case, how many lookups it answered
+             * alone, and what reading directories for a name still costs.
+             * Totals since the start, printed when they move. */
+            extern void wine_nx_files_report( char *buffer, size_t size ) __attribute__((weak));
+            static char last_files[256];
+            char files[256];
+
+            if (wine_nx_files_report)
+            {
+                wine_nx_files_report( files, sizeof(files) );
+                if (strcmp( files, last_files ))
+                {
+                    log_line( "[FILES] %s", files );
+                    strcpy( last_files, files );
+                }
+            }
+        }
+        {
             extern void wine_nx_thread_report( void );
             extern void horizon_memory_pool_stats( char *buffer, size_t size );
             char pool_stats[512];  /* ~380 characters with large counts */
