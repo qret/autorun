@@ -11,12 +11,17 @@
 #include <sys/stat.h>
 #include <time.h>
 #include <unistd.h>
+#ifndef __SWITCH__
+#include <dirent.h>
+#include <fcntl.h>
+#endif
 
 #include <zlib.h>
 #include <zstd.h>
 
 #ifdef __SWITCH__
 #include <switch.h>
+#include <sys/iosupport.h>
 typedef Sha256Context hash_context;
 static void hash_begin( hash_context *c ) { sha256ContextCreate( c ); }
 static void hash_add( hash_context *c, const void *data, size_t size ) { sha256ContextUpdate( c, data, size ); }
@@ -607,6 +612,169 @@ static int hash_file( const char *path, char out[65], const char *what, unsigned
     return 1;
 }
 
+/* A folder of the card, listed once: the plan asked the card for each of 1611
+ * files twice, 3222 stats at about 2.8 ms each, 9 s on every check from the
+ * launcher. A listing gives each name, its
+ * type and its size. A folder that is not there holds nothing; one that cannot
+ * be listed, or an entry without a size, is asked a file at a time, as before. */
+struct card_entry
+{
+    char name[64];
+    unsigned long long size;
+    int regular;
+};
+
+struct card_folder
+{
+    struct card_entry *entries;
+    unsigned int count, size;
+    int listed;
+};
+
+static int card_entry_add( struct card_folder *folder, const char *name, const struct stat *st )
+{
+    struct card_entry *grown;
+
+    /* No file of the repository has such a name (valid_name). */
+    if (strlen( name ) >= sizeof(folder->entries[0].name)) return 1;
+    if (folder->count == folder->size)
+    {
+        unsigned int size = folder->size ? folder->size * 2 : 256;
+
+        if (!(grown = realloc( folder->entries, size * sizeof(*grown) ))) return 0;
+        folder->entries = grown;
+        folder->size = size;
+    }
+    snprintf( folder->entries[folder->count].name, sizeof(folder->entries[0].name), "%s", name );
+    folder->entries[folder->count].regular = S_ISREG( st->st_mode );
+    folder->entries[folder->count].size = (unsigned long long)st->st_size;
+    folder->count++;
+    return 1;
+}
+
+/* FAT names are compared without ASCII case, as the card finds them. */
+static int card_entry_compare( const void *a, const void *b )
+{
+    return strcasecmp( ((const struct card_entry *)a)->name, ((const struct card_entry *)b)->name );
+}
+
+#ifdef __SWITCH__
+/* Through the device's own listing: libnx's dirnext gives each entry's type,
+ * and a file's size, from fsDirRead (fs_dev.c, fsdev_dirnext). */
+static int card_list( const char *dir, struct card_folder *folder )
+{
+    struct _reent *r = _REENT;
+    int device = FindDevice( dir ), saved = r->_errno, done = 0, ok = 1;
+    const devoptab_t *dev;
+    char name[1024];
+    struct stat st;
+    DIR_ITER iter;
+
+    if (device < 0 || !(dev = devoptab_list[device]) || !dev->diropen_r || !dev->dirnext_r || !dev->dirclose_r)
+        return 0;
+    memset( &iter, 0, sizeof(iter) );
+    iter.device = device;
+    if (!(iter.dirStruct = malloc( dev->dirStateSize ))) return 0;
+    r->_errno = 0;
+    if (!dev->diropen_r( r, &iter, dir ))
+    {
+        done = r->_errno == ENOENT;
+        free( iter.dirStruct );
+        r->_errno = saved;
+        return done;
+    }
+    while (ok)
+    {
+        r->_errno = 0;
+        memset( &st, 0, sizeof(st) );
+        if (dev->dirnext_r( r, &iter, name, &st ))
+        {
+            done = r->_errno == ENOENT || !r->_errno;  /* the end of the folder */
+            break;
+        }
+        name[sizeof(name) - 1] = 0;
+        ok = card_entry_add( folder, name, &st );
+    }
+    dev->dirclose_r( r, &iter );
+    free( iter.dirStruct );
+    r->_errno = saved;
+    return done;
+}
+#else
+static int card_list( const char *dir, struct card_folder *folder )
+{
+    struct dirent *entry;
+    struct stat st;
+    DIR *list;
+    int ok = 1;
+
+    if (!(list = opendir( dir ))) return errno == ENOENT;
+    while (ok)
+    {
+        errno = 0;
+        if (!(entry = readdir( list ))) break;
+        if (!strcmp( entry->d_name, "." ) || !strcmp( entry->d_name, ".." )) continue;
+        if (fstatat( dirfd( list ), entry->d_name, &st, 0 )) continue;
+        ok = card_entry_add( folder, entry->d_name, &st );
+    }
+    ok = ok && !errno;
+    closedir( list );
+    return ok;
+}
+#endif
+
+static void card_folders_list( const char *root, struct card_folder *folders, unsigned int count,
+                               struct horizon_dlls_plan *plan )
+{
+    unsigned int i;
+    char path[768];
+
+    for (i = 0; i < count; i++)
+    {
+        memset( &folders[i], 0, sizeof(folders[i]) );
+        if (!join( path, sizeof(path), root, horizon_dlls_folders[i], NULL )) continue;
+        if (!card_list( path, &folders[i] ))
+        {
+            free( folders[i].entries );
+            memset( &folders[i], 0, sizeof(folders[i]) );
+            continue;
+        }
+        if (folders[i].count) qsort( folders[i].entries, folders[i].count, sizeof(*folders[i].entries), card_entry_compare );
+        folders[i].listed = 1;
+        plan->listed++;
+    }
+}
+
+/* Whether the card holds f as a file, and its size. */
+static int card_has( const char *root, const struct card_folder *folders, const struct horizon_dll_file *f,
+                     unsigned long long *size, struct horizon_dlls_plan *plan )
+{
+    const struct card_folder *folder = &folders[f->folder];
+    char path[768];
+    struct stat st;
+
+    if (folder->listed)
+    {
+        struct card_entry key;
+        const struct card_entry *entry;
+
+        snprintf( key.name, sizeof(key.name), "%s", f->name );
+        entry = folder->count ? bsearch( &key, folder->entries, folder->count, sizeof(key), card_entry_compare ) : NULL;
+        if (!entry || !entry->regular) return 0;
+        if (entry->size || !f->size)
+        {
+            *size = entry->size;
+            return 1;
+        }
+    }
+    plan->stats++;
+    if (!join( path, sizeof(path), root, horizon_dlls_folders[f->folder], f->name ) ||
+        stat( path, &st ) || !S_ISREG( st.st_mode ))
+        return 0;
+    *size = (unsigned long long)st.st_size;
+    return 1;
+}
+
 static const struct horizon_dll_file *find( const struct horizon_dll_manifest *m, unsigned int folder,
                                             const char *name )
 {
@@ -622,25 +790,34 @@ enum horizon_dlls_result horizon_dlls_plan( const char *root, struct horizon_dll
         const struct horizon_dll_manifest *local, int verify, horizon_dlls_progress progress, void *opaque,
         struct horizon_dlls_plan *plan )
 {
-    unsigned long long to_hash = 0, hashed = 0;
+    struct card_folder folders[sizeof(horizon_dlls_folders) / sizeof(horizon_dlls_folders[0])];
+    const unsigned int folder_count = sizeof(folders) / sizeof(folders[0]) - 1;
+    unsigned long long to_hash = 0, hashed = 0, size;
+    enum horizon_dlls_result result = HORIZON_DLLS_OK;
     unsigned int i;
     int cancelled = 0;
 
     memset( plan, 0, sizeof(*plan) );
+    for (i = 0; i < remote->count; i++)
+    {
+        char path[768];
+
+        if (remote->files[i].folder >= folder_count ||
+            !join( path, sizeof(path), root, horizon_dlls_folders[remote->files[i].folder], remote->files[i].name ))
+            return HORIZON_DLLS_INVALID;
+    }
+    card_folders_list( root, folders, folder_count, plan );
     /* What has to be read to be known: everything when verifying, and a file
      * the card has with no record of where it came from. */
     for (i = 0; i < remote->count; i++)
     {
         struct horizon_dll_file *f = &remote->files[i];
         const struct horizon_dll_file *known = find( local, f->folder, f->name );
-        char path[768];
-        struct stat st;
 
         f->state = HORIZON_DLL_NEW;
-        if (!join( path, sizeof(path), root, horizon_dlls_folders[f->folder], f->name )) return HORIZON_DLLS_INVALID;
-        if (!stat( path, &st ) && S_ISREG( st.st_mode ) && (unsigned long long)st.st_size == f->size &&
-            (verify || !known))
-            to_hash += f->size;
+        f->present = card_has( root, folders, f, &size, plan );
+        f->card_size = f->present ? size : 0;
+        if (f->present && f->card_size == f->size && (verify || !known)) to_hash += f->size;
     }
     for (i = 0; i < remote->count; i++)
     {
@@ -648,21 +825,22 @@ enum horizon_dlls_result horizon_dlls_plan( const char *root, struct horizon_dll
         struct horizon_dlls_category_plan *c = &plan->categories[f->category];
         const struct horizon_dll_file *known = find( local, f->folder, f->name );
         char path[768], digest[65], what[96];
-        struct stat st;
-        int present;
 
         join( path, sizeof(path), root, horizon_dlls_folders[f->folder], f->name );
-        present = !stat( path, &st ) && S_ISREG( st.st_mode );
         if (!f->satisfied) f->state = HORIZON_DLL_UNSUPPORTED;
-        else if (!present) f->state = HORIZON_DLL_NEW;
-        else if ((unsigned long long)st.st_size != f->size) f->state = HORIZON_DLL_CHANGED;
+        else if (!f->present) f->state = HORIZON_DLL_NEW;
+        else if (f->card_size != f->size) f->state = HORIZON_DLL_CHANGED;
         else if (known && !verify) f->state = strcmp( known->sha256, f->sha256 ) ? HORIZON_DLL_CHANGED : HORIZON_DLL_CURRENT;
         else
         {
             snprintf( what, sizeof(what), "Checking %s", f->name );
             if (!hash_file( path, digest, what, &hashed, to_hash, progress, opaque, &cancelled ))
             {
-                if (cancelled) return HORIZON_DLLS_CANCELLED;
+                if (cancelled)
+                {
+                    result = HORIZON_DLLS_CANCELLED;
+                    break;
+                }
                 f->state = HORIZON_DLL_CHANGED;
             }
             else f->state = strcmp( digest, f->sha256 ) ? HORIZON_DLL_CHANGED : HORIZON_DLL_CURRENT;
@@ -683,6 +861,8 @@ enum horizon_dlls_result horizon_dlls_plan( const char *root, struct horizon_dll
             break;
         }
     }
+    for (i = 0; i < folder_count; i++) free( folders[i].entries );
+    if (result != HORIZON_DLLS_OK) return result;
     if (local)
         for (i = 0; i < local->count; i++)
             if (!find( remote, local->files[i].folder, local->files[i].name )) plan->removed++;

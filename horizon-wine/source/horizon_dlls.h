@@ -82,6 +82,8 @@ struct horizon_dll_file
     unsigned char category;     /* index into the manifest's categories */
     unsigned char satisfied;    /* the runtime reports everything it requires */
     unsigned char state;        /* enum horizon_dll_state, from horizon_dlls_plan */
+    unsigned char present;      /* horizon_dlls_plan found it on the card as a file, of card_size */
+    unsigned long long card_size;
     unsigned int version;
     unsigned long long size;
     char sha256[65];
@@ -145,6 +147,7 @@ struct horizon_dlls_plan
     unsigned int files, current, pending, unsupported, removed;
     unsigned long long bytes, pending_bytes, download_bytes;
     struct horizon_dlls_category_plan categories[HORIZON_DLLS_CATEGORIES];
+    unsigned int listed, stats;  /* folders listed whole, files asked of the card one by one */
 };
 
 /* Where files may go, relative to the runtime directory. */
