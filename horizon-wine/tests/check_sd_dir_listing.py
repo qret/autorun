@@ -19,7 +19,7 @@ wine = root / 'horizon-wine'
 cc = os.environ.get('CC') or shutil.which('clang') or 'cc'
 flags = ['-std=gnu11', '-Wall', '-Wextra', '-Werror', '-fsanitize=address,undefined', '-fno-omit-frame-pointer']
 DEVICE_TESTS = ('dir-listing', 'dir-names-made', 'dir-made-during-listing', 'dir-too-big', 'dir-read-fails')
-SOURCES = ('sd_stat_cache.h', 'sd_cache.c', 'sd_read_cache.h', 'sd_write_buffer.h')
+SOURCES = ('sd_stat_cache.h', 'sd_cache.c', 'sd_read_cache.h', 'sd_write_buffer.h', 'config_json.h')
 
 
 def tree(where, changes):

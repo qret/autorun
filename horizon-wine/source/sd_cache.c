@@ -18,6 +18,11 @@
  * position, and with the lock let go: a thread waiting for the card no longer
  * holds up the others, and pread (runtime_platform.c) no longer goes through
  * the seek, read and seek back that one lock had to keep together.
+ *
+ * A file read in order at full runs is read ahead by a thread of the cache's
+ * own (sd_ahead_main), so the card works while the program works on what it
+ * read (sd_read_cache.h, sd_cache_ahead_plan). sd-readahead: false in
+ * config/settings.json turns it off.
  */
 #include <switch.h>
 
@@ -29,6 +34,7 @@
 #include <sys/iosupport.h>
 #include <unistd.h>
 
+#include "config_json.h"
 #include "sd_read_cache.h"
 #include "sd_stat_cache.h"
 #include "sd_write_buffer.h"
@@ -99,6 +105,28 @@ static unsigned int sd_cache_shared_files;        /* open files marked shared, u
 static struct sd_stat_cache sd_stat_cache;        /* under sd_cache_mutex */
 static unsigned int sd_stat_generation;           /* moves on every change, under sd_cache_mutex */
 
+/* Reading ahead in the background, under sd_cache_mutex unless said. One
+ * thread, one request out at a time: with the program's own reads that keeps
+ * two of libnx's three sessions to the FS service busy at most. Its requests
+ * count in [PROGRESS] as any; [FILES] says what it read (bg_reads, bg_mb),
+ * what of that a read then used (bg_used_mb), what was thrown away (a write,
+ * a close or another fill first: bg_dropped), and how often and how long a
+ * reader waited for bytes the thread had out (bg_waits, bg_wait_ms). */
+#define SD_AHEAD_QUEUE 8
+#ifndef SD_CACHE_SETTINGS
+#define SD_CACHE_SETTINGS "sdmc:/switch/wine/config/settings.json"  /* runtime.c, CONFIG_FILE */
+#endif
+static int sd_ahead_mode = 1;            /* sd-readahead, read by wine_nx_sd_cache_install */
+static unsigned int sd_ahead_depth = 2;  /* runs kept fetched past the last read of a file */
+static int sd_ahead_running;             /* atomic: 0 not started, 2 starting, 1 running, -1 failed */
+static pthread_cond_t sd_ahead_work = PTHREAD_COND_INITIALIZER;   /* a file was queued */
+static pthread_cond_t sd_ahead_done = PTHREAD_COND_INITIALIZER;   /* the request came back */
+static struct sd_cache_file *sd_ahead_queue[SD_AHEAD_QUEUE];      /* each holds a busy count */
+static unsigned int sd_ahead_count;
+static void *sd_ahead_key;               /* the file the thread's request is out for */
+static unsigned int sd_ahead_reads, sd_ahead_dropped, sd_ahead_waits;
+static unsigned long long sd_ahead_bytes, sd_ahead_wait_ns;
+
 /* A change to path on the card. Called with the lock held. */
 static void sd_stat_changed( const char *path )
 {
@@ -131,8 +159,20 @@ static void sd_cache_let_go( void *ctx )
     pthread_mutex_unlock( &sd_cache_mutex );
 }
 
+/* A reader at bytes the background thread has out waits for them. */
+static void sd_cache_wait_ahead( void *ctx )
+{
+    u64 start = armGetSystemTick();
+
+    (void)ctx;
+    __atomic_add_fetch( &sd_ahead_waits, 1, __ATOMIC_RELAXED );
+    pthread_cond_wait( &sd_ahead_done, &sd_cache_mutex );
+    sd_ahead_wait_ns += armTicksToNs( armGetSystemTick() - start );
+}
+
 /* Let go of the lock while a fill is out to the card. */
-static const struct sd_cache_lock sd_cache_fill_unlocked = { sd_cache_let_go, sd_cache_lock_again, NULL };
+static const struct sd_cache_lock sd_cache_fill_unlocked = { sd_cache_let_go, sd_cache_lock_again, NULL,
+                                                             sd_cache_wait_ahead };
 
 struct sd_cache_fill_ctx
 {
@@ -561,6 +601,9 @@ static int sd_cache_close( struct _reent *r, void *fd )
     sd_write_forget( &sd_write_buffers, fd );
     if ((file = sd_cache_find( sd_cache_files, fd )) && file->shared) sd_cache_shared_files--;
     sd_cache_closed( &sd_cache_files, &sd_cache_pool, fd );
+    /* The background thread reads with the FsFile behind fd, which the close
+     * is about to end, and libnx may hand to the next open. */
+    while (sd_ahead_key == fd) pthread_cond_wait( &sd_ahead_done, &sd_cache_mutex );
     pthread_mutex_unlock( &sd_cache_mutex );
     ret = sd_cache_base->close_r( r, fd );
     return flushed ? -1 : ret;
@@ -610,14 +653,154 @@ static struct sd_cache_file *sd_cache_readable( void *fd )
     return file->cacheable && !file->write_only ? file : NULL;
 }
 
+/* A read of more than a run, carrying on where the last read of its file
+ * ended, goes through the cache when the thread can read ahead of it:
+ * Mewgenics reads its archive 0.6 MB at a time, which went straight to the
+ * card and left it idle while the game worked on each piece. */
+static int sd_ahead_large( size_t len )
+{
+    return sd_ahead_mode > 0 && sd_cache_positional && len <= SD_CACHE_AHEAD_MOST &&
+           __atomic_load_n( &sd_ahead_running, __ATOMIC_RELAXED ) >= 0 && sd_cache_most( &sd_cache_pool ) > SD_CACHE_CHUNK;
+}
+
+/* The background thread's request: at an offset, never through libnx's file
+ * position, which the program's own reads move. A refusal is not retried. */
+static long long sd_ahead_read( void *key, long long offset, char *buf, size_t size )
+{
+    u64 start = sd_card_begin(), out = 0;
+    Result rc = fsFileRead( (FsFile *)key, offset, buf, size, FsReadOption_None, &out );
+
+    sd_card_end( start, R_SUCCEEDED( rc ) ? (long long)out : -1, size );
+    if (R_SUCCEEDED( rc )) return (long long)out;
+    __atomic_add_fetch( &wine_nx_sd_read_at_failed, 1, __ATOMIC_RELAXED );
+    return -1;
+}
+
+/* One request ahead of the readers of file, if it wants one. Called with the
+ * lock held, which is let go for the request. Returns whether to go on. */
+static int sd_ahead_one_locked( struct sd_cache_file *file )
+{
+    unsigned int window = sd_cache_most( &sd_cache_pool ), slot, generation;
+    struct sd_cache_line *line;
+    void *key = file->key;
+    size_t want, bytes;
+    long long start, got;
+    char *data;
+
+    if (sd_cache_off || !sd_cache_ahead_plan( file, &sd_cache_pool, sd_ahead_depth, &start, &want )) return 0;
+    if (wine_nx_native_ballast_keep) wine_nx_native_ballast_keep( 1 );
+    data = sd_cache_take( file, &sd_cache_pool, &want, &window, &bytes, &slot );
+    if (wine_nx_native_ballast_keep) wine_nx_native_ballast_keep( 0 );
+    if (!data) return 0;
+    generation = file->generation;
+    file->ahead_at = start;
+    file->ahead_to = start + (long long)want;
+    sd_ahead_key = key;
+    pthread_mutex_unlock( &sd_cache_mutex );
+    got = sd_ahead_read( key, start, data, want );
+    pthread_mutex_lock( &sd_cache_mutex );
+    sd_ahead_key = NULL;
+    file->ahead_at = file->ahead_to = 0;
+    sd_ahead_reads++;
+    if (got > 0) sd_ahead_bytes += (unsigned long long)got;
+    if (got >= 0 && (size_t)got < want && generation == file->generation && !file->gone)
+    {
+        file->size = start + got;
+        file->size_known = 1;
+    }
+    line = sd_cache_settle( file, &sd_cache_pool, data, bytes, slot, generation, start, got );
+    if (line && got > 0) line->ahead = 1;
+    else if (got > 0) sd_ahead_dropped++;
+    pthread_cond_broadcast( &sd_ahead_done );
+    return line && got > 0;
+}
+
+static void *sd_ahead_main( void *arg )
+{
+    (void)arg;
+    pthread_mutex_lock( &sd_cache_mutex );
+    for (;;)
+    {
+        struct sd_cache_file *file;
+
+        while (!sd_ahead_count) pthread_cond_wait( &sd_ahead_work, &sd_cache_mutex );
+        file = sd_ahead_queue[0];
+        /* Written atomically, as the read path looks at it without the lock. */
+        __atomic_store_n( &sd_ahead_count, sd_ahead_count - 1, __ATOMIC_RELAXED );
+        memmove( sd_ahead_queue, sd_ahead_queue + 1, sd_ahead_count * sizeof(*sd_ahead_queue) );
+        file->ahead_queued = 0;
+        while (sd_ahead_one_locked( file )) {}
+        sd_cache_unbusy( file );
+    }
+    return NULL;
+}
+
+/* After a read of file: queue it for the thread when it is read in order and
+ * not yet far enough ahead. Called with the lock held. */
+static void sd_ahead_kick_locked( struct sd_cache_file *file )
+{
+    long long start;
+    size_t size;
+
+    if (sd_ahead_mode <= 0 || !sd_cache_positional || sd_cache_off || file->ahead_queued ||
+        sd_ahead_count >= SD_AHEAD_QUEUE || __atomic_load_n( &sd_ahead_running, __ATOMIC_RELAXED ) < 0 ||
+        !sd_cache_ahead_plan( file, &sd_cache_pool, sd_ahead_depth, &start, &size ))
+        return;
+    file->busy++;
+    file->ahead_queued = 1;
+    sd_ahead_queue[sd_ahead_count] = file;
+    __atomic_store_n( &sd_ahead_count, sd_ahead_count + 1, __ATOMIC_RELAXED );
+    pthread_cond_signal( &sd_ahead_work );
+}
+
+/* The thread starts at the first file worth reading ahead, outside the lock.
+ * A pthread, as the log flusher is: libnx gives it cores 0-2 (thread_profile.c
+ * keeps core 3 for graphics) and its default priority, and it is no Wine
+ * thread, so the placement of core_place.h neither counts nor moves it. It
+ * waits for the card nearly all the time. Without the thread nothing is read
+ * ahead. */
+static void sd_ahead_start(void)
+{
+    pthread_attr_t attr;
+    pthread_t thread;
+    int expected = 0, ok;
+
+    if (!__atomic_compare_exchange_n( &sd_ahead_running, &expected, 2, 0, __ATOMIC_ACQ_REL, __ATOMIC_RELAXED ))
+        return;
+    pthread_attr_init( &attr );
+    pthread_attr_setstacksize( &attr, 64 * 1024 );
+    pthread_attr_setdetachstate( &attr, PTHREAD_CREATE_DETACHED );
+    ok = !pthread_create( &thread, &attr, sd_ahead_main, NULL );
+    pthread_attr_destroy( &attr );
+    __atomic_store_n( &sd_ahead_running, ok ? 1 : -1, __ATOMIC_RELEASE );
+    if (ok)
+    {
+        wine_nx_runtime_trace( "[FILES] reading ahead in the background (sd-readahead in settings.json): on" );
+        return;
+    }
+    wine_nx_runtime_trace( "[FILES] no thread to read ahead in the background: reads fill as before" );
+    pthread_mutex_lock( &sd_cache_mutex );
+    while (sd_ahead_count)
+    {
+        struct sd_cache_file *file = sd_ahead_queue[sd_ahead_count - 1];
+
+        __atomic_store_n( &sd_ahead_count, sd_ahead_count - 1, __ATOMIC_RELAXED );
+
+        file->ahead_queued = 0;
+        sd_cache_unbusy( file );
+    }
+    pthread_mutex_unlock( &sd_cache_mutex );
+}
+
 /* Read len bytes into ptr at offset, or at the file position with offset -1,
  * which then moves past them as it does for a plain read.
  *
  * Reads smaller than SD_CACHE_DIRECT go through the cache, and so do larger
  * ones, up to a run, that carry on where the last read of the file ended:
  * Mewgenics reads its archive 64 KB at a time, one request each, and those
- * now come from fills of up to 512 KB. Other large reads go straight to the
- * card. */
+ * now come from fills of up to 512 KB. With reading ahead on, such reads go
+ * through it up to SD_CACHE_AHEAD_MOST (sd_ahead_large). Other large reads go
+ * straight to the card. */
 static ssize_t sd_cache_read_at( struct _reent *r, void *fd, char *ptr, size_t len, long long offset )
 {
     struct sd_cache_fill_ctx ctx = { r, fd };
@@ -646,7 +829,8 @@ static ssize_t sd_cache_read_at( struct _reent *r, void *fd, char *ptr, size_t l
             (positioned || (pos = sd_cache_base->seek_r( r, fd, 0, SEEK_CUR )) != -1))
         {
             if (copy) cached = 1;
-            else if (len < sd_cache_most( &sd_cache_pool ) && pos && pos == file->read_end) cached = 1;
+            else if (pos && pos == file->read_end &&
+                     (len < sd_cache_most( &sd_cache_pool ) || sd_ahead_large( len ))) cached = 1;
             else file->read_end = pos + (long long)len;
         }
         if (cached && !copy)
@@ -663,8 +847,12 @@ static ssize_t sd_cache_read_at( struct _reent *r, void *fd, char *ptr, size_t l
                                         sd_cache_positional ? &sd_cache_fill_unlocked : NULL );
             /* The file position ends after the bytes returned, as for a plain read. */
             if (!positioned) sd_cache_base->seek_r( r, fd, got >= 0 ? pos + got : pos, SEEK_SET );
+            /* The record of the file may have gone with a close meanwhile. */
+            if (got > 0 && (file = sd_cache_readable( fd ))) sd_ahead_kick_locked( file );
         }
         pthread_mutex_unlock( &sd_cache_mutex );
+        if (__atomic_load_n( &sd_ahead_count, __ATOMIC_RELAXED ) && !__atomic_load_n( &sd_ahead_running, __ATOMIC_RELAXED ))
+            sd_ahead_start();
     }
     if (wine_nx_native_ballast_keep) wine_nx_native_ballast_keep( 0 );
 
@@ -998,10 +1186,30 @@ static int sd_cache_stat_path( struct _reent *r, const char *path, struct stat *
 /* The [FILES] line's part from here. */
 void wine_nx_sd_dir_report( char *buffer, size_t size )
 {
+    unsigned int reads, dropped, waits;
+    unsigned long long bytes, used, wait_ns;
+    size_t len;
+
     snprintf( buffer, size, " lists=%u list_ms=%llu list_hits=%u",
               __atomic_load_n( &wine_nx_sd_dir_lists, __ATOMIC_RELAXED ),
               __atomic_load_n( &wine_nx_sd_dir_list_ns, __ATOMIC_RELAXED ) / 1000000,
               __atomic_load_n( &wine_nx_sd_dir_list_hits, __ATOMIC_RELAXED ) );
+    len = strlen( buffer );
+    if (sd_ahead_mode <= 0 || !sd_cache_positional || __atomic_load_n( &sd_ahead_running, __ATOMIC_RELAXED ) < 0)
+    {
+        snprintf( buffer + len, size - len, " bg=off" );
+        return;
+    }
+    pthread_mutex_lock( &sd_cache_mutex );
+    reads = sd_ahead_reads;
+    dropped = sd_ahead_dropped;
+    waits = sd_ahead_waits;
+    bytes = sd_ahead_bytes;
+    used = sd_cache_pool.bg_used_bytes;
+    wait_ns = sd_ahead_wait_ns;
+    pthread_mutex_unlock( &sd_cache_mutex );
+    snprintf( buffer + len, size - len, " bg_reads=%u bg_mb=%llu bg_used_mb=%llu bg_dropped=%u bg_waits=%u bg_wait_ms=%llu",
+              reads, bytes >> 20, used >> 20, dropped, waits, wait_ns / 1000000 );
 }
 
 static int sd_cache_stat( struct _reent *r, const char *path, struct stat *st )
@@ -1114,6 +1322,18 @@ int wine_nx_sd_cache_key_path( void *key, char *path, size_t size, int *writable
     return ret;
 }
 
+/* sd-readahead in config/settings.json, read through libnx's own device before
+ * the cache is installed: on unless false. */
+static int sd_ahead_setting(void)
+{
+    struct wine_nx_config *config = malloc( sizeof(*config) );
+    int on = 1;
+
+    if (config && wine_nx_config_load( config, SD_CACHE_SETTINGS )) on = wine_nx_config_bool( config, "sd-readahead", 1 );
+    free( config );
+    return on;
+}
+
 /* Replace the sdmc device in place: its index is the default device, which
  * paths without a device name rely on. Returns 0 when there is no sdmc. */
 int wine_nx_sd_cache_install(void)
@@ -1121,6 +1341,7 @@ int wine_nx_sd_cache_install(void)
     int device = FindDevice( "sdmc:" );
 
     if (device < 0 || !devoptab_list[device] || sd_cache_base) return 0;
+    sd_ahead_mode = sd_ahead_setting();
     sd_cache_base = devoptab_list[device];
     sd_cache_index = device;
     sd_cache_positional = sd_cache_base->name && !strcmp( sd_cache_base->name, "sdmc" ) && sd_cache_base->seek_r;

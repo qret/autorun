@@ -45,6 +45,8 @@ job '"${CC:-clang}" $flags "$root/horizon-wine/tests/sd_stat_cache.c" -o "$build
 job '"${CC:-clang}" $flags -pthread -Wno-deprecated-declarations -Wno-sign-compare -I"$root/horizon-wine/tests/sd-cache-shims" "$root/horizon-wine/tests/sd_cache_device.c" -o "$build/sd_cache_device" && "$build/sd_cache_device"'
 # The listing of directories for "not there" (sd_stat_cache.h), against mutants.
 job 'TMPDIR="$build" python3 "$root/horizon-wine/tests/check_sd_dir_listing.py"'
+# Reading the card ahead in the background (sd_ahead_main), against mutants.
+job 'TMPDIR="$build" python3 "$root/horizon-wine/tests/check_sd_readahead.py"'
 job '"${CC:-clang}" $flags "$root/horizon-wine/tests/box64_code_arena.c" -o "$build/box64_code_arena" && "$build/box64_code_arena"'
 job '"${CC:-clang}" $flags "$root/horizon-wine/tests/horizon_registry.c" -o "$build/registry" && "$build/registry"'
 job '"${CC:-clang}" $flags "$root/horizon-wine/tests/registry_paths.c" -o "$build/registry_paths" && "$build/registry_paths"'

@@ -81,7 +81,25 @@ static int card_open( struct _reent *r, void *fd, const char *path, int flags, i
     return 0;
 }
 
-static int card_close( struct _reent *r, void *fd ) { (void)r; (void)fd; return 0; }
+/* Reading ahead (sd_ahead_main): the test's own thread, a hook run in the
+ * background thread's requests after the bytes are copied, the request it is
+ * in, and what the program's thread asked the card for over that range. */
+static pthread_t test_main;
+static void (*ahead_hook)( long long offset, size_t size );
+static int ahead_inside, ahead_go, ahead_closed_inside, ahead_after_close;
+static long long ahead_at, ahead_to, watch_at = -1;
+static unsigned int watch_hits;
+static int reader_inside;
+static unsigned int ahead_overlaps;
+static void *ahead_closed;
+
+static int card_close( struct _reent *r, void *fd )
+{
+    (void)r;
+    (void)fd;
+    if (__atomic_load_n( &ahead_inside, __ATOMIC_SEQ_CST )) ahead_closed_inside++;
+    return 0;
+}
 
 /* A seek that gives another thread time to seek the same file. */
 static int slow_seek;
@@ -254,6 +272,7 @@ Result fsFileRead( FsFile *f, s64 off, void *buf, u64 size, u32 option, u64 *out
 
     (void)option;
     __atomic_add_fetch( &card_reads, 1, __ATOMIC_RELAXED );
+    if (off == __atomic_load_n( &watch_at, __ATOMIC_SEQ_CST )) __atomic_add_fetch( &watch_hits, 1, __ATOMIC_SEQ_CST );
     if (check_pool)
     {
         pthread_mutex_lock( &sd_cache_mutex );
@@ -282,6 +301,24 @@ Result fsFileRead( FsFile *f, s64 off, void *buf, u64 size, u32 option, u64 *out
         during_read = NULL;
         hook();
     }
+    if (pthread_equal( pthread_self(), test_main ))
+    {
+        long long at = __atomic_load_n( &ahead_at, __ATOMIC_SEQ_CST ), to = __atomic_load_n( &ahead_to, __ATOMIC_SEQ_CST );
+
+        if (to && off < to && off + (long long)size > at) ahead_overlaps++;
+    }
+    else
+    {
+        void (*background)( long long, size_t ) = ahead_hook;
+
+        /* Checked as the request comes in: one out at the close came in before. */
+        if (ahead_closed && (void *)f == ahead_closed) __atomic_add_fetch( &ahead_after_close, 1, __ATOMIC_SEQ_CST );
+        if (background)
+        {
+            ahead_hook = NULL;
+            background( off, size );
+        }
+    }
     return 0;
 }
 
@@ -298,11 +335,55 @@ static const devoptab_t card = {
     .diropen_r = card_diropen, .dirnext_r = card_dirnext, .dirclose_r = card_dirclose,
 };
 
+/* Until the background thread has nothing queued and nothing out. */
+static void ahead_idle(void)
+{
+    struct timespec wait = { 0, 1000000 };
+    unsigned int i;
+
+    for (i = 0; i < 5000; i++)
+    {
+        int idle;
+
+        pthread_mutex_lock( &sd_cache_mutex );
+        idle = !sd_ahead_count && !sd_ahead_key;
+        pthread_mutex_unlock( &sd_cache_mutex );
+        if (idle) return;
+        nanosleep( &wait, NULL );
+    }
+    assert( !"the background thread never went idle" );
+}
+
+/* Until flag is set, 3 s at most; returns whether it was. */
+static int wait_for( int *flag )
+{
+    struct timespec wait = { 0, 1000000 };
+    unsigned int i;
+
+    for (i = 0; i < 3000; i++)
+    {
+        if (__atomic_load_n( flag, __ATOMIC_SEQ_CST )) return 1;
+        nanosleep( &wait, NULL );
+    }
+    return 0;
+}
+
 static void reset(void)
 {
     size_t i;
 
     while (sd_cache_files) sd_cache_close( &test_reent, sd_cache_files->key );
+    ahead_idle();
+    sd_ahead_mode = 0;
+    sd_ahead_reads = sd_ahead_dropped = sd_ahead_waits = 0;
+    sd_ahead_bytes = sd_ahead_wait_ns = sd_cache_pool.bg_used_bytes = 0;
+    ahead_hook = NULL;
+    ahead_inside = ahead_go = ahead_closed_inside = ahead_after_close = 0;
+    ahead_at = ahead_to = 0;
+    watch_at = -1;
+    watch_hits = reader_inside = 0;
+    ahead_overlaps = 0;
+    ahead_closed = NULL;
     sd_stat_forget_all( &sd_stat_cache );
     mods_count = mods_stats = mods_lists = mods_reads = mods_fail_at = 0;
     wine_nx_sd_dir_lists = wine_nx_sd_dir_list_hits = 0;
@@ -936,6 +1017,337 @@ static void test_stress(void)
     assert( sd_cache_pool.used + sd_cache_pool.flying <= sd_cache_pool.max && !sd_cache_pool.flying );
 }
 
+/* Reading ahead in the background. Mewgenics reads its archive 0.6 MB at a
+ * time and works on each piece: from the third read on, every read finds its
+ * bytes fetched by the thread meanwhile and asks the card for nothing. */
+#define AHEAD_PIECE (630 * 1024)
+
+static void ahead_open( struct test_file *file, int handle, const char *path )
+{
+    set_pool_max( 256 );
+    sd_ahead_mode = 1;
+    assert( !sd_cache_open( &test_reent, file, path, O_RDONLY, 0 ) );
+    handles[handle].fileStruct = file;
+}
+
+static void ahead_read( int handle, long long offset )
+{
+    static char buf[AHEAD_PIECE];
+
+    assert( wine_nx_sd_cache_pread( handle, buf, AHEAD_PIECE, offset ) == AHEAD_PIECE );
+    assert( !memcmp( buf, data + offset, AHEAD_PIECE ) );
+}
+
+static void test_ahead_in_order(void)
+{
+    unsigned int reads = 0, before;
+    long long offset;
+    char report[320];
+
+    ahead_open( &reader, 3, "sdmc:/resources.gpak" );
+    for (offset = 0; offset + AHEAD_PIECE <= 12 * 1024 * 1024; offset += AHEAD_PIECE, reads++)
+    {
+        before = wine_nx_sd_hits;
+        ahead_read( 3, offset );
+        if (reads >= 2) assert( wine_nx_sd_hits == before + 1 );
+        ahead_idle();
+        /* Two reads' worth past the last, once the thread is under way. */
+        if (reads >= 1)
+            assert( sd_cache_holds( sd_cache_find( sd_cache_files, &reader ), offset + 3 * AHEAD_PIECE - 1 ) );
+        assert( sd_cache_pool.used + sd_cache_pool.flying <= sd_cache_pool.max );
+    }
+    wine_nx_sd_dir_report( report, sizeof(report) );
+    printf( "0.6 MB in order: %u reads, %u card reads, %u of them ahead, %llu of %llu KB used;%s\n", reads,
+            card_reads, sd_ahead_reads, sd_cache_pool.bg_used_bytes >> 10, sd_ahead_bytes >> 10, report );
+    assert( sd_ahead_reads >= (reads - 2) * AHEAD_PIECE / SD_CACHE_RUN );
+    assert( sd_cache_pool.bg_used_bytes + 4 * SD_CACHE_RUN >= sd_ahead_bytes && !sd_ahead_waits );
+    assert( strstr( report, " bg_reads=" ) );
+}
+
+/* A read at bytes the thread has out waits for them instead of asking the
+ * card for them too. */
+static void wait_for_reader( long long offset, size_t size )
+{
+    __atomic_store_n( &ahead_at, offset, __ATOMIC_SEQ_CST );
+    __atomic_store_n( &ahead_to, offset + (long long)size, __ATOMIC_SEQ_CST );
+    __atomic_store_n( &ahead_inside, 1, __ATOMIC_SEQ_CST );
+    if (!wait_for( (int *)&sd_ahead_waits )) __atomic_store_n( &waited_out, 1, __ATOMIC_SEQ_CST );
+    __atomic_store_n( &ahead_inside, 0, __ATOMIC_SEQ_CST );
+}
+
+static void test_ahead_wait(void)
+{
+    ahead_open( &reader, 3, "sdmc:/resources.gpak" );
+    ahead_read( 3, 0 );
+    ahead_hook = wait_for_reader;
+    ahead_read( 3, AHEAD_PIECE );
+    assert( wait_for( &ahead_inside ) );
+    ahead_read( 3, 2 * AHEAD_PIECE );
+    ahead_idle();
+    printf( "waited %u times, %u requests of the reader over the thread's\n", sd_ahead_waits, ahead_overlaps );
+    assert( !waited_out && sd_ahead_waits >= 1 && !ahead_overlaps );
+}
+
+/* The file closed while the thread's request is out: the close waits for it
+ * before libnx ends the FsFile, the thread makes no request for it after,
+ * and what it brought is thrown away. libnx hands the key to the next open. */
+static void wait_for_close( long long offset, size_t size )
+{
+    struct timespec wait = { 0, 5000000 };
+
+    (void)offset;
+    (void)size;
+    __atomic_store_n( &ahead_inside, 1, __ATOMIC_SEQ_CST );
+    wait_for( &ahead_go );
+    nanosleep( &wait, NULL );
+    __atomic_store_n( &ahead_inside, 0, __ATOMIC_SEQ_CST );
+}
+
+static void test_ahead_close(void)
+{
+    ahead_open( &reader, 3, "sdmc:/resources.gpak" );
+    ahead_read( 3, 0 );
+    ahead_hook = wait_for_close;
+    ahead_read( 3, AHEAD_PIECE );
+    assert( wait_for( &ahead_inside ) );
+    __atomic_store_n( &ahead_go, 1, __ATOMIC_SEQ_CST );
+    ahead_closed = &reader;
+    assert( !sd_cache_close( &test_reent, &reader ) );
+    ahead_idle();
+    printf( "closed with a request out: %d requests at the close, %d after it\n", ahead_closed_inside, ahead_after_close );
+    assert( !ahead_closed_inside && !ahead_after_close && !sd_cache_pool.used && !sd_cache_pool.flying );
+    ahead_closed = NULL;
+    ahead_open( &reader, 3, "sdmc:/other.bin" );
+    ahead_read( 3, 0 );
+    ahead_read( 3, AHEAD_PIECE );
+    ahead_idle();
+    ahead_read( 3, 2 * AHEAD_PIECE );
+    assert( sd_cache_pool.used <= SD_CACHE_LINES * (SD_CACHE_RUN / SD_CACHE_CHUNK) );
+}
+
+/* A write to the path while the thread's request is out: what it brought is
+ * not kept, and the next read sees the write. */
+static void write_in_thread_range( long long offset, size_t size )
+{
+    (void)size;
+    __atomic_store_n( &ahead_at, offset, __ATOMIC_SEQ_CST );
+    __atomic_store_n( &ahead_inside, 1, __ATOMIC_SEQ_CST );
+    wait_for( &ahead_go );
+    __atomic_store_n( &ahead_inside, 0, __ATOMIC_SEQ_CST );
+}
+
+static void test_ahead_write(void)
+{
+    long long at;
+    char byte, value;
+
+    ahead_open( &reader, 3, "sdmc:/save.bin" );
+    assert( !sd_cache_open( &test_reent, &writer, "sdmc:/SAVE.bin", O_RDWR, 0 ) );
+    ahead_read( 3, 0 );
+    ahead_hook = write_in_thread_range;
+    ahead_read( 3, AHEAD_PIECE );
+    assert( wait_for( &ahead_inside ) );
+    at = __atomic_load_n( &ahead_at, __ATOMIC_SEQ_CST ) + 1000;
+    value = (char)(data[at] ^ 0x5a);
+    assert( sd_cache_seek( &test_reent, &writer, (off_t)at, SEEK_SET ) == (off_t)at );
+    assert( sd_cache_write_file( &test_reent, &writer, &value, 1 ) == 1 && data[at] == (unsigned char)value );
+    __atomic_store_n( &ahead_go, 1, __ATOMIC_SEQ_CST );
+    ahead_idle();
+    printf( "written with a request out: %u thrown away\n", sd_ahead_dropped );
+    assert( sd_ahead_dropped == 1 );
+    assert( wine_nx_sd_cache_pread( 3, &byte, 1, at ) == 1 && byte == value );
+}
+
+/* A read of the file out to the card in one thread, while another's read
+ * sends the thread ahead: the thread reads on past the first one's bytes
+ * instead of asking for them again. */
+
+static void reader_waits_for_thread(void)
+{
+    __atomic_store_n( &reader_inside, 1, __ATOMIC_SEQ_CST );
+    wait_for( &ahead_inside );
+}
+
+static void mark_inside( long long offset, size_t size )
+{
+    (void)offset;
+    (void)size;
+    __atomic_store_n( &ahead_inside, 1, __ATOMIC_SEQ_CST );
+}
+
+static void *read_at_watch( void *arg )
+{
+    char buf[4096];
+
+    (void)arg;
+    assert( wine_nx_sd_cache_pread( 3, buf, sizeof(buf), watch_at ) == (ssize_t)sizeof(buf) );
+    assert( !memcmp( buf, data + watch_at, sizeof(buf) ) );
+    return NULL;
+}
+
+static void test_ahead_reader_out(void)
+{
+    const struct sd_cache_file *file;
+    pthread_t thread;
+    char buf[4096];
+    long long held;
+
+    ahead_open( &reader, 3, "sdmc:/resources.gpak" );
+    ahead_read( 3, 0 );
+    ahead_read( 3, AHEAD_PIECE );
+    ahead_idle();
+    file = sd_cache_find( sd_cache_files, &reader );
+    for (held = 2 * AHEAD_PIECE; sd_cache_holds( file, held ); held++) {}
+    assert( held % SD_CACHE_CHUNK == 0 );
+    watch_at = held;
+    during_read = reader_waits_for_thread;
+    assert( !pthread_create( &thread, NULL, read_at_watch, NULL ) );
+    assert( wait_for( &reader_inside ) );
+    ahead_hook = mark_inside;
+    assert( wine_nx_sd_cache_pread( 3, buf, sizeof(buf), held - (long long)sizeof(buf) ) == (ssize_t)sizeof(buf) );
+    assert( wait_for( &ahead_inside ) );
+    pthread_join( thread, NULL );
+    ahead_idle();
+    printf( "a reader's request out: %u requests at its offset\n", watch_hits );
+    assert( watch_hits == 1 && !ahead_hook );
+}
+
+/* Reads here and there are not read ahead, and large ones go to the card as
+ * they are. */
+static void test_ahead_random(void)
+{
+    static char buf[AHEAD_PIECE];
+    unsigned int i, seed = 11, large = 0, before;
+
+    ahead_open( &reader, 3, "sdmc:/random.bin" );
+    for (i = 0; i < 60; i++)
+    {
+        size_t size, offset;
+
+        seed = seed * 1103515245 + 12345;
+        size = i % 2 ? AHEAD_PIECE : 4096 + (seed >> 8) % 60000;
+        offset = (seed >> 4) % (data_size - size);
+        before = card_reads;
+        assert( wine_nx_sd_cache_pread( 3, buf, size, (long long)offset ) == (ssize_t)size );
+        assert( !memcmp( buf, data + offset, size ) );
+        if (i % 2)
+        {
+            assert( card_reads == before + 1 );
+            large++;
+        }
+        ahead_idle();
+    }
+    printf( "here and there: %u large reads, %u read ahead\n", large, sd_ahead_reads );
+    assert( !sd_ahead_reads );
+}
+
+/* sd-readahead false: reads in order of 0.6 MB go to the card as they are. */
+static void test_ahead_off(void)
+{
+    unsigned int reads = 0;
+    long long offset;
+    char report[320];
+
+    ahead_open( &reader, 3, "sdmc:/resources.gpak" );
+    sd_ahead_mode = 0;
+    for (offset = 0; offset + AHEAD_PIECE <= 6 * 1024 * 1024; offset += AHEAD_PIECE, reads++) ahead_read( 3, offset );
+    ahead_idle();
+    wine_nx_sd_dir_report( report, sizeof(report) );
+    assert( card_reads == reads && !sd_ahead_reads && strstr( report, " bg=off" ) );
+}
+
+/* Two readers of a path in order, a third closing and opening its own again,
+ * and a writer putting the same bytes back all over it: every read returns
+ * the card's bytes, and the pool keeps its limit. */
+static struct test_file ahead_files[3];
+static int ahead_done;
+
+static void *ahead_reader( void *arg )
+{
+    unsigned int which = (unsigned int)(size_t)arg, seed = which * 31 + 7, i;
+    static char bufs[3][700 * 1024];
+    char *buf = bufs[which];
+    struct _reent r = { 0 };
+    size_t offset = 0;
+
+    for (i = 0; i < 300; i++)
+    {
+        size_t size;
+
+        seed = seed * 1103515245 + 12345;
+        size = (seed >> 8) % 4 ? 600 * 1024 + (seed >> 12) % (100 * 1024) : 64 * 1024 + (seed >> 12) % 4096;
+        if (!((seed >> 20) % 40)) offset = (seed >> 3) % (data_size / 2);
+        if (offset + size > data_size) offset = 0;
+        if (which < 2)
+            assert( wine_nx_sd_cache_pread( 3 + which, buf, size, (long long)offset ) == (ssize_t)size );
+        else
+        {
+            if (!(i % 25))
+            {
+                assert( !sd_cache_close( &r, &ahead_files[2] ) );
+                assert( !sd_cache_open( &r, &ahead_files[2], "sdmc:/AHEAD.bin", O_RDONLY, 0 ) );
+            }
+            assert( sd_cache_seek( &r, &ahead_files[2], (off_t)offset, SEEK_SET ) == (off_t)offset );
+            assert( sd_cache_read_file( &r, &ahead_files[2], buf, size ) == (ssize_t)size );
+        }
+        assert( !memcmp( buf, data + offset, size ) );
+        offset += size;
+    }
+    return NULL;
+}
+
+static void *ahead_writer( void *arg )
+{
+    static struct test_file file;
+    struct _reent r = { 0 };
+    unsigned int seed = 3;
+
+    (void)arg;
+    assert( !sd_cache_open( &r, &file, "sdmc:/ahead.bin", O_RDWR, 0 ) );
+    while (!__atomic_load_n( &ahead_done, __ATOMIC_SEQ_CST ))
+    {
+        struct timespec wait = { 0, 3000000 };  /* a write drops what was read ahead: room for some */
+        unsigned char copy[256];
+        size_t offset;
+
+        seed = seed * 1103515245 + 12345;
+        offset = (seed >> 4) % (data_size - sizeof(copy));
+        memcpy( copy, data + offset, sizeof(copy) );
+        assert( sd_cache_seek( &r, &file, (off_t)offset, SEEK_SET ) == (off_t)offset );
+        assert( sd_cache_write_file( &r, &file, (const char *)copy, sizeof(copy) ) == (ssize_t)sizeof(copy) );
+        nanosleep( &wait, NULL );
+    }
+    assert( !sd_cache_close( &r, &file ) );
+    return NULL;
+}
+
+static void test_ahead_stress(void)
+{
+    pthread_t readers[3], writer_thread;
+    unsigned int i;
+
+    set_pool_max( 64 );
+    sd_ahead_mode = 1;
+    check_pool = 1;
+    for (i = 0; i < 3; i++)
+    {
+        assert( !sd_cache_open( &test_reent, &ahead_files[i], "sdmc:/ahead.bin", O_RDONLY, 0 ) );
+        if (i < 2) handles[3 + i].fileStruct = &ahead_files[i];
+    }
+    ahead_done = 0;
+    assert( !pthread_create( &writer_thread, NULL, ahead_writer, NULL ) );
+    for (i = 0; i < 3; i++) assert( !pthread_create( &readers[i], NULL, ahead_reader, (void *)(size_t)i ) );
+    for (i = 0; i < 3; i++) pthread_join( readers[i], NULL );
+    __atomic_store_n( &ahead_done, 1, __ATOMIC_SEQ_CST );
+    pthread_join( writer_thread, NULL );
+    ahead_idle();
+    printf( "ahead stress: %u card reads, %u ahead (%u thrown away), %u waits\n",
+            card_reads, sd_ahead_reads, sd_ahead_dropped, sd_ahead_waits );
+    fflush( stdout );
+    assert( sd_ahead_reads > 20 );
+    assert( sd_cache_pool.used + sd_cache_pool.flying <= sd_cache_pool.max && !sd_cache_pool.flying );
+}
+
 static int mods_missing( const char *name )
 {
     char path[64];
@@ -1065,11 +1477,16 @@ int main( int argc, char **argv )
         { "dir-listing", test_dir_listing }, { "dir-names-made", test_dir_names_made },
         { "dir-made-during-listing", test_dir_made_during_listing }, { "dir-too-big", test_dir_too_big },
         { "dir-read-fails", test_dir_read_fails },
+        { "ahead-in-order", test_ahead_in_order }, { "ahead-wait", test_ahead_wait },
+        { "ahead-close", test_ahead_close }, { "ahead-write", test_ahead_write },
+        { "ahead-random", test_ahead_random }, { "ahead-off", test_ahead_off },
+        { "ahead-stress", test_ahead_stress }, { "ahead-reader-out", test_ahead_reader_out },
     };
     unsigned int i;
 
     devoptab_list[0] = &card;
-    assert( wine_nx_sd_cache_install() == 2 );
+    test_main = pthread_self();
+    assert( wine_nx_sd_cache_install() == 2 && sd_ahead_mode == 1 );
     for (i = 0; i < sizeof(tests) / sizeof(tests[0]); i++)
     {
         if (argc > 1 && strcmp( argv[1], tests[i].name )) continue;
