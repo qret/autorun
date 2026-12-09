@@ -75,7 +75,82 @@ struct horizon_page_pool
     /* What the blocks and shared pages outside the arenas hold now, as malloc
      * gave them ([MEMUSE]: the program's memory). */
     unsigned long long block_bytes;
+    /* Which arena an address is in, by its 2 MB slot (every arena is aligned
+     * so): arena index + 1, open addressing, at least two entries an arena.
+     * NULL when there was no memory for it: the arenas are walked then. */
+    uint32_t *index;
+    size_t index_size;
 };
+
+/* ---- the arena of an address without a walk ----
+ *
+ * Every page given up or taken back asked which arena it is in, and the
+ * answer was a walk of the whole array: 544 bytes an arena, 2048 places for
+ * Mewgenics' ~1100 arenas, 8.5 us a walk on a PC with a cold cache
+ * A compressed chunk asked three to five times
+ * under mapping_mutex, and a block taken in walked it twice more on each
+ * free. 16 KB of index for 2048 places finds it in a probe or two. */
+static inline size_t horizon_pages_home( const struct horizon_page_pool *pool, uintptr_t slot )
+{
+    return (size_t)(((unsigned long long)slot * 0x9e3779b97f4a7c15ull) >> 32) & (pool->index_size - 1);
+}
+
+static inline uintptr_t horizon_pages_slot( const struct horizon_page_arena *arena )
+{
+    return (uintptr_t)arena->memory / HORIZON_POOL_ARENA;
+}
+
+static inline void horizon_pages_index_put( struct horizon_page_pool *pool, size_t i )
+{
+    size_t at = horizon_pages_home( pool, horizon_pages_slot( &pool->arenas[i] ) );
+
+    while (pool->index[at]) at = (at + 1) & (pool->index_size - 1);
+    pool->index[at] = (uint32_t)(i + 1);
+}
+
+/* The index made again for the arenas there are, twice as many places as the
+ * array has (a power of two); none when there is no memory for it. */
+static inline void horizon_pages_reindex( struct horizon_page_pool *pool )
+{
+    size_t size = 64, i;
+
+    free( pool->index );
+    pool->index = NULL;
+    pool->index_size = 0;
+    if (!pool->capacity || pool->capacity >= UINT32_MAX) return;
+    while (size < 2 * pool->capacity) size *= 2;
+    if (!(pool->index = calloc( size, sizeof(*pool->index) ))) return;
+    pool->index_size = size;
+    for (i = 0; i < pool->capacity; i++) if (pool->arenas[i].memory) horizon_pages_index_put( pool, i );
+}
+
+/* An arena given its memory: in the index, made anew when the array grew past it. */
+static inline void horizon_pages_index_add( struct horizon_page_pool *pool, struct horizon_page_arena *arena )
+{
+    if (pool->index_size < 2 * pool->capacity) horizon_pages_reindex( pool );
+    else horizon_pages_index_put( pool, (size_t)(arena - pool->arenas) );
+}
+
+/* An arena about to lose its memory: out of the index, the run after it
+ * moved up where it may go (linear probing keeps no tombstones). */
+static inline void horizon_pages_index_drop( struct horizon_page_pool *pool, const struct horizon_page_arena *arena )
+{
+    uint32_t entry = (uint32_t)(arena - pool->arenas) + 1;
+    size_t mask = pool->index_size - 1, at, next, home;
+
+    if (!pool->index) return;
+    for (at = horizon_pages_home( pool, horizon_pages_slot( arena ) ); pool->index[at] != entry; at = (at + 1) & mask)
+        if (!pool->index[at]) return;
+    for (next = (at + 1) & mask; pool->index[next]; next = (next + 1) & mask)
+    {
+        home = horizon_pages_home( pool, horizon_pages_slot( &pool->arenas[pool->index[next] - 1] ) );
+        /* It stays if its home lies after the gap, up to where it is. */
+        if (at < next ? at < home && home <= next : at < home || home <= next) continue;
+        pool->index[at] = pool->index[next];
+        at = next;
+    }
+    pool->index[at] = 0;
+}
 
 /* Arena pages, or NULL for a request larger than an arena or an allocation
  * failure, which horizon_pages_alloc_any serves instead. Each arena is independent of
@@ -130,6 +205,7 @@ static inline void *horizon_pages_alloc( struct horizon_page_pool *pool, size_t 
 
         arena->memory = aligned_alloc( HORIZON_POOL_ARENA, HORIZON_POOL_ARENA );
         if (!arena->memory) return NULL;
+        horizon_pages_index_add( pool, arena );
         arena->free_pages = HORIZON_POOL_PAGES - pages;
         memset( arena->used, 1, pages );
         pool->active_arenas++;
@@ -174,6 +250,16 @@ static inline struct horizon_page_arena *horizon_pages_arena( struct horizon_pag
 {
     size_t i;
 
+    if (pool->index)
+    {
+        uint32_t entry;
+
+        for (i = horizon_pages_home( pool, (uintptr_t)ptr / HORIZON_POOL_ARENA ); (entry = pool->index[i]);
+             i = (i + 1) & (pool->index_size - 1))
+            if (horizon_pages_slot( &pool->arenas[entry - 1] ) == (uintptr_t)ptr / HORIZON_POOL_ARENA)
+                return &pool->arenas[entry - 1];
+        return NULL;
+    }
     for (i = 0; i < pool->capacity; i++)
     {
         struct horizon_page_arena *arena = &pool->arenas[i];
@@ -183,20 +269,24 @@ static inline struct horizon_page_arena *horizon_pages_arena( struct horizon_pag
 }
 
 /* A block goes back to the heap in one piece, and only once no page of any of
- * its slices is in use: the pages of a slice are not a block malloc knows. */
+ * its slices is in use: the pages of a slice are not a block malloc knows.
+ * Its slices are where it is, one an arena on (horizon_pages_adopt), looked
+ * up one by one: on each free in it with more than 8 arenas, two walks of
+ * the whole array before. */
 static inline size_t horizon_pages_drop_block( struct horizon_page_pool *pool, unsigned char *block )
 {
-    size_t i, size = 0;
+    struct horizon_page_arena *arena = horizon_pages_arena( pool, block );
+    size_t i, size = 0, count = arena && arena->block == block ? arena->block_size / HORIZON_POOL_ARENA : 0;
 
-    for (i = 0; i < pool->capacity; i++)
-        if (pool->arenas[i].memory && pool->arenas[i].block == block &&
-            pool->arenas[i].free_pages != HORIZON_POOL_PAGES)
+    for (i = 0; i < count; i++)
+        if ((arena = horizon_pages_arena( pool, block + i * HORIZON_POOL_ARENA )) && arena->block == block &&
+            arena->free_pages != HORIZON_POOL_PAGES)
             return 0;
-    for (i = 0; i < pool->capacity; i++)
+    for (i = 0; i < count; i++)
     {
-        struct horizon_page_arena *arena = &pool->arenas[i];
-        if (!arena->memory || arena->block != block) continue;
+        if (!(arena = horizon_pages_arena( pool, block + i * HORIZON_POOL_ARENA )) || arena->block != block) continue;
         size = arena->block_size;
+        horizon_pages_index_drop( pool, arena );
         memset( arena, 0, sizeof(*arena) );
         pool->active_arenas--;
         pool->reclaims++;
@@ -236,6 +326,7 @@ static inline int horizon_pages_adopt( struct horizon_page_pool *pool, void *blo
         if (arena->memory) continue;
         if (used > HORIZON_POOL_PAGES) used = HORIZON_POOL_PAGES;
         arena->memory = (unsigned char *)block + n * HORIZON_POOL_ARENA;
+        horizon_pages_index_add( pool, arena );
         arena->block = block;
         arena->block_size = rounded;
         arena->free_pages = (unsigned short)(HORIZON_POOL_PAGES - used);
@@ -287,6 +378,7 @@ static inline int horizon_pages_free( struct horizon_page_pool *pool, void *ptr,
             if (arena->free_pages == HORIZON_POOL_PAGES &&
                 pool->active_arenas > HORIZON_POOL_RETAIN_EMPTY)
             {
+                horizon_pages_index_drop( pool, arena );
                 free( arena->memory );
                 memset( arena, 0, sizeof(*arena) );
                 pool->active_arenas--;
@@ -316,6 +408,7 @@ static inline size_t horizon_pages_trim( struct horizon_page_pool *pool )
             freed += horizon_pages_drop_block( pool, arena->block );
             continue;
         }
+        horizon_pages_index_drop( pool, arena );
         free( arena->memory );
         memset( arena, 0, sizeof(*arena) );
         pool->active_arenas--;
@@ -327,6 +420,9 @@ static inline size_t horizon_pages_trim( struct horizon_page_pool *pool )
         free( pool->arenas );
         pool->arenas = NULL;
         pool->capacity = 0;
+        free( pool->index );
+        pool->index = NULL;
+        pool->index_size = 0;
     }
     return freed;
 }

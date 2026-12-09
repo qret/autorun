@@ -107,6 +107,8 @@ job 'TMPDIR="$build" python3 "$root/horizon-wine/tests/check_sync_wakes.py"'
 job '"${CC:-clang}" $flags "$root/horizon-wine/tests/box64_options.c" -o "$build/box64_options" && "$build/box64_options"'
 job '"${CC:-clang}" $flags "$root/horizon-wine/tests/fex_options.c" -o "$build/fex_options" && "$build/fex_options"'
 job '"${CC:-clang}" $flags "$root/horizon-wine/tests/horizon_pool.c" -o "$build/horizon_pool" && "$build/horizon_pool"'
+# The arena of an address by the pool's index, against a walk, and its mutants (horizon_pool.h)
+job 'TMPDIR="$build" python3 "$root/horizon-wine/tests/check_horizon_pool_index.py"'
 job 'python3 "$root/horizon-wine/tests/check_horizon_backings.py"'
 job 'python3 "$root/horizon-wine/tests/check_horizon_refused_sources.py"'
 job '"${CC:-clang}" $flags -pthread "$root/horizon-wine/tests/horizon_memfile.c" -o "$build/horizon_memfile" && "$build/horizon_memfile"'

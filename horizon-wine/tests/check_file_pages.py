@@ -669,8 +669,8 @@ block_mutants = {
     'any block taken in': ('    return !((uintptr_t)backing->heap_addr % HORIZON_POOL_ARENA) &&\n           malloc',
                            '    return malloc'),
     'block freed with a slice in use': (
-        '        if (pool->arenas[i].memory && pool->arenas[i].block == block &&\n'
-        '            pool->arenas[i].free_pages != HORIZON_POOL_PAGES)\n            return 0;\n', ''),
+        '        if ((arena = horizon_pages_arena( pool, block + i * HORIZON_POOL_ARENA )) && arena->block == block &&\n'
+        '            arena->free_pages != HORIZON_POOL_PAGES)\n            return 0;\n', '        (void)0;\n'),
     'alias source freed': ('        if (alias_source_range_live( start, run * FP_PAGE ))', '        if (0)'),
     'taken in as free': ('        memset( arena->used, 1, used );\n', ''),
     'slices freed one by one': ('        if (arena->block)\n        {\n'

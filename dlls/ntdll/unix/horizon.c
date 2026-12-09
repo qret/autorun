@@ -23208,16 +23208,11 @@ void horizon_file_pages_note( const void *buffer, size_t size, int fd, long long
     fp_note_release( &note );
 }
 
+/* By the pool's index (horizon_pool.h): asked of each chunk compressed, under
+ * mapping_mutex, where a walk of 2048 arenas took microseconds. */
 static BOOL file_pages_in_arena( const void *ptr )
 {
-    size_t i;
-
-    for (i = 0; i < backing_pages.capacity; i++)
-    {
-        const struct horizon_page_arena *arena = &backing_pages.arenas[i];
-        if (arena->memory && (uintptr_t)ptr - (uintptr_t)arena->memory < HORIZON_POOL_ARENA) return TRUE;
-    }
-    return FALSE;
+    return horizon_pages_arena( &backing_pages, ptr ) != NULL;
 }
 
 static size_t file_pages_pool_free(void)
