@@ -8,6 +8,15 @@ the host with the function cut out of sync.c and stubs around it.
    alone. This tree keeps 11.18's ULONG count, so -1 arrives as 0xffffffff and
    must count as below zero (the Horizon server alone said
    SEMAPHORE_LIMIT_EXCEEDED for it). A count of 1 still goes to the server.
+2. NtDelayExecution on Horizon (Wine 48d67d3367, wine-11.23, by meaning, as the
+   Switch branch sleeps with wine_nx_stop_sleep and not select()): only a zero
+   timeout yields (svcSleepThread(-1) through NtYieldExecution); a timed sleep
+   does not yield first. A relative sleep is counted on the monotonic counter,
+   so a wall clock set back an hour meanwhile changes nothing, and a sleep cut
+   short (a pause, wine_nx_stop_sleep returning early) sleeps the rest. An
+   absolute one still goes by the wall clock. sleep-without-yield false
+   (wine_nx_sleep_without_yield = 0, runtime.c) is the 11.18 way: yield, then
+   sleep to a wall-clock end. On by default.
 
 Each mutant must fail."""
 from pathlib import Path
@@ -125,6 +134,100 @@ cases = [
                 'return ret;\n', 'return ret;\n    if ((LONG)count <= 0) return STATUS_INVALID_PARAMETER;\n', 1),
     }),
 ]
+
+delay_stubs = r'''
+typedef unsigned long long ULONGLONG;
+#define TIMEOUT_INFINITE ((timeout_t)0x7fffffffffffffffLL)
+#define SELECT_ALERTABLE 1
+#define SELECT_INTERRUPTIBLE 2
+int wine_nx_sleep_without_yield = 1;
+static long long wall = 133000000000000000LL, mono = 5000000000LL;   /* 100 ns */
+static long long slept_ns, wall_jump;
+static int yields, sleeps, queries, stop_points, short_first;
+static NTSTATUS server_wait( const void *op, unsigned int size, unsigned int flags, const LARGE_INTEGER *timeout )
+{
+    assert( !"no server wait: not alertable, nothing ready" );
+    return 0;
+}
+int horizon_async_any_ready( void ) { return 0; }
+static NTSTATUS NtYieldExecution( void ) { yields++; return STATUS_SUCCESS; }
+static NTSTATUS NtQuerySystemTime( LARGE_INTEGER *time )
+{
+    queries++;
+    time->QuadPart = wall;
+    wall += wall_jump;  /* the network clock sets it while the thread sleeps */
+    return STATUS_SUCCESS;
+}
+static ULONGLONG monotonic_counter( void ) { return mono; }
+static void wine_nx_stop_sleep( int64_t ns )
+{
+    assert( ns > 0 );
+    if (short_first) { ns = ns * 3 / 10; short_first = 0; }  /* woken early by a pause */
+    sleeps++;
+    slept_ns += ns;
+    mono += ns / 100;
+    wall += ns / 100;
+}
+static void wine_nx_stop_point( void ) { stop_points++; }
+'''
+
+delay_main = r'''
+static void reset( void ) { yields = sleeps = queries = stop_points = short_first = 0; slept_ns = wall_jump = 0; }
+
+int main(void)
+{
+    LARGE_INTEGER t;
+
+    /* Sleep(0) yields and sleeps not. */
+    reset(); t.QuadPart = 0;
+    assert( NtDelayExecution( 0, &t ) == STATUS_SUCCESS && yields == 1 && !sleeps );
+    /* Sleep(1): no yield, 1 ms on the monotonic counter, the wall clock not read. */
+    reset(); t.QuadPart = -10000;
+    assert( NtDelayExecution( 0, &t ) == STATUS_SUCCESS );
+    assert( !yields && sleeps == 1 && slept_ns == 1000000 && !queries && stop_points == 1 );
+    /* The wall clock set back an hour at every look: the sleep is still 16 ms. */
+    reset(); t.QuadPart = -160000; wall_jump = -36000000000LL;
+    assert( NtDelayExecution( 0, &t ) == STATUS_SUCCESS && slept_ns == 16000000 && !yields );
+    /* Woken early: the rest is slept, and no more. */
+    reset(); t.QuadPart = -10000; short_first = 1;
+    assert( NtDelayExecution( 0, &t ) == STATUS_SUCCESS && sleeps == 2 && slept_ns == 1000000 && !yields );
+    /* An absolute end 5 ms ahead goes by the wall clock, without a yield. */
+    reset(); t.QuadPart = wall + 50000;
+    assert( NtDelayExecution( 0, &t ) == STATUS_SUCCESS && !yields && slept_ns == 5000000 && queries >= 2 );
+    /* An absolute end already past: back at once. */
+    reset(); t.QuadPart = wall - 50000;
+    assert( NtDelayExecution( 0, &t ) == STATUS_SUCCESS && !yields && !sleeps );
+    /* Switched off: the 11.18 way, a yield and a wall-clock end. */
+    wine_nx_sleep_without_yield = 0;
+    reset(); t.QuadPart = -10000;
+    assert( NtDelayExecution( 0, &t ) == STATUS_SUCCESS && yields == 1 && queries >= 2 && slept_ns == 1000000 );
+    reset(); t.QuadPart = 0;
+    assert( NtDelayExecution( 0, &t ) == STATUS_SUCCESS && yields == 1 && !sleeps );
+    puts( "NtDelayExecution: only Sleep(0) yields; Sleep(n) sleeps n ms on the monotonic counter; off is the old way" );
+    return 0;
+}
+'''
+
+assert '\nint wine_nx_sleep_without_yield = 1;\n' in sync
+# The switch: read from settings.json, on unless set false, and said in the log.
+runtime = (root / 'horizon-wine/source/runtime.c').read_text(encoding='utf-8')
+assert 'extern int wine_nx_sleep_without_yield __attribute__((weak));' in runtime
+assert 'wine_nx_sleep_without_yield = wine_nx_config_bool( &runtime_config, "sleep-without-yield", 1 );' in runtime
+assert runtime.index('"sleep-without-yield", 1 );') < runtime.index('"[INIT] a timed sleep %s (sleep-without-yield)"')
+delay = function(sync, 'static NTSTATUS horizon_delay_relative') + function(sync, 'NTSTATUS WINAPI NtDelayExecution')
+cases.append(('delay', '#define __SWITCH__ 1\n' + common + delay_stubs, delay, delay_main, {
+    'a yield before every sleep (11.18)':
+        delay.replace('        if (!wine_nx_sleep_without_yield || !when)\n', ''),
+    'Sleep(0) does not yield': delay.replace('if (!wine_nx_sleep_without_yield || !when)',
+                                             'if (!wine_nx_sleep_without_yield)'),
+    'a relative sleep on the wall clock':
+        delay.replace('if (wine_nx_sleep_without_yield) return horizon_delay_relative( 0 - (ULONGLONG)when );', ''),
+    'a sleep cut short is not slept on':
+        delay.replace('while ((now = monotonic_counter()) < end)', 'if ((now = monotonic_counter()) < end)'),
+    'the switch ignored':
+        delay.replace('if (wine_nx_sleep_without_yield) return horizon_delay_relative(',
+                      'return horizon_delay_relative('),
+}))
 
 work = Path(tempfile.mkdtemp(prefix='sync-wine-ports-', dir=os.environ.get('TMPDIR')))
 failed = []

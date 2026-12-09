@@ -2475,6 +2475,33 @@ NTSTATUS WINAPI NtYieldExecution(void)
 extern void svcSleepThread( int64_t nano );
 extern void wine_nx_stop_point( void );
 extern void wine_nx_stop_sleep( int64_t nano );
+
+/* Whether a timed sleep goes without the yield before it, as from Wine 11.23
+ * (48d67d3367): settings.json sleep-without-yield, true unless set false
+ * (runtime.c). On Horizon the yield is svcSleepThread(-1), a kernel call of
+ * its own that may also move the thread to another core, just before the
+ * sleep gives the core up anyway. */
+int wine_nx_sleep_without_yield = 1;
+
+/* A relative sleep (Sleep(n): nearly every one) of ticks 100 ns units, counted
+ * on the monotonic counter, a register read, rather than on the wall clock,
+ * which the network clock may set while the thread sleeps. A sleep cut short
+ * by a pause or an end of the thread (wine_nx_stop_sleep) goes on to the end
+ * it had. */
+static NTSTATUS horizon_delay_relative( ULONGLONG ticks )
+{
+    ULONGLONG end = monotonic_counter() + ticks, now;
+
+    while ((now = monotonic_counter()) < end)
+    {
+        ULONGLONG left = end - now;
+
+        /* Wake at least hourly to look again. */
+        wine_nx_stop_sleep( (int64_t)(left < 36000000000ULL ? left : 36000000000ULL) * 100 );
+        wine_nx_stop_point();
+    }
+    return STATUS_SUCCESS;
+}
 #endif
 
 /******************************************************************
@@ -2531,12 +2558,19 @@ NTSTATUS WINAPI NtDelayExecution( BOOLEAN alertable, const LARGE_INTEGER *timeou
 
         if ((when = timeout->QuadPart) < 0)
         {
+#ifdef __SWITCH__
+            if (wine_nx_sleep_without_yield) return horizon_delay_relative( 0 - (ULONGLONG)when );
+#endif
             NtQuerySystemTime( &now );
             when = now.QuadPart - when;
         }
 
         /* Note that we yield after establishing the desired timeout, but
            we only care about the result of the yield for zero timeouts */
+#ifdef __SWITCH__
+        /* Only Sleep(0) yields; a timed sleep gives the core up by sleeping. */
+        if (!wine_nx_sleep_without_yield || !when)
+#endif
         status = NtYieldExecution();
         if (!when) return status;
 
