@@ -37,7 +37,7 @@ static char dropped[8][256];
 static enum horizon_dlls_result fetch( void *opaque, const char *url, horizon_dlls_sink sink, void *context,
                                        horizon_dlls_progress progress, void *progress_opaque )
 {
-    static const char prefix[] = HORIZON_DLLS_RAW "main/";
+    static const char prefix[] = HORIZON_DLLS_AT;  /* the files: from the pinned commit */
     static const char release[] = "https://github.com/autorunhq/autorun-horizon-dlls/";
     char path[1024], buffer[65536];
     unsigned long long done = 0;

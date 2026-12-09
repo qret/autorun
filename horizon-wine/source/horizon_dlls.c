@@ -504,6 +504,28 @@ static int to_memory( void *context, const void *data, size_t size )
     return 1;
 }
 
+/* A file's URL moved to HORIZON_DLLS_PIN. The manifest at that commit names
+ * its files at main, where they may since have changed or gone: they are
+ * fetched from the commit the manifest is read at, the hashes it gives being
+ * theirs. A URL is the repository's (official_url), so the part after
+ * HORIZON_DLLS_RAW up to the first '/' is the branch or commit; an empty one,
+ * a compressed copy the file has not, stays so. 0 if it would not fit. */
+static int pin_url( char *url, size_t size )
+{
+    char moved[512];
+    const char *rest;
+    int length;
+
+    if (!url[0]) return 1;
+    if (strncmp( url, HORIZON_DLLS_RAW, sizeof(HORIZON_DLLS_RAW) - 1 ) ||
+        !(rest = strchr( url + sizeof(HORIZON_DLLS_RAW) - 1, '/' )))
+        return 0;
+    length = snprintf( moved, sizeof(moved), "%s%s", HORIZON_DLLS_AT, rest + 1 );
+    if (length < 0 || (size_t)length >= size) return 0;
+    memcpy( url, moved, (size_t)length + 1 );
+    return 1;
+}
+
 enum horizon_dlls_result horizon_dlls_fetch_manifest( const struct horizon_dlls_transport *transport,
         const char *url, const char *const *features, size_t feature_count,
         struct horizon_dll_manifest *out, horizon_dlls_progress progress, void *opaque )
@@ -525,6 +547,16 @@ enum horizon_dlls_result horizon_dlls_fetch_manifest( const struct horizon_dlls_
         {
             horizon_dlls_free( out );
             result = HORIZON_DLLS_WINE_MISMATCH;
+        }
+        else if (result == HORIZON_DLLS_OK)
+        {
+            unsigned int i;
+
+            for (i = 0; i < out->count && result == HORIZON_DLLS_OK; i++)
+                if (!pin_url( out->files[i].url, sizeof(out->files[i].url) ) ||
+                    !pin_url( out->files[i].packed_url, sizeof(out->files[i].packed_url) ))
+                    result = HORIZON_DLLS_INVALID;
+            if (result != HORIZON_DLLS_OK) horizon_dlls_free( out );
         }
     }
     free( body.data );

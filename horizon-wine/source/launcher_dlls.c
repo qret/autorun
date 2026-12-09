@@ -133,7 +133,10 @@ static int worker( void *opaque )
     {
         /* A card that has little of it takes the whole set in one download,
          * the repository's release, and only then what that did not bring --
-         * anything newer than the release -- one file at a time. */
+         * anything newer than the release -- one file at a time. The
+         * release is the authors' latest, not the pinned commit's
+         * (HORIZON_DLLS_PIN): only what in it has the hash the pinned
+         * manifest gives is unpacked, the rest comes from that commit. */
         if (d->plan.pending >= ARCHIVE_FILES && d->plan.pending * 2 >= d->plan.files)
         {
             struct horizon_dlls_bundle_stats stats = {0};

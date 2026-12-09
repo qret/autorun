@@ -23,7 +23,15 @@
 #include <stddef.h>
 
 #define HORIZON_DLLS_RAW "https://raw.githubusercontent.com/autorunhq/autorun-horizon-dlls/"
-#define HORIZON_DLLS_MANIFEST_URL HORIZON_DLLS_RAW "main/switch/wine/horizon-dlls/manifest.json"
+/* The repository's commit the launcher installs from, its manifest and every
+ * file, on a first install and on every check for updates: the one this
+ * tree's horizon-dlls submodule is at, which this runtime is tested with --
+ * not main, which the authors move when they will. Changed with the submodule,
+ * to what `git ls-tree HEAD horizon-dlls` gives for it then;
+ * tests/check_dll_manifest_wine.py compares the two. */
+#define HORIZON_DLLS_PIN "67e2303dee9191b7ce4e2d1ccb47957d15c8a98b"
+#define HORIZON_DLLS_AT  HORIZON_DLLS_RAW HORIZON_DLLS_PIN "/"
+#define HORIZON_DLLS_MANIFEST_URL HORIZON_DLLS_AT "switch/wine/horizon-dlls/manifest.json"
 /* Relative to the runtime directory, as in the repository under switch/wine. */
 #define HORIZON_DLLS_MANIFEST "horizon-dlls/manifest.json"
 #define HORIZON_DLLS_CLASSES  "horizon-dlls/classes.reg"
@@ -33,11 +41,12 @@
  * 11.18"). The manifest says it (source.wine), and only the modules that call
  * the runtime require anything of it (a fingerprint of the headers they share,
  * iface:<module>, runtime-interfaces.json, or a unix-call table): 28 of the
- * 1611 files of 67e2303d. Fetched from main, a repository moved to another
- * Wine would bring the other 1583, kernelbase.dll, user32.dll and the 32-bit
- * ntdll.dll among them, to this runtime, and leave the 64-bit ntdll.dll and
- * win32u.dll it needs as they are: a mix no game is known to start on. So
- * such a manifest is not taken, and the card keeps the files it has. */
+ * 1611 files of 67e2303d. A repository of another Wine would bring the other
+ * 1583, kernelbase.dll, user32.dll and the 32-bit ntdll.dll among them, to
+ * this runtime, and leave the 64-bit ntdll.dll and win32u.dll it needs as they
+ * are: a mix no game is known to start on. HORIZON_DLLS_PIN is of this Wine;
+ * should it be moved to a commit that is not, its manifest is not taken
+ * either, and the card keeps the files it has. */
 #define HORIZON_DLLS_WINE     "11.18"
 #define HORIZON_DLLS_CATEGORIES 40
 /* Downloads at once, at most. */
