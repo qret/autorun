@@ -98,13 +98,25 @@ place_mutants = {
                                     '        if (0)\n'),
     'pinned for good by the scene': ('        if (nx_place_under( state->dropped, fps, NX_PLACE_WORSE ))\n',
                                      '        if (1)\n'),
-    'a drop while shared not checked': ('        if (nx_place_under( fps, before, NX_PLACE_DROP ) && state->since',
-                                        '        if (0 && state->since'),
+    'a drop while shared not checked': ('if ((nx_place_under( fps, before, NX_PLACE_DROP ) || state->windows',
+                                        'if ((0 || state->windows'),
     'a drop against the last window only': (
         'before = state->shared > state->earlier ? state->shared : state->earlier;', 'before = state->shared;'),
-    'checks without a gap': ('&& state->since >= NX_PLACE_GAP &&', '&&'),
-    'checks without end': ('state->since >= NX_PLACE_GAP &&\n            state->checks < NX_PLACE_CHECKS)',
+    'checks without a gap': ('&&\n            state->since >= NX_PLACE_GAP && state->checks', '&&\n            state->checks'),
+    'checks without end': ('state->since >= NX_PLACE_GAP && state->checks < NX_PLACE_CHECKS)',
                            'state->since >= NX_PLACE_GAP)'),
+    # No frames while comparing drops the comparison.
+    'a comparison across a load': ('        return nx_place_cancel( state );\n', ''),
+    'a dropped comparison counted': ('    if (state->mode != NX_PLACE_TRIAL && state->checks) state->checks--;\n', ''),
+    'the first comparison dropped to shared': ('    state->mode = first ? NX_PLACE_WAIT : NX_PLACE_SHARED;',
+                                               '    state->mode = NX_PLACE_SHARED + 0 * first;'),
+    'a later comparison dropped to pinned': ('    state->mode = first ? NX_PLACE_WAIT : NX_PLACE_SHARED;',
+                                             '    state->mode = NX_PLACE_WAIT + 0 * first;'),
+    # ... and every 5 minutes it checks all the same, within the six.
+    'never checked without a drop': ('|| state->windows >= NX_PLACE_AUDIT)', '|| 0)'),
+    'checked every window': ('|| state->windows >= NX_PLACE_AUDIT)', '|| state->windows >= 1)'),
+    'the 5 minutes not started again': ('    state->since = 0;\n    state->windows = 0;\n', '    state->since = 0;\n'),
+    'pinned for good only 15% better': ('#define NX_PLACE_WORSE       900', '#define NX_PLACE_WORSE       850'),
     'pinned for good by one side of a drop': (
         '        if (nx_place_under( state->dropped, state->pinned, NX_PLACE_WORSE ) &&\n'
         '            nx_place_under( fps, state->pinned, NX_PLACE_WORSE ))',
@@ -132,6 +144,7 @@ place_mutants = {
     'the core a pinned thread keeps given': ('avoid = ~shared | nx_place_taken( threads, count );',
                                              'avoid = ~shared;'),
     'not where it was seen': ('    else if (threads[pick].seen >= 0', '    else if (0 && threads[pick].seen >= 0'),
+    'a compiling thread\'s own core taken': ('if (t->own < 0 || t->paused) continue;', 'if (t->own < 0) continue;'),
     'the main thread not first among equals': ('(t->smooth == threads[pick].smooth && t->main)', '0'),
 }
 spread_mutants = {
@@ -198,6 +211,14 @@ static void world(void)
     thread_at(5, 64, "", 2, 10);
     registry[5].migratable = NX_SHADER_AFFINITY_WORKER;
     h_mask[5] = 7;
+    /* Compiling a pipeline on all of 0-2 (wine_nx_thread_pipeline_begin):
+     * left alone. */
+    thread_at(6, 68, "", 1, 20);
+    registry[6].migratable = NX_SHADER_AFFINITY_PIPELINE;
+    h_mask[6] = 7;
+    /* dxvk-cs busier than the main thread on core 2: a graphics worker,
+     * never a core of its own. */
+    thread_at(7, 72, "dxvk-cs", 2, 990);
 }
 
 /* Two seconds at fps frames a second, then the balancer's call. */
@@ -262,6 +283,7 @@ int main(int argc, char **argv)
         assert(logged("[PLACE] own core 0 for 4w"));
         assert(wine_nx_thread_shared_cores() == 6);
         assert(h_mask[0] == 1 && h_mask[1] == 6 && h_mask[2] == 6 && h_mask[5] == 6);
+        assert(h_mask[6] == 7 && h_mask[7] == 6);
         assert(followed[1] == 6 && followed[2] == 6);
         /* Not the program's pinned thread, nor the worker on core 3. */
         assert(h_mask[4] == 2 && h_mask[3] == 8 && h_prio[3] == 63);
@@ -278,6 +300,12 @@ int main(int argc, char **argv)
          * stays out while they share. */
         assert(counted("[BALANCE] busiest") == busiest);
         assert(h_mask[0] == 1 && h_mask[1] == 6 && h_mask[2] == 6 && h_mask[4] == 2);
+        /* The main thread compiles a pipeline on all cores for a while: its
+         * own core is kept for it, not taken back and given again. */
+        registry[0].migratable = NX_SHADER_AFFINITY_PIPELINE;
+        h_mask[0] = 7;
+        for (r = 0; r < 10; r++) round_of(30, 950, 900, 900, 300);
+        assert(registry[0].place_own == 1 && h_mask[0] == 7 && !logged("[PLACE] own core 0 back"));
     }
     else if (!strcmp(scenario, "back"))
     {
@@ -296,6 +324,36 @@ int main(int argc, char **argv)
         assert(logged("[PLACE] guard: pinned again 30.0 fps, 30.0 before, against 20.0 shared: pinned for the rest"));
         assert(!wine_nx_thread_shared_cores() && one_core(h_mask[1]) && one_core(h_mask[2]));
         assert(logged("; placement pinned (the guard)"));
+    }
+    else if (!strcmp(scenario, "tie"))
+    {
+        /* Two threads as busy, the main thread second: it gets the core. */
+        thread_at(0, 40, "", 1, 950);
+        thread_at(1, 4, "", 0, 950);
+        wine_nx_thread_configure_shared(1);
+        wine_nx_thread_balance();
+        until_shared(30);
+        assert(logged("[PLACE] own core 0 for 4w"));
+    }
+    else if (!strcmp(scenario, "pinned-again"))
+    {
+        /* A thread that started on the shared cores just as the guard pinned
+         * them again, light, the balancer leaving it: pinned next round. */
+        wine_nx_thread_configure_shared(1);
+        wine_nx_thread_balance();
+        until_shared(30);
+        for (r = 0; r < 10 && wine_nx_thread_shared_cores(); r++) round_of(20, 950, 600, 300, 400);
+        assert(!wine_nx_thread_shared_cores());
+        thread_at(8, 76, "", 1, 10);
+        h_mask[8] = 6;
+        round_of(30, 950, 600, 300, 400);
+        assert(one_core(h_mask[8]));
+    }
+    else if (!strcmp(scenario, "balance-off"))
+    {
+        wine_nx_balance_enabled = 0;
+        wine_nx_thread_configure_shared(1);
+        assert(logged("[CORES] shared cores off (core balancing is off)"));
     }
     else if (!strcmp(scenario, "off"))
     {
@@ -356,7 +414,7 @@ def runtime_part(name, source):
     text += definition(source, 'wine_nx_thread_balance') + scenarios
     exe = build('runtime-' + name, {'test.c': text}, ['-pthread', f'-I{root / "dlls/ntdll/unix"}'])
     failed = []
-    for scenario in ('shared', 'back', 'off', 'spread-off', 'no-frames'):
+    for scenario in ('shared', 'back', 'tie', 'pinned-again', 'balance-off', 'off', 'spread-off', 'no-frames'):
         result = subprocess.run([str(exe), scenario], capture_output=True, text=True, timeout=60)
         if result.returncode:
             failed.append((scenario, result.stderr.strip().splitlines()[-1:] if result.stderr else ''))
@@ -372,8 +430,6 @@ print('runtime: pinned until 10 s of frames, then shared with the main thread on
 profile_mutants = {
     'the balancer pins shared threads': ('interval && cores > 1 && !sharing && i <', 'interval && cores > 1 && (!sharing || 1) && i <'),
     'the cores never set': ('        if (want && want != masks[i]) place_set_locked( thread, want, ideals[i] );\n', ''),
-    'not one core each again': ('        else if (t->movable && was && (masks[i] & (masks[i] - 1)))',
-                                '        else if (0 && t->movable && was && (masks[i] & (masks[i] - 1)))'),
     'connection threads not told': ('    if (thread->teb && &horizon_follow_thread_cores)\n'
                                     '        horizon_follow_thread_cores( (void *)(uintptr_t)thread->teb, want );\n',
                                     ''),
@@ -381,6 +437,15 @@ profile_mutants = {
                                        '__atomic_store_n( &place_shared_mask, 0, __ATOMIC_RELAXED );'),
     'a pinned thread moved': ('t->movable = masks[count] && !thread->fixed && !thread->helper &&',
                               't->movable = masks[count] && !thread->helper &&'),
+    'a compiling thread moved': ('!thread->helper &&\n                     thread->migratable != NX_SHADER_AFFINITY_PIPELINE;',
+                                 '!thread->helper;'),
+    'a graphics worker given a core': ('t->candidate = t->movable && !thread->migratable && !nx_thread_graphics_worker( thread->name );',
+                                       't->candidate = t->movable && !thread->migratable;'),
+    'the main thread not first': ('        t->main = thread->main;\n        owner[count++] = i;', '        owner[count++] = i;'),
+    'on with balancing off': (': !wine_nx_balance_enabled ? "core balancing is off"', ': 0 ? "core balancing is off"'),
+    'pinned again only leaving shared': ('else if (t->movable && !now && (masks[i] & (masks[i] - 1)))',
+                                        'else if (0 && t->movable && !now && (masks[i] & (masks[i] - 1)))'),
+    'a compiling thread loses its core': ('        t->paused = thread->migratable == NX_SHADER_AFFINITY_PIPELINE;\n', ''),
     'a worker on core 3 moved': ('t->movable = masks[count] && !thread->fixed && !thread->helper &&',
                                  't->movable = masks[count] && !thread->fixed &&'),
     'on with thread spread off': (': !spread_enabled ? "thread spread is off" : NULL;', ': NULL;'),

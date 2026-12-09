@@ -94,6 +94,9 @@ static void wine_nx_runtime_trace(const char *line)
 # word (horizon_sync_lock.h) guards, come before the two that claim it.
 fixture += section('static int offload_claimed_locked', 'static uint64_t thread_ticks')
 fixture += r'''
+/* Shared cores (core_place.h): off unless a case sets them. */
+static unsigned int shared_cores;
+unsigned int wine_nx_thread_shared_cores(void) { return shared_cores; }
 static void reset(void)
 {
     memset(registry, 0, sizeof(registry));
@@ -126,6 +129,21 @@ int main(void)
     assert(!thread->migratable && sets == 2 && follows == 2);
     wine_nx_thread_pipeline_end(token);
     assert(sets == 2);
+
+    /* Shared cores since the compile began: back onto the shared ones, or
+     * the own core the placement keeps for it -- not the core it had. */
+    reset();
+    token = wine_nx_thread_pipeline_begin();
+    shared_cores = 6;
+    wine_nx_thread_pipeline_end(token);
+    assert(current_mask == 6 && current_core == 1);
+    reset();
+    token = wine_nx_thread_pipeline_begin();
+    thread->place_own = 3;
+    wine_nx_thread_pipeline_end(token);
+    assert(current_mask == 4 && current_core == 2);
+    shared_cores = 0;
+    thread->place_own = 0;
 
     for (unsigned int n = 0; n < 50; n++)
         wine_nx_thread_pipeline_end(wine_nx_thread_pipeline_begin());

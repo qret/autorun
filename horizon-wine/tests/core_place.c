@@ -142,6 +142,63 @@ static void guard( void )
     guard_line_is( &s, NX_PLACE_BACK, "[PLACE] guard: pinned 29.0 fps against shared 20.0 before and 21.0 after: "
                                       "pinned for the rest of this run" );
 
+    /* A menu at 60 pinned, a heavy scene at 40 shared,
+     * pinned to compare -- then a load, and the light scene after it pinned
+     * at 60 was pinned for good. A round without frames while comparing
+     * drops the comparison, uncounted; the first one starts over pinned. */
+    memset( &s, 0, sizeof(s) );
+    s.mode = NX_PLACE_WAIT;
+    assert( guard_until( &s, 600, 10, NULL ) == NX_PLACE_SHARE );
+    assert( guard_until( &s, 400, 10, NULL ) == NX_PLACE_COMPARE && s.mode == NX_PLACE_CHECK && s.checks == 1 );
+    assert( guard_at( &s, 400 ) == NX_PLACE_NONE );
+    assert( guard_at( &s, 0 ) == NX_PLACE_CANCEL && s.mode == NX_PLACE_WAIT && !s.checks );
+    guard_line_is( &s, NX_PLACE_CANCEL, "[PLACE] guard: no frames while comparing (a loading screen?): the "
+                                        "comparison dropped, pinned and measuring again" );
+    for (r = 0; r < 3; r++) assert( guard_at( &s, 0 ) == NX_PLACE_NONE );
+    assert( guard_until( &s, 600, 10, NULL ) == NX_PLACE_SHARE );
+    assert( guard_until( &s, 600, 10, NULL ) == NX_PLACE_KEPT );
+    /* The same in the first shared window, and after a drop's check: back
+     * to shared, the check not counted. */
+    memset( &s, 0, sizeof(s) );
+    s.mode = NX_PLACE_WAIT;
+    assert( guard_until( &s, 600, 10, NULL ) == NX_PLACE_SHARE );
+    assert( guard_at( &s, 600 ) == NX_PLACE_NONE );
+    assert( guard_at( &s, 0 ) == NX_PLACE_CANCEL && s.mode == NX_PLACE_WAIT );
+    assert( guard_until( &s, 600, 10, NULL ) == NX_PLACE_SHARE );
+    assert( guard_until( &s, 600, 10, NULL ) == NX_PLACE_KEPT );
+    for (r = 0; r < NX_PLACE_GAP; r++) guard_at( &s, 600 );
+    assert( guard_until( &s, 400, 10, NULL ) == NX_PLACE_COMPARE && s.checks == 1 && s.drop == 1 );
+    assert( guard_until( &s, 600, 10, NULL ) == NX_PLACE_AGAIN && s.mode == NX_PLACE_CONFIRM );
+    assert( guard_at( &s, 600 ) == NX_PLACE_NONE );
+    assert( guard_at( &s, 0 ) == NX_PLACE_CANCEL && s.mode == NX_PLACE_SHARED && !s.checks );
+    guard_line_is( &s, NX_PLACE_CANCEL, "[PLACE] guard: no frames while comparing (a loading screen?): the "
+                                        "comparison dropped, shared" );
+    for (r = 0; r < 4 * NX_PLACE_SPAN; r++) assert( guard_at( &s, 600 ) == NX_PLACE_NONE );
+    assert( s.shared == 600 && s.mode == NX_PLACE_SHARED );
+
+    /* Shared 15% worse than pinned (34 against 40) is no
+     * drop of 20%, and stayed for good. Every 5 minutes of frames it is
+     * checked all the same: pinned 40, shared 34 again -- pinned for good. */
+    memset( &s, 0, sizeof(s) );
+    s.mode = NX_PLACE_WAIT;
+    assert( guard_until( &s, 400, 10, NULL ) == NX_PLACE_SHARE );
+    assert( guard_until( &s, 340, 10, NULL ) == NX_PLACE_KEPT );
+    assert( guard_until( &s, 340, 1000, &r ) == NX_PLACE_COMPARE && r == NX_PLACE_AUDIT * NX_PLACE_SPAN );
+    assert( s.drop == 2 && s.checks == 1 );
+    guard_line_is( &s, NX_PLACE_COMPARE, "[PLACE] guard: shared 34.0 fps for 5 min: pinned for 10 s to compare "
+                                         "(check 1 of 6)" );
+    assert( guard_until( &s, 400, 10, NULL ) == NX_PLACE_AGAIN && s.mode == NX_PLACE_CONFIRM );
+    assert( guard_until( &s, 340, 10, NULL ) == NX_PLACE_BACK && s.mode == NX_PLACE_PINNED );
+    /* As good shared: kept, and the next check 5 minutes on. */
+    memset( &s, 0, sizeof(s) );
+    s.mode = NX_PLACE_WAIT;
+    assert( guard_until( &s, 400, 10, NULL ) == NX_PLACE_SHARE );
+    assert( guard_until( &s, 390, 10, NULL ) == NX_PLACE_KEPT );
+    assert( guard_until( &s, 390, 1000, NULL ) == NX_PLACE_COMPARE );
+    assert( guard_until( &s, 400, 10, NULL ) == NX_PLACE_AGAIN );
+    assert( guard_until( &s, 390, 10, NULL ) == NX_PLACE_SETTLED );
+    assert( guard_until( &s, 390, 1000, &r ) == NX_PLACE_COMPARE && r == NX_PLACE_AUDIT * NX_PLACE_SPAN );
+
     /* Six checks a run at most: a game whose scenes swing by a third every
      * 80 s, pinned no better, stays shared and stops checking. */
     memset( &s, 0, sizeof(s) );
@@ -343,6 +400,16 @@ static void own_cores( void )
     busy_cores( cores, 400, 400, 990, 300 );
     assert( rounds_to( &s, cores, 1, threads, count, &change, NX_PLACE_TAKE, 20 ) == NX_PLACE_FREE_ROUNDS );
     assert( change.why == NX_PLACE_CROWDED && change.thread == 0 );
+
+    /* Compiling a pipeline on all cores for a moment: its own core kept,
+     * not taken back and given again. */
+    threads[1].paused = 1;
+    threads[1].candidate = threads[1].movable = 0;
+    for (r = 0; r < 10; r++) assert( own_round( &s, cores, 1, threads, count, &change ) != NX_PLACE_TAKE ||
+                                     change.thread != 1 );
+    assert( threads[1].own == 0 );
+    threads[1].paused = 0;
+    threads[1].candidate = threads[1].movable = 1;
 
     /* An own core's thread the program pins, or that leaves for core 3: its
      * core back at once, hold or not. */

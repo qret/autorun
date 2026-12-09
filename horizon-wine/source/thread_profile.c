@@ -415,7 +415,21 @@ void wine_nx_thread_pipeline_end( unsigned int token )
     pthread_mutex_lock( &registry_mutex );
     thread = &registry[token - 1];
     if (thread->handle == threadGetCurHandle() && thread->migratable == NX_SHADER_AFFINITY_PIPELINE)
-        restored = restore_thread_locked( thread, thread->app_core, thread->app_mask );
+    {
+        /* Shared cores (core_place.h): where the placement has it now -- its
+         * own core, kept through the compile, or the shared ones -- not the
+         * cores it had at the start, which another thread may own since. */
+        unsigned int shared = wine_nx_thread_shared_cores();
+        s32 core = thread->app_core;
+        u32 mask = thread->app_mask;
+
+        if (shared && !thread->fixed)
+        {
+            mask = thread->place_own ? 1u << (thread->place_own - 1) : shared;
+            if (core < 0 || !(mask & (1u << core))) core = __builtin_ctz( mask );
+        }
+        restored = restore_thread_locked( thread, core, mask );
+    }
     pthread_mutex_unlock( &registry_mutex );
     if (!restored) wine_nx_runtime_trace( "[CORES] Vulkan compilation: could not restore affinity" );
 }
@@ -548,6 +562,7 @@ void wine_nx_thread_register( char kind, unsigned int tid, void *teb )
         registry[slot].core = core;
         registry[slot].teb = (uintptr_t)teb;
         registry[slot].fixed = affinity_fixed;
+        registry[slot].seen_core = -1;  /* not seen yet: not core 0 */
         registry[slot].last_ticks = registry[slot].balance_ticks = registry[slot].cores_ticks = thread_ticks( handle );
         registry[slot].stack = nx_thread_own_stack();
         if (kind == 'w' && !main_registered) registry[slot].main = main_registered = 1;
@@ -2352,7 +2367,7 @@ static void place_round_locked( const unsigned int *loads, char *line, char *own
     struct nx_place_change change;
     enum nx_place_event event;
     u64 process_mask;
-    int was, now;
+    int now;
 
     line[0] = own[0] = 0;
     if (place_state.mode == NX_PLACE_OFF ||
@@ -2384,11 +2399,11 @@ static void place_round_locked( const unsigned int *loads, char *line, char *own
         t->movable = masks[count] && !thread->fixed && !thread->helper &&
                      thread->migratable != NX_SHADER_AFFINITY_PIPELINE;
         t->candidate = t->movable && !thread->migratable && !nx_thread_graphics_worker( thread->name );
+        t->paused = thread->migratable == NX_SHADER_AFFINITY_PIPELINE;
         t->main = thread->main;
         owner[count++] = i;
     }
     nx_place_observe( threads, count );
-    was = nx_place_sharing( place_state.mode );
     event = nx_place_guard( &place_state, place_frames, place_ticks );
     now = nx_place_sharing( place_state.mode );
     nx_place_guard_line( line, size, event, &place_state );
@@ -2414,9 +2429,12 @@ static void place_round_locked( const unsigned int *loads, char *line, char *own
         u32 want = 0;
 
         if (t->movable && now) want = t->own >= 0 ? 1u << t->own : shared;
-        /* Back to pinned: one core each, a shader worker's all of 0-2 as
-         * migrate_shader_locked gives them. */
-        else if (t->movable && was && (masks[i] & (masks[i] - 1)))
+        /* Pinned: one core each, a shader worker's all of 0-2 as
+         * migrate_shader_locked gives them. Every round, not only the one
+         * leaving shared: a thread starting as the guard pins again, or out
+         * of a pipeline's compile, may hold the shared cores, and the
+         * balancer pins only busy threads. */
+        else if (t->movable && !now && (masks[i] & (masks[i] - 1)))
             want = thread->migratable ? allowed : place_one_core( allowed, t->seen, ideals[i] );
         if (want && want != masks[i]) place_set_locked( thread, want, ideals[i] );
         thread->place_smooth = t->smooth;
