@@ -27,7 +27,10 @@
 #define WINDOW_START 0x100000000ULL
 #define WINDOW_SIZE (128 * MB)
 
-struct VirtmemReservation { uintptr_t start, end; };
+/* libnx's node (virtmem.o): prev where the wrappers' node keeps back. */
+struct VirtmemReservation { VirtmemReservation *next, *prev; uintptr_t start, end; };
+/* The wrappers hand out their own node: where a reservation starts. */
+#define START(token) (((struct reservation_range *)(token))->start)
 void *horizon_native_window_start, *horizon_native_window_end;
 
 /* The kernel's map: blocks it has, sorted; the rest of the region unmapped. */
@@ -51,7 +54,7 @@ int wine_nx_alias_window_range(uint64_t *base, uint64_t *size)
 }
 VirtmemReservation *__real_virtmemAddReservation(void *address, size_t size)
 {
-    VirtmemReservation *reservation = malloc(sizeof(*reservation));
+    VirtmemReservation *reservation = calloc(1, sizeof(*reservation));
     assert(reservation);
     reservation->start = (uintptr_t)address;
     reservation->end = (uintptr_t)address + size;
@@ -192,23 +195,23 @@ int main(void)
     /* Under 8 GB with the random search finding room: as before. */
     random_next[random_count++] = 0x2000000000ULL;
     held[n] = place(GB, &how);
-    assert(held[n++] && how == 0 && held[n - 1]->start == 0x2000000000ULL);
+    assert(held[n++] && how == 0 && START(held[n - 1]) == 0x2000000000ULL);
 
     /* It finds nothing: packed from 4 GB, past the window, the reservation and the native block. */
     count = random_calls;
     held[n] = place(GB + 64 * 1024, &how);
     assert(held[n] && how == 2 && random_calls == count + 1);
-    assert(held[n]->start == WINDOW_START + WINDOW_SIZE + 68 * MB);
+    assert(START(held[n]) == WINDOW_START + WINDOW_SIZE + 68 * MB);
     n++;
     /* From then on packed without asking libnx, next to the last one. */
     held[n] = place(GB + 64 * 1024, &how);
     assert(held[n] && how == 1 && random_calls == count + 1);
-    assert(held[n]->start == held[n - 1]->start + GB + 2 * MB);
+    assert(START(held[n]) == START(held[n - 1]) + GB + 2 * MB);
     n++;
     /* A small one from 4 GB on: not in the alias window, the reservation or the native block. */
     pack_cursor = pack_base;
     held[n] = place(64 * 1024, &how);
-    assert(held[n] && how == 1 && held[n]->start == WINDOW_START + WINDOW_SIZE + 64 * MB);
+    assert(held[n] && how == 1 && START(held[n]) == WINDOW_START + WINDOW_SIZE + 64 * MB);
     n++;
     assert(horizon_virtmem_space_report(line, sizeof(line)));
     assert(strstr(line, "packing on since the random search found nothing"));
@@ -246,7 +249,7 @@ int main(void)
 
     /* Freed, a place is used again once the cursor comes round. */
     {
-        uintptr_t freed = held[3]->start;
+        uintptr_t freed = START(held[3]);
         __wrap_virtmemRemoveReservation(held[3]);
         held[3] = NULL;
         pack_cursor = pack_end - PACK_SLOT;
@@ -258,7 +261,7 @@ int main(void)
     /* The stack region is libnx's for thread stacks alone: stepped over. */
     pack_cursor = (STACK_START - 512 * MB) & ~(PACK_SLOT - 1);
     held[n] = place(GB, &how);
-    assert(held[n] && how == 1 && held[n]->start >= STACK_START + STACK_SIZE);
+    assert(held[n] && how == 1 && START(held[n]) >= STACK_START + STACK_SIZE);
     n++;
 
     /* Asked of the kernel and refused: nothing, and libnx is asked as before. */
@@ -325,12 +328,12 @@ int main(void)
     assert(horizon_virtmem_pack_arm(1));
     random_next[random_count++] = 0x10000000ULL;
     held[0] = place(64 * MB, &how);
-    assert(held[0] && how == 1 && held[0]->start >= WINDOW_START + WINDOW_SIZE && !pack_on);
+    assert(held[0] && how == 1 && START(held[0]) >= WINDOW_START + WINDOW_SIZE && !pack_on);
     assert(horizon_virtmem_space_report(line, sizeof(line)) && strstr(line, ", 1 for one it put below 4 GB)"));
     assert(horizon_virtmem_pack_arm(0));
     random_next[random_count++] = 0x10000000ULL;
     held[1] = place(64 * MB, &how);
-    assert(held[1] && how == 0 && held[1]->start == 0x10000000ULL);
+    assert(held[1] && how == 0 && START(held[1]) == 0x10000000ULL);
     for (i = 0; i < 2; i++) __wrap_virtmemRemoveReservation(held[i]);
     assert(!reservations);
     puts("Packing above 4 GB: launcher untouched, fallback, packed placement past regions, reservations and "

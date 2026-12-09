@@ -86,7 +86,8 @@ job 'python3 "$root/horizon-wine/tests/check_horizon_reservation_transition.py"'
 job 'python3 "$root/horizon-wine/tests/check_horizon_reservation_bounds.py"'
 job 'python3 "$root/horizon-wine/tests/check_horizon_thread_tls.py"'
 job '"${CC:-clang}" $flags -pthread -I"$root/horizon-wine/tests/horizon_virtmem" "$root/horizon-wine/tests/horizon_virtmem.c" -o "$build/virtmem" && "$build/virtmem"'
-# Wine's views packed above 4 GB once a program reserves a lot, and its mutants (horizon_virtmem.c)
+# Wine's views packed above 4 GB once a program reserves a lot, reservations taken away without a
+# search (horizon_virtmem_remove.c), and their mutants (horizon_virtmem.c)
 job 'TMPDIR="$build" python3 "$root/horizon-wine/tests/check_va_pack.py"'
 job 'python3 "$root/horizon-wine/tests/check_commit_chunks.py"'
 job 'python3 "$root/horizon-wine/tests/check_waitable_timer.py"'

@@ -9,6 +9,11 @@ reading no-va-pack.txt (runtime.c).
 An earlier build's Mewgenics was refused a gigabyte by libnx's random search, which had
 512 GB to search and scattered views all over it.
 
+A reservation goes in O(1) (__wrap_virtmemRemoveReservation): the node
+is the token. tests/horizon_virtmem_remove.c makes 50 000 and takes them away
+in a random order, then mutants of it: the old code walked the list for each, 1-2.4 ms
+a compressed chunk on Mewgenics' level.
+
 Then map_view (dlls/ntdll/unix/virtual.c, horizon_view_goes_high): a 64-bit
 ASLR program's views of 32 MB and more go above 4 GB, not into the 2 GB Wine
 keeps reserved below it, which 64 MB pools would fill; tests/horizon_va_high.c
@@ -41,6 +46,19 @@ def run(name, text):
                             '-fno-omit-frame-pointer', '-pthread', f'-I{tests / "horizon_virtmem"}',
                             f'-I{source_dir}', f'-DVIRTMEM_SOURCE="{tree / "horizon_virtmem.c"}"',
                             str(tests / 'horizon_va_pack.c'), '-o', str(tree / 'test')],
+                           capture_output=True, text=True)
+    assert not built.returncode, f'{name} does not build:\n{built.stderr}'
+    return subprocess.run([str(tree / 'test')], capture_output=True, text=True)
+
+
+def run_remove(name, text):
+    tree = work / ('remove-' + name)
+    tree.mkdir()
+    (tree / 'horizon_virtmem.c').write_text(text)
+    built = subprocess.run([cc, '-std=gnu11', '-Wall', '-Wextra', '-Werror', '-fsanitize=address,undefined',
+                            '-fno-omit-frame-pointer', '-pthread', f'-I{tests / "horizon_virtmem"}',
+                            f'-I{source_dir}', f'-DVIRTMEM_SOURCE="{tree / "horizon_virtmem.c"}"',
+                            str(tests / 'horizon_virtmem_remove.c'), '-o', str(tree / 'test')],
                            capture_output=True, text=True)
     assert not built.returncode, f'{name} does not build:\n{built.stderr}'
     return subprocess.run([str(tree / 'test')], capture_output=True, text=True)
@@ -80,7 +98,7 @@ mutants = {
     'reservations made before the map not in it': (
         'for (range = reservations; range; range = range->next) pack_mark( map, range->start, range->end, 1 );',
         '(void)range;'),
-    'a reservation removed stays in the map': ('        va_note( range->start, range->end, 0 );\n', ''),
+    'a reservation removed stays in the map': ('    va_note( range->start, range->end, 0 );\n', ''),
     'no-va-pack.txt ignored after a failure': ('if (pack_allowed && !tried && (addr = pack_find( size )))',
                                                'if (!tried && (addr = pack_find( size )))'),
     '8 GB in reservations does not turn it on': ('if (pack_allowed && !pack_on && va.above_bytes >= PACK_PRESSURE)',
@@ -91,6 +109,28 @@ mutants = {
 for name, (old, new) in mutants.items():
     assert virtmem.count(old) == 1, name
     result = run(re.sub(r'\W+', '-', name), virtmem.replace(old, new))
+    assert result.returncode != 0, f'mutant survived: {name}'
+    print(f'mutant fails as it should: {name}')
+
+result = run_remove('original', virtmem)
+print(result.stdout, end='')
+assert result.returncode == 0, result.stdout + result.stderr
+for name, (old, new) in {
+    # a walk from the newest node to the one to remove
+    'removal walks the list': ('    before = (struct reservation_range *)(range->back & ~(uintptr_t)RANGE_OURS);\n',
+                               '    for (before = NULL, range = reservations; range != (struct reservation_range *)reservation;\n'
+                               '         before = range, range = range->next) {}\n'),
+    'the node after keeps its old back': ('    if (range->next) range->next->back = range->back;\n', ''),
+    'the node before keeps its old next': ('    if (before) before->next = range->next;\n', '    if (before) {}\n'),
+    'a new node is not the back of the old head': (
+        '    if (reservations) reservations->back = (uintptr_t)range | RANGE_OURS;\n', ''),
+    "libnx's own taken for the wrappers'": ('    if (!range || !(range->back & RANGE_OURS))\n', '    if (!range)\n'),
+    'libnx handed the node, not its reservation': ('    __real_virtmemRemoveReservation( range->reservation );\n',
+                                                   '    __real_virtmemRemoveReservation( reservation );\n'),
+    "taken from the map, not from [VA]'s counts": ('            va.above_count--;\n', ''),
+}.items():
+    assert virtmem.count(old) == 1, name
+    result = run_remove(re.sub(r'\W+', '-', name), virtmem.replace(old, new))
     assert result.returncode != 0, f'mutant survived: {name}'
     print(f'mutant fails as it should: {name}')
 

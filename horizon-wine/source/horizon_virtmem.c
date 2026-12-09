@@ -1,3 +1,4 @@
+#include <stddef.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -9,13 +10,32 @@ extern VirtmemReservation *__real_virtmemAddReservation( void *address, size_t s
 extern void __real_virtmemRemoveReservation( VirtmemReservation *reservation );
 extern void *__real_virtmemFindStack( size_t size, size_t guard );
 
-/* Accessed under libnx's virtual-memory lock. */
+/* Accessed under libnx's virtual-memory lock.
+ *
+ * What the wrappers hand out as the reservation is the node itself, so taking
+ * one away is two links mended, as libnx does with its own list, and no
+ * search. An earlier build walked from the newest node to the one to remove: its
+ * Mewgenics held ~45 000 reservations (41 500 backings with a code mapping
+ * each, and Wine's views), and a compressed chunk coming back removes the
+ * reservation of its old backing, which lay behind thousands of newer ones.
+ * The walk took 1-2.4 ms of the 2.2 ms a chunk took to come back, under
+ * mapping_mutex, rising with the count by ~90 ns a node above 4 GB, at 1020
+ * and at 1428 MHz alike. Every backing the game frees paid it too.
+ *
+ * back is the node before, or 0 for the newest, with bit 0 set. libnx keeps
+ * its prev pointer in the same place (virtmem.o: next, prev, start, end),
+ * 8-aligned or NULL, so a reservation libnx made past the wrappers
+ * (low_window.c's, which nobody removes) shows bit 0 clear and goes to libnx
+ * as it is. Five words: the same 48-byte block of malloc as the four before. */
 static struct reservation_range
 {
     struct reservation_range *next;
+    uintptr_t back;
     VirtmemReservation *reservation;
     uintptr_t start, end;
 } *reservations;
+#define RANGE_OURS 1
+_Static_assert( offsetof(struct reservation_range, back) == sizeof(void *), "back is where libnx keeps prev" );
 
 /* Packed placement above 4 GB.
  *
@@ -128,23 +148,29 @@ VirtmemReservation *__wrap_virtmemAddReservation( void *address, size_t size )
     range->end = range->start + size;
     range->reservation = reservation;
     range->next = reservations;
+    range->back = RANGE_OURS;
+    if (reservations) reservations->back = (uintptr_t)range | RANGE_OURS;
     reservations = range;
     va_note( range->start, range->end, 1 );
-    return reservation;
+    return (VirtmemReservation *)range;
 }
 
 void __wrap_virtmemRemoveReservation( VirtmemReservation *reservation )
 {
-    struct reservation_range **link = &reservations, *range;
+    struct reservation_range *range = (struct reservation_range *)reservation, *before;
 
-    while (*link && (*link)->reservation != reservation) link = &(*link)->next;
-    if ((range = *link))
+    if (!range || !(range->back & RANGE_OURS))
     {
-        *link = range->next;
-        va_note( range->start, range->end, 0 );
-        free( range );
+        __real_virtmemRemoveReservation( reservation );
+        return;
     }
-    __real_virtmemRemoveReservation( reservation );
+    before = (struct reservation_range *)(range->back & ~(uintptr_t)RANGE_OURS);
+    if (before) before->next = range->next;
+    else reservations = range->next;
+    if (range->next) range->next->back = range->back;
+    va_note( range->start, range->end, 0 );
+    __real_virtmemRemoveReservation( range->reservation );
+    free( range );
 }
 
 /* Under the lock: where the alias window is, once it is reserved. */
