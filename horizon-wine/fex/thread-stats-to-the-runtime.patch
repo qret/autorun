@@ -70,7 +70,7 @@ index 623642a..c7cb720 100644
  
  namespace FEX::Windows {
  uint32_t StatAlloc::FrontendAllocateSlots(uint32_t NewSize) {
-@@ -26,6 +32,13 @@ uint32_t StatAlloc::FrontendAllocateSlots(uint32_t NewSize) {
+@@ -26,6 +32,18 @@ uint32_t StatAlloc::FrontendAllocateSlots(uint32_t NewSize) {
  }
  
  StatAlloc::StatAlloc(FEXCore::SHMStats::AppType AppType) {
@@ -79,12 +79,17 @@ index 623642a..c7cb720 100644
 +  // table of calls ends before them. Refused, no thread is counted.
 +  wine_nx_fex_query Args {WINE_NX_FEX_ABI_STATS, sizeof(Args)};
 +  RuntimeTakesStats = UnixLib::Call(static_cast<FEXUnixLibFunctions>(WINE_NX_FEX_QUERY), &Args) == STATUS_SUCCESS;
++  // No shared stats file here: Base stays null and SaveHeader returns at
++  // once. Called all the same, so the module keeps FEX's version string
++  // (SaveHeader is its only user) and a shipped module still tells which FEX
++  // it is.
++  SaveHeader(AppType);
 +  return;
 +#endif
    auto Result = UnixLib::AllocateSHMSlots(Base, FEXCore::Utils::FEX_PAGE_SIZE, MAX_STATS_SIZE);
  
    if (Result.SHMBase) {
-@@ -37,7 +50,81 @@ StatAlloc::StatAlloc(FEXCore::SHMStats::AppType AppType) {
+@@ -37,7 +55,81 @@ StatAlloc::StatAlloc(FEXCore::SHMStats::AppType AppType) {
  }
  
  StatAlloc::~StatAlloc() {
