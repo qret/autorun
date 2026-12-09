@@ -468,6 +468,40 @@ int main(int argc, char **argv)
         assert(nlines == 2 && strstr(lines[1], "; other 0 1.4% 1 1.0% 2 11.7% 3 40.0%; ours unplaced 10.0%; fps=45.0"));
         assert(!moves());
     }
+    else if (!strcmp(scenario, "spill"))
+    {
+        /* Mafia II's heavy scenes: three cores near full, FMOD's
+         * unnamed mixer sharing core 0 with the main thread, dxvk-cs light on
+         * core 3. The mixer goes to core 3 at priority 63 (Worker#1, heavier,
+         * would not fit there), and once core 3 is full comes back to the
+         * core with room, at its own priority. */
+        thread_at(0, 4, "MafiaMainThread", 0, 600);
+        thread_at(1, 144, "", 0, 300);
+        thread_at(2, 108, "Render thread", 2, 900);
+        thread_at(3, 80, "Worker#1", 1, 880);
+        thread_at(4, 124, "dxvk-cs", 3, 50);  /* under NX_SPREAD_LIGHT: it stays on core 3 */
+        registry[4].helper = 1;
+        registry[4].app_core = 3; registry[4].app_mask = 8; registry[4].app_priority = 59;
+        h_prio[4] = 63;
+        wine_nx_thread_balance();
+        for (r = 0; r < 4 && !moves(); r++) round_of(950, 900, 920, 300);
+        assert(moves() == 1);
+        assert(logged("[BALANCE] spill 144w 0->3 30.0%"));
+        assert(h_mask[1] == 8 && h_prio[1] == 63 && registry[1].helper && registry[1].spilled && !registry[1].spread);
+        assert(h_mask[3] == 2 && h_mask[0] == 1);
+        /* Still full: it stays, nothing else goes. */
+        for (r = 0; r < NX_SPREAD_HOLD + 4; r++) round_of(950, 900, 920, 500);
+        assert(moves() == 1 && h_mask[1] == 8);
+        /* Core 3 full, core 2 has room: back, at priority 59. */
+        load[2] = 400;
+        for (r = 0; r < 6 && moves() == 1; r++) round_of(650, 900, 400, 950);
+        assert(moves() == 2);
+        assert(logged("[BALANCE] spread 144w 3->2"));
+        assert(logged("spilled, back"));
+        assert(h_mask[1] != 8 && h_prio[1] == 59 && !registry[1].spilled && !registry[1].helper);
+        for (r = 0; r < 10; r++) round_of(650, 900, 400, 600);
+        assert(logged(", 1 spilled"));
+    }
     else return 2;
     puts(scenario);
     return 0;
@@ -501,7 +535,7 @@ def runtime_part(name, source):
     exe = build('runtime-' + name, {'test.c': text}, ['-pthread', f'-I{root / "dlls/ntdll/unix"}'])
     failed = []
     for scenario in ('off-core-3', 'back-to-core-3', 'spread-off', 'four-cores-off', 'balancer-off', 'peak',
-                     'main-core', 'other-fps'):
+                     'main-core', 'other-fps', 'spill'):
         result = subprocess.run([str(exe), scenario], capture_output=True, text=True, timeout=60)
         if result.returncode:
             failed.append((scenario, result.stderr.strip().splitlines()[-1:] if result.stderr else ''))
@@ -537,6 +571,13 @@ profile_mutants = {
     'looks of a round counted again': ('            thread->core_measured[c] = looks;\n', ''),
     'a thread\'s ticks counted again': ('        thread->cores_ticks = ticks;\n', ''),
     'fps over the whole run': ('    frames_when = now;\n    frames_last = frames;\n    for (c = 0;', '    for (c = 0;'),
+    # The spill.
+    'a spill not done': ('    case NX_SPREAD_SPILL:\n        if ((done = offload_thread_locked( thread ) > 0))',
+                         '    case NX_SPREAD_SPILL:\n        if ((done = 0))'),
+    'a spilled thread not marked': ('            thread->spilled = 1;\n', ''),
+    'the mark kept after coming back': ('            thread->spread = 1;\n            thread->spilled = 0;\n',
+                                        '            thread->spread = 1;\n'),
+    'the balancer not told of a spill': ('        t->spilled = thread->spilled;\n', ''),
 }
 for name, (old, new) in profile_mutants.items():
     assert profile.count(old) == 1, name
