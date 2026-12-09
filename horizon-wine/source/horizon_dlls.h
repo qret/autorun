@@ -29,6 +29,16 @@
 #define HORIZON_DLLS_CLASSES  "horizon-dlls/classes.reg"
 /* The runtimes the files are for: an ARM64X system32 and an i386 syswow64. */
 #define HORIZON_DLLS_FLAVOR   "arm64x"
+/* The Wine the files must be built from: this tree's (VERSION, "Wine version
+ * 11.18"). The manifest says it (source.wine), and only the modules that call
+ * the runtime require anything of it (a fingerprint of the headers they share,
+ * iface:<module>, runtime-interfaces.json, or a unix-call table): 28 of the
+ * 1611 files of 67e2303d. Fetched from main, a repository moved to another
+ * Wine would bring the other 1583, kernelbase.dll, user32.dll and the 32-bit
+ * ntdll.dll among them, to this runtime, and leave the 64-bit ntdll.dll and
+ * win32u.dll it needs as they are: a mix no game is known to start on. So
+ * such a manifest is not taken, and the card keeps the files it has. */
+#define HORIZON_DLLS_WINE     "11.18"
 #define HORIZON_DLLS_CATEGORIES 40
 /* Downloads at once, at most. */
 #define HORIZON_DLLS_CONNECTIONS 16
@@ -44,6 +54,7 @@ enum horizon_dlls_result
     HORIZON_DLLS_IO,
     HORIZON_DLLS_HASH,
     HORIZON_DLLS_MEMORY,
+    HORIZON_DLLS_WINE_MISMATCH, /* the repository's files are of another Wine (HORIZON_DLLS_WINE) */
 };
 
 enum horizon_dll_state

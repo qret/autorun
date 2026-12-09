@@ -521,6 +521,11 @@ enum horizon_dlls_result horizon_dlls_fetch_manifest( const struct horizon_dlls_
             horizon_dlls_free( out );
             result = HORIZON_DLLS_FLAVOR_MISMATCH;
         }
+        else if (result == HORIZON_DLLS_OK && strcmp( out->wine, HORIZON_DLLS_WINE ))
+        {
+            horizon_dlls_free( out );
+            result = HORIZON_DLLS_WINE_MISMATCH;
+        }
     }
     free( body.data );
     return result;
@@ -1702,6 +1707,9 @@ const char *horizon_dlls_error( enum horizon_dlls_result result )
     case HORIZON_DLLS_IO: return "A file could not be written to the SD card.";
     case HORIZON_DLLS_HASH: return "A download did not match its SHA-256. Try again.";
     case HORIZON_DLLS_MEMORY: return "Not enough memory to read the DLL manifest.";
+    case HORIZON_DLLS_WINE_MISMATCH:
+        return "The DLL repository's files are for another Wine than this Autorun's (" HORIZON_DLLS_WINE "). "
+               "The card keeps the DLLs it has; the new ones need an Autorun of that Wine.";
     }
     return "The DLLs could not be updated.";
 }
