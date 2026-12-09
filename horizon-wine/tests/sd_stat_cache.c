@@ -141,8 +141,108 @@ static void test_impossible_names(void)
     sd_stat_forget_all( &cache );
 }
 
+static unsigned int *hashes_of( const char *const *names, unsigned int count )
+{
+    unsigned int *hashes = malloc( count * sizeof(*hashes) ), i;
+
+    for (i = 0; i < count; i++) hashes[i] = sd_dir_name_hash( names[i] );
+    return hashes;
+}
+
+/* A directory listed after SD_DIR_LIST_AFTER names missed in it, and what its
+ * listing answers. */
+static void test_dir_listing(void)
+{
+    static struct sd_stat_cache cache;
+    static const char *const names[] = { "body.gon", "Mod.txt", "zzz", "data" };
+    char dir[SD_DIR_PATH_MAX];
+    unsigned int token, i;
+
+    for (i = 1; i < SD_DIR_LIST_AFTER; i++) assert( !sd_dir_missed( &cache, "sdmc:/g/data/x.patch", dir ) );
+    assert( (token = sd_dir_missed( &cache, "/g/DATA/y.patch", dir )) && !strcmp( dir, "/g/DATA" ) );
+    /* Not twice while it is listed, and nothing answered yet. */
+    assert( !sd_dir_missed( &cache, "/g/data/z.patch", dir ) );
+    assert( !sd_dir_absent( &cache, "/g/data/z.patch" ) );
+    sd_dir_listed( &cache, "sdmc:/g/data", token, hashes_of( names, 4 ), 4, 0 );
+    assert( sd_dir_absent( &cache, "/g/data/z.patch" ) && sd_dir_absent( &cache, "sdmc:/G/Data/body.gon.patch" ) );
+    assert( cache.dir_hits == 2 );
+    /* There, in any ASCII case: asked. */
+    assert( !sd_dir_absent( &cache, "/g/data/BODY.GON" ) && !sd_dir_absent( &cache, "/g/data/mod.TXT" ) );
+    /* Other letters, a dot or a space at the end, another directory, a relative path: asked. */
+    assert( !sd_dir_absent( &cache, "/g/data/Ã¤.patch" ) );
+    assert( !sd_dir_absent( &cache, "/g/data/zzz." ) && !sd_dir_absent( &cache, "/g/data/q " ) );
+    assert( !sd_dir_absent( &cache, "/g/other/z.patch" ) && !sd_dir_absent( &cache, "g/data/z.patch" ) );
+    assert( !sd_dir_absent( &cache, "/g/data/" ) && !sd_dir_absent( &cache, "/g/data/sub/z.patch" ) );
+    /* A listed directory is not listed again. */
+    for (i = 0; i < 10; i++) assert( !sd_dir_missed( &cache, "/g/data/w.patch", dir ) );
+    /* A name made there forgets it; a name made elsewhere does not. */
+    sd_dir_forget( &cache, "/g/other/new" );
+    assert( sd_dir_absent( &cache, "/g/data/z.patch" ) );
+    sd_dir_forget( &cache, "sdmc:/G/DATA/z.patch" );
+    assert( !sd_dir_absent( &cache, "/g/data/z.patch" ) );
+    sd_stat_forget_all( &cache );
+}
+
+/* A listing that a name made meanwhile overtook is not kept, even when the
+ * directory is being listed again; a failed one is tried again later, and one
+ * too long never. */
+static void test_dir_listing_overtaken(void)
+{
+    static struct sd_stat_cache cache;
+    static const char *const old_names[] = { "a" }, *const new_names[] = { "a", "late" };
+    char dir[SD_DIR_PATH_MAX];
+    unsigned int first, second, i;
+
+    for (i = 1; i < SD_DIR_LIST_AFTER; i++) sd_dir_missed( &cache, "/d/m1", dir );
+    assert( (first = sd_dir_missed( &cache, "/d/m2", dir )) );
+    sd_dir_forget( &cache, "/d/late" );
+    for (i = 1; i < SD_DIR_LIST_AFTER; i++) assert( !sd_dir_missed( &cache, "/d/m3", dir ) );
+    assert( (second = sd_dir_missed( &cache, "/d/m4", dir )) && second != first );
+    sd_dir_listed( &cache, "/d", second, hashes_of( new_names, 2 ), 2, 0 );
+    sd_dir_listed( &cache, "/d", first, hashes_of( old_names, 1 ), 1, 0 );
+    assert( !sd_dir_absent( &cache, "/d/late" ) && sd_dir_absent( &cache, "/d/m1" ) );
+    sd_stat_forget_all( &cache );
+    assert( !sd_dir_absent( &cache, "/d/m1" ) );
+
+    /* Failed: tried again after as many misses. */
+    for (i = 1; i < SD_DIR_LIST_AFTER; i++) sd_dir_missed( &cache, "/d/m1", dir );
+    assert( (first = sd_dir_missed( &cache, "/d/m2", dir )) );
+    sd_dir_listed( &cache, "/d", first, NULL, 0, 0 );
+    for (i = 1; i < SD_DIR_LIST_AFTER; i++) assert( !sd_dir_missed( &cache, "/d/m1", dir ) );
+    assert( sd_dir_missed( &cache, "/d/m2", dir ) );
+    sd_stat_forget_all( &cache );
+    /* Too long: never again. */
+    for (i = 1; i < SD_DIR_LIST_AFTER; i++) sd_dir_missed( &cache, "/d/m1", dir );
+    assert( (first = sd_dir_missed( &cache, "/d/m2", dir )) );
+    sd_dir_listed( &cache, "/d", first, NULL, 0, 1 );
+    for (i = 0; i < 10 * SD_DIR_LIST_AFTER; i++) assert( !sd_dir_missed( &cache, "/d/m1", dir ) );
+    sd_stat_forget_all( &cache );
+}
+
+/* More directories than slots: one being listed keeps its slot. */
+static void test_dir_slots(void)
+{
+    static struct sd_stat_cache cache;
+    char dir[SD_DIR_PATH_MAX], path[64];
+    unsigned int token, i, j;
+
+    for (i = 1; i < SD_DIR_LIST_AFTER; i++) sd_dir_missed( &cache, "/busy/x", dir );
+    assert( (token = sd_dir_missed( &cache, "/busy/y", dir )) );
+    for (i = 0; i < 4 * SD_DIR_SLOTS; i++)
+    {
+        snprintf( path, sizeof(path), "/dir%u/x", i );
+        for (j = 0; j < SD_DIR_LIST_AFTER; j++) sd_dir_missed( &cache, path, dir );
+    }
+    sd_dir_listed( &cache, "/busy", token, hashes_of( (const char *const[]){ "kept" }, 1 ), 1, 0 );
+    assert( sd_dir_absent( &cache, "/busy/x" ) && !sd_dir_absent( &cache, "/busy/kept" ) );
+    sd_stat_forget_all( &cache );
+}
+
 int main(void)
 {
+    test_dir_listing();
+    test_dir_listing_overtaken();
+    test_dir_slots();
     test_impossible_names();
     test_missing_files_asked_again();
     test_path_spellings();

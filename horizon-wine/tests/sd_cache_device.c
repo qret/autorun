@@ -137,11 +137,114 @@ static int card_fstat( struct _reent *r, void *fd, struct stat *st )
     return 0;
 }
 
+/* The card's /mods directory, for the listing of names that are not there
+ * (sd_stat_cache.h): its names, compared as FAT does, without ASCII case.
+ * Other paths are the one file of the tests above. */
+#define MODS_MAX 4200
+static char mods[MODS_MAX][24];
+static unsigned int mods_count, mods_stats, mods_lists, mods_reads, mods_fail_at;
+static void (*during_list)(void);
+
+static int ascii_equal( const char *a, const char *b )
+{
+    for (;; a++, b++)
+    {
+        char ca = *a >= 'A' && *a <= 'Z' ? *a + 32 : *a, cb = *b >= 'A' && *b <= 'Z' ? *b + 32 : *b;
+        if (ca != cb) return 0;
+        if (!ca) return 1;
+    }
+}
+
+static const char *mods_name( const char *path )
+{
+    if (!strncmp( path, "sdmc:", 5 )) path += 5;
+    return !strncmp( path, "/mods/", 6 ) ? path + 6 : NULL;
+}
+
+static void mods_add( const char *name )
+{
+    assert( mods_count < MODS_MAX );
+    snprintf( mods[mods_count++], sizeof(mods[0]), "%s", name );
+}
+
 static int card_stat( struct _reent *r, const char *path, struct stat *st )
 {
-    (void)path;
-    return card_fstat( r, NULL, st );
+    const char *name = mods_name( path );
+    unsigned int i;
+
+    if (!name) return card_fstat( r, NULL, st );
+    mods_stats++;
+    for (i = 0; i < mods_count; i++)
+        if (ascii_equal( mods[i], name )) return card_fstat( r, NULL, st );
+    r->_errno = ENOENT;
+    return -1;
 }
+
+static int card_mkdir( struct _reent *r, const char *path, int mode )
+{
+    const char *name = mods_name( path );
+
+    (void)r;
+    (void)mode;
+    if (name) mods_add( name );
+    return 0;
+}
+
+static int card_rename( struct _reent *r, const char *old_name, const char *new_name )
+{
+    const char *name = mods_name( new_name );
+
+    (void)r;
+    (void)old_name;
+    if (name) mods_add( name );
+    return 0;
+}
+
+/* A listing reads the names there when it opened the directory. */
+struct mods_dir { unsigned int next, end; };
+
+static DIR_ITER *card_diropen( struct _reent *r, DIR_ITER *iter, const char *path )
+{
+    struct mods_dir *dir = iter->dirStruct;
+
+    if (strcmp( path, "sdmc:/mods" ) && strcmp( path, "/mods" ))
+    {
+        r->_errno = ENOENT;
+        return NULL;
+    }
+    mods_lists++;
+    dir->next = 0;
+    dir->end = mods_count;
+    return iter;
+}
+
+static int card_dirnext( struct _reent *r, DIR_ITER *iter, char *name, struct stat *st )
+{
+    struct mods_dir *dir = iter->dirStruct;
+    void (*hook)(void) = during_list;
+
+    if (hook)
+    {
+        during_list = NULL;
+        hook();
+    }
+    if (dir->next == dir->end)
+    {
+        r->_errno = ENOENT;
+        return -1;
+    }
+    if (mods_fail_at && dir->next == mods_fail_at)
+    {
+        r->_errno = EIO;
+        return -1;
+    }
+    mods_reads++;
+    memset( st, 0, sizeof(*st) );
+    strcpy( name, mods[dir->next++] );
+    return 0;
+}
+
+static int card_dirclose( struct _reent *r, DIR_ITER *iter ) { (void)r; (void)iter; return 0; }
 
 Result fsFileRead( FsFile *f, s64 off, void *buf, u64 size, u32 option, u64 *out )
 {
@@ -191,6 +294,8 @@ static const devoptab_t card = {
     .name = "sdmc",
     .open_r = card_open, .close_r = card_close, .read_r = card_read, .write_r = card_write,
     .seek_r = card_seek, .fstat_r = card_fstat, .stat_r = card_stat,
+    .mkdir_r = card_mkdir, .rename_r = card_rename, .dirStateSize = sizeof(struct mods_dir),
+    .diropen_r = card_diropen, .dirnext_r = card_dirnext, .dirclose_r = card_dirclose,
 };
 
 static void reset(void)
@@ -199,6 +304,9 @@ static void reset(void)
 
     while (sd_cache_files) sd_cache_close( &test_reent, sd_cache_files->key );
     sd_stat_forget_all( &sd_stat_cache );
+    mods_count = mods_stats = mods_lists = mods_reads = mods_fail_at = 0;
+    wine_nx_sd_dir_lists = wine_nx_sd_dir_list_hits = 0;
+    during_list = NULL;
     assert( !sd_cache_pool.used && !sd_cache_pool.held && !sd_write_buffers && !sd_cache_shared_files );
     assert( !sd_cache_pool.flying );
     sd_cache_pool.max = SD_CACHE_POOL_MIN;
@@ -828,6 +936,118 @@ static void test_stress(void)
     assert( sd_cache_pool.used + sd_cache_pool.flying <= sd_cache_pool.max && !sd_cache_pool.flying );
 }
 
+static int mods_missing( const char *name )
+{
+    char path[64];
+    struct stat st;
+
+    snprintf( path, sizeof(path), "sdmc:/mods/%s", name );
+    if (!sd_cache_stat( &test_reent, path, &st )) return 0;
+    assert( test_reent._errno == ENOENT );
+    return 1;
+}
+
+/* Mewgenics' mod patches: the card is asked for the first few, then the
+ * directory is listed once and the rest are answered from the listing. A name
+ * there in another case, with other letters or a dot at its end is asked. */
+static void test_dir_listing(void)
+{
+    char name[32];
+    unsigned int i;
+
+    mods_add( "body.gon" );
+    mods_add( "Mod.txt" );
+    assert( mods_missing( "a.gon.patch" ) && mods_missing( "b.gon.patch" ) );
+    assert( mods_stats == 2 && mods_lists == 0 );
+    assert( mods_missing( "c.gon.patch" ) );
+    assert( mods_stats == 3 && mods_lists == 1 && wine_nx_sd_dir_lists == 1 );
+    for (i = 0; i < 100; i++)
+    {
+        snprintf( name, sizeof(name), "item%u.gon.patch", i );
+        assert( mods_missing( name ) );
+    }
+    assert( mods_stats == 3 && mods_lists == 1 && wine_nx_sd_dir_list_hits == 100 );
+    printf( "103 missing names: %u stats, %u listing\n", mods_stats, mods_lists );
+    assert( !mods_missing( "MOD.TXT" ) && !mods_missing( "BODY.GON" ) && mods_stats == 5 );
+    assert( mods_missing( "\xc3\xa4.patch" ) && mods_stats == 6 );
+    assert( mods_missing( "body.gon." ) && mods_stats == 7 );
+    assert( mods_lists == 1 );
+}
+
+/* A name made in the directory is found: creating a file, making a directory
+ * or renaming something into it forgets the listing. */
+static void test_dir_names_made(void)
+{
+    struct test_file file;
+    struct stat st;
+
+    mods_add( "body.gon" );
+    assert( mods_missing( "a" ) && mods_missing( "b" ) && mods_missing( "c" ) && mods_lists == 1 );
+    assert( !sd_cache_open( &test_reent, &file, "sdmc:/mods/new.gon.patch", O_WRONLY | O_CREAT, 0666 ) );
+    mods_add( "new.gon.patch" );
+    assert( !sd_cache_close( &test_reent, &file ) );
+    assert( !sd_cache_stat( &test_reent, "sdmc:/mods/new.gon.patch", &st ) );
+    assert( mods_missing( "d" ) && mods_missing( "e" ) && mods_missing( "f" ) && mods_lists == 2 );
+    assert( !sd_cache_mkdir( &test_reent, "/mods/extra", 0777 ) );
+    assert( !sd_cache_stat( &test_reent, "sdmc:/mods/extra", &st ) );
+    assert( mods_missing( "g" ) && mods_missing( "h" ) && mods_missing( "i" ) && mods_lists == 3 );
+    assert( !sd_cache_rename( &test_reent, "sdmc:/other/x.gon.patch", "sdmc:/mods/x.gon.patch" ) );
+    assert( !sd_cache_stat( &test_reent, "sdmc:/mods/x.gon.patch", &st ) );
+}
+
+/* A file made while the directory is listed, and then, before that listing
+ * ends, three more names missed and the directory listed again: the first
+ * listing, which does not have the file, is not kept. */
+static void make_during_list(void)
+{
+    struct test_file file;
+
+    assert( !sd_cache_open( &test_reent, &file, "sdmc:/mods/late.gon.patch", O_WRONLY | O_CREAT, 0666 ) );
+    mods_add( "late.gon.patch" );
+    assert( !sd_cache_close( &test_reent, &file ) );
+    assert( mods_missing( "x" ) && mods_missing( "y" ) && mods_missing( "z" ) && mods_lists == 2 );
+}
+
+static void test_dir_made_during_listing(void)
+{
+    struct stat st;
+
+    during_list = make_during_list;
+    assert( mods_missing( "a" ) && mods_missing( "b" ) && mods_missing( "c" ) && mods_lists == 2 );
+    assert( mods_stats == 6 );
+    assert( !sd_cache_stat( &test_reent, "sdmc:/mods/late.gon.patch", &st ) );
+    assert( mods_missing( "d" ) && mods_stats == 7 && mods_lists == 2 );
+}
+
+/* A directory of more names than are kept is listed once, then asked for each. */
+static void test_dir_too_big(void)
+{
+    char name[32];
+    unsigned int i;
+
+    for (i = 0; i < SD_DIR_NAMES_MAX + 1; i++)
+    {
+        snprintf( name, sizeof(name), "f%u", i );
+        mods_add( name );
+    }
+    for (i = 0; i < 20; i++)
+    {
+        snprintf( name, sizeof(name), "missing%u", i );
+        assert( mods_missing( name ) );
+    }
+    assert( mods_lists == 1 && mods_stats == 20 && !wine_nx_sd_dir_list_hits );
+}
+
+/* A listing the card broke off is not kept: the names after it would be missed. */
+static void test_dir_read_fails(void)
+{
+    mods_add( "a.gon" );
+    mods_add( "b.gon" );
+    mods_fail_at = 1;
+    assert( mods_missing( "x" ) && mods_missing( "y" ) && mods_missing( "z" ) && mods_lists == 1 );
+    assert( mods_missing( "w" ) && mods_stats == 4 && !wine_nx_sd_dir_list_hits );
+}
+
 int main( int argc, char **argv )
 {
     static const struct { const char *name; void (*run)(void); } tests[] = {
@@ -842,6 +1062,9 @@ int main( int argc, char **argv )
         { "write-during-fill", test_write_during_fill }, { "close-during-fill", test_close_during_fill },
         { "same-chunk-twice", test_same_chunk_twice }, { "pool-bound", test_pool_bound },
         { "flying-counted", test_flying_counted }, { "parallel", test_parallel }, { "stress", test_stress },
+        { "dir-listing", test_dir_listing }, { "dir-names-made", test_dir_names_made },
+        { "dir-made-during-listing", test_dir_made_during_listing }, { "dir-too-big", test_dir_too_big },
+        { "dir-read-fails", test_dir_read_fails },
     };
     unsigned int i;
 

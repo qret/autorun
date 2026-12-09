@@ -2015,15 +2015,18 @@ static void runtime_report_interpreter(void)
         {
             /* Looking up names that are not there (file.c, find_file_in_dir):
              * whether the card ignores case, how many lookups it answered
-             * alone, and what reading directories for a name still costs.
+             * alone, and what reading directories for a name still costs; then
+             * the directories sd_cache.c listed to answer "not there" itself.
              * Totals since the start, printed when they move. */
             extern void wine_nx_files_report( char *buffer, size_t size ) __attribute__((weak));
-            static char last_files[256];
-            char files[256];
+            extern void wine_nx_sd_dir_report( char *buffer, size_t size );
+            static char last_files[320];
+            char files[320];
 
             if (wine_nx_files_report)
             {
                 wine_nx_files_report( files, sizeof(files) );
+                wine_nx_sd_dir_report( files + strlen( files ), sizeof(files) - strlen( files ) );
                 if (strcmp( files, last_files ))
                 {
                     log_line( "[FILES] %s", files );

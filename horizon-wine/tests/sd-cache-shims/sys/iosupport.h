@@ -7,7 +7,7 @@
 struct _reent { int _errno; };
 extern struct _reent test_reent;
 #define _REENT (&test_reent)
-typedef struct { int device; } DIR_ITER;
+typedef struct { int device; void *dirStruct; } DIR_ITER;
 
 typedef struct
 {
@@ -23,7 +23,10 @@ typedef struct
     int (*fsync_r)( struct _reent *, void * );
     int (*mkdir_r)( struct _reent *, const char *, int );
     int (*rmdir_r)( struct _reent *, const char * );
+    size_t dirStateSize;
     DIR_ITER *(*diropen_r)( struct _reent *, DIR_ITER *, const char * );
+    int (*dirnext_r)( struct _reent *, DIR_ITER *, char *, struct stat * );
+    int (*dirclose_r)( struct _reent *, DIR_ITER * );
     int (*rename_r)( struct _reent *, const char *, const char * );
     int (*unlink_r)( struct _reent *, const char * );
     int (*ftruncate_r)( struct _reent *, void *, off_t );

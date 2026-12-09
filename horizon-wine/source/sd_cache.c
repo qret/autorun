@@ -43,6 +43,10 @@ unsigned int wine_nx_sd_writes_held;   /* the program's writes held back to go w
 unsigned long long wine_nx_sd_write_ns; /* time spent in write requests */
 unsigned int wine_nx_sd_stats;         /* stat and lstat the card was asked for */
 unsigned int wine_nx_sd_stat_hits;     /* stat and lstat answered from sd_stat_cache.h */
+/* For the runtime's [FILES] line: directories listed to answer "not there"
+ * (sd_stat_cache.h), the time that took, and the stats a listing answered. */
+unsigned int wine_nx_sd_dir_lists, wine_nx_sd_dir_list_hits;
+unsigned long long wine_nx_sd_dir_list_ns;
 /* Why held writes went out: a write elsewhere or too large for the buffer,
  * a read or open of the file, a seek from its end, closing it, the timer. */
 unsigned int wine_nx_sd_flush_jump, wine_nx_sd_flush_path, wine_nx_sd_flush_end,
@@ -540,6 +544,7 @@ static int sd_cache_open( struct _reent *r, void *fd, const char *path, int flag
     }
     if (flags & O_TRUNC) sd_cache_written( sd_cache_files, &sd_cache_pool, path );
     if (flags & (O_CREAT | O_TRUNC)) sd_stat_changed( path );
+    if (flags & O_CREAT) sd_dir_forget( &sd_stat_cache, path );
     pthread_mutex_unlock( &sd_cache_mutex );
     return 0;
 }
@@ -870,13 +875,75 @@ static void sd_cache_count_stat( const char *path )
     wine_nx_runtime_trace( message );
 }
 
+/* List a directory on the card for sd_stat_cache.h: the hashes of its names.
+ * Straight from the card's device, with the cache's lock free; libnx reads 32
+ * names a request and copies up to NAME_MAX bytes and a terminator past them. */
+static void sd_cache_list_dir( struct _reent *r, const char *dir, unsigned int token )
+{
+    unsigned int *names = NULL, *grown, count = 0, size = 0;
+    int saved = r->_errno, done = 0, too_many = 0;
+    u64 start = armGetSystemTick();
+    char name[1024];
+    struct stat st;
+    DIR_ITER iter;
+
+    memset( &iter, 0, sizeof(iter) );
+    iter.device = sd_cache_index;
+    /* Like the cache's, this memory costs only requests if it is not there. */
+    if (wine_nx_native_ballast_keep) wine_nx_native_ballast_keep( 1 );
+    if ((iter.dirStruct = malloc( sd_cache_base->dirStateSize )))
+    {
+        if (sd_cache_base->diropen_r( r, &iter, dir ))
+        {
+            for (;;)
+            {
+                r->_errno = 0;
+                if (sd_cache_base->dirnext_r( r, &iter, name, &st ))
+                {
+                    /* The end of the directory is ENOENT. */
+                    done = r->_errno == ENOENT || !r->_errno;
+                    break;
+                }
+                if (count == SD_DIR_NAMES_MAX)
+                {
+                    too_many = 1;
+                    break;
+                }
+                if (count == size)
+                {
+                    size = size ? size * 2 : 64;
+                    if (!(grown = realloc( names, size * sizeof(*names) ))) break;
+                    names = grown;
+                }
+                name[sizeof(name) - 1] = 0;
+                names[count++] = sd_dir_name_hash( name );
+            }
+            sd_cache_base->dirclose_r( r, &iter );
+        }
+        free( iter.dirStruct );
+    }
+    if (wine_nx_native_ballast_keep) wine_nx_native_ballast_keep( 0 );
+    if (!done)
+    {
+        free( names );
+        names = NULL;
+    }
+    __atomic_add_fetch( &wine_nx_sd_dir_lists, 1, __ATOMIC_RELAXED );
+    __atomic_add_fetch( &wine_nx_sd_dir_list_ns, armTicksToNs( armGetSystemTick() - start ), __ATOMIC_RELAXED );
+    pthread_mutex_lock( &sd_cache_mutex );
+    sd_dir_listed( &sd_stat_cache, dir, token, names, count, too_many );
+    pthread_mutex_unlock( &sd_cache_mutex );
+    r->_errno = saved;
+}
+
 /* A stat from the cache, or from the card and then kept. What held writes
  * will add is added either way. There are no links on the card, so stat and
  * lstat say the same. */
 static int sd_cache_stat_path( struct _reent *r, const char *path, struct stat *st,
                                int (*base)( struct _reent *, const char *, struct stat * ) )
 {
-    unsigned int generation;
+    char dir[SD_DIR_PATH_MAX];
+    unsigned int generation, token = 0;
     int error, ret;
 
     pthread_mutex_lock( &sd_cache_mutex );
@@ -892,18 +959,49 @@ static int sd_cache_stat_path( struct _reent *r, const char *path, struct stat *
         sd_cache_held_size_path( path, st );
         return 0;
     }
+    if (sd_dir_absent( &sd_stat_cache, path ))
+    {
+        pthread_mutex_unlock( &sd_cache_mutex );
+        __atomic_add_fetch( &wine_nx_sd_stat_hits, 1, __ATOMIC_RELAXED );
+        __atomic_add_fetch( &wine_nx_sd_dir_list_hits, 1, __ATOMIC_RELAXED );
+        r->_errno = ENOENT;
+        return -1;
+    }
     generation = sd_stat_generation;
     pthread_mutex_unlock( &sd_cache_mutex );
 
     sd_cache_count_stat( path );
     ret = base( r, path, st );
+    error = ret ? r->_errno : 0;
     pthread_mutex_lock( &sd_cache_mutex );
     /* Not if the card changed while it was asked. */
-    if (generation == sd_stat_generation) sd_stat_store( &sd_stat_cache, path, st, ret ? r->_errno : 0 );
+    if (generation == sd_stat_generation) sd_stat_store( &sd_stat_cache, path, st, error );
+    if (error == ENOENT) token = sd_dir_missed( &sd_stat_cache, path, dir );
     pthread_mutex_unlock( &sd_cache_mutex );
-    if (ret) return -1;
+    if (token && sd_cache_base->diropen_r && sd_cache_base->dirnext_r && sd_cache_base->dirclose_r)
+        sd_cache_list_dir( r, dir, token );
+    else if (token)
+    {
+        pthread_mutex_lock( &sd_cache_mutex );
+        sd_dir_listed( &sd_stat_cache, dir, token, NULL, 0, 1 );
+        pthread_mutex_unlock( &sd_cache_mutex );
+    }
+    if (ret)
+    {
+        r->_errno = error;
+        return -1;
+    }
     sd_cache_held_size_path( path, st );
     return 0;
+}
+
+/* The [FILES] line's part from here. */
+void wine_nx_sd_dir_report( char *buffer, size_t size )
+{
+    snprintf( buffer, size, " lists=%u list_ms=%llu list_hits=%u",
+              __atomic_load_n( &wine_nx_sd_dir_lists, __ATOMIC_RELAXED ),
+              __atomic_load_n( &wine_nx_sd_dir_list_ns, __ATOMIC_RELAXED ) / 1000000,
+              __atomic_load_n( &wine_nx_sd_dir_list_hits, __ATOMIC_RELAXED ) );
 }
 
 static int sd_cache_stat( struct _reent *r, const char *path, struct stat *st )
@@ -922,6 +1020,7 @@ static int sd_cache_mkdir( struct _reent *r, const char *path, int mode )
 
     pthread_mutex_lock( &sd_cache_mutex );
     sd_stat_changed( path );
+    sd_dir_forget( &sd_stat_cache, path );
     pthread_mutex_unlock( &sd_cache_mutex );
     return ret;
 }
