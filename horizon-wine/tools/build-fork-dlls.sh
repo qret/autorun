@@ -35,13 +35,20 @@ out="$horizon_wine/build-fork-dlls"
 # ran and the others were the DLL repository's. user32.dll
 # talks to win32u through include/ntuser.h, which the DLL repository's
 # win32u.dll is checked against (iface:win32u.dll, check_dll_store_features.py).
+# The 32-bit kernelbase.dll answers GetOsSafeBootMode (dlls/kernelbase/memory.c,
+# autorunhq/autorun PR #116): the DLL repository's has it as a stub, and a
+# 32-bit game that imports it from api-ms-win-core-sysinfo-l1-2-0 is stopped
+# there (Shaun White Snowboarding, autorunhq/autorun issue #95). Only syswow64's:
+# no 64-bit game has been seen to ask, and every 64-bit game keeps the DLL
+# repository's kernelbase.dll. The source is the DLL repository's otherwise.
 modules="system32:dlls/wow64/aarch64-windows/wow64.dll:fex
 system32:dlls/combase/aarch64-windows/combase.dll:
 system32:dlls/ntdll/aarch64-windows/ntdll.dll:
 system32:dlls/user32/aarch64-windows/user32.dll:
 syswow64:dlls/user32/i386-windows/user32.dll:
 syswow64:dlls/dinput8/i386-windows/dinput8.dll:
-syswow64:dlls/dinput/i386-windows/dinput.dll:"
+syswow64:dlls/dinput/i386-windows/dinput.dll:
+syswow64:dlls/kernelbase/i386-windows/kernelbase.dll:"
 
 if [ -n "${WINE_NX_LLVM_MINGW:-}" ]; then
     export PATH="$WINE_NX_LLVM_MINGW/bin:$PATH"

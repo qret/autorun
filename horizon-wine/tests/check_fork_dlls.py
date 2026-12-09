@@ -102,6 +102,14 @@ assert 'if (!(__atomic_fetch_or( &said, bit, __ATOMIC_RELAXED ) & bit) && &wine_
 build_script = (root / 'horizon-wine/tools/build-fork-dlls.sh').read_text()
 assert 'system32:dlls/user32/aarch64-windows/user32.dll:\n' in build_script
 assert 'syswow64:dlls/user32/i386-windows/user32.dll:\n' in build_script
+# The 32-bit kernelbase.dll with GetOsSafeBootMode (autorunhq/autorun PR #116),
+# and no 64-bit one; the export is the function, not a stub.
+assert 'syswow64:dlls/kernelbase/i386-windows/kernelbase.dll:' in build_script
+assert 'system32:dlls/kernelbase/' not in build_script
+kernelbase_spec = (root / 'dlls/kernelbase/kernelbase.spec').read_text()
+assert '\n@ stdcall GetOsSafeBootMode(ptr)\n' in kernelbase_spec and '@ stub GetOsSafeBootMode' not in kernelbase_spec
+safe_boot = function((root / 'dlls/kernelbase/memory.c').read_text(), 'BOOL WINAPI GetOsSafeBootMode( DWORD *flags )')
+assert '*flags = 0;' in safe_boot and 'return TRUE;' in safe_boot
 assert arm64ec.index('log_line( "[AMD64] ARM64EC ntdll=%p status=%08x", ntdll, status );') < \
     arm64ec.index('if (runtime_image_is_file( ntdll, WINE_NX_SHARED_ROOT "/" HORIZON_FORK_DLLS_FOLDER "/system32/ntdll.dll",')
 load = function(loader, 'static void load_arm64ec_module')
