@@ -195,6 +195,7 @@ struct launcher_settings
     int profile;      /* the sampling profiler */
     enum launcher_sync sync;
     int sync_auto_horizon;  /* Auto's mark: the next run with Horizon */
+    int sync_auto_set;      /* a mark written at all: a run of the program decided */
     int fex;
     int cpu_chosen;   /* cpu= set: the translator chosen for the game, over its profile (games/profiles.h) */
     int four_cores;
@@ -462,8 +463,8 @@ static inline void launcher_settings_read( const struct launcher_kv *kv, struct 
         if (!strcasecmp( value, "horizon" )) settings->sync = LAUNCHER_SYNC_HORIZON;
         else if (!strcasecmp( value, "standard" )) settings->sync = LAUNCHER_SYNC_STANDARD;
     }
-    settings->sync_auto_horizon = launcher_kv_get( kv, "sync-auto", value, sizeof(value) ) &&
-                                  !strcasecmp( value, "horizon" );
+    settings->sync_auto_set = launcher_kv_get( kv, "sync-auto", value, sizeof(value) ) != NULL;
+    settings->sync_auto_horizon = settings->sync_auto_set && !strcasecmp( value, "horizon" );
     settings->cpu_chosen = launcher_kv_get( kv, "cpu", value, sizeof(value) ) != NULL;
     settings->fex = !settings->cpu_chosen || strcasecmp( value, "box64" );
     settings->four_cores = launcher_setting_state( kv, "four-cores" ) != 0;
@@ -630,10 +631,12 @@ static inline int launcher_sync_auto_next( int horizon, unsigned int limit_reach
     return limit_reached != 0;
 }
 
-/* The runtime's: the mark in the program's settings, nothing else changed. */
+/* The runtime's: the mark in the program's settings, nothing else changed.
+ * Standard is written too, so that a program that went back to it is told
+ * from one never run (runtime.c, a Unity player's first run). */
 static inline int launcher_sync_auto_store( struct launcher_kv *kv, int horizon )
 {
-    return launcher_kv_set( kv, "sync-auto", horizon ? "horizon" : NULL );
+    return launcher_kv_set( kv, "sync-auto", horizon ? "horizon" : "standard" );
 }
 
 #endif

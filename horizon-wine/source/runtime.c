@@ -487,7 +487,7 @@ static int runtime_memuse_seen;
  * flusher looks every five seconds and once more when it ends, so a run that
  * reaches the limit and then hangs or is closed still leaves the mark. */
 static char runtime_settings_path[520];
-static int runtime_sync_auto, runtime_sync_auto_mark, runtime_sync_auto_written;
+static int runtime_sync_auto, runtime_sync_auto_mark, runtime_sync_auto_written, runtime_sync_auto_unity;
 
 static void runtime_sync_auto_check( void )
 {
@@ -7042,7 +7042,7 @@ int main( int argc, char **argv )
         horizon_fast_sync_enabled = 0;
         runtime_settings_path[0] = 0;
         runtime_sync_auto = 1;
-        runtime_sync_auto_mark = runtime_sync_auto_written = 0;
+        runtime_sync_auto_mark = runtime_sync_auto_written = runtime_sync_auto_unity = 0;
 #ifdef WINE_NX_MESA_SWITCH
         wine_nx_graphics_configure( 0, 1 );
         wine_nx_upscaling_configure( 0, 0.4f );
@@ -7061,6 +7061,18 @@ int main( int argc, char **argv )
             horizon_fast_sync_enabled = launcher_sync_horizon( &settings );
             runtime_sync_auto = settings.sync == LAUNCHER_SYNC_AUTO;
             runtime_sync_auto_mark = settings.sync_auto_horizon;
+            /* A Unity player in Auto that no run has decided for starts with
+             * Horizon: Unity 6's Replaced reached the 96 threads on its first
+             * run under Standard, DXVK was refused a thread and threw, and
+             * the game closed while loading. As the mark, it
+             * holds while the pool serves every worker; a refused one
+             * writes Standard, and from then the mark decides. */
+            if (runtime_sync_auto && !settings.sync_auto_set)
+            {
+                char unity_data[1024];
+                if (game_profile_unity_player( target, unity_data, sizeof(unity_data) ))
+                    horizon_fast_sync_enabled = runtime_sync_auto_mark = runtime_sync_auto_unity = 1;
+            }
             memcpy( runtime_settings_path, settings_path, sizeof(runtime_settings_path) );
             wine_nx_lazy_file_views = settings.lazy_file_views;
             runtime_file_pages = settings.file_pages;
@@ -7407,6 +7419,8 @@ int main( int argc, char **argv )
     runtime_boost_thread_limit();
     log_line( "[SYNC] %s%s", runtime_sync_auto ? "Auto: " : "",
               horizon_fast_sync_enabled ? "Horizon queued waits" : "Standard" );
+    if (runtime_sync_auto_unity)
+        log_line( "[SYNC] Auto: a Unity player's first run, so Horizon from the start (Standard runs out of threads)" );
     wine_nx_thread_configure_cores( runtime_four_cores );
     wine_nx_thread_configure_spread( runtime_thread_spread );
     wine_nx_thread_configure_shared( runtime_shared_cores_all && runtime_shared_cores );

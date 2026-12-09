@@ -263,9 +263,12 @@ static void test_settings( const char *dir )
     assert( launcher_sync_auto_store( &kv, 1 ) && !strcmp( kv.text, "# kept\nverbose=1\nsync-auto=horizon\n" ) );
     launcher_settings_read( &kv, &settings );
     assert( settings.sync_auto_horizon && settings.verbose == 1 );
-    assert( launcher_sync_auto_store( &kv, 0 ) && !strcmp( kv.text, "# kept\nverbose=1\n" ) );
+    assert( launcher_sync_auto_store( &kv, 0 ) && !strcmp( kv.text, "# kept\nverbose=1\nsync-auto=standard\n" ) );
     launcher_settings_read( &kv, &settings );
-    assert( !settings.sync_auto_horizon );
+    assert( !settings.sync_auto_horizon && settings.sync_auto_set );
+    load_text( &kv, "verbose=1\n" );
+    launcher_settings_read( &kv, &settings );
+    assert( !settings.sync_auto_horizon && !settings.sync_auto_set );
     /* Standard that reached the limit goes to Horizon, Horizon whose pool was
      * refused a worker back; otherwise each stays. */
     assert( !launcher_sync_auto_next( 0, 0, 0 ) && !launcher_sync_auto_next( 0, 0, 5 ) );

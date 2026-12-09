@@ -41,14 +41,20 @@ def source_checks(runtime, launcher, ntdll):
     # the sync taken from them before the [SYNC] line.
     default = runtime.index('        runtime_sync_auto = 1;\n')
     assert runtime.index('        runtime_settings_path[0] = 0;\n') < default
-    assert runtime.index('        runtime_sync_auto_mark = runtime_sync_auto_written = 0;\n') > default
+    assert runtime.index('        runtime_sync_auto_mark = runtime_sync_auto_written = runtime_sync_auto_unity = 0;\n') > default
     read = runtime.index('launcher_settings_read( &kv, &settings );', default)
     sync = runtime.index('            horizon_fast_sync_enabled = launcher_sync_horizon( &settings );\n', read)
     assert runtime.index('            runtime_sync_auto = settings.sync == LAUNCHER_SYNC_AUTO;\n', read) < \
         runtime.index('[SYNC] %s%s', sync)
     assert runtime.index('            runtime_sync_auto_mark = settings.sync_auto_horizon;\n', read) < \
         runtime.index('[SYNC] %s%s', sync)
-    assert 'memcpy( runtime_settings_path, settings_path, sizeof(runtime_settings_path) );' in runtime[read:sync + 400]
+    assert 'memcpy( runtime_settings_path, settings_path, sizeof(runtime_settings_path) );' in runtime[read:sync + 1200]
+    # A Unity player that no run decided for starts with Horizon, said in the log.
+    unity = runtime.index('            if (runtime_sync_auto && !settings.sync_auto_set)\n', read)
+    assert sync < unity < runtime.index('game_profile_unity_player( target, unity_data, sizeof(unity_data) )', unity) < \
+        runtime.index('horizon_fast_sync_enabled = runtime_sync_auto_mark = runtime_sync_auto_unity = 1;', unity) < \
+        runtime.index('[SYNC] %s%s', read)
+    assert 'if (runtime_sync_auto_unity)\n        log_line( "[SYNC] Auto: a Unity player' in runtime
     # The check: only for Auto, once, only when the mark changes, kept in the
     # file, said in the log.
     check = block(runtime, 'static void runtime_sync_auto_check( void )')
@@ -99,8 +105,10 @@ header_mutants = {
                             ''),
     'standard written as nothing': ('settings->sync == LAUNCHER_SYNC_STANDARD ? "standard" : NULL',
                                     'settings->sync == LAUNCHER_SYNC_STANDARD ? NULL : NULL'),
-    'the mark never read': ('settings->sync_auto_horizon = launcher_kv_get( kv, "sync-auto", value, sizeof(value) ) &&',
-                            'settings->sync_auto_horizon = 0 && launcher_kv_get( kv, "sync-auto", value, sizeof(value) ) &&'),
+    'the mark never read': ('settings->sync_auto_horizon = settings->sync_auto_set && !strcasecmp( value, "horizon" );',
+                            'settings->sync_auto_horizon = 0;'),
+    'the mark taken as set when absent': ('settings->sync_auto_set = launcher_kv_get( kv, "sync-auto", value, sizeof(value) ) != NULL;',
+                                          'settings->sync_auto_set = 1; launcher_kv_get( kv, "sync-auto", value, sizeof(value) );'),
     'the mark taken by Standard': ('(settings->sync == LAUNCHER_SYNC_AUTO && settings->sync_auto_horizon)',
                                    'settings->sync_auto_horizon'),
     'the mark written by the launcher': ('           launcher_kv_set( kv, "cpu", !settings->cpu_chosen ? NULL : settings->fex ? "fex" : "box64" ) &&',
@@ -111,8 +119,10 @@ header_mutants = {
     'Horizon kept after a pool refusal': ('    if (horizon) return !pool_refused;', '    if (horizon) return pool_refused || 1;'),
     'Standard kept at the limit': ('    return limit_reached != 0;', '    return limit_reached && 0;'),
     'Standard left without a reason': ('    return limit_reached != 0;', '    return limit_reached || 1;'),
-    'the mark not stored': ('launcher_kv_set( kv, "sync-auto", horizon ? "horizon" : NULL )',
+    'the mark not stored': ('launcher_kv_set( kv, "sync-auto", horizon ? "horizon" : "standard" )',
                             'launcher_kv_set( kv, "sync-auto", horizon ? NULL : NULL )'),
+    'Standard not written': ('launcher_kv_set( kv, "sync-auto", horizon ? "horizon" : "standard" )',
+                             'launcher_kv_set( kv, "sync-auto", horizon ? "horizon" : NULL )'),
 }
 for name, (old, new) in header_mutants.items():
     assert header.count(old) == 1, name
@@ -130,6 +140,12 @@ runtime_mutants = {
                               '    log_flusher_running = 0;\n'),
     'the explicit Horizon ignored': ('horizon_fast_sync_enabled = launcher_sync_horizon( &settings );',
                                      'horizon_fast_sync_enabled = settings.sync_auto_horizon;'),
+    'a Unity player not started on Horizon': ('horizon_fast_sync_enabled = runtime_sync_auto_mark = runtime_sync_auto_unity = 1;',
+                                              'runtime_sync_auto_unity = 1;'),
+    'every Unity run on Horizon': ('if (runtime_sync_auto && !settings.sync_auto_set)\n',
+                                   'if (runtime_sync_auto)\n'),
+    'the Unity start not said': ('if (runtime_sync_auto_unity)\n        log_line( "[SYNC] Auto: a Unity player',
+                                 'if (0)\n        log_line( "[SYNC] Auto: a Unity player'),
 }
 for name, (old, new) in runtime_mutants.items():
     assert runtime.count(old) == 1, name
