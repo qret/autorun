@@ -84,6 +84,7 @@ struct nx_prof_thread
     unsigned int spread_hold;   /* balancer rounds before it moves again */
     int boost;                  /* who sets its priority now (horizon_sync_lock.h) */
     char name[32];
+    uint64_t start;             /* its entry point, for a thread without a name (wine_nx_thread_note_start) */
     s32 app_core, app_priority;
     u64 app_mask;
     uint64_t teb;
@@ -120,6 +121,7 @@ struct nx_prof_row
     u64 mask;
     unsigned int seen[NX_PROF_CORES];  /* looks by core over the interval (core_note) */
     char name[32];
+    uint64_t start;
     uint64_t teb;
 };
 
@@ -551,6 +553,15 @@ void wine_nx_thread_register( char kind, unsigned int tid, void *teb )
         }
     }
     pthread_mutex_unlock( &registry_mutex );
+}
+
+/* The thread's entry point. A thread the program never named shows in
+ * [THREADS] by the module it starts in: in a Mafia II log the busy "44w"
+ * was FMOD's mixer, found only by reading its stack by hand. A WOW64 thread's
+ * entry is the program's x86 one, as Wine was given it. */
+void wine_nx_thread_note_start( const void *start )
+{
+    if (self_thread) __atomic_store_n( &self_thread->start, (uintptr_t)start, __ATOMIC_RELAXED );
 }
 
 unsigned int wine_nx_threads_wake( void )
@@ -1914,6 +1925,7 @@ void wine_nx_thread_report( void )
         row.tid = thread->tid;
         row.kind = thread->kind;
         memcpy( row.name, thread->name, sizeof(row.name) );
+        row.start = __atomic_load_n( &thread->start, __ATOMIC_RELAXED );
         row.teb = thread->teb;
         row.permille = nx_prof_permille( ticks, thread->last_ticks, interval );
         if (R_FAILED( svcGetThreadCoreMask( &row.core, &row.mask, thread->handle ) ))
@@ -1948,9 +1960,16 @@ void wine_nx_thread_report( void )
     for (i = 0; i < count && i < 12 && rows[i].permille >= 5; i++)
     {
         int shown = rows[i].kind == 'w' && nx_prof_seen_cores( seen, sizeof(seen), rows[i].seen, rows[i].mask );
+        char module[48] = "", export[24];
+        void *base;
 
-        len = appendf( line, len, " %u%c%s%s@%d%s%s%s %u.%u%%", rows[i].tid, rows[i].kind,
-                       rows[i].name[0] ? ":" : "", rows[i].name, (int)rows[i].core, shown ? "[" : "",
+        /* Unnamed: "<module+offset>", the offset telling apart threads of one module. */
+        if (!rows[i].name[0] && rows[i].start && image_at( rows[i].start, &base, export, sizeof(export) ))
+            snprintf( module, sizeof(module), "<%s+%llx>", export[0] ? export : "exe",
+                      (unsigned long long)(rows[i].start - (uintptr_t)base) );
+        len = appendf( line, len, " %u%c%s%s%s@%d%s%s%s %u.%u%%", rows[i].tid, rows[i].kind,
+                       rows[i].name[0] || module[0] ? ":" : "", rows[i].name, module, (int)rows[i].core,
+                       shown ? "[" : "",
                        shown ? seen : "", shown ? "]" : "", rows[i].permille / 10, rows[i].permille % 10 );
     }
     wine_nx_runtime_trace( line );

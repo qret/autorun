@@ -2086,6 +2086,7 @@ void server_init_thread( struct thread_data *data )
         ULONG_PTR affinity = horizon_get_current_thread_affinity();
         horizon_pin_current_thread( affinity == get_system_affinity_mask() ? 0 : affinity );
         if (wine_nx_thread_register) wine_nx_thread_register( 'w', data->tid, data->teb );
+        if (wine_nx_thread_note_start) wine_nx_thread_note_start( data->start );
 #endif
         signal_start_thread( data->start, data->param, data->teb );
     }

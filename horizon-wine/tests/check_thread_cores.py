@@ -155,6 +155,13 @@ static int appendf(char *line, int len, const char *format, ...)
 static int profiling;
 static void sync_report(u64 interval) { (void)interval; }
 static void server_report(void) {}
+/* Two images: the program's at 0x140000000 (no export name) and fmodex.dll's. */
+static int image_at(uint64_t address, void **base, char *name, size_t size)
+{
+    if (address - 0x140000000ull < 0x100000) { *base = (void *)0x140000000ull; snprintf(name, size, "%s", ""); return 1; }
+    if (address - 0x10000000ull < 0x80000) { *base = (void *)0x10000000ull; snprintf(name, size, "%s", "fmodex.dll"); return 1; }
+    return 0;
+}
 '''
 tests = r'''
 static void looks(struct nx_prof_thread *thread, u32 core, unsigned int count)
@@ -188,13 +195,14 @@ int main(int argc, char **argv)
     /* The main thread free on cores 0-2, RenderingThread on core 2, the main
      * thread's server connection thread free too, 9w on core 0 alone but seen
      * on core 3 -- its mask changed between looks, say. */
-    registry[0] = (struct nx_prof_thread){ .handle = 100, .tid = 4, .kind = 'w' };
+    registry[0] = (struct nx_prof_thread){ .handle = 100, .tid = 4, .kind = 'w', .start = 0x140001000 };
     h_core[0] = -1; h_mask[0] = 7;
-    registry[1] = (struct nx_prof_thread){ .handle = 101, .tid = 68, .kind = 'w', .name = "RenderingThread" };
+    registry[1] = (struct nx_prof_thread){ .handle = 101, .tid = 68, .kind = 'w', .name = "RenderingThread",
+                                           .start = 0x10000100 };
     h_core[1] = 2; h_mask[1] = 4;
     registry[2] = (struct nx_prof_thread){ .handle = 102, .tid = 4, .kind = 's' };
     h_core[2] = -1; h_mask[2] = 7;
-    registry[3] = (struct nx_prof_thread){ .handle = 103, .tid = 9, .kind = 'w' };
+    registry[3] = (struct nx_prof_thread){ .handle = 103, .tid = 9, .kind = 'w', .start = 0x100002a0 };
     h_core[3] = 0; h_mask[3] = 1;
     wine_nx_thread_report();
     assert(!nlines);
@@ -209,8 +217,8 @@ int main(int argc, char **argv)
     interval(start, loads);
     wine_nx_thread_report();
     assert(nlines == 2);
-    assert(!strcmp(lines[0], "[THREADS] 4 threads use 1.25 cores: 4w@-1[0+2] 80.0% 68w:RenderingThread@2 30.0% "
-                             "4s@-1 10.0% 9w@0[3] 5.0%"));
+    assert(!strcmp(lines[0], "[THREADS] 4 threads use 1.25 cores: 4w:<exe+1000>@-1[0+2] 80.0% "
+                             "68w:RenderingThread@2 30.0% 4s@-1 10.0% 9w:<fmodex.dll+2a0>@0[3] 5.0%"));
     if (by_core) assert(!strcmp(lines[1], "[CORES] thread ticks by core: 153600000 of 153600000 on 4 cores read"));
     else assert(!strcmp(lines[1], "[CORES] thread ticks by core: 0 of 153600000 on 4 cores read (not kept by this "
                                   "kernel); [THREADS] [n] is where a thread was seen at its system calls"));
@@ -221,8 +229,8 @@ int main(int argc, char **argv)
     interval(start, loads);
     wine_nx_thread_report();
     assert(nlines == 3);
-    assert(!strcmp(lines[2], "[THREADS] 4 threads use 1.25 cores: 4w@-1[?] 80.0% 68w:RenderingThread@2 30.0% "
-                             "4s@-1 10.0% 9w@0 5.0%"));
+    assert(!strcmp(lines[2], "[THREADS] 4 threads use 1.25 cores: 4w:<exe+1000>@-1[?] 80.0% "
+                             "68w:RenderingThread@2 30.0% 4s@-1 10.0% 9w:<fmodex.dll+2a0>@0 5.0%"));
     assert(probes == 4);
     puts(by_core ? "thread cores: a kernel that keeps ticks by core said so" :
                    "thread cores: looks once a millisecond by core, [THREADS] @ideal[seen] for free threads and "
@@ -259,6 +267,10 @@ for name, (old, new) in {
     'server threads shown': ("int shown = rows[i].kind == 'w' && nx_prof_seen_cores(",
                              'int shown = nx_prof_seen_cores('),
     'kernel asked every report': ('        core_ticks_said = 1;\n', ''),
+    'entry point not copied': ('        row.start = __atomic_load_n( &thread->start, __ATOMIC_RELAXED );\n', ''),
+    'module shown over a name': ('if (!rows[i].name[0] && rows[i].start && image_at(', 'if (rows[i].start && image_at('),
+    'offset not from the image base': ('(unsigned long long)(rows[i].start - (uintptr_t)base) );',
+                                       '(unsigned long long)rows[i].start );'),
     'kernel\'s count by core taken for kept': (
         'sum ? "" : " (not kept by this kernel); [THREADS] [n] is where a thread was seen at its system calls"',
         '""'),

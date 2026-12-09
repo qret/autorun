@@ -32,6 +32,7 @@ extern unsigned int horizon_registry_make_session_key( const char *path );
 /* The runtime's thread profiler (horizon-wine/source/thread_profile.c); weak,
  * since the ntdll test executables link without the runtime. */
 extern void wine_nx_thread_register( char kind, unsigned int tid, void *teb ) __attribute__((weak));
+extern void wine_nx_thread_note_start( const void *start ) __attribute__((weak));
 extern void wine_nx_thread_unregister( void ) __attribute__((weak));
 extern void wine_nx_thread_affinity_fixed( void ) __attribute__((weak));
 extern void wine_nx_thread_set_name( unsigned int tid, const char *name ) __attribute__((weak));
