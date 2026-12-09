@@ -28,6 +28,7 @@ enum nx_fex_option_id
     NX_FEX_L1_INCREASE,
     NX_FEX_L1_DECREASE,
     NX_FEX_L1_SPREAD,
+    NX_FEX_PROFILE_STATS,
     NX_FEX_OPTION_COUNT
 };
 
@@ -105,6 +106,13 @@ static const struct nx_fex_option nx_fex_options[NX_FEX_OPTION_COUNT] =
       1, 2, 5, { "10", "25", "50", "100", "200" }, { "10", "25", "50", "100", "200" } },
     { NX_FEX_L1_SPREAD, "FEX_L1SPREADALIGNED",
       "Spreads 16-byte aligned jump targets over the JIT L1 cache instead of one slot in 16. Fork FEX only.",
+      1, 1, 2, { "0", "1" }, { "0 - Off", "1 - On" } },
+    /* On by default: FEX already tests for the counters at each of these
+     * places; on, each adds an add to the thread's own counters, and a slow
+     * block lookup two reads of the counter more. [FEXSTAT] is then in every
+     * a user's log without a setting changed (source/fex_unix.c, runtime.c). */
+    { NX_FEX_PROFILE_STATS, "FEX_PROFILESTATS",
+      "Counts FEX's compiles, slow block lookups, lookup-lock time, SMC and x87 helpers per thread for the [FEXSTAT] log line.",
       1, 1, 2, { "0", "1" }, { "0 - Off", "1 - On" } },
 };
 

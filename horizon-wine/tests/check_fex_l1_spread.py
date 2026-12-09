@@ -274,8 +274,8 @@ for name, (old, new) in {
         continue
     raise SystemExit(f'mutant passed: {name}')
 for name, (old, new) in {
-    'off by default in the runtime': ('1, 1, 2, { "0", "1" }, { "0 - Off", "1 - On" } },\n};',
-                                      '1, 0, 2, { "0", "1" }, { "0 - Off", "1 - On" } },\n};'),
+    'off by default in the runtime': ('Fork FEX only.",\n      1, 1, 2, { "0", "1" }',
+                                      'Fork FEX only.",\n      1, 0, 2, { "0", "1" }'),
     'other option name': ('"FEX_L1SPREADALIGNED"', '"FEX_L1SPREAD"'),
 }.items():
     assert options.count(old) == 1, name

@@ -56,6 +56,7 @@ void wine_nx_runtime_trace( const char *msg );
 #include "horizon_registry_fill.h"
 #include "games/ff7remake.h"
 #include "fex_options.h"
+#include "../fex/unixlib.h"
 #include "games/profiles.h"
 #include "dxvk_options.h"
 #include "input_profile.h"
@@ -1724,6 +1725,44 @@ static int runtime_format_vk( char *buffer, size_t size, const struct runtime_vk
     return len;
 }
 
+/* [FEXSTAT], after [PROGRESS]: what FEX did since the last line, summed over
+ * its threads (fex_unix.c, wine_nx_fex_stats_total; FEX_PROFILESTATS). jit=
+ * blocks compiled and jit_ms= the time in it; l1_miss= lookups translated
+ * code could not end in its thread's L1 and took to FEX's C code -- L2 is
+ * off by default, so each searched the block map (L3); rlock_ms= the time
+ * taking the lookup cache's lock for them, wlock_ms= for new blocks; smc=
+ * code found written over; f80= x87 operations in 80-bit soft-float helpers
+ * (full precision, or what the reduced path cannot take); sigbus= unaligned
+ * atomics fixed up; exc_ms= time in FEX's exception entry. over= the seconds
+ * the line covers; threads= counted now, refused= threads that found no room.
+ * FEX's times are counter ticks, 19.2 a microsecond: tenths of a millisecond
+ * are ticks / 1920. Nothing while FEX has never counted. */
+static int runtime_format_fexstat( char *buffer, size_t size, const uint64_t *now, uint64_t *last, int threads,
+                                   unsigned int refused, unsigned long long over )
+{
+    uint64_t d[WINE_NX_FEX_STAT_COUNT];
+    unsigned int i;
+    int len;
+
+    buffer[0] = 0;
+    if (threads < 0) return 0;
+    for (i = 0; i < WINE_NX_FEX_STAT_COUNT; i++) d[i] = now[i] - last[i];
+#define TENTHS_MS(ticks) (unsigned long long)((ticks) / 19200), (unsigned long long)((ticks) / 1920 % 10)
+    len = snprintf( buffer, size, "[FEXSTAT] over=%llus threads=%d jit=%llu jit_ms=%llu.%llu l1_miss=%llu "
+                    "rlock_ms=%llu.%llu wlock_ms=%llu.%llu smc=%llu f80=%llu sigbus=%llu exc_ms=%llu.%llu",
+                    over, threads, (unsigned long long)d[WINE_NX_FEX_STAT_JIT_COUNT],
+                    TENTHS_MS( d[WINE_NX_FEX_STAT_JIT_TIME] ), (unsigned long long)d[WINE_NX_FEX_STAT_CACHE_MISS],
+                    TENTHS_MS( d[WINE_NX_FEX_STAT_CACHE_READ_LOCK_TIME] ),
+                    TENTHS_MS( d[WINE_NX_FEX_STAT_CACHE_WRITE_LOCK_TIME] ),
+                    (unsigned long long)d[WINE_NX_FEX_STAT_SMC], (unsigned long long)d[WINE_NX_FEX_STAT_FLOAT_FALLBACK],
+                    (unsigned long long)d[WINE_NX_FEX_STAT_SIGBUS], TENTHS_MS( d[WINE_NX_FEX_STAT_SIGNAL_TIME] ) );
+#undef TENTHS_MS
+    if (refused && len > 0 && (size_t)len < size)
+        len += snprintf( buffer + len, size - len, " refused=%u", refused );
+    memcpy( last, now, sizeof(*last) * WINE_NX_FEX_STAT_COUNT );
+    return len;
+}
+
 /* Guest instruction throughput since the previous report. */
 static void runtime_report_interpreter(void)
 {
@@ -1786,6 +1825,7 @@ static void runtime_report_interpreter(void)
         extern int wine_nx_gl_pinned_memory __attribute__((weak));
         extern unsigned int wine_nx_syscall_counts[] __attribute__((weak));
         extern unsigned long long wine_nx_syscall_ticks[] __attribute__((weak));
+        extern int wine_nx_fex_stats_total( uint64_t *total, unsigned int *refused ) __attribute__((weak));
         static unsigned int calls, last_reads = ~0u, last_frames = ~0u;
         static unsigned int last_usb_reads = ~0u, last_usb_hits = ~0u;
         static u64 start;
@@ -2012,6 +2052,23 @@ static void runtime_report_interpreter(void)
                   wine_nx_sd_flush_close, wine_nx_sd_flush_timer,
                   __atomic_load_n( &wine_nx_sd_hits, __ATOMIC_RELAXED ), wine_nx_sd_cache_mb(), syscalls, frames, pace,
                   (unsigned long long)heap.uordblks >> 20, heap_free >> 20, clk, systop, native, gl, vk, audio, usb, sd );
+        if (wine_nx_fex_stats_total)
+        {
+            static uint64_t last_fex[WINE_NX_FEX_STAT_COUNT];
+            static u64 last_fex_tick;
+            uint64_t fex_now[WINE_NX_FEX_STAT_COUNT];
+            unsigned int refused;
+            char fex_line[288];
+            int threads = wine_nx_fex_stats_total( fex_now, &refused );
+
+            if (!last_fex_tick) last_fex_tick = start;
+            if (runtime_format_fexstat( fex_line, sizeof(fex_line), fex_now, last_fex, threads, refused,
+                                        armTicksToNs( now - last_fex_tick ) / 1000000000ull ) > 0)
+            {
+                log_line( "%s", fex_line );
+                last_fex_tick = now;
+            }
+        }
         {
             /* Looking up names that are not there (file.c, find_file_in_dir):
              * whether the card ignores case, how many lookups it answered

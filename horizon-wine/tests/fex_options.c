@@ -21,7 +21,7 @@ int main(void)
         if (option->advanced) advanced_count++;
         else main_count++;
     }
-    assert( main_count == 7 && advanced_count == 13 );
+    assert( main_count == 7 && advanced_count == 14 );
     option = nx_fex_options + NX_FEX_TSO;
     assert( !strcmp( option->name, "FEX_TSOENABLED" ) );
     assert( !strcmp( nx_fex_option_default( option ), "0" ) );
@@ -39,6 +39,11 @@ int main(void)
      * (fex/l1-lookup-spreads-aligned-targets.patch). */
     option = nx_fex_options + NX_FEX_L1_SPREAD;
     assert( !strcmp( option->name, "FEX_L1SPREADALIGNED" ) && option->advanced );
+    assert( !strcmp( nx_fex_option_default( option ), "1" ) );
+    assert( nx_fex_option_choice( option, "0" ) == 0 );
+    /* FEX's per-thread counters for [FEXSTAT], on unless told not to. */
+    option = nx_fex_options + NX_FEX_PROFILE_STATS;
+    assert( !strcmp( option->name, "FEX_PROFILESTATS" ) && option->advanced );
     assert( !strcmp( nx_fex_option_default( option ), "1" ) );
     assert( nx_fex_option_choice( option, "0" ) == 0 );
 
