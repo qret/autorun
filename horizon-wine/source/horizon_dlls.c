@@ -1554,6 +1554,7 @@ struct growing
 {
     unsigned char *data;
     size_t size, capacity;
+    int full;  /* stopped for want of memory, or past BUNDLE_MAX */
 };
 
 static int to_growing( void *context, const void *data, size_t size )
@@ -1562,12 +1563,12 @@ static int to_growing( void *context, const void *data, size_t size )
     unsigned char *grown;
     size_t wanted;
 
-    if (size > BUNDLE_MAX - g->size) return 0;
+    if (size > BUNDLE_MAX - g->size) return !(g->full = 1);
     if (g->size + size > g->capacity)
     {
         wanted = g->capacity ? g->capacity * 2 : 16 * 1024 * 1024;
         while (wanted < g->size + size) wanted *= 2;
-        if (!(grown = realloc( g->data, wanted ))) return 0;
+        if (!(grown = realloc( g->data, wanted ))) return !(g->full = 1);
         g->data = grown;
         g->capacity = wanted;
     }
@@ -1600,6 +1601,11 @@ enum horizon_dlls_result horizon_dlls_download( const struct horizon_dlls_transp
         struct growing g = {0};
 
         result = transports[0].fetch( transports[0].opaque, url, to_growing, &g, progress, opaque );
+        /* A transport tells a stopped sink as a failed write (HORIZON_DLLS_IO,
+         * horizon_dlls_curl.c), which the launcher takes as final. Out of
+         * memory, the files on their own may still fit
+         * section 7). */
+        if (g.full && result != HORIZON_DLLS_OK && result != HORIZON_DLLS_CANCELLED) result = HORIZON_DLLS_MEMORY;
         if (result == HORIZON_DLLS_OK) { *data = g.data; *size = g.size; }
         else free( g.data );
         if (stats) *stats = (struct horizon_dlls_bundle_stats){ .bytes = g.size, .connections = 1,
