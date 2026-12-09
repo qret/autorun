@@ -80,6 +80,8 @@ static void check_available(void)
     wine_nx_native_heap_stats(&stats);
     assert(stats.complete && stats.used <= stats.reserved && locks == 1);
     assert(available == stats.free + stats.gap);
+    /* A refused backing's line: the same largest piece, the lock given back. */
+    assert(wine_nx_native_heap_largest() == stats.largest && locks == 1);
     __malloc_unlock(_REENT);
 }
 

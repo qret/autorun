@@ -2221,6 +2221,7 @@ static void runtime_report_memory( struct mallinfo *heap_out, unsigned long long
          * translated code, Wine itself, modules and thread stacks. */
         extern unsigned long long horizon_memory_program_bytes(void) __attribute__((weak));
         extern unsigned long long wine_nx_vulkan_live_bytes(void) __attribute__((weak));
+        extern unsigned long long horizon_memory_pool_free_bytes(void) __attribute__((weak));
         extern unsigned int wine_nx_sd_cache_mb( void );
         unsigned long long used = heap_size > heap_free ? heap_size - heap_free : 0;
         unsigned long long program = horizon_memory_program_bytes ? horizon_memory_program_bytes() : 0;
@@ -2239,9 +2240,9 @@ static void runtime_report_memory( struct mallinfo *heap_out, unsigned long long
          * room: what it holds free and how far it may still grow. free_mb=
          * counts holes among the aligned blocks too, out of newlib's reach;
          * Mesa was refused 16 KB with 345 MB of them. */
-        size_t fex_mapped = 0, reserve_request = 0, small_free = 0, small_gap = 0;
-        unsigned int fex_arenas = 0, stack_threads = 0, reserve_kept = 0, spill_slabs = 0;
-        unsigned long long fex_code = 0, box64_code = 0, stacks, counted, spill_allocs = 0;
+        size_t fex_mapped = 0, reserve_request = 0, small_free = 0, small_gap = 0, refused_last = 0;
+        unsigned int fex_arenas = 0, stack_threads = 0, reserve_kept = 0, spill_slabs = 0, heap_refusals;
+        unsigned long long fex_code = 0, box64_code = 0, stacks, counted, spill_allocs = 0, pool_free;
 
         __atomic_store_n( &runtime_memuse_free_mb, (unsigned int)(heap_free >> 20), __ATOMIC_RELAXED );
         __atomic_store_n( &runtime_memuse_largest_mb, (unsigned int)(runtime_reserve.largest >> 20),
@@ -2262,11 +2263,16 @@ static void runtime_report_memory( struct mallinfo *heap_out, unsigned long long
         wine_nx_native_ballast_info( &reserve_request, &reserve_kept );
         wine_nx_native_spill_stats( &spill_slabs, &spill_allocs );
         wine_nx_native_small_room( &small_free, &small_gap );
+        /* Last, beside free_mb=: what of the program's page pool is free --
+         * room for its 2 MB arenas only, which compression's pace counts as
+         * free -- and how often the heap refused an allocation. */
+        pool_free = horizon_memory_pool_free_bytes ? horizon_memory_pool_free_bytes() : 0;
+        heap_refusals = wine_nx_native_heap_refusals( &refused_last );
         log_line( "[MEMUSE] used_mb=%llu program_mb=%llu vulkan_mb=%llu sdcache_mb=%llu rest_mb=%llu free_mb=%llu "
                   "largest_free_mb=%zu reserve=%s reserve_given=%u reserve_taken=%u "
                   "fex_code_mb=%llu fex_mapped_mb=%llu fex_arenas=%u box64_code_mb=%llu stacks_mb=%llu "
                   "stack_threads=%u other_mb=%llu reserve_last_kb=%llu reserve_kept=%u spill_slabs=%u spill_allocs=%llu "
-                  "small_free_kb=%llu small_gap_kb=%llu "
+                  "small_free_kb=%llu small_gap_kb=%llu pool_free_mb=%llu heap_refusals=%u "
                   "(rest: FEX and Box64 code, stacks, other: GPU driver, Wine, modules; reserve: 192 MB given "
                   "back when an allocation fails, for FEX code only at 16 MB)", used >> 20, program >> 20, vulkan >> 20,
                   cache >> 20, rest >> 20, heap_free >> 20,
@@ -2274,7 +2280,8 @@ static void runtime_report_memory( struct mallinfo *heap_out, unsigned long long
                   runtime_reserve.taken, fex_code >> 20, (unsigned long long)fex_mapped >> 20, fex_arenas,
                   box64_code >> 20, stacks >> 20, stack_threads, rest > counted ? (rest - counted) >> 20 : 0,
                   (unsigned long long)reserve_request >> 10, reserve_kept, spill_slabs, spill_allocs,
-                  (unsigned long long)small_free >> 10, (unsigned long long)small_gap >> 10 );
+                  (unsigned long long)small_free >> 10, (unsigned long long)small_gap >> 10, pool_free >> 20,
+                  heap_refusals );
         /* Then the program's memory by what holds it (horizon.c), with all of
          * its Vulkan memory and how much of that is in program_mb already. */
         {

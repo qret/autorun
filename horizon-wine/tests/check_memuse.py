@@ -106,6 +106,10 @@ void wine_nx_native_ballast_info( size_t *last_request, unsigned int *kept ) { *
 void wine_nx_native_spill_stats( unsigned int *slabs, unsigned long long *allocations ) { *slabs = 12; *allocations = 4779; }
 /* newlib's own room: 300 KB free in it, 3 MB before the aligned storage. */
 void wine_nx_native_small_room( size_t *small_free, size_t *gap ) { *small_free = 300ull << 10; *gap = 3ull << 20; }
+/* The page pool's free pages, and the heap's refusals. */
+__attribute__((weak)) unsigned long long horizon_memory_pool_free_bytes(void) { return 555ull << 20; }
+static unsigned int refusals = 16;
+unsigned int wine_nx_native_heap_refusals( size_t *last ) { *last = 9ull << 20; return refusals; }
 uint64_t wine_nx_box64_arena_bytes = 16ull << 20;
 /* [FILEPAGE], written after [MEMUSE], is check_file_pages.py's. */
 static int horizon_file_pages_report( char *text, size_t size ) { (void)text; (void)size; return 0; }
@@ -131,7 +135,7 @@ int main(void)
                           "largest_free_mb=0 reserve=free reserve_given=0 reserve_taken=0 fex_code_mb=" ) == line );
     assert( strstr( line, " reserve_taken=0 fex_code_mb=112 fex_mapped_mb=40 fex_arenas=3 box64_code_mb=16 "
                           "stacks_mb=50 stack_threads=50 other_mb=758 reserve_last_kb=4608 reserve_kept=2 spill_slabs=12 spill_allocs=4779 "
-                          "small_free_kb=300 small_gap_kb=3072 (" ) );
+                          "small_free_kb=300 small_gap_kb=3072 pool_free_mb=555 heap_refusals=16 (" ) );
     assert( strstr( line, "reserve: 192 MB given back when an allocation fails" ) );
     runtime_reserve.held = 192ull << 20;
     runtime_reserve.largest = 300ull << 20;
@@ -145,6 +149,9 @@ int main(void)
     stack_total = 900ull << 20;
     report();
     assert( strstr( line, " stacks_mb=900 " ) && strstr( line, " other_mb=0 " ) );
+    refusals = 17;
+    report();
+    assert( strstr( line, " heap_refusals=17 (" ) );
     puts( line );
     return 0;
 }
@@ -267,8 +274,14 @@ memuse_mutants = {
     'FEX handed out for held': ('fex_code >> 20, (unsigned long long)fex_mapped >> 20,',
                                 '(unsigned long long)fex_mapped >> 20, fex_code >> 20,'),
     'largest not reported': ('runtime_reserve.largest >> 20,', '(size_t)0,'),
-    'newlib free and gap swapped': ('(unsigned long long)small_free >> 10, (unsigned long long)small_gap >> 10 );',
-                                    '(unsigned long long)small_gap >> 10, (unsigned long long)small_free >> 10 );'),
+    'newlib free and gap swapped': ('(unsigned long long)small_free >> 10, (unsigned long long)small_gap >> 10, pool_free',
+                                    '(unsigned long long)small_gap >> 10, (unsigned long long)small_free >> 10, pool_free'),
+    # the pool's free pages and the heap's refusals beside free_mb=
+    'pool free not asked': ('        pool_free = horizon_memory_pool_free_bytes ? horizon_memory_pool_free_bytes() : 0;\n',
+                            '        pool_free = 0;\n'),
+    'refusals not read again': ('        heap_refusals = wine_nx_native_heap_refusals( &refused_last );\n',
+                                '        static unsigned int once;\n'
+                                '        heap_refusals = once ? once : (once = wine_nx_native_heap_refusals( &refused_last ));\n'),
     'newlib room not asked': ('        wine_nx_native_small_room( &small_free, &small_gap );\n', ''),
 }
 for name, (old, new) in memuse_mutants.items():
@@ -293,4 +306,31 @@ for name, (old, new) in site_mutants.items():
         print(f'mutant fails as it should: {name}')
     else:
         raise AssertionError(f'mutant survived: {name}')
+
+
+def refused_backing(horizon):
+    """A refused backing's [HMAP] line says the heap's largest
+    piece then, the refusal still told by errno=12 (runtime_memory_report_due),
+    and errno is the refusal's, not the look's."""
+    start = horizon.index('    if (!(backing = create_backing_locked( size, prot, fd, offset, flags )))\n')
+    block = horizon[start:horizon.index('        return -1;\n', start)]
+    assert 'int error = errno;' in block and block.rstrip().endswith('errno = error;')
+    assert '"[HMAP] create_backing failed addr=%p size=0x%lx prot=0x%x errno=%d heap_largest_kb=%zu"' in block
+    assert 'wine_nx_native_heap_largest ? wine_nx_native_heap_largest() >> 10 : (size_t)0' in block
+
+
+horizon_c = (root / 'dlls/ntdll/unix/horizon.c').read_text()
+refused_backing(horizon_c)
+for name, (old, new) in {
+    'errno of the look': ('        errno = error;\n        return -1;', '        return -1;'),
+    'no largest piece': ('errno=%d heap_largest_kb=%zu"', 'errno=%d"'),
+}.items():
+    assert horizon_c.count(old) == 1, name
+    try:
+        refused_backing(horizon_c.replace(old, new))
+    except AssertionError:
+        print(f'mutant fails as it should: {name}')
+    else:
+        raise AssertionError(f'mutant survived: {name}')
+print("[HMAP] a refused backing says the heap's largest piece, errno kept")
 temporary.cleanup()

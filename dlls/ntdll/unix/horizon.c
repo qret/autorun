@@ -22642,8 +22642,15 @@ static int map_backing_at_locked( void *addr, size_t size, int prot, int fd, off
 again:
     if (!(backing = create_backing_locked( size, prot, fd, offset, flags )))
     {
-        horizon_trace( "[HMAP] create_backing failed addr=%p size=0x%lx prot=0x%x errno=%d",
-                       addr, (unsigned long)size, prot, errno );
+        /* With the heap's largest piece then: free memory in holes too
+         * small for the backing tells itself apart. */
+        extern size_t wine_nx_native_heap_largest( void ) __attribute__((weak));
+        int error = errno;
+
+        horizon_trace( "[HMAP] create_backing failed addr=%p size=0x%lx prot=0x%x errno=%d heap_largest_kb=%zu",
+                       addr, (unsigned long)size, prot, error,
+                       wine_nx_native_heap_largest ? wine_nx_native_heap_largest() >> 10 : (size_t)0 );
+        errno = error;
         return -1;
     }
 
@@ -25554,6 +25561,22 @@ static BOOL cmem_report_lock(void)
         svcSleepThread( CMEM_REPORT_WAIT_NS );
     }
     return FALSE;
+}
+
+/* The page pool's free pages ([MEMUSE], runtime.c), beside the heap's free:
+ * room for the pool's own 2 MB arenas only, not for Mesa, the driver or a
+ * backing over 2 MB. As [CMEM] waits for the lock; not had, the
+ * last look's. */
+unsigned long long horizon_memory_pool_free_bytes(void)
+{
+    static unsigned long long last;
+
+    if (cmem_report_lock())
+    {
+        last = file_pages_pool_free();
+        pthread_mutex_unlock( &mapping_mutex );
+    }
+    return last;
 }
 
 int horizon_cmem_report( char *line, size_t size )

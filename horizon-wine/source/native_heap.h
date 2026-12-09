@@ -28,6 +28,8 @@ unsigned int wine_nx_native_heap_refusals( size_t *last );
 /* Whether the last of them was refused by the aligned storage (a block of
  * 64 KB and up) rather than by newlib's small heap and the slabs after it. */
 int wine_nx_native_heap_refused_aligned( void );
+/* The largest piece the aligned storage could give now (or the gap below it). */
+size_t wine_nx_native_heap_largest( void );
 /* newlib's free space, and how far sbrk may still grow it. */
 void wine_nx_native_small_room( size_t *small_free, size_t *gap );
 /* How often the reserve was given back, as it is now; no lock either. */

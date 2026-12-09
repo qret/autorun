@@ -673,6 +673,22 @@ void wine_nx_native_heap_stats( struct wine_nx_native_heap_stats *stats )
     __malloc_unlock( _REENT );
 }
 
+/* The largest piece the aligned storage could give now, or the gap below it:
+ * the line of a refused backing says it (2-9 MB refused with the
+ * largest at 10 MB and ~413 MB free in the page pool). */
+size_t wine_nx_native_heap_largest( void )
+{
+    uintptr_t floor, limit;
+    size_t largest;
+    __malloc_lock( _REENT );
+    floor = (uintptr_t)__real__sbrk_r( _REENT, 0 );
+    limit = heap.blocks ? heap.base + (size_t)heap.bottom * BACKING_UNIT : (uintptr_t)fake_heap_end;
+    largest = heap.blocks ? backing_largest( &heap ) : 0;
+    if (limit > floor && limit - floor > largest) largest = limit - floor;
+    __malloc_unlock( _REENT );
+    return largest;
+}
+
 /* For [MEMUSE]: what newlib holds free, and how far it may still grow by sbrk
  * before the lowest block of the aligned storage. free_mb= counts the holes
  * among the aligned blocks as well, which newlib cannot reach: 345 MB were
