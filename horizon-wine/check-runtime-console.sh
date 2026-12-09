@@ -97,6 +97,9 @@ job 'TMPDIR="$build" python3 "$root/horizon-wine/tests/check_va_pack.py"'
 job 'python3 "$root/horizon-wine/tests/check_commit_chunks.py"'
 job 'python3 "$root/horizon-wine/tests/check_waitable_timer.py"'
 job '"${CC:-clang}" $flags -D__WINESRC__ -DWINE_UNIX_LIB -D_WIN64 -I"$root/horizon-wine/tests/xinput-shims" -I"$root/include" "$root/horizon-wine/tests/xinput_nx_pad.c" "$root/horizon-wine/source/input_profile.c" -lm -o "$build/xinput_pad" && "$build/xinput_pad"'
+# The input profiles, key repeat among them; check-launcher-host.sh runs it too,
+# but needs the DLL repository's checkout.
+job '"${CC:-clang}" $flags "$root/horizon-wine/tests/input_profile.c" "$root/horizon-wine/source/input_profile.c" -lm -o "$build/input_profile" && "$build/input_profile"'
 job '"${CC:-clang}" $flags "$root/horizon-wine/tests/thread_profile.c" -o "$build/thread_profile" && "$build/thread_profile"'
 job 'python3 "$root/horizon-wine/tests/check_core_affinity.py"'
 job '"${CC:-clang}" $flags -I"$root/horizon-wine/source" "$root/horizon-wine/tests/core_spread.c" -o "$build/core_spread" && "$build/core_spread"'
