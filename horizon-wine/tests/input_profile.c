@@ -168,19 +168,31 @@ static void repeat_flag( void )
     struct input_output out;
     struct launcher_kv kv = {0};
     input_profile_defaults(&p,1);
+    /* By default the stick directions repeat (WASD, the arrows); the D-pad's
+     * 1-4 and the buttons' hotkeys do not. */
+    assert(p.repeat == INPUT_REPEAT_DEFAULT && p.repeat == 0xff0000u);
     raw.axis[0] = -32767;
-    input_map_keys(&p,&raw,&out);
-    assert(held(out.keys,'A') && !held(out.repeat,'A'));
-    assert(input_repeat_save(&kv,18,1));
-    input_profile_apply(&p,&kv);
-    assert(p.repeat == 1u << 18);
+    raw.buttons = 1ull << 13 | 1ull << 2;   /* D-pad up: 1; X: Space */
     input_map_keys(&p,&raw,&out);
     assert(held(out.keys,'A') && held(out.repeat,'A'));
+    assert(held(out.keys,'1') && !held(out.repeat,'1') && held(out.keys,0x20) && !held(out.repeat,0x20));
     assert(input_repeat_save(&kv,18,0));
     input_profile_apply(&p,&kv);
-    assert(!p.repeat);
-    assert(input_repeat_save(&kv,18,-1));
-    assert(!strstr(kv.text,"repeat.LLEFT"));
+    assert(p.repeat == (INPUT_REPEAT_DEFAULT & ~(1u << 18)));
+    input_map_keys(&p,&raw,&out);
+    assert(held(out.keys,'A') && !held(out.repeat,'A'));
+    assert(input_repeat_save(&kv,12,1));
+    input_profile_apply(&p,&kv);
+    assert(p.repeat == ((INPUT_REPEAT_DEFAULT & ~(1u << 18)) | 1u << 12));
+    input_map_keys(&p,&raw,&out);
+    assert(held(out.repeat,'1') && !held(out.repeat,'A'));
+    /* Taken away, the setting is the default again. */
+    assert(input_repeat_save(&kv,18,-1) && input_repeat_save(&kv,12,-1));
+    assert(!strstr(kv.text,"repeat.LLEFT") && !strstr(kv.text,"repeat.UP"));
+    input_profile_defaults(&p,1);
+    input_profile_apply(&p,&kv);
+    assert(p.repeat == INPUT_REPEAT_DEFAULT);
+    raw.buttons = 0;
     assert(!input_repeat_save(&kv,INPUT_SOURCE_COUNT,1));
     launcher_kv_set(&kv,"key.LLEFT","0x11");
     launcher_kv_set(&kv,"repeat.LLEFT","1");

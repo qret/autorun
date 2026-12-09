@@ -64,6 +64,7 @@ void input_profile_defaults( struct input_profile *p, int keyboard_auto )
     p->deadzone[0] = p->deadzone[1] = 5;
     p->mouse_speed = INPUT_MOUSE_SPEED_DEFAULT;
     p->keyboard_auto = !!keyboard_auto;
+    p->repeat = INPUT_REPEAT_DEFAULT;
     for (unsigned int i = 0; i < INPUT_SOURCE_COUNT; i++)
     {
         if (i < INPUT_PAD_TARGET_COUNT) p->pad[i] = (struct input_binding){ { i + 1 }, 1 };

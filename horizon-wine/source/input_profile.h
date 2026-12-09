@@ -29,6 +29,12 @@ enum input_mouse_code
     INPUT_MOUSE_END
 };
 
+/* The sources whose keys repeat while held unless the profile says
+ * repeat.<SOURCE>=0: the eight stick directions, which stand for keys a player
+ * holds down (WASD, the arrows), as a held key repeats on Windows. The D-pad
+ * and the buttons give hotkeys by default (1-4, Esc, F), which a repeat would
+ * press again, so they repeat only when asked. */
+#define INPUT_REPEAT_DEFAULT (0xffu << 16)
 struct input_binding { uint16_t code[INPUT_CHORD_MAX]; unsigned int count; };
 struct input_source { const char *name, *label; uint64_t button; };
 struct input_profile
