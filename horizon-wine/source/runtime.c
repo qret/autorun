@@ -1763,6 +1763,7 @@ static void runtime_report_interpreter(void)
         extern unsigned int wine_nx_gl_explicit_flushes __attribute__((weak));
         extern int wine_nx_gl_pinned_memory __attribute__((weak));
         extern unsigned int wine_nx_syscall_counts[] __attribute__((weak));
+        extern unsigned long long wine_nx_syscall_ticks[] __attribute__((weak));
         static unsigned int calls, last_reads = ~0u, last_frames = ~0u;
         static unsigned int last_usb_reads = ~0u, last_usb_hits = ~0u;
         static u64 start;
@@ -1778,7 +1779,7 @@ static void runtime_report_interpreter(void)
         unsigned long long read_ms = &wine_nx_file_read_100ns
                                      ? __atomic_load_n( &wine_nx_file_read_100ns, __ATOMIC_RELAXED ) / 10000 : 0;
         unsigned int syscalls = &wine_nx_syscalls ? __atomic_load_n( &wine_nx_syscalls, __ATOMIC_RELAXED ) : 0;
-        char native[384] = "", gl[512] = "", vk[256] = "", clk[48] = "", audio[32] = "", systop[64] = "", usb[128] = "";
+        char native[384] = "", gl[512] = "", vk[256] = "", clk[48] = "", audio[32] = "", systop[128] = "", usb[128] = "";
         char sd[192] = "";
 
         if (!start) start = now;
@@ -1790,19 +1791,30 @@ static void runtime_report_interpreter(void)
         last_usb_reads = usb_reads;
         last_usb_hits = usb_hits;
         /* The three system calls made most since the last line, as id:calls: a
-         * program's busy loop shows here without verbose traces. */
+         * program's busy loop shows here without verbose traces. With the
+         * time in their handlers, "@us" a call: what each costs. */
         if (wine_nx_syscall_counts)
         {
             static unsigned int last_counts[0x2000];
+            static unsigned long long last_ticks[0x2000];
             unsigned int best_id[3] = {0}, best_n[3] = {0}, id, k, j;
+            unsigned long long best_ticks[3] = {0};
             int len;
 
             for (id = 0; id < 0x2000; id++)
             {
                 unsigned int count = __atomic_load_n( &wine_nx_syscall_counts[id], __ATOMIC_RELAXED );
                 unsigned int n = count - last_counts[id];
+                unsigned long long ticks = 0;
 
                 last_counts[id] = count;
+                if (wine_nx_syscall_ticks)
+                {
+                    unsigned long long all = __atomic_load_n( &wine_nx_syscall_ticks[id], __ATOMIC_RELAXED );
+
+                    ticks = all - last_ticks[id];
+                    last_ticks[id] = all;
+                }
                 for (k = 0; k < 3; k++)
                 {
                     if (n <= best_n[k]) continue;
@@ -1810,15 +1822,24 @@ static void runtime_report_interpreter(void)
                     {
                         best_n[j] = best_n[j - 1];
                         best_id[j] = best_id[j - 1];
+                        best_ticks[j] = best_ticks[j - 1];
                     }
                     best_n[k] = n;
                     best_id[k] = id;
+                    best_ticks[k] = ticks;
                     break;
                 }
             }
             len = snprintf( systop, sizeof(systop), " sys_top=" );
             for (k = 0; k < 3 && best_n[k] && len > 0 && len < (int)sizeof(systop); k++)
+            {
+                /* 19.2 ticks a microsecond: tenths of a microsecond a call. */
+                unsigned long long tenths = best_ticks[k] * 100 / 192 / best_n[k];
+
                 len += snprintf( systop + len, sizeof(systop) - len, "%s%x:%u", k ? "," : "", best_id[k], best_n[k] );
+                if (wine_nx_syscall_ticks && len > 0 && len < (int)sizeof(systop))
+                    len += snprintf( systop + len, sizeof(systop) - len, "@%llu.%lluus", tenths / 10, tenths % 10 );
+            }
             if (!best_n[0]) systop[0] = 0;
         }
 #ifdef WINE_NX_BOX64_DYNAREC

@@ -751,6 +751,12 @@ void *wine_nx_current_teb(void)
 unsigned int wine_nx_syscalls;
 /* Calls per system call id (table << 12 | function), for the runtime's [PROGRESS] line. */
 unsigned int wine_nx_syscall_counts[0x2000];
+/* Ticks of the 19.2 MHz counter in the sampled calls' handlers, per id and
+ * scaled like the counts: [PROGRESS] says what one call of the busiest costs.
+ * In the late battles of Mewgenics two calls (GetClientRect and the
+ * process's DPI) were 94-98% of all, 25-37 thousand a second, and what each
+ * cost could only be guessed. */
+unsigned long long wine_nx_syscall_ticks[0x2000];
 static __thread unsigned int wine_nx_syscall_sample;
 void *wine_nx_arm64ec_dispatch_ret;
 
@@ -806,6 +812,7 @@ ULONG_PTR wine_nx_do_syscall( ULONG_PTR *stack_args,
     ULONG_PTR *handler;
     unsigned int arg_bytes;
     ULONG_PTR result;
+    unsigned long long sample_start = 0;
     BOOL trace_syscall = &wine_nx_runtime_verbose && wine_nx_runtime_verbose &&
                          !(table_idx == 1 && func_idx == 1051); /* NtUserGetMessage idle polling */
 
@@ -820,6 +827,7 @@ ULONG_PTR wine_nx_do_syscall( ULONG_PTR *stack_args,
     {
         __atomic_add_fetch( &wine_nx_syscalls, 64, __ATOMIC_RELAXED );
         __atomic_add_fetch( &wine_nx_syscall_counts[syscall_id & 0x1fff], 64, __ATOMIC_RELAXED );
+        __asm__ __volatile__( "mrs %0, cntpct_el0" : "=r" (sample_start) );
     }
 
     arg_bytes = table->ArgumentTable ? table->ArgumentTable[func_idx] : 0;
@@ -869,6 +877,15 @@ ULONG_PTR wine_nx_do_syscall( ULONG_PTR *stack_args,
         }
         result = ((syscall_func_16)handler)(x0,x1,x2,x3,x4,x5,x6,x7,
                                            a8,a9,a10,a11,a12,a13,a14,a15);
+    }
+
+    if (sample_start)
+    {
+        unsigned long long end;
+
+        __asm__ __volatile__( "mrs %0, cntpct_el0" : "=r" (end) );
+        __atomic_add_fetch( &wine_nx_syscall_ticks[syscall_id & 0x1fff], (end - sample_start) * 64,
+                            __ATOMIC_RELAXED );
     }
 
     if (trace_syscall)
