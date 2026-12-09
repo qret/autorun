@@ -40,10 +40,13 @@
  * is the placement, not the scene, and the rest of the run stays pinned. A
  * drop of 20% from one shared window to the next is checked the same way --
  * pinned 10 s, then shared 10 s again, and pinned for good only if it beats
- * both shared windows around it by 10% -- and so is every 5 minutes of
- * frames without one; once a minute and six times a run at most. A round
- * without frames (a loading screen) restarts the window, and while comparing
- * drops the comparison: its two sides would be two scenes.
+ * both shared windows around it by 10% -- once a minute and six times a run
+ * at most. And shared is checked so every 5, 10, 20... minutes of frames
+ * without a drop, apart from the six. Pinned for good takes pinned winning
+ * two comparisons running: a second comes right after the first. A round
+ * without frames (a loading screen) restarts the window, and two running
+ * while comparing drop the comparison -- its two sides would be two scenes
+ * -- three times a run at most.
  */
 #ifndef WINE_NX_CORE_PLACE_H
 #define WINE_NX_CORE_PLACE_H
@@ -70,7 +73,11 @@
 #define NX_PLACE_WORSE       900        /* ... under this much of pinned again: pinned for good */
 #define NX_PLACE_GAP         30         /* rounds between two checks of a drop: 60 s */
 #define NX_PLACE_CHECKS      6          /* checks in a run at most */
-#define NX_PLACE_AUDIT       30         /* shared windows with frames before a check all the same: 5 min */
+#define NX_PLACE_AUDIT       30         /* shared windows with frames before a check all the same: 5 min, */
+#define NX_PLACE_AUDITS      5          /* ... twice as long after each, up to 80 min */
+#define NX_PLACE_IDLE        2          /* rounds without frames running that drop a comparison */
+#define NX_PLACE_CANCELS     3          /* comparisons dropped in a run at most */
+#define NX_PLACE_WINS        2          /* comparisons pinned wins running before pinned for good */
 #define NX_PLACE_TICK_HZ     19200000ull  /* armGetSystemTick */
 
 enum nx_place_mode
@@ -99,6 +106,7 @@ enum nx_place_event
     NX_PLACE_SETTLED,   /* shared again held up after a drop's check: shared it stays */
     NX_PLACE_BACK,      /* pinned beat shared on both sides: pinned for the rest of the run */
     NX_PLACE_CANCEL,    /* no frames while comparing: the comparison dropped, not counted */
+    NX_PLACE_REPEAT,    /* pinned won a comparison: once more before pinned for good */
 };
 
 struct nx_place_state
@@ -118,6 +126,10 @@ struct nx_place_state
     int drop;                           /* the check is of a drop while shared (1), or one every 5 min (2),
                                            not of the first window (0) */
     unsigned int windows;               /* shared windows with frames since the last check */
+    unsigned int audits;                /* checks every 5, 10, 20... min made: not among the six */
+    unsigned int idle;                  /* rounds without frames running */
+    unsigned int cancels;               /* comparisons dropped */
+    unsigned int wins;                  /* comparisons pinned won running */
     unsigned int full;                  /* rounds the shared cores have been full running */
 };
 
@@ -138,13 +150,14 @@ static inline enum nx_place_event nx_place_check( struct nx_place_state *state, 
     state->mode = NX_PLACE_CHECK;
     state->settle = NX_PLACE_SETTLE;
     state->drop = drop;
-    state->checks++;
+    if (drop == 2) state->audits++;
+    else state->checks++;
     state->since = 0;
     state->windows = 0;
     return NX_PLACE_COMPARE;
 }
 
-/* A round without frames while comparing -- a loading screen, most likely:
+/* Rounds without frames while comparing -- a loading screen, most likely:
  * the side measured after it is another scene. An earlier check had a
  * heavy scene shared at 40, pinned to compare, a load, and the light scene
  * after it pinned at 60: pinned for good on a scene change. The comparison
@@ -154,11 +167,20 @@ static inline enum nx_place_event nx_place_cancel( struct nx_place_state *state 
 {
     int first = state->mode == NX_PLACE_TRIAL || (state->mode == NX_PLACE_CHECK && !state->drop);
 
-    if (state->mode != NX_PLACE_TRIAL && state->checks) state->checks--;
+    if (state->mode != NX_PLACE_TRIAL && state->drop == 2 && state->audits) state->audits--;
+    else if (state->mode != NX_PLACE_TRIAL && state->checks) state->checks--;
     state->mode = first ? NX_PLACE_WAIT : NX_PLACE_SHARED;
+    state->cancels++;
+    state->since = state->wins = 0;
     state->rounds = state->settle = state->windows = 0;
     state->frames = state->ticks = 0;
     return NX_PLACE_CANCEL;
+}
+
+/* Shared windows before a check every 5, 10, 20... min, after n made. */
+static inline unsigned int nx_place_audit( unsigned int n )
+{
+    return NX_PLACE_AUDIT << (n < NX_PLACE_AUDITS ? n : NX_PLACE_AUDITS - 1);
 }
 
 /* One round of the guard: the frames drawn and the ticks the round took.
@@ -170,7 +192,12 @@ static inline enum nx_place_event nx_place_guard( struct nx_place_state *state, 
 
     if (state->mode == NX_PLACE_OFF || state->mode == NX_PLACE_PINNED) return NX_PLACE_NONE;
     if (state->since < NX_PLACE_GAP) state->since++;
-    if (nx_place_fps( frames, ticks ) < NX_PLACE_FLOW &&
+    /* Two rounds running, not one: frames missing a round now and then
+     * (one in nine) dropped the first comparison each
+     * time and swung shared and pinned 444 times in 2000 rounds. And three
+     * times a run at most; after that one restarts the window as ever. */
+    state->idle = nx_place_fps( frames, ticks ) < NX_PLACE_FLOW ? state->idle + 1 : 0;
+    if (state->idle >= NX_PLACE_IDLE && state->cancels < NX_PLACE_CANCELS &&
         (state->mode == NX_PLACE_TRIAL || state->mode == NX_PLACE_CHECK || state->mode == NX_PLACE_CONFIRM))
         return nx_place_cancel( state );
     if (state->settle)
@@ -195,6 +222,8 @@ static inline enum nx_place_event nx_place_guard( struct nx_place_state *state, 
     switch (state->mode)
     {
     case NX_PLACE_WAIT:
+        /* Dropped before: not again for a minute. */
+        if (state->cancels && state->since < NX_PLACE_GAP) return NX_PLACE_NONE;
         state->first = state->pinned = fps;
         state->mode = NX_PLACE_TRIAL;
         state->settle = NX_PLACE_SETTLE;
@@ -207,18 +236,22 @@ static inline enum nx_place_event nx_place_guard( struct nx_place_state *state, 
             return nx_place_check( state, 0 );
         }
         state->mode = NX_PLACE_SHARED;
+        state->wins = 0;
         return NX_PLACE_KEPT;
     case NX_PLACE_SHARED:
         /* Against the better of the two windows before: a drop that falls
          * across a window's end shows in neither step alone (300, 240, 200). */
         before = state->shared > state->earlier ? state->shared : state->earlier;
-        /* And every 5 minutes of frames all the same: shared 15% worse than
-         * pinned all along (34 against 40) never drops, and would stay. */
+        /* And every 5, 10, 20... minutes of frames all the same, apart from
+         * the six: shared 15% worse than pinned all along (34 against 40)
+         * never drops, and would stay. Each such check is 10 s pinned, a dip
+         * if shared is the better: further apart each time. */
         state->windows++;
-        if ((nx_place_under( fps, before, NX_PLACE_DROP ) || state->windows >= NX_PLACE_AUDIT) &&
-            state->since >= NX_PLACE_GAP && state->checks < NX_PLACE_CHECKS)
+        if (state->since >= NX_PLACE_GAP &&
+            ((nx_place_under( fps, before, NX_PLACE_DROP ) && state->checks < NX_PLACE_CHECKS) ||
+             state->windows >= nx_place_audit( state->audits )))
         {
-            int drop = nx_place_under( fps, before, NX_PLACE_DROP ) ? 1 : 2;
+            int drop = nx_place_under( fps, before, NX_PLACE_DROP ) && state->checks < NX_PLACE_CHECKS ? 1 : 2;
 
             state->before = before;
             state->shared = state->dropped = fps;
@@ -233,28 +266,45 @@ static inline enum nx_place_event nx_place_guard( struct nx_place_state *state, 
         state->settle = NX_PLACE_SETTLE;
         if (state->drop)
         {
+            /* Once more: against the shared window after the first time. */
+            if (state->wins) state->dropped = state->shared;
             state->mode = NX_PLACE_CONFIRM;
             return NX_PLACE_AGAIN;
         }
-        /* The first window: pinned before and pinned again both beat it. */
+        /* The first window: pinned before and pinned again both beat it --
+         * twice running, against noise in either (a review: fps
+         * 15% apart from window to window pinned for good 38% of two-hour
+         * runs on a 10% mark once). The second time from shared again. */
         if (nx_place_under( state->dropped, fps, NX_PLACE_WORSE ))
         {
+            if (++state->wins < NX_PLACE_WINS)
+            {
+                state->mode = NX_PLACE_TRIAL;
+                return NX_PLACE_REPEAT;
+            }
             state->mode = NX_PLACE_PINNED;
             state->settle = 0;
             return NX_PLACE_BACK;
         }
         state->mode = NX_PLACE_SHARED;
+        state->wins = 0;
         return NX_PLACE_AGAIN;
     case NX_PLACE_CONFIRM:
         state->shared = fps;
         if (nx_place_under( state->dropped, state->pinned, NX_PLACE_WORSE ) &&
             nx_place_under( fps, state->pinned, NX_PLACE_WORSE ))
         {
+            if (++state->wins < NX_PLACE_WINS)
+            {
+                state->mode = NX_PLACE_CHECK;
+                state->settle = NX_PLACE_SETTLE;
+                return NX_PLACE_REPEAT;
+            }
             state->mode = NX_PLACE_PINNED;
             return NX_PLACE_BACK;
         }
         state->mode = NX_PLACE_SHARED;
-        state->earlier = 0;
+        state->earlier = state->wins = 0;
         return NX_PLACE_SETTLED;
     default:
         return NX_PLACE_NONE;
@@ -466,8 +516,9 @@ static inline int nx_place_guard_line( char *line, size_t size, enum nx_place_ev
                          NX_PLACE_FPS( s->shared ), NX_PLACE_FPS( s->pinned ) );
     case NX_PLACE_COMPARE:
         if (s->drop == 2)
-            return snprintf( line, size, "[PLACE] guard: shared %u.%u fps for 5 min: pinned for 10 s to compare "
-                             "(check %u of %u)", NX_PLACE_FPS( s->dropped ), s->checks, NX_PLACE_CHECKS );
+            return snprintf( line, size, "[PLACE] guard: shared %u.%u fps for %u min: pinned for 10 s to compare "
+                             "(checks every 5, 10, 20... min)", NX_PLACE_FPS( s->dropped ),
+                             nx_place_audit( s->audits - 1 ) * NX_PLACE_SPAN * 2 / 60 );
         return snprintf( line, size, "[PLACE] guard: shared %u.%u fps against %u.%u %s: pinned for 10 s to compare "
                          "(check %u of %u)", NX_PLACE_FPS( s->dropped ),
                          NX_PLACE_FPS( s->drop ? s->before : s->pinned ), s->drop ? "shared before" : "pinned",
@@ -489,6 +540,14 @@ static inline int nx_place_guard_line( char *line, size_t size, enum nx_place_ev
         return snprintf( line, size, "[PLACE] guard: pinned again %u.%u fps, %u.%u before, against %u.%u shared: "
                          "pinned for the rest of this run", NX_PLACE_FPS( s->pinned ), NX_PLACE_FPS( s->first ),
                          NX_PLACE_FPS( s->dropped ) );
+    case NX_PLACE_REPEAT:
+        if (s->mode == NX_PLACE_TRIAL)
+            return snprintf( line, size, "[PLACE] guard: pinned again %u.%u fps, %u.%u before, against %u.%u shared: "
+                             "shared once more to be sure", NX_PLACE_FPS( s->pinned ), NX_PLACE_FPS( s->first ),
+                             NX_PLACE_FPS( s->dropped ) );
+        return snprintf( line, size, "[PLACE] guard: pinned %u.%u fps against shared %u.%u before and %u.%u after: "
+                         "pinned once more to be sure", NX_PLACE_FPS( s->pinned ), NX_PLACE_FPS( s->dropped ),
+                         NX_PLACE_FPS( s->shared ) );
     case NX_PLACE_CANCEL:
         return snprintf( line, size, "[PLACE] guard: no frames while comparing (a loading screen?): the comparison "
                          "dropped, %s", s->mode == NX_PLACE_WAIT ? "pinned and measuring again" : "shared" );

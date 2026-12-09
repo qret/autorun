@@ -98,23 +98,39 @@ place_mutants = {
                                     '        if (0)\n'),
     'pinned for good by the scene': ('        if (nx_place_under( state->dropped, fps, NX_PLACE_WORSE ))\n',
                                      '        if (1)\n'),
-    'a drop while shared not checked': ('if ((nx_place_under( fps, before, NX_PLACE_DROP ) || state->windows',
-                                        'if ((0 || state->windows'),
+    'a drop while shared not checked': ('((nx_place_under( fps, before, NX_PLACE_DROP ) && state->checks < NX_PLACE_CHECKS) ||',
+                                        '((0 && state->checks < NX_PLACE_CHECKS) ||'),
     'a drop against the last window only': (
         'before = state->shared > state->earlier ? state->shared : state->earlier;', 'before = state->shared;'),
-    'checks without a gap': ('&&\n            state->since >= NX_PLACE_GAP && state->checks', '&&\n            state->checks'),
-    'checks without end': ('state->since >= NX_PLACE_GAP && state->checks < NX_PLACE_CHECKS)',
-                           'state->since >= NX_PLACE_GAP)'),
+    'checks without a gap': ('        if (state->since >= NX_PLACE_GAP &&\n', '        if (1 &&\n'),
+    'checks without end': ('((nx_place_under( fps, before, NX_PLACE_DROP ) && state->checks < NX_PLACE_CHECKS) ||',
+                           '((nx_place_under( fps, before, NX_PLACE_DROP )) ||'),
     # No frames while comparing drops the comparison.
     'a comparison across a load': ('        return nx_place_cancel( state );\n', ''),
-    'a dropped comparison counted': ('    if (state->mode != NX_PLACE_TRIAL && state->checks) state->checks--;\n', ''),
+    'a dropped comparison counted': ('    else if (state->mode != NX_PLACE_TRIAL && state->checks) state->checks--;\n', ''),
+    'a dropped check every 5 min counted': ('state->drop == 2 && state->audits) state->audits--;', 'state->drop == 2 && 0) ;'),
+    # Frames missing now and then swung the placement.
+    'dropped on one round without frames': ('#define NX_PLACE_IDLE        2', '#define NX_PLACE_IDLE        1'),
+    'dropped without end': ('state->idle >= NX_PLACE_IDLE && state->cancels < NX_PLACE_CANCELS &&',
+                            'state->idle >= NX_PLACE_IDLE &&'),
+    'shared again at once after a drop': ('        if (state->cancels && state->since < NX_PLACE_GAP) return NX_PLACE_NONE;\n', ''),
+    # ... checks every 5 min ate the six, and noise pinned for good.
+    'checks every 5 min among the six': ('    if (drop == 2) state->audits++;\n    else state->checks++;',
+                                         '    if (drop == 2) state->audits++;\n    state->checks++;'),
+    'checks every 5 min, never further apart': ('return NX_PLACE_AUDIT << (n < NX_PLACE_AUDITS ? n : NX_PLACE_AUDITS - 1);',
+                                                'return NX_PLACE_AUDIT + 0 * n;'),
+    'pinned for good on one comparison': ('#define NX_PLACE_WINS        2', '#define NX_PLACE_WINS        1'),
+    'a lost comparison not starting the count again': ('        state->earlier = state->wins = 0;\n        return NX_PLACE_SETTLED;',
+                                                       '        state->earlier = 0;\n        return NX_PLACE_SETTLED;'),
+    'the second comparison against the first shared window': ('            if (state->wins) state->dropped = state->shared;\n', ''),
     'the first comparison dropped to shared': ('    state->mode = first ? NX_PLACE_WAIT : NX_PLACE_SHARED;',
                                                '    state->mode = NX_PLACE_SHARED + 0 * first;'),
     'a later comparison dropped to pinned': ('    state->mode = first ? NX_PLACE_WAIT : NX_PLACE_SHARED;',
                                              '    state->mode = NX_PLACE_WAIT + 0 * first;'),
     # ... and every 5 minutes it checks all the same, within the six.
-    'never checked without a drop': ('|| state->windows >= NX_PLACE_AUDIT)', '|| 0)'),
-    'checked every window': ('|| state->windows >= NX_PLACE_AUDIT)', '|| state->windows >= 1)'),
+    'never checked without a drop': ('             state->windows >= nx_place_audit( state->audits )))', '             0))'),
+    'checked every window': ('             state->windows >= nx_place_audit( state->audits )))',
+                             '             state->windows >= 1 + 0 * nx_place_audit( state->audits )))'),
     'the 5 minutes not started again': ('    state->since = 0;\n    state->windows = 0;\n', '    state->since = 0;\n'),
     'pinned for good only 15% better': ('#define NX_PLACE_WORSE       900', '#define NX_PLACE_WORSE       850'),
     'pinned for good by one side of a drop': (
@@ -319,8 +335,10 @@ int main(int argc, char **argv)
         assert(one_core(h_mask[0]) && one_core(h_mask[1]) && one_core(h_mask[2]) && h_mask[4] == 2);
         assert(h_mask[5] == 7);
         assert(one_core(followed[1]) && one_core(followed[2]));
-        /* Pinned does as well as before: pinned for the rest of the run. */
-        for (r = 0; r < 40; r++) round_of(30, 950, 600, 300, 400);
+        /* Pinned does as well as before, twice running (shared once more in
+         * between): pinned for the rest of the run. */
+        for (r = 0; r < 60; r++) round_of(wine_nx_thread_shared_cores() ? 20 : 30, 950, 600, 300, 400);
+        assert(logged("[PLACE] guard: pinned again 30.0 fps, 30.0 before, against 20.0 shared: shared once more"));
         assert(logged("[PLACE] guard: pinned again 30.0 fps, 30.0 before, against 20.0 shared: pinned for the rest"));
         assert(!wine_nx_thread_shared_cores() && one_core(h_mask[1]) && one_core(h_mask[2]));
         assert(logged("; placement pinned (the guard)"));

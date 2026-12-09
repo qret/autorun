@@ -85,20 +85,31 @@ static void guard( void )
 
     /* The first window shared draws a third fewer (DmC lost 16 frames
      * of 20 with a worker on the main thread's core): pinned again to
-     * compare, and pinned again does as well as before -- the placement it
-     * is, pinned for the rest of the run. */
+     * compare, and pinned again does as well as before -- twice running,
+     * against noise: the placement it is, pinned for the rest of the run. */
     memset( &s, 0, sizeof(s) );
     s.mode = NX_PLACE_WAIT;
     assert( guard_until( &s, 300, 10, NULL ) == NX_PLACE_SHARE );
     assert( guard_until( &s, 200, 10, NULL ) == NX_PLACE_COMPARE && s.mode == NX_PLACE_CHECK && s.checks == 1 );
     guard_line_is( &s, NX_PLACE_COMPARE, "[PLACE] guard: shared 20.0 fps against 30.0 pinned: pinned for 10 s to "
                                          "compare (check 1 of 6)" );
-    assert( guard_until( &s, 290, 10, &r ) == NX_PLACE_BACK && r == NX_PLACE_SETTLE + NX_PLACE_SPAN );
-    assert( s.mode == NX_PLACE_PINNED );
-    guard_line_is( &s, NX_PLACE_BACK, "[PLACE] guard: pinned again 29.0 fps, 30.0 before, against 20.0 shared: "
+    assert( guard_until( &s, 290, 10, &r ) == NX_PLACE_REPEAT && r == NX_PLACE_SETTLE + NX_PLACE_SPAN );
+    assert( s.mode == NX_PLACE_TRIAL && s.wins == 1 );
+    guard_line_is( &s, NX_PLACE_REPEAT, "[PLACE] guard: pinned again 29.0 fps, 30.0 before, against 20.0 shared: "
+                                        "shared once more to be sure" );
+    assert( guard_until( &s, 210, 10, NULL ) == NX_PLACE_COMPARE && s.mode == NX_PLACE_CHECK );
+    assert( guard_until( &s, 290, 10, NULL ) == NX_PLACE_BACK && s.mode == NX_PLACE_PINNED );
+    guard_line_is( &s, NX_PLACE_BACK, "[PLACE] guard: pinned again 29.0 fps, 30.0 before, against 21.0 shared: "
                                       "pinned for the rest of this run" );
     for (r = 0; r < 100; r++) assert( guard_at( &s, r & 1 ? 500 : 100 ) == NX_PLACE_NONE );
     assert( s.mode == NX_PLACE_PINNED );
+    /* Pinned wins once, then shared holds up: shared it stays. */
+    memset( &s, 0, sizeof(s) );
+    s.mode = NX_PLACE_WAIT;
+    assert( guard_until( &s, 300, 10, NULL ) == NX_PLACE_SHARE );
+    assert( guard_until( &s, 200, 10, NULL ) == NX_PLACE_COMPARE );
+    assert( guard_until( &s, 290, 10, NULL ) == NX_PLACE_REPEAT );
+    assert( guard_until( &s, 280, 10, NULL ) == NX_PLACE_KEPT && s.mode == NX_PLACE_SHARED && !s.wins );
 
     /* ... but pinned again no better than shared (22.0 against 20.0): the
      * scene got heavier, shared again. */
@@ -134,12 +145,17 @@ static void guard( void )
     assert( guard_until( &s, 200, 10, NULL ) == NX_PLACE_COMPARE );
     assert( guard_until( &s, 210, 10, NULL ) == NX_PLACE_AGAIN );
     assert( guard_until( &s, 170, 10, NULL ) == NX_PLACE_SETTLED && s.mode == NX_PLACE_SHARED );
-    /* Next time shared after is as low as before: pinned for good. */
+    /* Next time shared after is as low as before: once more, and pinned
+     * again wins again -- pinned for good. */
     for (r = 0; r < NX_PLACE_GAP; r++) guard_at( &s, 280 );
     assert( guard_until( &s, 200, 10, NULL ) == NX_PLACE_COMPARE );
     assert( guard_until( &s, 290, 10, NULL ) == NX_PLACE_AGAIN );
-    assert( guard_until( &s, 210, 10, NULL ) == NX_PLACE_BACK && s.mode == NX_PLACE_PINNED );
-    guard_line_is( &s, NX_PLACE_BACK, "[PLACE] guard: pinned 29.0 fps against shared 20.0 before and 21.0 after: "
+    assert( guard_until( &s, 210, 10, NULL ) == NX_PLACE_REPEAT && s.mode == NX_PLACE_CHECK );
+    guard_line_is( &s, NX_PLACE_REPEAT, "[PLACE] guard: pinned 29.0 fps against shared 20.0 before and 21.0 after: "
+                                        "pinned once more to be sure" );
+    assert( guard_until( &s, 300, 10, NULL ) == NX_PLACE_AGAIN && s.mode == NX_PLACE_CONFIRM && s.dropped == 210 );
+    assert( guard_until( &s, 220, 10, NULL ) == NX_PLACE_BACK && s.mode == NX_PLACE_PINNED );
+    guard_line_is( &s, NX_PLACE_BACK, "[PLACE] guard: pinned 30.0 fps against shared 21.0 before and 22.0 after: "
                                       "pinned for the rest of this run" );
 
     /* A menu at 60 pinned, a heavy scene at 40 shared,
@@ -151,11 +167,13 @@ static void guard( void )
     assert( guard_until( &s, 600, 10, NULL ) == NX_PLACE_SHARE );
     assert( guard_until( &s, 400, 10, NULL ) == NX_PLACE_COMPARE && s.mode == NX_PLACE_CHECK && s.checks == 1 );
     assert( guard_at( &s, 400 ) == NX_PLACE_NONE );
+    assert( guard_at( &s, 0 ) == NX_PLACE_NONE && s.mode == NX_PLACE_CHECK );
     assert( guard_at( &s, 0 ) == NX_PLACE_CANCEL && s.mode == NX_PLACE_WAIT && !s.checks );
     guard_line_is( &s, NX_PLACE_CANCEL, "[PLACE] guard: no frames while comparing (a loading screen?): the "
                                         "comparison dropped, pinned and measuring again" );
     for (r = 0; r < 3; r++) assert( guard_at( &s, 0 ) == NX_PLACE_NONE );
-    assert( guard_until( &s, 600, 10, NULL ) == NX_PLACE_SHARE );
+    /* Not shared again for a minute. */
+    assert( guard_until( &s, 600, 40, &r ) == NX_PLACE_SHARE && r >= NX_PLACE_GAP - 3 );
     assert( guard_until( &s, 600, 10, NULL ) == NX_PLACE_KEPT );
     /* The same in the first shared window, and after a drop's check: back
      * to shared, the check not counted. */
@@ -163,13 +181,15 @@ static void guard( void )
     s.mode = NX_PLACE_WAIT;
     assert( guard_until( &s, 600, 10, NULL ) == NX_PLACE_SHARE );
     assert( guard_at( &s, 600 ) == NX_PLACE_NONE );
+    assert( guard_at( &s, 0 ) == NX_PLACE_NONE );
     assert( guard_at( &s, 0 ) == NX_PLACE_CANCEL && s.mode == NX_PLACE_WAIT );
-    assert( guard_until( &s, 600, 10, NULL ) == NX_PLACE_SHARE );
+    assert( guard_until( &s, 600, 40, NULL ) == NX_PLACE_SHARE );
     assert( guard_until( &s, 600, 10, NULL ) == NX_PLACE_KEPT );
     for (r = 0; r < NX_PLACE_GAP; r++) guard_at( &s, 600 );
     assert( guard_until( &s, 400, 10, NULL ) == NX_PLACE_COMPARE && s.checks == 1 && s.drop == 1 );
     assert( guard_until( &s, 600, 10, NULL ) == NX_PLACE_AGAIN && s.mode == NX_PLACE_CONFIRM );
     assert( guard_at( &s, 600 ) == NX_PLACE_NONE );
+    assert( guard_at( &s, 0 ) == NX_PLACE_NONE );
     assert( guard_at( &s, 0 ) == NX_PLACE_CANCEL && s.mode == NX_PLACE_SHARED && !s.checks );
     guard_line_is( &s, NX_PLACE_CANCEL, "[PLACE] guard: no frames while comparing (a loading screen?): the "
                                         "comparison dropped, shared" );
@@ -184,12 +204,14 @@ static void guard( void )
     assert( guard_until( &s, 400, 10, NULL ) == NX_PLACE_SHARE );
     assert( guard_until( &s, 340, 10, NULL ) == NX_PLACE_KEPT );
     assert( guard_until( &s, 340, 1000, &r ) == NX_PLACE_COMPARE && r == NX_PLACE_AUDIT * NX_PLACE_SPAN );
-    assert( s.drop == 2 && s.checks == 1 );
+    assert( s.drop == 2 && s.audits == 1 && !s.checks );
     guard_line_is( &s, NX_PLACE_COMPARE, "[PLACE] guard: shared 34.0 fps for 5 min: pinned for 10 s to compare "
-                                         "(check 1 of 6)" );
+                                         "(checks every 5, 10, 20... min)" );
     assert( guard_until( &s, 400, 10, NULL ) == NX_PLACE_AGAIN && s.mode == NX_PLACE_CONFIRM );
+    assert( guard_until( &s, 340, 10, NULL ) == NX_PLACE_REPEAT && s.mode == NX_PLACE_CHECK );
+    assert( guard_until( &s, 400, 10, NULL ) == NX_PLACE_AGAIN );
     assert( guard_until( &s, 340, 10, NULL ) == NX_PLACE_BACK && s.mode == NX_PLACE_PINNED );
-    /* As good shared: kept, and the next check 5 minutes on. */
+    /* As good shared: kept, and the next check 10 minutes on, then 20. */
     memset( &s, 0, sizeof(s) );
     s.mode = NX_PLACE_WAIT;
     assert( guard_until( &s, 400, 10, NULL ) == NX_PLACE_SHARE );
@@ -197,6 +219,74 @@ static void guard( void )
     assert( guard_until( &s, 390, 1000, NULL ) == NX_PLACE_COMPARE );
     assert( guard_until( &s, 400, 10, NULL ) == NX_PLACE_AGAIN );
     assert( guard_until( &s, 390, 10, NULL ) == NX_PLACE_SETTLED );
+    assert( guard_until( &s, 390, 1000, &r ) == NX_PLACE_COMPARE && r == 2 * NX_PLACE_AUDIT * NX_PLACE_SPAN );
+    guard_line_is( &s, NX_PLACE_COMPARE, "[PLACE] guard: shared 39.0 fps for 10 min: pinned for 10 s to compare "
+                                         "(checks every 5, 10, 20... min)" );
+    assert( guard_until( &s, 400, 10, NULL ) == NX_PLACE_AGAIN );
+    assert( guard_until( &s, 390, 10, NULL ) == NX_PLACE_SETTLED );
+    assert( guard_until( &s, 390, 2000, &r ) == NX_PLACE_COMPARE && r == 4 * NX_PLACE_AUDIT * NX_PLACE_SPAN );
+    /* Six drops checked, then a drop of 20% still is, every 5, 10... min. */
+    assert( s.audits == 3 && !s.checks );
+
+    /* Frames missing one round in nine. One round
+     * without frames restarts the window but drops no comparison: a
+     * change in, and two for each check every 5, 10, 20 min: 7 in 2000
+     * rounds, not 444. */
+    memset( &s, 0, sizeof(s) );
+    s.mode = NX_PLACE_WAIT;
+    {
+        unsigned int changes = 0;
+        int was = 0;
+
+        for (r = 0; r < 2000; r++)
+        {
+            guard_at( &s, r % 9 == 8 ? 0 : nx_place_sharing( s.mode ) ? 300 : 300 );
+            changes += nx_place_sharing( s.mode ) != was;
+            was = nx_place_sharing( s.mode );
+        }
+        assert( changes == 1 + 2 * s.audits && s.audits <= 3 && !s.cancels );
+    }
+    /* Loads two rounds long, every 12 rounds, while comparing: three
+     * dropped at most, then the window restarts as ever. */
+    memset( &s, 0, sizeof(s) );
+    s.mode = NX_PLACE_WAIT;
+    {
+        unsigned int changes = 0;
+        int was = 0;
+
+        for (r = 0; r < 2000; r++)
+        {
+            guard_at( &s, r % 12 >= 10 ? 0 : nx_place_sharing( s.mode ) ? 200 : 300 );
+            changes += nx_place_sharing( s.mode ) != was;
+            was = nx_place_sharing( s.mode );
+        }
+        assert( s.cancels == NX_PLACE_CANCELS && changes <= 40 );
+    }
+
+    /* Pinned wins once, then loses: the count starts again, one win later
+     * is not two. */
+    memset( &s, 0, sizeof(s) );
+    s.mode = NX_PLACE_WAIT;
+    assert( guard_until( &s, 400, 10, NULL ) == NX_PLACE_SHARE );
+    assert( guard_until( &s, 390, 10, NULL ) == NX_PLACE_KEPT );
+    assert( guard_until( &s, 340, 1000, NULL ) == NX_PLACE_COMPARE );
+    assert( guard_until( &s, 400, 10, NULL ) == NX_PLACE_AGAIN );
+    assert( guard_until( &s, 340, 10, NULL ) == NX_PLACE_REPEAT && s.wins == 1 );
+    assert( guard_until( &s, 400, 10, NULL ) == NX_PLACE_AGAIN );
+    assert( guard_until( &s, 400, 10, NULL ) == NX_PLACE_SETTLED && !s.wins );
+    assert( guard_until( &s, 340, 2000, NULL ) == NX_PLACE_COMPARE );
+    assert( guard_until( &s, 400, 10, NULL ) == NX_PLACE_AGAIN );
+    assert( guard_until( &s, 340, 10, NULL ) == NX_PLACE_REPEAT && s.mode == NX_PLACE_CHECK );
+
+    /* A check every 5 min dropped by a load: not counted, the next one 5
+     * minutes on again, not 10. */
+    memset( &s, 0, sizeof(s) );
+    s.mode = NX_PLACE_WAIT;
+    assert( guard_until( &s, 400, 10, NULL ) == NX_PLACE_SHARE );
+    assert( guard_until( &s, 390, 10, NULL ) == NX_PLACE_KEPT );
+    assert( guard_until( &s, 390, 1000, NULL ) == NX_PLACE_COMPARE && s.audits == 1 );
+    assert( guard_at( &s, 0 ) == NX_PLACE_NONE );
+    assert( guard_at( &s, 0 ) == NX_PLACE_CANCEL && s.mode == NX_PLACE_SHARED && !s.audits );
     assert( guard_until( &s, 390, 1000, &r ) == NX_PLACE_COMPARE && r == NX_PLACE_AUDIT * NX_PLACE_SPAN );
 
     /* Six checks a run at most: a game whose scenes swing by a third every
@@ -213,6 +303,8 @@ static void guard( void )
         if (r == 500) assert( s.checks == NX_PLACE_CHECKS );
     }
     assert( s.checks == NX_PLACE_CHECKS && s.mode == NX_PLACE_SHARED );
+    /* After the six only the checks every 5, 10... min: not each drop. */
+    assert( s.audits <= 2 );
 }
 
 /* A thread as the runtime gives it to the rules. */
