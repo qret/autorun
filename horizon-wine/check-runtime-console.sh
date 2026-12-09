@@ -32,6 +32,7 @@ job '"${CC:-clang}" $flags "$root/horizon-wine/tests/horizon_clipboard.c" -o "$b
 job '"${CC:-clang}" $flags "$root/horizon-wine/tests/launcher_list.c" -o "$build/launcher_list" && "$build/launcher_list"'
 job 'python3 "$root/horizon-wine/tests/check_process_strings.py"'
 job 'python3 "$root/horizon-wine/tests/check_rawinput_rescan.py"'
+job 'python3 "$root/horizon-wine/tests/check_dinput_input_thread.py"'
 job '"${CC:-clang}" $flags "$root/horizon-wine/tests/launcher_settings.c" -o "$build/launcher_settings" && "$build/launcher_settings"'
 job '"${CC:-clang}" $flags "$root/horizon-wine/tests/launcher_pe.c" -o "$build/launcher_pe" && "$build/launcher_pe"'
 job '"${CC:-clang}" $flags "$root/horizon-wine/tests/sd_read_cache.c" -o "$build/sd_read_cache" && "$build/sd_read_cache"'
