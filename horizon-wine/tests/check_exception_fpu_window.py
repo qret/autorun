@@ -34,7 +34,7 @@ import tempfile
 horizon_wine = Path(__file__).resolve().parents[1]
 SLOT = 40           # the slot the thread finds, so .Lfind runs 41 times
 A_LIMIT, A_UNSEEN_LIMIT, B_LIMIT = 15, 1, 6
-WINDOW_TICKS = 96   # fex_exceptions.c, FEX_WINDOW_TICKS
+WINDOW_TICKS = 16   # fex_exceptions.c, FEX_WINDOW_TICKS
 FUNCTION = '__wrap___libnx_exception_entry'
 
 INJECT = '''    stp x16, x17, [sp, #-16]!

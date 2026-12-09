@@ -184,7 +184,11 @@ int wine_nx_fex_exception_dump_intact( const void *dump )
  * whose message is built in the thread's TLS, so the TLS is put back
  * (horizon.c, horizon_fault_trace).
  */
-#define FEX_WINDOW_TICKS 96   /* 5 us of the 19.2 MHz counter; the stores take far less */
+/* 0.8 us of the 19.2 MHz counter, as FEX_VECTOR_RELOAD_TICKS (fex_context.S);
+ * the stores take far less. It was 5 us before: in one run that
+ * hung on Mewgenics' splash the line came at 6-49 us, half of them near the
+ * old mark, and the fatal switch was never said -- a shorter one went unseen. */
+#define FEX_WINDOW_TICKS 16
 
 uint64_t wine_nx_fex_vector_reloads;
 extern void wine_nx_runtime_trace( const char *message );
