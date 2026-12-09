@@ -112,7 +112,7 @@ static void check_list(unsigned int left)
         assert(range->reservation->magic == LIBNX_LIVE && range->reservation->start == made[i].start);
         count++;
     }
-    assert(count == left && libnx_live == left);
+    assert(count == left && libnx_live == left && va.live == left);
     assert(va.above_count == above && va.above_bytes == bytes);
     assert(!memcmp(recount, pack_map, slots * sizeof(*recount)));
 }
@@ -190,6 +190,20 @@ int main(void)
     __wrap_virtmemRemoveReservation(made[0].token);
     assert(!reservations && !libnx_live);
     free(recount);
+
+    /* [VA]'s counts of it: every one taken away, timed; libnx's own apart. */
+    {
+        char line[512];
+
+        assert(va.removed == COUNT + 1 && va.foreign == 1 && !va.live);
+        assert(va.remove_ticks && va.remove_max_ticks && va.remove_max_ticks <= va.remove_ticks);
+        assert(horizon_virtmem_space_report(line, sizeof(line)));
+        puts(line);
+        assert(strstr(line, "; removed 50001 in ") && strstr(line, " us), held 0, libnx's own 1"));
+        /* virtual.c prints it into 512 bytes: with the longest packing state,
+         * room for 60 more digits than these small numbers have. */
+        assert(strlen(line) + 60 < 512);
+    }
     printf("Reservations: %u made and taken away in a random order without a search, both links and the map "
            "kept, one of libnx's own handed to libnx passed\n", COUNT);
     return 0;

@@ -128,6 +128,13 @@ for name, (old, new) in {
     'libnx handed the node, not its reservation': ('    __real_virtmemRemoveReservation( range->reservation );\n',
                                                    '    __real_virtmemRemoveReservation( reservation );\n'),
     "taken from the map, not from [VA]'s counts": ('            va.above_count--;\n', ''),
+    # the counts in [VA]: removals, their time, the nodes held, libnx's own
+    'removals not counted': ('    va.removed++;\n', ''),
+    'removals not timed': ('    va.remove_ticks += ticks;\n', ''),
+    'nodes held not counted down': ('    va.live--;\n', ''),
+    "libnx's own not counted": ('    va.foreign++;\n', ''),
+    'counts not in [VA]': ("removed %llu in %llu ms (longest %llu us), held %u, libnx's own %u\",",
+                           "removed %llu in %llu ms (longest %llu us), held %u, libnx %u\","),
 }.items():
     assert virtmem.count(old) == 1, name
     result = run_remove(re.sub(r'\W+', '-', name), virtmem.replace(old, new))

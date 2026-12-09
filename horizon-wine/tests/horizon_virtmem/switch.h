@@ -22,4 +22,13 @@ Result svcGetInfo(u64 *out, u32 id0, Handle handle, u64 id1);
 void *virtmemFindCodeMemory(size_t size, size_t guard);
 void virtmemLock(void);
 void virtmemUnlock(void);
+/* The counter in nanoseconds: a tick is a nanosecond here. */
+#include <time.h>
+static inline u64 armGetSystemTick(void)
+{
+    struct timespec now;
+    clock_gettime(CLOCK_MONOTONIC, &now);
+    return (u64)now.tv_sec * 1000000000u + (u64)now.tv_nsec;
+}
+static inline u64 armTicksToNs(u64 ticks) { return ticks; }
 #endif

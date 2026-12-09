@@ -95,6 +95,12 @@ static struct
     unsigned int random_calls, random_failed;
     unsigned int packed, fallback, packed_failed, low;
     int why;                          /* packing on: 1 by 8 GB in reservations, 2 by a failed search */
+    /* The wrappers' reservations at any address; those taken away and
+     * how long that took, libnx's part and free() with it -- an earlier walk took
+     * 1-2.4 ms of it, seen only as restore_steps_ms' third step;
+     * and those handed to libnx as they were, not the wrappers'. */
+    unsigned int live, foreign;
+    unsigned long long removed, remove_ticks, remove_max_ticks;
 } va;
 
 static void pack_mark( uint16_t *map, uintptr_t start, uintptr_t end, int add )
@@ -151,6 +157,7 @@ VirtmemReservation *__wrap_virtmemAddReservation( void *address, size_t size )
     range->back = RANGE_OURS;
     if (reservations) reservations->back = (uintptr_t)range | RANGE_OURS;
     reservations = range;
+    va.live++;
     va_note( range->start, range->end, 1 );
     return (VirtmemReservation *)range;
 }
@@ -158,9 +165,11 @@ VirtmemReservation *__wrap_virtmemAddReservation( void *address, size_t size )
 void __wrap_virtmemRemoveReservation( VirtmemReservation *reservation )
 {
     struct reservation_range *range = (struct reservation_range *)reservation, *before;
+    u64 start = armGetSystemTick(), ticks;
 
     if (!range || !(range->back & RANGE_OURS))
     {
+        va.foreign++;
         __real_virtmemRemoveReservation( reservation );
         return;
     }
@@ -168,9 +177,14 @@ void __wrap_virtmemRemoveReservation( VirtmemReservation *reservation )
     if (before) before->next = range->next;
     else reservations = range->next;
     if (range->next) range->next->back = range->back;
+    va.live--;
     va_note( range->start, range->end, 0 );
     __real_virtmemRemoveReservation( range->reservation );
     free( range );
+    ticks = armGetSystemTick() - start;
+    va.removed++;
+    va.remove_ticks += ticks;
+    if (ticks > va.remove_max_ticks) va.remove_max_ticks = ticks;
 }
 
 /* Under the lock: where the alias window is, once it is reserved. */
@@ -425,13 +439,15 @@ int horizon_virtmem_space_report( char *line, size_t size )
     snprintf( line, size, "[VA] space above 4 GB: %u reservations, %llu MB in them (views and memory committed "
               "there); largest free run %llu MB, free %llu MB of %llu MB; random search %u, found nothing %u; "
               "packed %u (%u after the random search found nothing, %u for one it put below 4 GB), found nothing "
-              "%u; packing %s",
+              "%u; packing %s; removed %llu in %llu ms (longest %llu us), held %u, libnx's own %u",
               va.above_count, va.above_bytes >> 20, largest >> 20, free_total >> 20,
               (unsigned long long)(pack_end - pack_base) >> 20, va.random_calls, va.random_failed, va.packed,
               va.fallback, va.low, va.packed_failed,
               !pack_allowed ? "off (no-va-pack.txt)" :
               !pack_on ? "waiting (on at 8 GB in reservations or when the random search finds nothing)" :
-              va.why == 1 ? "on since 8 GB were in reservations" : "on since the random search found nothing" );
+              va.why == 1 ? "on since 8 GB were in reservations" : "on since the random search found nothing",
+              va.removed, (unsigned long long)armTicksToNs( va.remove_ticks ) / 1000000,
+              (unsigned long long)armTicksToNs( va.remove_max_ticks ) / 1000, va.live, va.foreign );
     return 1;
 }
 
