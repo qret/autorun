@@ -168,6 +168,8 @@ namespace FEX::Windows {
 class StatAlloc final {
 public:
   StatAlloc(FEXCore::SHMStats::AppType AppType);
+  // FEX's own (Source/Common/SHMStats.cpp): with no shared file it returns at once.
+  void SaveHeader(FEXCore::SHMStats::AppType) {}
 @@HEADER_PUBLIC@@
 private:
 @@HEADER_PRIVATE@@
