@@ -386,6 +386,10 @@ static inline int sd_cache_ahead_plan( const struct sd_cache_file *file, const s
     /* depth runs, or depth reads when the program reads more than a run at once */
     ahead = (long long)depth * (file->read_len > most ? (long long)file->read_len : (long long)most);
     if (ahead > SD_CACHE_AHEAD_MOST) ahead = SD_CACHE_AHEAD_MOST;
+    /* Lines enough for what is ahead, the line being read and one more: past
+     * them sd_cache_take would evict a run read ahead and not yet used, and
+     * the plan would find the hole and read it again. */
+    if (ahead > (long long)(SD_CACHE_LINES - 2) * most) ahead = (long long)(SD_CACHE_LINES - 2) * most;
     limit = at + ahead;
     do
     {

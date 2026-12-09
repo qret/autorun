@@ -768,7 +768,9 @@ static void sd_ahead_start(void)
     if (!__atomic_compare_exchange_n( &sd_ahead_running, &expected, 2, 0, __ATOMIC_ACQ_REL, __ATOMIC_RELAXED ))
         return;
     pthread_attr_init( &attr );
-    pthread_attr_setstacksize( &attr, 64 * 1024 );
+    /* Its malloc may, refused, reclaim through compression (zstd): a stack as
+     * the runtime's other threads have, not a small one. */
+    pthread_attr_setstacksize( &attr, 256 * 1024 );
     pthread_attr_setdetachstate( &attr, PTHREAD_CREATE_DETACHED );
     ok = !pthread_create( &thread, &attr, sd_ahead_main, NULL );
     pthread_attr_destroy( &attr );
