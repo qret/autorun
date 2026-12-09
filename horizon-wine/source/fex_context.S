@@ -15,12 +15,21 @@
  * So the entry stores every q before anything else, into one buffer for the
  * process: the kernel lets one thread at a time into a user exception
  * (KProcess::EnterUserException) until its svcReturnFromException, so no other
- * thread can be between here and that svc. The dump takes them from there.
- * The counter's ticks around the stores go to the dump's padding word, for the
- * handler to say the thread was switched out before they were safe
- * (fex_exceptions.c, fex_exception_window_check). The return loads the q
- * registers last, just before its svc, and loads them again when the counter
- * says the thread was switched out while it did; a few instructions stay open.
+ * thread can be between here and that svc. The ones the kernel loses go first,
+ * four to an st1, and lie together: q0-q7 at 0, q16-q31 at 128, q8-q15 at 384.
+ * The dump takes them from there. The counter's ticks around the stores go to
+ * the dump's padding word, for the handler to say the thread was switched out
+ * before they were safe (fex_exceptions.c, fex_exception_window_check). The
+ * return loads the q registers last, just before its svc, and loads them again
+ * when the counter says the thread was switched out while it did.
+ *
+ * What stays open is not all ours. The kernel sets
+ * the handler's flag with interrupts on (HandleException runs
+ * HandleUserException under KScopedInterruptEnable) and masks them only for
+ * its way out, so a switch can come before the entry's first instruction, and
+ * the counter cannot see it. Any switch will do: a timer interrupt on the core
+ * runs the kernel's interrupt task, which switches the thread out even when
+ * nothing else is ready. Only Atmosphere 1.12.2 and later close it.
  */
 .equ FEX_VECTOR_RELOAD_TICKS, 16   /* 0.8 us of the 19.2 MHz counter */
 .equ FEX_VECTOR_RELOAD_TRIES, 8
@@ -46,22 +55,14 @@ __wrap___libnx_exception_entry:
     mrs x7, cntpct_el0
     adrp x2, wine_nx_fex_vector_save
     add x2, x2, :lo12:wine_nx_fex_vector_save
-    stp q0, q1, [x2, #0]
-    stp q2, q3, [x2, #32]
-    stp q4, q5, [x2, #64]
-    stp q6, q7, [x2, #96]
-    stp q16, q17, [x2, #256]
-    stp q18, q19, [x2, #288]
-    stp q20, q21, [x2, #320]
-    stp q22, q23, [x2, #352]
-    stp q24, q25, [x2, #384]
-    stp q26, q27, [x2, #416]
-    stp q28, q29, [x2, #448]
-    stp q30, q31, [x2, #480]
-    stp q8, q9, [x2, #128]
-    stp q10, q11, [x2, #160]
-    stp q12, q13, [x2, #192]
-    stp q14, q15, [x2, #224]
+    st1 {v0.16b, v1.16b, v2.16b, v3.16b}, [x2], #64
+    st1 {v4.16b, v5.16b, v6.16b, v7.16b}, [x2], #64
+    st1 {v16.16b, v17.16b, v18.16b, v19.16b}, [x2], #64
+    st1 {v20.16b, v21.16b, v22.16b, v23.16b}, [x2], #64
+    st1 {v24.16b, v25.16b, v26.16b, v27.16b}, [x2], #64
+    st1 {v28.16b, v29.16b, v30.16b, v31.16b}, [x2], #64
+    st1 {v8.16b, v9.16b, v10.16b, v11.16b}, [x2], #64
+    st1 {v12.16b, v13.16b, v14.16b, v15.16b}, [x2]
     mrs x8, cntpct_el0
     sub x7, x8, x7
     cbz x1, .Loriginal
@@ -85,22 +86,14 @@ __wrap___libnx_exception_entry:
 .Loriginal:
     adrp x2, wine_nx_fex_vector_save
     add x2, x2, :lo12:wine_nx_fex_vector_save
-    ldp q0, q1, [x2, #0]
-    ldp q2, q3, [x2, #32]
-    ldp q4, q5, [x2, #64]
-    ldp q6, q7, [x2, #96]
-    ldp q8, q9, [x2, #128]
-    ldp q10, q11, [x2, #160]
-    ldp q12, q13, [x2, #192]
-    ldp q14, q15, [x2, #224]
-    ldp q16, q17, [x2, #256]
-    ldp q18, q19, [x2, #288]
-    ldp q20, q21, [x2, #320]
-    ldp q22, q23, [x2, #352]
-    ldp q24, q25, [x2, #384]
-    ldp q26, q27, [x2, #416]
-    ldp q28, q29, [x2, #448]
-    ldp q30, q31, [x2, #480]
+    ld1 {v0.16b, v1.16b, v2.16b, v3.16b}, [x2], #64
+    ld1 {v4.16b, v5.16b, v6.16b, v7.16b}, [x2], #64
+    ld1 {v16.16b, v17.16b, v18.16b, v19.16b}, [x2], #64
+    ld1 {v20.16b, v21.16b, v22.16b, v23.16b}, [x2], #64
+    ld1 {v24.16b, v25.16b, v26.16b, v27.16b}, [x2], #64
+    ld1 {v28.16b, v29.16b, v30.16b, v31.16b}, [x2], #64
+    ld1 {v8.16b, v9.16b, v10.16b, v11.16b}, [x2], #64
+    ld1 {v12.16b, v13.16b, v14.16b, v15.16b}, [x2]
     b __real___libnx_exception_entry
 
 .Lcapture:
@@ -154,43 +147,31 @@ __wrap___libnx_exception_entry:
     ldr x5, [x1, #88]
     str x5, [x3, #272]
     str x7, [x3, #280]
-    /* through q8-q9: an old kernel keeps q8-q15 whole, and the handler
-     * reads the dump, not the live registers */
+    /* through q8-q11: an old kernel keeps q8-q15 whole, and the handler
+     * reads the dump, not the live registers. Dump order: q0-q7 at 288 from
+     * the buffer's 0, q8-q15 from its 384, q16-q31 from its 128. */
     adrp x6, wine_nx_fex_vector_save
     add x6, x6, :lo12:wine_nx_fex_vector_save
-    ldp q8, q9, [x6, #0]
-    stp q8, q9, [x3, #288]
-    ldp q8, q9, [x6, #32]
-    stp q8, q9, [x3, #320]
-    ldp q8, q9, [x6, #64]
-    stp q8, q9, [x3, #352]
-    ldp q8, q9, [x6, #96]
-    stp q8, q9, [x3, #384]
-    ldp q8, q9, [x6, #128]
-    stp q8, q9, [x3, #416]
-    ldp q8, q9, [x6, #160]
-    stp q8, q9, [x3, #448]
-    ldp q8, q9, [x6, #192]
-    stp q8, q9, [x3, #480]
-    ldp q8, q9, [x6, #224]
-    stp q8, q9, [x3, #512]
-    ldp q8, q9, [x6, #256]
-    stp q8, q9, [x3, #544]
-    ldp q8, q9, [x6, #288]
-    stp q8, q9, [x3, #576]
-    ldp q8, q9, [x6, #320]
-    stp q8, q9, [x3, #608]
-    ldp q8, q9, [x6, #352]
-    stp q8, q9, [x3, #640]
-    ldp q8, q9, [x6, #384]
-    stp q8, q9, [x3, #672]
-    ldp q8, q9, [x6, #416]
-    stp q8, q9, [x3, #704]
-    ldp q8, q9, [x6, #448]
-    stp q8, q9, [x3, #736]
-    ldp q8, q9, [x6, #480]
-    stp q8, q9, [x3, #768]
-    ldp q8, q9, [x6, #128]
+    add x5, x3, #288
+    ld1 {v8.16b, v9.16b, v10.16b, v11.16b}, [x6], #64
+    st1 {v8.16b, v9.16b, v10.16b, v11.16b}, [x5], #64
+    ld1 {v8.16b, v9.16b, v10.16b, v11.16b}, [x6], #64
+    st1 {v8.16b, v9.16b, v10.16b, v11.16b}, [x5], #64
+    add x2, x6, #256
+    ld1 {v8.16b, v9.16b, v10.16b, v11.16b}, [x2], #64
+    st1 {v8.16b, v9.16b, v10.16b, v11.16b}, [x5], #64
+    ld1 {v8.16b, v9.16b, v10.16b, v11.16b}, [x2]
+    st1 {v8.16b, v9.16b, v10.16b, v11.16b}, [x5], #64
+    ld1 {v8.16b, v9.16b, v10.16b, v11.16b}, [x6], #64
+    st1 {v8.16b, v9.16b, v10.16b, v11.16b}, [x5], #64
+    ld1 {v8.16b, v9.16b, v10.16b, v11.16b}, [x6], #64
+    st1 {v8.16b, v9.16b, v10.16b, v11.16b}, [x5], #64
+    ld1 {v8.16b, v9.16b, v10.16b, v11.16b}, [x6], #64
+    st1 {v8.16b, v9.16b, v10.16b, v11.16b}, [x5], #64
+    ld1 {v8.16b, v9.16b, v10.16b, v11.16b}, [x6]
+    st1 {v8.16b, v9.16b, v10.16b, v11.16b}, [x5]
+    sub x2, x2, #64
+    ld1 {v8.16b, v9.16b, v10.16b, v11.16b}, [x2]
     ldr w5, [x1, #96]
     str w5, [x3, #800]
     ldr w5, [x1, #100]
@@ -245,41 +226,36 @@ __wrap___libnx_exception_entry:
     ldp x25, x26, [x2, #208]
     ldp x27, x28, [x2, #224]
     ldr x29, [x2, #240]
-    /* x0-x8 and the flags go back from the kernel's copy: free from here. */
+    /* x0-x8 and the flags go back from the kernel's copy: free from here.
+     * The deadline is set before the loads, so that after the last one only
+     * cmp, b.hs and the svc are left open. */
+    mov w0, wzr
     mov w5, #FEX_VECTOR_RELOAD_TRIES
+    add x6, x2, #272
 .Lvectors:
     mrs x3, cntpct_el0
-    ldp q0, q1, [x2, #272]
-    ldp q2, q3, [x2, #304]
-    ldp q4, q5, [x2, #336]
-    ldp q6, q7, [x2, #368]
-    ldp q8, q9, [x2, #400]
-    ldp q10, q11, [x2, #432]
-    ldp q12, q13, [x2, #464]
-    ldp q14, q15, [x2, #496]
-    ldp q16, q17, [x2, #528]
-    ldp q18, q19, [x2, #560]
-    ldp q20, q21, [x2, #592]
-    ldp q22, q23, [x2, #624]
-    ldp q24, q25, [x2, #656]
-    ldp q26, q27, [x2, #688]
-    ldp q28, q29, [x2, #720]
-    ldp q30, q31, [x2, #752]
+    add x3, x3, #FEX_VECTOR_RELOAD_TICKS
+    mov x4, x6
+    ld1 {v0.16b, v1.16b, v2.16b, v3.16b}, [x4], #64
+    ld1 {v4.16b, v5.16b, v6.16b, v7.16b}, [x4], #64
+    ld1 {v8.16b, v9.16b, v10.16b, v11.16b}, [x4], #64
+    ld1 {v12.16b, v13.16b, v14.16b, v15.16b}, [x4], #64
+    ld1 {v16.16b, v17.16b, v18.16b, v19.16b}, [x4], #64
+    ld1 {v20.16b, v21.16b, v22.16b, v23.16b}, [x4], #64
+    ld1 {v24.16b, v25.16b, v26.16b, v27.16b}, [x4], #64
+    ld1 {v28.16b, v29.16b, v30.16b, v31.16b}, [x4]
     mrs x4, cntpct_el0
-    sub x4, x4, x3
-    cmp x4, #FEX_VECTOR_RELOAD_TICKS
+    cmp x4, x3
     b.hs .Lreload
-    mov w0, wzr
     svc #0x28
     b .
 .Lreload:
-    adrp x6, wine_nx_fex_vector_reloads
-    ldr x7, [x6, :lo12:wine_nx_fex_vector_reloads]
-    add x7, x7, #1
-    str x7, [x6, :lo12:wine_nx_fex_vector_reloads]
+    adrp x7, wine_nx_fex_vector_reloads
+    ldr x8, [x7, :lo12:wine_nx_fex_vector_reloads]
+    add x8, x8, #1
+    str x8, [x7, :lo12:wine_nx_fex_vector_reloads]
     subs w5, w5, #1
     b.ne .Lvectors
-    mov w0, wzr
     svc #0x28
     b .
 .size __wrap___libnx_exception_entry, . - __wrap___libnx_exception_entry

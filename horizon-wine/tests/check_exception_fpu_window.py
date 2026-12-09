@@ -16,9 +16,14 @@ the places where it spoils
  - B, the return from a handled fault (.Lrestore): the registers at its svc
    are not the context's.
 The entry before this change stored the vector registers last and loaded them first:
-hundreds of places. Now: A no more than 15, one of them unseen; B no more
-than 6. Each mutant must fail. A run of the counter with no switch also
-checks the dump, the restore and the hand-on to libnx's entry are whole.
+hundreds of places; the old code left A 15 (one unseen) and B 5. Now, with four
+registers to an st1 and ld1 and the resume's deadline set before its loads:
+A no more than 9, one of them unseen; B no more than 3. Each mutant must
+fail. A run of the counter with no switch also checks the dump, the restore
+and the hand-on to libnx's entry are whole.
+Not modelled: the kernel's own part of the window, from setting the
+handler's flag (with interrupts on) to its eret, which no code here can
+shorten or see.
 
   --source PATH   measure another fex_context.S (the one before the fix fails),
                   without the mutants"""
@@ -33,7 +38,7 @@ import tempfile
 
 horizon_wine = Path(__file__).resolve().parents[1]
 SLOT = 40           # the slot the thread finds, so .Lfind runs 41 times
-A_LIMIT, A_UNSEEN_LIMIT, B_LIMIT = 15, 1, 6
+A_LIMIT, A_UNSEEN_LIMIT, B_LIMIT = 9, 1, 3
 WINDOW_TICKS = 16   # fex_exceptions.c, FEX_WINDOW_TICKS
 FUNCTION = '__wrap___libnx_exception_entry'
 
@@ -422,7 +427,7 @@ if problem:
     sys.exit('FAIL: ' + problem)
 print('exception FPU window: a switch spoils a fault at %d places (%d unseen) of %d, a resume at %d of %d' % numbers)
 
-entry_stores = re.search(r'    mrs x7, cntpct_el0\n(?:    (?:adrp|add|stp) .*\n)+    mrs x8, cntpct_el0\n    sub x7, x8, x7\n',
+entry_stores = re.search(r'    mrs x7, cntpct_el0\n(?:    (?:adrp|add|st1) .*\n)+    mrs x8, cntpct_el0\n    sub x7, x8, x7\n',
                          source)
 assert entry_stores, 'the entry does not begin with its vector stores'
 mutants = {
@@ -430,8 +435,20 @@ mutants = {
                                              entry_stores.group(0) + '    mrs x2, tpidrro_el0\n'),
     'no second load on a switch': ('    b.hs .Lreload\n', '    nop\n', None, None),
     'the dump copied through the registers an old kernel loses': (
-        '    ldp q8, q9, [x6, #0]\n    stp q8, q9, [x3, #288]\n', '    ldp q0, q1, [x6, #0]\n    stp q0, q1, [x3, #288]\n',
-        None, None),
+        '    add x5, x3, #288\n    ld1 {v8.16b, v9.16b, v10.16b, v11.16b}, [x6], #64\n'
+        '    st1 {v8.16b, v9.16b, v10.16b, v11.16b}, [x5], #64\n',
+        '    add x5, x3, #288\n    ld1 {v0.16b, v1.16b, v2.16b, v3.16b}, [x6], #64\n'
+        '    st1 {v0.16b, v1.16b, v2.16b, v3.16b}, [x5], #64\n', None, None),
+    'q8-q15 stored before the registers an old kernel loses': (
+        '    st1 {v8.16b, v9.16b, v10.16b, v11.16b}, [x2], #64\n    st1 {v12.16b, v13.16b, v14.16b, v15.16b}, [x2]\n',
+        '', '    add x2, x2, :lo12:wine_nx_fex_vector_save\n    st1',
+        '    add x2, x2, :lo12:wine_nx_fex_vector_save\n    add x2, x2, #384\n'
+        '    st1 {v8.16b, v9.16b, v10.16b, v11.16b}, [x2], #64\n    st1 {v12.16b, v13.16b, v14.16b, v15.16b}, [x2]\n'
+        '    sub x2, x2, #448\n    st1'),
+    'the deadline read after the loads': (
+        '    mrs x3, cntpct_el0\n    add x3, x3, #FEX_VECTOR_RELOAD_TICKS\n', '    mrs x3, cntpct_el0\n',
+        '    mrs x4, cntpct_el0\n    cmp x4, x3\n',
+        '    mrs x4, cntpct_el0\n    sub x4, x4, x3\n    cmp x4, #FEX_VECTOR_RELOAD_TICKS\n'),
 }
 caught = 0
 for name, (old, new, old2, new2) in mutants.items():
