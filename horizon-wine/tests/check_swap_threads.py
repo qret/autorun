@@ -26,6 +26,7 @@ int threadTlsAlloc(void (*destroy)(void *))
 void *threadTlsGet(int key) { return pthread_getspecific(key); }
 void threadTlsSet(int key, void *value) { assert(!pthread_setspecific(key, value)); }
 void wine_nx_runtime_trace(const char *message) { (void)message; }
+unsigned int wine_nx_thread_self_tid(void) { return 0; }
 Result __real_threadCreate(Thread *t, ThreadFunc entry, void *arg, void *stack, size_t size, int priority, int core)
 {
     (void)stack; (void)size; (void)priority; (void)core;

@@ -537,6 +537,16 @@ size_t wine_nx_thread_stack_bytes( unsigned int *threads )
     return bytes;
 }
 
+/* The calling thread's Windows id, 0 for one the profiler does not know: for
+ * a line said from its own fault handler (fex_exceptions.c), to be found in
+ * [THREADS] and [STALL]. */
+unsigned int wine_nx_thread_self_tid( void )
+{
+    struct nx_prof_thread *thread = self_thread;
+
+    return thread ? thread->tid : 0;
+}
+
 void wine_nx_thread_register( char kind, unsigned int tid, void *teb )
 {
     Handle handle = threadGetCurHandle();
@@ -1440,7 +1450,21 @@ struct nx_guest_where64
     struct nx_prof_x64_regs regs;
     uint64_t callers[NX_GUEST_CALLERS];
     unsigned int words;               /* stack words copied */
+    int native_vectors;               /* out of translated code: regs.xmm6/xmm7 hold the live v6/v7 */
 };
+
+/* Whether a paused thread stands just past an svc, so in it: the kernel then
+ * gives only v8-v15 of its context (GetThreadContext3,
+ * kern_k_thread_context.cpp), and v0-v7 read as 0. Unreadable code counts as
+ * in an svc, so that nothing is said. */
+static int paused_in_svc( uint64_t pc )
+{
+    uint32_t code;
+
+    if (pc < 4 || !live_readable( pc - 4, 4 )) return 1;
+    memcpy( &code, (const void *)(uintptr_t)(pc - 4), sizeof(code) );
+    return (code & 0xffe0001f) == 0xd4000001;
+}
 
 static void guest_read_x64( uint64_t teb, const ThreadContext *ctx, struct nx_guest_where64 *w, uint64_t *stack,
                             unsigned int max )
@@ -1455,8 +1479,19 @@ static void guest_read_x64( uint64_t teb, const ThreadContext *ctx, struct nx_gu
     memcpy( host.v6, &ctx->fpu_gprs[NX_PROF_X64_XMM6_VREG], sizeof(host.v6) );
     memcpy( host.v7, &ctx->fpu_gprs[NX_PROF_X64_XMM7_VREG], sizeof(host.v7) );
     w->words = 0;
+    w->native_vectors = 0;
     w->where = nx_prof_guest_x64( teb, &host, &live_memory, &w->regs );
     if (w->where == NX_PROF_X64_UNKNOWN) return;
+    /* Out of translated code FEX cannot say the game's xmm6/xmm7, but a native
+     * callee (a lock, a wake) seldom takes v6/v7: Replaced's dxvk-queue spun
+     * in ntdll with a loop register that never moved
+     * section 3). Said as the live ones, never as the game's. */
+    if (w->where == NX_PROF_X64_NATIVE && !paused_in_svc( ctx->pc.x ))
+    {
+        memcpy( w->regs.xmm6, host.v6, sizeof(w->regs.xmm6) );
+        memcpy( w->regs.xmm7, host.v7, sizeof(w->regs.xmm7) );
+        w->native_vectors = 1;
+    }
     rsp = w->regs.rsp;
     if (!readable_size( rsp, 8, &info )) return;
     top = info.addr + info.size;
@@ -1518,7 +1553,14 @@ static int guest_format_x64( struct nx_guest_where64 *w, const uint64_t *stack, 
 
     if (w->where == NX_PROF_X64_UNKNOWN) return len;
     if (w->where == NX_PROF_X64_NATIVE)
+    {
         len = appendf( line, len, " | x64: out of translated code, rsp=%#lx", (unsigned long)w->regs.rsp );
+        if (w->native_vectors)
+            len = appendf( line, len, " live v6=%.9g (%016llx:%016llx) v7=%.9g (%016llx:%016llx)",
+                           guest_double( w->regs.xmm6[0] ), (unsigned long long)w->regs.xmm6[1],
+                           (unsigned long long)w->regs.xmm6[0], guest_double( w->regs.xmm7[0] ),
+                           (unsigned long long)w->regs.xmm7[1], (unsigned long long)w->regs.xmm7[0] );
+    }
     else
     {
         name_address( w->regs.rip, where, sizeof(where) );

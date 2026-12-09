@@ -44,6 +44,7 @@ static inline int nx_thread_helper_available( uint64_t cores, uint64_t prioritie
  * Wine thread's own TEB, through which the sampler finds its x86 context. */
 void wine_nx_thread_register( char kind, unsigned int tid, void *teb );
 void wine_nx_thread_unregister( void );
+unsigned int wine_nx_thread_self_tid( void );
 /* The calling thread's entry point, for [THREADS] when it has no name. */
 void wine_nx_thread_note_start( const void *start );
 /* For [MEMUSE]: the native stacks of the threads registered, in bytes, and how many. */

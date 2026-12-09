@@ -192,6 +192,7 @@ int wine_nx_fex_exception_dump_intact( const void *dump )
 
 uint64_t wine_nx_fex_vector_reloads;
 extern void wine_nx_runtime_trace( const char *message );
+extern unsigned int wine_nx_thread_self_tid( void );
 static unsigned int window_switches;
 static uint64_t window_reloads_said;
 
@@ -222,10 +223,10 @@ static void fex_exception_window_check( const void *dump )
         if (fex_window_sampled( count ))
         {
             snprintf( line, sizeof(line), "[EXC] the fault's entry stopped for %llu.%llu us before its vector registers "
-                      "were saved, pc=0x%llx: a switch there on a kernel before Atmosphere 1.12.2 gives v0-v7 and "
-                      "v16-v31 back old (%u)",
+                      "were saved, pc=0x%llx tid %04x: a switch there on a kernel before Atmosphere 1.12.2 gives "
+                      "v0-v7 and v16-v31 back old (%u)",
                       (unsigned long long)(ticks * 100 / 192 / 10), (unsigned long long)(ticks * 100 / 192 % 10),
-                      (unsigned long long)words[34], count );
+                      (unsigned long long)words[34], wine_nx_thread_self_tid(), count );
             fex_window_trace( line );
         }
     }

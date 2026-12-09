@@ -101,6 +101,7 @@ static unsigned int crash_status, continued, restored, parked;
 static CONTEXT continued_with;
 static jmp_buf back;
 void wine_nx_runtime_trace( const char *msg ) { snprintf( trace, sizeof(trace), "%s", msg ); }
+unsigned int wine_nx_thread_self_tid( void ) { return 0x104; }
 void wine_nx_native_crash( unsigned int status, unsigned long long pc, unsigned long long address, const void *teb )
 {
     (void)pc; (void)address;
@@ -316,7 +317,7 @@ static void check_slot( const char *how )
     save( dump, 0x324 );
     dump->padding = 200;
     entered( dump, 1 );
-    if (!strstr( trace, "[EXC] the fault's entry stopped for 10.4 us before its vector registers were saved, pc=0x7100001324" ) ||
+    if (!strstr( trace, "[EXC] the fault's entry stopped for 10.4 us before its vector registers were saved, pc=0x7100001324 tid 0104:" ) ||
         !strstr( trace, "Atmosphere 1.12.2" ) || !resumed( dump ) || parked)
     {
         printf( "%s: a switch in the entry's window: line \"%s\" (parked %u)\n", how, trace, parked );
