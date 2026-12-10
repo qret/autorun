@@ -90,6 +90,10 @@ def run(name, text, quick=True):
 result = run('original', header, quick=False)
 print(result.stdout, end='')
 assert result.returncode == 0, result.stdout + result.stderr
+# Only the game's file catches a place moved or given another pattern: without
+# it those mutants pass, which reads as a broken fix, not a missing file.
+assert "the game's file: not here" not in result.stdout, \
+    "Mewgenics.exe is not where the test looks; set WINE_NX_MEWGENICS_EXE to it\n" + result.stdout
 
 pool = re.search(r'/\* (\d+): pool: ', header)                     # the pools' chunk, its pattern
 first = re.search(r'\{ (0x[0-9a-f]+), (?!%s \})(\d+) \},' % pool.group(1), header)  # the first, not a pool
