@@ -56,13 +56,15 @@ static const struct game_profile game_profiles[] =
       "FEX_TSOENABLED", "1", "Unreal Engine 3's rendering thread needs x86 store order", NULL, NULL },
     /* Unity 6, IL2CPP, Direct3D 11, no quality settings. "New Game" ran out
      * of memory on the console with about 3 GB taken, 1.1 GB of it Vulkan's
-     * The prologue's bundles hold some 270 MB of textures
-     * 1024 and larger that our DXVK 3.1.1 halves (d3d11.downscaleTextures),
-     * and its allocator then asks the driver for chunks of 32 MB at most
-     * instead of up to 256 MB (dxvk.maxChunkSize). */
+     * Our DXVK 3.1.1 makes its static textures of 512
+     * and larger smaller (d3d11.downscaleTextures), and those of 1024 and
+     * larger a second time (d3d11.downscaleLevels): halving those of 1024
+     * once saved 450 MB and was not enough. Its allocator
+     * asks the driver for chunks of 32 MB at most instead of up to 256 MB
+     * (dxvk.maxChunkSize). */
     { "Replaced", "Replaced.exe", "", "Replaced_Data", 0, NULL, NULL,
       "its textures and DXVK's memory chunks did not fit the console's memory",
-      "3.1.1-autorun", "d3d11.downscaleTextures = 1024\ndxvk.maxChunkSize = 32\n" },
+      "3.1.1-autorun", "d3d11.downscaleTextures = 512\nd3d11.downscaleLevels = 2\ndxvk.maxChunkSize = 32\n" },
     /* Any Unity game whose scripts Mono compiles as it runs: with page
      * tracking FEX ran BALDI at 42-52 FPS instead of 3-7 and CloverPit at 28
      * instead of 1. Last, so a game's own profile wins. */

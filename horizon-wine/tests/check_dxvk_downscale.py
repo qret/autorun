@@ -74,6 +74,7 @@ def patch_checks(text):
     assert "  'dxvk_autorun_stats.cpp',\n" in added(text, 'src/dxvk/meson.build')
     # The options, read from dxvk.conf.
     assert 'config.getOption<int32_t>("d3d11.downscaleTextures", 0)' in added(text, 'src/d3d11/d3d11_options.cpp')
+    assert 'std::clamp(config.getOption<int32_t>("d3d11.downscaleLevels", 1), 1, 4)' in added(text, 'src/d3d11/d3d11_options.cpp')
     assert 'config.getOption<int32_t> ("dxvk.maxChunkSize",' in added(text, 'src/dxvk/dxvk_options.cpp')
     # Texture creation: only with the option, the state kept, the smaller
     # data uploaded, the savings counted; the plain integers checked
@@ -82,15 +83,20 @@ def patch_checks(text):
     assert 'if (unlikely(m_d3d11Options.downscaleTextures)) {\n' \
            '      initialData = DownscaleTexture2D(m_d3d11Options.downscaleTextures,' in device
     assert 'D3D11DownscaleMode mode = D3D11SelectDownscale(info, Threshold);' in device
-    assert '      pDesc->MipLevels -= 1u;\n      return pInitialData + 1u;' in device
-    assert 'pDesc->Width  /= 2u;\n    pDesc->Height /= 2u;' in device
+    # As many mips dropped, or box passes, as D3D11DownscaleDropCount says.
+    assert device.count('D3D11DownscaleDropCount(info, Threshold, MaxLevels);') == 2
+    assert '      pDesc->Width    >>= dropped;\n      pDesc->Height   >>= dropped;\n' \
+           '      pDesc->MipLevels -= dropped;\n      return pInitialData + dropped;' in device
+    assert '    for (uint32_t i = 0; i < passes; i++) {\n      pDesc->Width  /= 2u;\n      pDesc->Height /= 2u;' in device
+    assert '      src = pass.data();\n      srcPitch = size_t(pDesc->Width) * 4u;' in device
+    assert 'm_d3d11Options.downscaleLevels, &desc,' in device
     assert '        common->SetDownscale(downscale);' in device
     assert 'DxvkAutorunStats::textureDownscaled(before - after);' in device
     assert '      m_initializer->InitTexture(texture->GetCommonTexture(), initialData);' in device
     assert device.count('static_assert(d3d11_downscale::') == 9
     # Views of a texture that lost mip 0 shift their mips.
-    assert '            if (*mostDetailed)\n              *mostDetailed -= 1u;\n' \
-           '            else if (*mipLevels != UINT(-1) && *mipLevels > 1u)\n              *mipLevels -= 1u;' in device
+    assert '            if (*mostDetailed >= dropped) {\n              *mostDetailed -= dropped;\n' in device
+    assert '                *mipLevels = *mipLevels > lost ? *mipLevels - lost : 1u;' in device
     # Later writes go through the translation, each counted.
     context = added(text, 'src/d3d11/d3d11_context.cpp')
     assert 'if (unlikely(textureResource->IsDownscaled())) {\n        UpdateDownscaledTexture(' in context
@@ -114,6 +120,7 @@ def patch_checks(text):
     assert '    if (pDstBox && (pDstBox->right > appExtent.width || pDstBox->bottom > appExtent.height || pDstBox->back > 1u))\n' \
            '      return;' in context
     assert 'D3D11DownscaleBox2x2(pSrcData, SrcRowPitch, data.data(), pitch, w, h,' in context
+    assert '    } else if (mip.scale == 2u) {\n      // Texels of a halved mip' in context
     assert 'if (!s_downscaledWriteLogged[uint32_t(Kind)].exchange(true))' in context
     # The allocator: the limit a power of two from the smallest chunk, on
     # both pools and on the host-visible device-local path, which otherwise
@@ -187,11 +194,17 @@ mutants = {
     'source pitch ignored': ('auto row1 = row0 + srcPitch;', 'auto row1 = row0 + 8u * dstWidth;'),
     'destination pitch ignored': ('+ size_t(y) * dstPitch;', '+ size_t(y) * 4u * dstWidth;'),
     'sRGB in 8 bits': ('toLinear[i] = uint16_t(std::lround(l * 65535.0));', 'toLinear[i] = uint16_t(std::lround(l * 255.0) * 257);'),
-    'mip 0 mapped to mip 0 unscaled': ('D3D11DownscaleMip { 0u, 2u }', 'D3D11DownscaleMip { 0u, 1u }'),
-    'mips not shifted': ('D3D11DownscaleMip { appMip - 1u, 1u }', 'D3D11DownscaleMip { appMip, 1u }'),
+    'dropped mip mapped unscaled': ('D3D11DownscaleMip { 0u, 1u << (state.dropped - appMip) }', 'D3D11DownscaleMip { 0u, 2u }'),
+    'mips not shifted': ('D3D11DownscaleMip { appMip - state.dropped, 1u }', 'D3D11DownscaleMip { appMip - 1u, 1u }'),
+    'dropped mips counted from 1': ('*result = appMip >= state.dropped', '*result = appMip >= 1u'),
+    'drops past the levels': ('while (count < maxLevels && ', 'while ('),
+    'drops past the last mip': ('(info.mipLevels == 1u || count + 1u < info.mipLevels)', '(true)'),
+    'drops below the threshold': ('&& w >= threshold && h >= threshold && IsEven(w) && IsEven(h)) {', '&& IsEven(w) && IsEven(h) && w > 1u && h > 1u) {'),
+    'odd sides halved again': ('&& w >= threshold && h >= threshold && IsEven(w) && IsEven(h)) {', '&& w >= threshold && h >= threshold) {'),
+    'box filtered once': ('*result = { 0u, 1u << state.dropped };', '*result = { 0u, 2u };'),
     'mip past the end taken': ('        if (appMip >= state.mipLevels)\n          return false;\n', ''),
-    'box mip 1 taken': ('        if (appMip)\n          return false;\n\n        *result = { 0u, 2u };',
-                        '        *result = { 0u, 2u };'),
+    'box mip 1 taken': ('        if (appMip)\n          return false;\n\n        *result = { 0u, 1u << state.dropped };',
+                        '        *result = { 0u, 1u << state.dropped };'),
     'odd region halved': ('!IsEven(*x0) || !IsEven(*y0) || !IsEven(*x1) || !IsEven(*y1)', 'false'),
     'blocks not checked': ('    if (nx0 % blockWidth || ny0 % blockHeight\n', '    if (false\n'),
     'block end at the edge refused': ('(nx1 % blockWidth && nx1 != mipWidth)', '(nx1 % blockWidth)'),
@@ -208,11 +221,15 @@ patch_mutants = {
     'option not read': ('config.getOption<int32_t>("d3d11.downscaleTextures", 0)', 'config.getOption<int32_t>("d3d11.other", 0)'),
     'chunk option not read': ('config.getOption<int32_t> ("dxvk.maxChunkSize",', 'config.getOption<int32_t> ("dxvk.other",'),
     'downscaled always': ('if (unlikely(m_d3d11Options.downscaleTextures)) {', 'if (true) {'),
-    'mip 0 data uploaded': ('      return pInitialData + 1u;', '      return pInitialData;'),
+    'mip 0 data uploaded': ('      return pInitialData + dropped;', '      return pInitialData + 1u;'),
+    'levels option not read': ('config.getOption<int32_t>("d3d11.downscaleLevels", 1)', 'config.getOption<int32_t>("d3d11.other", 1)'),
+    'box pass from the original each time': ('      src = pass.data();\n', ''),
+    'quarter scale written as half': ('    } else if (mip.scale == 2u) {', '    } else {'),
     'state not kept': ('        common->SetDownscale(downscale);\n', ''),
     'original data uploaded': ('      m_initializer->InitTexture(texture->GetCommonTexture(), initialData);',
                                '      m_initializer->InitTexture(texture->GetCommonTexture(), pInitialData);'),
-    'views not shifted': ('              *mostDetailed -= 1u;\n', ''),
+    'views not shifted': ('              *mostDetailed -= dropped;\n', ''),
+    'views lose one mip only': ('*mipLevels = *mipLevels > lost ? *mipLevels - lost : 1u;', '*mipLevels = *mipLevels > 1u ? *mipLevels - 1u : 1u;'),
     'updates not translated': ('        UpdateDownscaledTexture(textureResource,', '        context->UpdateTexture(textureResource,'),
     'copies of other scale': ('    if (dstMip.scale != srcMip.scale)\n      return D3D11DownscaledCopy::Dropped;', ''),
     'ignored copies counted': ('        if (copy != D3D11DownscaledCopy::Ignored)\n', ''),

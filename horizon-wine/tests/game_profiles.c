@@ -145,7 +145,7 @@ int main(void)
     assert( !find( "Pre/xReplaced.exe" ) );
     /* Our DXVK 3.1.1 with the texture and chunk settings; FEX as Autorun has it. */
     assert( !strcmp( replaced->dxvk_version, "3.1.1-autorun" ) );
-    assert( !strcmp( replaced->dxvk_conf, "d3d11.downscaleTextures = 1024\ndxvk.maxChunkSize = 32\n" ) );
+    assert( !strcmp( replaced->dxvk_conf, "d3d11.downscaleTextures = 512\nd3d11.downscaleLevels = 2\ndxvk.maxChunkSize = 32\n" ) );
     assert( !replaced->box64 && !replaced->fex_option );
     assert( game_profile_fex( replaced, 0, 1 ) );
 

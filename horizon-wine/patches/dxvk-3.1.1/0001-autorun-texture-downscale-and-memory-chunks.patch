@@ -3,8 +3,10 @@ Autorun: smaller copies of large static textures, a limit on memory chunks
 d3d11.downscaleTextures = N (0 off): a Texture2D with one layer, one
 sample, immutable or default usage with initial data, sampled only, no
 CPU access and no misc flags, both sides at least N and even, is created
-at half its size. Mipmapped ones lose mip 0 (mips 1..n-1 become the
-chain), single-mip RGBA8/BGRA8/BGRX8 ones are box-filtered 2x2, sRGB in
+at half its size, or (d3d11.downscaleLevels = L, 1 to 4) halved again
+while its sides are still at least N, up to L times. Mipmapped ones lose
+mips 0..k-1 (mips k..n-1 become the
+chain), single-mip RGBA8/BGRA8/BGRX8 ones are box-filtered 2x2 k times, sRGB in
 linear light. GetDesc reports the smaller texture. Shader resource views
 shift their mips; UpdateSubresource, CopySubresourceRegion and
 CopyResource are translated to the smaller texture where texels match
@@ -29,7 +31,7 @@ Applied by horizon-wine/tools/build-dxvk.sh on v3.1.1 (b1a1c99a); the
 build logs its version as v3.1.1-autorun.
 
 diff --git a/src/d3d11/d3d11_context.cpp b/src/d3d11/d3d11_context.cpp
-index 487bcf58..0e750e9b 100644
+index 487bcf58..daffbfa6 100644
 --- a/src/d3d11/d3d11_context.cpp
 +++ b/src/d3d11/d3d11_context.cpp
 @@ -1,4 +1,7 @@
@@ -64,7 +66,7 @@ index 487bcf58..0e750e9b 100644
 +        return "full size";
 +
 +      return str::format(State.width, "x", State.height, " with ", State.mipLevels,
-+        State.mode == D3D11DownscaleMode::DropMip ? " mips, mip 0 dropped" : " mip, box filtered");
++        State.mode == D3D11DownscaleMode::DropMip ? str::format(" mips, ", State.dropped, " dropped") : str::format(" mip, box filtered ", State.dropped, " times"));
 +    }
 +
 +    std::string BoxString(const D3D11_BOX* pBox) {
@@ -146,7 +148,7 @@ index 487bcf58..0e750e9b 100644
        auto dstDesc = dstTexture->Desc();
        auto srcDesc = srcTexture->Desc();
  
-@@ -4456,6 +4544,197 @@ namespace dxvk {
+@@ -4456,6 +4544,198 @@ namespace dxvk {
    }
  
  
@@ -304,8 +306,9 @@ index 487bcf58..0e750e9b 100644
 +    if (mip.scale == 1u) {
 +      // A mip that kept its size: only its index changed.
 +      context->UpdateTexture(pDstTexture, mip.mip, pDstBox, pSrcData, SrcRowPitch, SrcDepthPitch);
-+    } else {
++    } else if (mip.scale == 2u) {
 +      // Texels of a halved mip: filter them as the texture was.
++      // A mip kept only at a quarter or less is not written.
 +      VkExtent3D extent = pDstTexture->MipLevelExtent(mip.mip);
 +
 +      uint32_t x0 = 0u, y0 = 0u, x1 = appExtent.width, y1 = appExtent.height;
@@ -344,7 +347,7 @@ index 487bcf58..0e750e9b 100644
    template<typename ContextType>
    void D3D11CommonContext<ContextType>::CopyTiledResourceData(
            ID3D11Resource*                   pResource,
-@@ -5822,6 +6101,12 @@ namespace dxvk {
+@@ -5822,6 +6102,12 @@ namespace dxvk {
      } else {
        D3D11CommonTexture* textureResource = GetCommonTexture(pDstResource);
  
@@ -391,7 +394,7 @@ index 666ae132..c14c8e6b 100644
              ID3D11Resource*                   pResource,
        const D3D11_TILED_RESOURCE_COORDINATE*  pRegionCoordinate,
 diff --git a/src/d3d11/d3d11_device.cpp b/src/d3d11/d3d11_device.cpp
-index 97df7a07..9199312b 100644
+index 97df7a07..b8252d36 100644
 --- a/src/d3d11/d3d11_device.cpp
 +++ b/src/d3d11/d3d11_device.cpp
 @@ -10,10 +10,12 @@
@@ -407,7 +410,7 @@ index 97df7a07..9199312b 100644
  #include "d3d11_context_def.h"
  #include "d3d11_context_imm.h"
  #include "d3d11_device.h"
-@@ -37,6 +39,77 @@ namespace dxvk {
+@@ -37,6 +39,98 @@ namespace dxvk {
    
    constexpr uint32_t D3D11DXGIDevice::DefaultFrameLatency;
  
@@ -431,6 +434,7 @@ index 97df7a07..9199312b 100644
 +   */
 +  static const D3D11_SUBRESOURCE_DATA* DownscaleTexture2D(
 +          uint32_t                    Threshold,
++          uint32_t                    MaxLevels,
 +          D3D11_COMMON_TEXTURE_DESC*  pDesc,
 +    const D3D11_SUBRESOURCE_DATA*     pInitialData,
 +          D3D11DownscaleState*        pState,
@@ -459,22 +463,42 @@ index 97df7a07..9199312b 100644
 +    pState->height    = pDesc->Height;
 +    pState->mipLevels = pDesc->MipLevels;
 +
-+    pDesc->Width  /= 2u;
-+    pDesc->Height /= 2u;
-+
 +    if (mode == D3D11DownscaleMode::DropMip) {
-+      // One array layer: the subresources are the mips in order,
-+      // and mip 1 of the application's is exactly half of mip 0.
-+      pDesc->MipLevels -= 1u;
-+      return pInitialData + 1u;
++      // One array layer: the subresources are the mips in order, and
++      // mip k of the application's is exactly mip 0 halved k times.
++      uint32_t dropped = D3D11DownscaleDropCount(info, Threshold, MaxLevels);
++      pState->dropped   = dropped;
++      pDesc->Width    >>= dropped;
++      pDesc->Height   >>= dropped;
++      pDesc->MipLevels -= dropped;
++      return pInitialData + dropped;
++    }
++
++    // Filtered 2x2 as many times as it is halved, each pass from the
++    // last one's result; the first reads the application's data.
++    uint32_t passes = D3D11DownscaleDropCount(info, Threshold, MaxLevels);
++    bool srgb = D3D11DownscaleIsSrgb(uint32_t(pDesc->Format));
++    pState->dropped = passes;
++
++    const void* src = pInitialData->pSysMem;
++    size_t srcPitch = pInitialData->SysMemPitch;
++    std::vector<uint8_t> pass;
++
++    for (uint32_t i = 0; i < passes; i++) {
++      pDesc->Width  /= 2u;
++      pDesc->Height /= 2u;
++
++      std::vector<uint8_t> next(size_t(pDesc->Width) * 4u * pDesc->Height);
++      D3D11DownscaleBox2x2(src, srcPitch, next.data(), size_t(pDesc->Width) * 4u,
++        pDesc->Width, pDesc->Height, srgb);
++
++      pass = std::move(next);
++      src = pass.data();
++      srcPitch = size_t(pDesc->Width) * 4u;
 +    }
 +
 +    uint32_t pitch = pDesc->Width * 4u;
-+    pStorage->resize(size_t(pitch) * pDesc->Height);
-+
-+    D3D11DownscaleBox2x2(pInitialData->pSysMem, pInitialData->SysMemPitch,
-+      pStorage->data(), pitch, pDesc->Width, pDesc->Height,
-+      D3D11DownscaleIsSrgb(uint32_t(pDesc->Format)));
++    *pStorage = std::move(pass);
 +
 +    pFiltered->pSysMem          = pStorage->data();
 +    pFiltered->SysMemPitch      = pitch;
@@ -485,7 +509,7 @@ index 97df7a07..9199312b 100644
  
  
    D3D11Device::D3D11Device(
-@@ -239,10 +312,42 @@ namespace dxvk {
+@@ -239,10 +333,43 @@ namespace dxvk {
      
      if (!ppTexture2D)
        return S_FALSE;
@@ -499,7 +523,7 @@ index 97df7a07..9199312b 100644
 +
 +    if (unlikely(m_d3d11Options.downscaleTextures)) {
 +      initialData = DownscaleTexture2D(m_d3d11Options.downscaleTextures,
-+        &desc, pInitialData, &downscale, &storage, &filtered);
++        m_d3d11Options.downscaleLevels, &desc, pInitialData, &downscale, &storage, &filtered);
 +    }
 +
      try {
@@ -520,7 +544,8 @@ index 97df7a07..9199312b 100644
 +          Logger::info(str::format("D3D11: d3d11.downscaleTextures = ", m_d3d11Options.downscaleTextures,
 +            ": first texture ", downscale.width, "x", downscale.height, ", ", downscale.mipLevels,
 +            " mips, format ", desc.Format, " -> ", desc.Width, "x", desc.Height, ", ", desc.MipLevels,
-+            downscale.mode == D3D11DownscaleMode::DropMip ? " mips (mip 0 dropped)" : " mip (box filter)"));
++            downscale.mode == D3D11DownscaleMode::DropMip ? str::format(" mips (", downscale.dropped, " dropped, at most ",
++              m_d3d11Options.downscaleLevels, ")") : str::format(" mip (box filter, ", downscale.dropped, " passes)")));
 +        }
 +
 +        DxvkAutorunStats::textureDownscaled(before - after);
@@ -530,15 +555,15 @@ index 97df7a07..9199312b 100644
        *ppTexture2D = texture.ref();
        return S_OK;
      } catch (const DxvkError& e) {
-@@ -397,7 +502,34 @@ namespace dxvk {
+@@ -397,7 +524,41 @@ namespace dxvk {
          return E_INVALIDARG;
      } else {
        desc = *pDesc;
 -      
 +
-+      // A view of a texture that lost mip 0 names the application's
-+      // mips: shift them, so a view from mip 0 starts at the smaller
-+      // copy of it and the view never reaches past the last mip.
++      // A view of a texture that lost mips 0..k-1 names the application's
++      // mips: shift them, so a view from a dropped mip starts at the
++      // smaller copy of it and the view never reaches past the last mip.
 +      if (resourceDesc.Dim == D3D11_RESOURCE_DIMENSION_TEXTURE2D) {
 +        auto texture = GetCommonTexture(pResource);
 +
@@ -555,10 +580,17 @@ index 97df7a07..9199312b 100644
 +          }
 +
 +          if (mostDetailed) {
-+            if (*mostDetailed)
-+              *mostDetailed -= 1u;
-+            else if (*mipLevels != UINT(-1) && *mipLevels > 1u)
-+              *mipLevels -= 1u;
++            uint32_t dropped = texture->GetDownscale().dropped;
++
++            if (*mostDetailed >= dropped) {
++              *mostDetailed -= dropped;
++            } else {
++              uint32_t lost = dropped - *mostDetailed;
++              *mostDetailed = 0u;
++
++              if (*mipLevels != UINT(-1))
++                *mipLevels = *mipLevels > lost ? *mipLevels - lost : 1u;
++            }
 +          }
 +        }
 +      }
@@ -568,10 +600,10 @@ index 97df7a07..9199312b 100644
      }
 diff --git a/src/d3d11/d3d11_downscale.cpp b/src/d3d11/d3d11_downscale.cpp
 new file mode 100644
-index 00000000..1f69277f
+index 00000000..5656740a
 --- /dev/null
 +++ b/src/d3d11/d3d11_downscale.cpp
-@@ -0,0 +1,221 @@
+@@ -0,0 +1,240 @@
 +#include <algorithm>
 +#include <cmath>
 +#include <cstring>
@@ -674,6 +706,23 @@ index 00000000..1f69277f
 +  }
 +
 +
++  uint32_t D3D11DownscaleDropCount(
++    const D3D11DownscaleTextureInfo&  info,
++          uint32_t                    threshold,
++          uint32_t                    maxLevels) {
++    uint32_t w = info.width / 2u, h = info.height / 2u, count = 1u;
++
++    while (count < maxLevels && (info.mipLevels == 1u || count + 1u < info.mipLevels)
++        && w >= threshold && h >= threshold && IsEven(w) && IsEven(h)) {
++      w /= 2u;
++      h /= 2u;
++      count++;
++    }
++
++    return count;
++  }
++
++
 +  void D3D11DownscaleBox2x2(
 +    const void*                       pSrc,
 +          size_t                      srcPitch,
@@ -722,16 +771,18 @@ index 00000000..1f69277f
 +        if (appMip >= state.mipLevels)
 +          return false;
 +
-+        // Mip 0 is gone; its texels exist only at half size, as mip 0
-+        // of the smaller chain, which was the application's mip 1.
-+        *result = appMip ? D3D11DownscaleMip { appMip - 1u, 1u } : D3D11DownscaleMip { 0u, 2u };
++        // Mips 0..k-1 are gone; their texels exist only smaller, as mip 0
++        // of the smaller chain, which was the application's mip k.
++        *result = appMip >= state.dropped
++          ? D3D11DownscaleMip { appMip - state.dropped, 1u }
++          : D3D11DownscaleMip { 0u, 1u << (state.dropped - appMip) };
 +        return true;
 +
 +      case D3D11DownscaleMode::Box2x2:
 +        if (appMip)
 +          return false;
 +
-+        *result = { 0u, 2u };
++        *result = { 0u, 1u << state.dropped };
 +        return true;
 +    }
 +
@@ -795,10 +846,10 @@ index 00000000..1f69277f
 +}
 diff --git a/src/d3d11/d3d11_downscale.h b/src/d3d11/d3d11_downscale.h
 new file mode 100644
-index 00000000..d0140e70
+index 00000000..e521ddfc
 --- /dev/null
 +++ b/src/d3d11/d3d11_downscale.h
-@@ -0,0 +1,176 @@
+@@ -0,0 +1,194 @@
 +#pragma once
 +
 +#include <cstddef>
@@ -817,8 +868,8 @@ index 00000000..d0140e70
 +   */
 +  enum class D3D11DownscaleMode : uint32_t {
 +    None    = 0, ///< Kept as the application created it
-+    DropMip = 1, ///< Mip 0 dropped, mips 1..n-1 become mips 0..n-2
-+    Box2x2  = 2, ///< Single mip filtered to half its width and height
++    DropMip = 1, ///< Mips 0..k-1 dropped, mips k..n-1 become mips 0..n-1-k
++    Box2x2  = 2, ///< Single mip filtered 2x2, k times: 1/2^k of its width and height
 +  };
 +
 +  /**
@@ -873,6 +924,7 @@ index 00000000..d0140e70
 +    uint32_t           width         = 0u; ///< Width the application asked for
 +    uint32_t           height        = 0u; ///< Height the application asked for
 +    uint32_t           mipLevels     = 0u; ///< Mip count the application asked for
++    uint32_t           dropped       = 0u; ///< Halvings: mips dropped or box passes, at least 1
 +  };
 +
 +  /**
@@ -880,7 +932,7 @@ index 00000000..d0140e70
 +   */
 +  struct D3D11DownscaleMip {
 +    uint32_t mip;   ///< Mip level of the texture that exists
-+    uint32_t scale; ///< 1: the same texels, 2: half the width and height
++    uint32_t scale; ///< 1: the same texels, 2: half the width and height, 4: a quarter, ...
 +  };
 +
 +  /**
@@ -908,6 +960,23 @@ index 00000000..d0140e70
 +  D3D11DownscaleMode D3D11SelectDownscale(
 +    const D3D11DownscaleTextureInfo&  info,
 +          uint32_t                    threshold);
++
++  /**
++   * \brief How many times a picked texture is halved
++   *
++   * The first halving as D3D11SelectDownscale decides; each next one
++   * while the sides left are still at least \c threshold and even,
++   * fewer than \c maxLevels were done and, for a mipmapped texture,
++   * a mip is left.
++   * \param [in] info Texture properties, picked for DropMip or Box2x2
++   * \param [in] threshold Smallest side to downscale
++   * \param [in] maxLevels Most mips to drop, at least 1
++   * \returns The count, at least 1
++   */
++  uint32_t D3D11DownscaleDropCount(
++    const D3D11DownscaleTextureInfo&  info,
++          uint32_t                    threshold,
++          uint32_t                    maxLevels);
 +
 +  /**
 +   * \brief Halves 32-bit RGBA or BGRA pixels with a 2x2 box filter
@@ -976,22 +1045,23 @@ index 00000000..d0140e70
 +
 +}
 diff --git a/src/d3d11/d3d11_options.cpp b/src/d3d11/d3d11_options.cpp
-index adf426d4..8959b718 100644
+index adf426d4..7dbca34b 100644
 --- a/src/d3d11/d3d11_options.cpp
 +++ b/src/d3d11/d3d11_options.cpp
-@@ -29,6 +29,7 @@ namespace dxvk {
+@@ -29,6 +29,8 @@ namespace dxvk {
      this->exposeDriverCommandLists = config.getOption<bool>("d3d11.exposeDriverCommandLists", true);
      this->reproducibleCommandStream = config.getOption<bool>("d3d11.reproducibleCommandStream", false);
      this->disableDirectImageMapping = config.getOption<bool>("d3d11.disableDirectImageMapping", false);
 +    this->downscaleTextures     = uint32_t(std::max(config.getOption<int32_t>("d3d11.downscaleTextures", 0), 0));
++    this->downscaleLevels       = uint32_t(std::clamp(config.getOption<int32_t>("d3d11.downscaleLevels", 1), 1, 4));
  
      // Clamp LOD bias so that people don't abuse this in unintended ways
      this->samplerLodBias = dxvk::fclamp(this->samplerLodBias, -2.0f, 1.0f);
 diff --git a/src/d3d11/d3d11_options.h b/src/d3d11/d3d11_options.h
-index 3bf1e5ef..fed75948 100644
+index 3bf1e5ef..85ccb396 100644
 --- a/src/d3d11/d3d11_options.h
 +++ b/src/d3d11/d3d11_options.h
-@@ -102,6 +102,11 @@ namespace dxvk {
+@@ -102,6 +102,16 @@ namespace dxvk {
      /// Some games are broken and ignore row pitch.
      bool disableDirectImageMapping = false;
  
@@ -999,6 +1069,11 @@ index 3bf1e5ef..fed75948 100644
 +    /// its size: mipmapped ones lose mip 0, single-mip RGBA8 and
 +    /// BGRA8 ones are box-filtered. 0 disables this.
 +    uint32_t downscaleTextures = 0;
++
++    /// Most mips a mipmapped texture picked by downscaleTextures
++    /// loses: after the first, one more while its sides are still at
++    /// least downscaleTextures. 1 to 4, 1 by default.
++    uint32_t downscaleLevels = 1;
 +
      /// Shader dump path
      std::string shaderDumpPath;

@@ -71,7 +71,7 @@ KINDS = {
                   names=('d3d8.dll', 'd3d9.dll', 'd3d10core.dll', 'd3d11.dll', 'dxgi.dll')),
     'dxvk': dict(builds='build-dxvk', version='3.1.1', older='3.1.0', folders=('dxvk', 'dxvk64'),
                  license='DXVK-zlib.txt', logged=b'v3.1.1-autorun\0',
-                 options=b'd3d11.downscaleTextures\0dxvk.maxChunkSize\0',
+                 options=b'd3d11.downscaleTextures\0d3d11.downscaleLevels\0dxvk.maxChunkSize\0',
                  names=('d3d8.dll', 'd3d9.dll', 'd3d10core.dll', 'd3d11.dll', 'dxgi.dll')),
 }
 
@@ -150,7 +150,7 @@ for kind, k in KINDS.items():
             (x64 / 'dxgi.dll').write_bytes(pe(0x8664, b'v3.1.1\0'))
             rejects(stage, dlls, kind, 'is not of release')
             # A build without the patches' options.
-            for option in (b'd3d11.downscaleTextures', b'dxvk.maxChunkSize'):
+            for option in (b'd3d11.downscaleTextures', b'd3d11.downscaleLevels', b'dxvk.maxChunkSize'):
                 stage = staged()
                 (x32 / 'd3d11.dll').write_bytes(pe(0x14c, k['logged'] + k['options'].replace(option, b'other')))
                 rejects(stage, dlls, kind, f'does not read {option.decode()}')

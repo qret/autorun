@@ -81,7 +81,7 @@ OWN_DXVK = {
                   license="DXVK-Sarek-zlib.txt", shared=False, patched=False, options=()),
     "dxvk": dict(folders=(("drive_c/dxvk", 0x14c), ("drive_c/dxvk64", 0x8664)),
                  license="DXVK-zlib.txt", shared=True, patched=True,
-                 options=(b"d3d11.downscaleTextures\0", b"dxvk.maxChunkSize\0")),
+                 options=(b"d3d11.downscaleTextures\0", b"d3d11.downscaleLevels\0", b"dxvk.maxChunkSize\0")),
 }
 
 

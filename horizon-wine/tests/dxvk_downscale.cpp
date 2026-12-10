@@ -146,6 +146,7 @@ static int mipMapping() {
   drop.width = 2048u;
   drop.height = 1024u;
   drop.mipLevels = 12u;
+  drop.dropped = 1u;
 
   D3D11DownscaleMip mip = { 99u, 99u };
   CHECK(D3D11DownscaleMapMip(drop, 0u, &mip) && mip.mip == 0u && mip.scale == 2u);
@@ -154,16 +155,54 @@ static int mipMapping() {
   CHECK(D3D11DownscaleMapMip(drop, 11u, &mip) && mip.mip == 10u && mip.scale == 1u);
   CHECK(!D3D11DownscaleMapMip(drop, 12u, &mip));
 
+  // Two mips dropped: mip 0 at a quarter, mip 1 at half, mip 2 is mip 0.
+  drop.dropped = 2u;
+  CHECK(D3D11DownscaleMapMip(drop, 0u, &mip) && mip.mip == 0u && mip.scale == 4u);
+  CHECK(D3D11DownscaleMapMip(drop, 1u, &mip) && mip.mip == 0u && mip.scale == 2u);
+  CHECK(D3D11DownscaleMapMip(drop, 2u, &mip) && mip.mip == 0u && mip.scale == 1u);
+  CHECK(D3D11DownscaleMapMip(drop, 11u, &mip) && mip.mip == 9u && mip.scale == 1u);
+  CHECK(!D3D11DownscaleMapMip(drop, 12u, &mip));
+
   D3D11DownscaleState box;
   box.mode = D3D11DownscaleMode::Box2x2;
   box.width = 1024u;
   box.height = 1024u;
   box.mipLevels = 1u;
+  box.dropped = 1u;
   CHECK(D3D11DownscaleMapMip(box, 0u, &mip) && mip.mip == 0u && mip.scale == 2u);
   CHECK(!D3D11DownscaleMapMip(box, 1u, &mip));
+  box.dropped = 2u;
+  CHECK(D3D11DownscaleMapMip(box, 0u, &mip) && mip.mip == 0u && mip.scale == 4u);
 
   D3D11DownscaleState none;
   CHECK(D3D11DownscaleMapMip(none, 7u, &mip) && mip.mip == 7u && mip.scale == 1u);
+  return 0;
+}
+
+static int dropCount() {
+  auto count = [] (uint32_t w, uint32_t h, uint32_t mips, uint32_t threshold, uint32_t levels) {
+    D3D11DownscaleTextureInfo info = staticTexture(mips, FormatR8G8B8A8Unorm);
+    info.width = w;
+    info.height = h;
+    return D3D11DownscaleDropCount(info, threshold, levels);
+  };
+
+  // One level as before, whatever the size.
+  CHECK(count(4096u, 4096u, 13u, 512u, 1u) == 1u);
+  // More while the sides left are at least the threshold.
+  CHECK(count(1024u, 1024u, 11u, 512u, 2u) == 2u);
+  CHECK(count(2048u, 2048u, 12u, 512u, 2u) == 2u);
+  CHECK(count(2048u, 2048u, 12u, 512u, 4u) == 3u);
+  CHECK(count(512u, 512u, 10u, 512u, 2u) == 1u);
+  CHECK(count(1024u, 512u, 11u, 512u, 2u) == 1u);
+  CHECK(count(1024u, 1024u, 11u, 1024u, 2u) == 1u);
+  // Never past the last mip, never an odd side.
+  CHECK(count(2048u, 2048u, 2u, 512u, 4u) == 1u);
+  CHECK(count(2048u, 2048u, 3u, 512u, 4u) == 2u);
+  CHECK(count(1028u, 1028u, 11u, 256u, 4u) == 2u);
+  // A single mip, box filtered: no mip limit.
+  CHECK(count(2048u, 2048u, 1u, 512u, 2u) == 2u);
+  CHECK(count(1024u, 1024u, 1u, 1024u, 2u) == 1u);
   return 0;
 }
 
@@ -214,7 +253,7 @@ static int bytes() {
 }
 
 int main() {
-  int failed = selection() || boxFilter() || srgb() || mipMapping() || regions() || bytes();
+  int failed = selection() || boxFilter() || srgb() || mipMapping() || dropCount() || regions() || bytes();
   if (!failed)
     std::printf("dxvk downscale: selection, box filter, sRGB, mips, regions and sizes as expected\n");
   return failed;
