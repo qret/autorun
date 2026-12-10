@@ -29,7 +29,7 @@ Applied by horizon-wine/tools/build-dxvk.sh on v3.1.1 (b1a1c99a); the
 build logs its version as v3.1.1-autorun.
 
 diff --git a/src/d3d11/d3d11_context.cpp b/src/d3d11/d3d11_context.cpp
-index 487bcf58..0c0f1081 100644
+index 487bcf58..0e750e9b 100644
 --- a/src/d3d11/d3d11_context.cpp
 +++ b/src/d3d11/d3d11_context.cpp
 @@ -1,4 +1,7 @@
@@ -111,29 +111,30 @@ index 487bcf58..0c0f1081 100644
    template<typename ContextType>
    D3D11CommonContext<ContextType>::D3D11CommonContext(
            D3D11Device*            pParent,
-@@ -314,6 +381,21 @@ namespace dxvk {
+@@ -314,6 +381,22 @@ namespace dxvk {
        auto dstTexture = GetCommonTexture(pDstResource);
        auto srcTexture = GetCommonTexture(pSrcResource);
  
 +      if (unlikely(dstTexture->IsDownscaled() || srcTexture->IsDownscaled())) {
-+        bool handled = CopyDownscaledSubresource(dstTexture, DstSubresource, DstX, DstY, DstZ,
++        auto copy = CopyDownscaledSubresource(dstTexture, DstSubresource, DstX, DstY, DstZ,
 +          srcTexture, SrcSubresource, pSrcBox);
 +
-+        if (!handled) {
++        if (copy == D3D11DownscaledCopy::Dropped) {
 +          LogDroppedDownscaledWrite(DownscaledWrite::CopyRegion, str::format("CopySubresourceRegion to ",
 +            DownscaleStateString(dstTexture->GetDownscale()), " subresource ", DstSubresource,
 +            " at (", DstX, ",", DstY, ",", DstZ, ") from ", DownscaleStateString(srcTexture->GetDownscale()),
 +            " subresource ", SrcSubresource, " box ", BoxString(pSrcBox)));
 +        }
 +
-+        DxvkAutorunStats::textureWrite(handled);
++        if (copy != D3D11DownscaledCopy::Ignored)
++          DxvkAutorunStats::textureWrite(copy == D3D11DownscaledCopy::Copied);
 +        return;
 +      }
 +
        if (DstSubresource >= dstTexture->CountSubresources()
         || SrcSubresource >= srcTexture->CountSubresources())
          return;
-@@ -377,6 +459,11 @@ namespace dxvk {
+@@ -377,6 +460,11 @@ namespace dxvk {
        auto dstTexture = GetCommonTexture(pDstResource);
        auto srcTexture = GetCommonTexture(pSrcResource);
  
@@ -145,12 +146,12 @@ index 487bcf58..0c0f1081 100644
        auto dstDesc = dstTexture->Desc();
        auto srcDesc = srcTexture->Desc();
  
-@@ -4456,6 +4543,173 @@ namespace dxvk {
+@@ -4456,6 +4544,197 @@ namespace dxvk {
    }
  
  
 +  template<typename ContextType>
-+  bool D3D11CommonContext<ContextType>::CopyDownscaledSubresource(
++  D3D11DownscaledCopy D3D11CommonContext<ContextType>::CopyDownscaledSubresource(
 +          D3D11CommonTexture*               pDstTexture,
 +          UINT                              DstSubresource,
 +          UINT                              DstX,
@@ -159,16 +160,15 @@ index 487bcf58..0c0f1081 100644
 +          D3D11CommonTexture*               pSrcTexture,
 +          UINT                              SrcSubresource,
 +    const D3D11_BOX*                        pSrcBox) {
-+    // Both sides in the application's terms first, then each scaled
-+    // to the texture that exists. Texels only match if both sides are
-+    // at the same scale: a full-size mip and a halved one cannot be
-+    // copied into each other without filtering on the GPU.
++    // Both sides in the application's terms first. What D3D11 skips
++    // without a word is skipped here as well and is no dropped write:
++    // a subresource that does not exist, a region starting past either
++    // texture. A region reaching past them is cut off, as CopyImage does.
 +    D3D11DownscaleMip dstMip, srcMip;
 +
 +    if (!MapDownscaledSubresource(pDstTexture, DstSubresource, &dstMip)
-+     || !MapDownscaledSubresource(pSrcTexture, SrcSubresource, &srcMip)
-+     || dstMip.scale != srcMip.scale)
-+      return false;
++     || !MapDownscaledSubresource(pSrcTexture, SrcSubresource, &srcMip))
++      return D3D11DownscaledCopy::Ignored;
 +
 +    VkExtent3D srcAppExtent = AppSubresourceExtent(pSrcTexture, SrcSubresource);
 +    VkExtent3D dstAppExtent = AppSubresourceExtent(pDstTexture, DstSubresource);
@@ -178,14 +178,21 @@ index 487bcf58..0c0f1081 100644
 +
 +    if (pSrcBox) {
 +      sx0 = pSrcBox->left;  sy0 = pSrcBox->top;    sz0 = pSrcBox->front;
-+      sx1 = pSrcBox->right; sy1 = pSrcBox->bottom; sz1 = pSrcBox->back;
++      sx1 = std::min(pSrcBox->right,  sx1);
++      sy1 = std::min(pSrcBox->bottom, sy1);
++      sz1 = std::min(pSrcBox->back,   sz1);
 +    }
 +
 +    if (sx0 >= sx1 || sy0 >= sy1 || sz0 >= sz1
-+     || DstX >= dstAppExtent.width || DstY >= dstAppExtent.height)
-+      return false;
++     || DstX >= dstAppExtent.width || DstY >= dstAppExtent.height || DstZ >= dstAppExtent.depth)
++      return D3D11DownscaledCopy::Ignored;
 +
-+    // What reaches past the destination is cut off, as D3D11 does.
++    // Texels only match if both sides are at the same scale: a
++    // full-size mip and a halved one cannot be copied into each
++    // other without filtering on the GPU.
++    if (dstMip.scale != srcMip.scale)
++      return D3D11DownscaledCopy::Dropped;
++
 +    uint32_t dx0 = DstX, dy0 = DstY;
 +    uint32_t dx1 = std::min(DstX + (sx1 - sx0), dstAppExtent.width);
 +    uint32_t dy1 = std::min(DstY + (sy1 - sy0), dstAppExtent.height);
@@ -205,13 +212,13 @@ index 487bcf58..0c0f1081 100644
 +          srcExtent.width, srcExtent.height, &sx0, &sy0, &sx1, &sy1)
 +     || !D3D11DownscaleRegion(dstMip.scale, dstFormatInfo->blockSize.width, dstFormatInfo->blockSize.height,
 +          dstExtent.width, dstExtent.height, &dx0, &dy0, &dx1, &dy1))
-+      return false;
++      return D3D11DownscaledCopy::Dropped;
 +
 +    CopyImage(
 +      pDstTexture, &dstLayers, VkOffset3D { int32_t(dx0), int32_t(dy0), int32_t(DstZ) },
 +      pSrcTexture, &srcLayers, VkOffset3D { int32_t(sx0), int32_t(sy0), int32_t(sz0) },
 +      VkExtent3D { sx1 - sx0, sy1 - sy0, sz1 - sz0 });
-+    return true;
++    return D3D11DownscaledCopy::Copied;
 +  }
 +
 +
@@ -219,16 +226,25 @@ index 487bcf58..0c0f1081 100644
 +  void D3D11CommonContext<ContextType>::CopyDownscaledResource(
 +          D3D11CommonTexture*               pDstTexture,
 +          D3D11CommonTexture*               pSrcTexture) {
-+    // D3D11 copies whole resources of the same description; compare
-+    // the descriptions the application gave, then copy mip by mip.
++    // D3D11 copies whole resources of the same description and nothing
++    // otherwise; compare the descriptions the application gave, and
++    // skip, as D3D11 does, without counting or logging.
 +    auto appMips = [] (D3D11CommonTexture* pTexture) {
 +      return pTexture->IsDownscaled() ? pTexture->GetDownscale().mipLevels : pTexture->Desc()->MipLevels;
 +    };
 +
 +    uint32_t mips = appMips(pDstTexture);
-+    bool handled = mips == appMips(pSrcTexture)
-+      && pDstTexture->Desc()->ArraySize == 1u
-+      && pSrcTexture->Desc()->ArraySize == 1u;
++    VkExtent3D dstAppExtent = AppSubresourceExtent(pDstTexture, 0u);
++    VkExtent3D srcAppExtent = AppSubresourceExtent(pSrcTexture, 0u);
++
++    if (mips != appMips(pSrcTexture)
++     || pDstTexture->Desc()->ArraySize != pSrcTexture->Desc()->ArraySize
++     || dstAppExtent.width != srcAppExtent.width
++     || dstAppExtent.height != srcAppExtent.height)
++      return;
++
++    // The same description: one side downscaled, so one layer each.
++    bool handled = true;
 +
 +    for (uint32_t i = 0; handled && i < mips; i++) {
 +      // A dropped mip 0 lives on only as the smaller mip 1, which the
@@ -237,14 +253,14 @@ index 487bcf58..0c0f1081 100644
 +       && !pSrcTexture->IsDownscaled())
 +        continue;
 +
-+      handled = CopyDownscaledSubresource(pDstTexture, i, 0, 0, 0, pSrcTexture, i, nullptr);
++      handled = CopyDownscaledSubresource(pDstTexture, i, 0, 0, 0, pSrcTexture, i, nullptr)
++             != D3D11DownscaledCopy::Dropped;
 +    }
 +
 +    if (!handled) {
 +      LogDroppedDownscaledWrite(DownscaledWrite::CopyResource, str::format("CopyResource to ",
-+        DownscaleStateString(pDstTexture->GetDownscale()), " (", pDstTexture->Desc()->ArraySize, " layers, ",
-+        appMips(pDstTexture), " mips) from ", DownscaleStateString(pSrcTexture->GetDownscale()),
-+        " (", pSrcTexture->Desc()->ArraySize, " layers, ", appMips(pSrcTexture), " mips)"));
++        DownscaleStateString(pDstTexture->GetDownscale()), " (", mips, " mips) from ",
++        DownscaleStateString(pSrcTexture->GetDownscale()), " (", appMips(pSrcTexture), " mips)"));
 +    }
 +
 +    DxvkAutorunStats::textureWrite(handled);
@@ -271,15 +287,25 @@ index 487bcf58..0c0f1081 100644
 +    auto format = pDstTexture->Desc()->Format;
 +    auto formatInfo = lookupFormatInfo(pDstTexture->GetPackedFormat());
 +
++    // A subresource that does not exist or a box reaching past it:
++    // D3D11 writes nothing, and neither is a dropped write.
 +    D3D11DownscaleMip mip;
-+    bool handled = pSrcData && D3D11DownscaleMapMip(state, DstSubresource, &mip);
 +
-+    if (handled && mip.scale == 1u) {
++    if (!pSrcData || !D3D11DownscaleMapMip(state, DstSubresource, &mip))
++      return;
++
++    VkExtent3D appExtent = AppSubresourceExtent(pDstTexture, DstSubresource);
++
++    if (pDstBox && (pDstBox->right > appExtent.width || pDstBox->bottom > appExtent.height || pDstBox->back > 1u))
++      return;
++
++    bool handled = true;
++
++    if (mip.scale == 1u) {
 +      // A mip that kept its size: only its index changed.
 +      context->UpdateTexture(pDstTexture, mip.mip, pDstBox, pSrcData, SrcRowPitch, SrcDepthPitch);
-+    } else if (handled) {
++    } else {
 +      // Texels of a halved mip: filter them as the texture was.
-+      VkExtent3D appExtent = AppSubresourceExtent(pDstTexture, DstSubresource);
 +      VkExtent3D extent = pDstTexture->MipLevelExtent(mip.mip);
 +
 +      uint32_t x0 = 0u, y0 = 0u, x1 = appExtent.width, y1 = appExtent.height;
@@ -290,7 +316,6 @@ index 487bcf58..0c0f1081 100644
 +      }
 +
 +      handled = D3D11DownscaleFilterable(uint32_t(format))
-+        && x1 <= appExtent.width && y1 <= appExtent.height
 +        && D3D11DownscaleRegion(2u, formatInfo->blockSize.width, formatInfo->blockSize.height,
 +             extent.width, extent.height, &x0, &y0, &x1, &y1);
 +
@@ -319,7 +344,7 @@ index 487bcf58..0c0f1081 100644
    template<typename ContextType>
    void D3D11CommonContext<ContextType>::CopyTiledResourceData(
            ID3D11Resource*                   pResource,
-@@ -5822,6 +6076,12 @@ namespace dxvk {
+@@ -5822,6 +6101,12 @@ namespace dxvk {
      } else {
        D3D11CommonTexture* textureResource = GetCommonTexture(pDstResource);
  
@@ -333,14 +358,14 @@ index 487bcf58..0c0f1081 100644
          DstSubresource, pDstBox, pSrcData, SrcRowPitch, SrcDepthPitch);
      }
 diff --git a/src/d3d11/d3d11_context.h b/src/d3d11/d3d11_context.h
-index 666ae132..6002af24 100644
+index 666ae132..c14c8e6b 100644
 --- a/src/d3d11/d3d11_context.h
 +++ b/src/d3d11/d3d11_context.h
 @@ -958,6 +958,28 @@ namespace dxvk {
              VkOffset3D                        SrcOffset,
              VkExtent3D                        SrcExtent);
  
-+    bool CopyDownscaledSubresource(
++    D3D11DownscaledCopy CopyDownscaledSubresource(
 +            D3D11CommonTexture*               pDstTexture,
 +            UINT                              DstSubresource,
 +            UINT                              DstX,
@@ -770,10 +795,10 @@ index 00000000..1f69277f
 +}
 diff --git a/src/d3d11/d3d11_downscale.h b/src/d3d11/d3d11_downscale.h
 new file mode 100644
-index 00000000..78cb89af
+index 00000000..d0140e70
 --- /dev/null
 +++ b/src/d3d11/d3d11_downscale.h
-@@ -0,0 +1,167 @@
+@@ -0,0 +1,176 @@
 +#pragma once
 +
 +#include <cstddef>
@@ -794,6 +819,15 @@ index 00000000..78cb89af
 +    None    = 0, ///< Kept as the application created it
 +    DropMip = 1, ///< Mip 0 dropped, mips 1..n-1 become mips 0..n-2
 +    Box2x2  = 2, ///< Single mip filtered to half its width and height
++  };
++
++  /**
++   * \brief What became of a copy to or from a smaller texture
++   */
++  enum class D3D11DownscaledCopy : uint32_t {
++    Copied  = 0, ///< Done on the smaller texture
++    Ignored = 1, ///< One D3D11 skips anyway: not counted, not logged
++    Dropped = 2, ///< One the smaller texture cannot take: counted, logged
 +  };
 +
 +  namespace d3d11_downscale {
@@ -1038,10 +1072,10 @@ index af2b7b27..d2bd0e54 100644
    'd3d11_fence.cpp',
 diff --git a/src/dxvk/dxvk_autorun_stats.cpp b/src/dxvk/dxvk_autorun_stats.cpp
 new file mode 100644
-index 00000000..59656532
+index 00000000..01025f37
 --- /dev/null
 +++ b/src/dxvk/dxvk_autorun_stats.cpp
-@@ -0,0 +1,94 @@
+@@ -0,0 +1,121 @@
 +#include "dxvk_autorun_stats.h"
 +#include "dxvk_device.h"
 +
@@ -1056,6 +1090,7 @@ index 00000000..59656532
 +  std::atomic<uint64_t> DxvkAutorunStats::s_writesSkipped = { 0u };
 +  std::atomic<uint64_t> DxvkAutorunStats::s_nextReport    = { DxvkAutorunStats::ReportStep };
 +
++  dxvk::mutex DxvkAutorunStats::s_allocatorMutex;
 +  std::atomic<DxvkMemoryAllocator*> DxvkAutorunStats::s_allocator = { nullptr };
 +
 +  namespace {
@@ -1110,10 +1145,23 @@ index 00000000..59656532
 +
 +    if (memory) {
 +      memoryPart = *memory;
-+    } else if (auto allocator = s_allocator.load()) {
-+      // At exit another thread may have been stopped holding the
-+      // allocator's lock: then the line goes without its numbers.
-+      memoryPart = allocator->getAutorunSummary(std::string(reason) != "exit");
++    } else {
++      // The allocator is asked under the lock that its destructor
++      // takes to clear it, so it cannot go away in between. At exit
++      // another thread may have been stopped holding either lock:
++      // then the line goes without the allocator's numbers.
++      bool wait = std::string(reason) != "exit";
++      std::unique_lock<dxvk::mutex> lock(s_allocatorMutex, std::defer_lock);
++
++      if (wait)
++        lock.lock();
++      else
++        lock.try_lock();
++
++      auto allocator = lock.owns_lock() ? s_allocator.load() : nullptr;
++
++      if (allocator)
++        memoryPart = allocator->getAutorunSummary(wait);
 +    }
 +
 +    if (memoryPart.empty())
@@ -1127,26 +1175,41 @@ index 00000000..59656532
 +
 +  void DxvkAutorunStats::setAllocator(DxvkMemoryAllocator* allocator) {
 +    RegisterExitReport();
++
++    std::lock_guard<dxvk::mutex> lock(s_allocatorMutex);
 +    s_allocator.store(allocator);
 +  }
 +
 +
++  void DxvkAutorunStats::claimAllocator(DxvkMemoryAllocator* allocator) {
++    if (s_allocator.load() || !s_allocatorMutex.try_lock())
++      return;
++
++    DxvkMemoryAllocator* expected = nullptr;
++    s_allocator.compare_exchange_strong(expected, allocator);
++    s_allocatorMutex.unlock();
++  }
++
++
 +  void DxvkAutorunStats::clearAllocator(DxvkMemoryAllocator* allocator) {
++    std::lock_guard<dxvk::mutex> lock(s_allocatorMutex);
 +    s_allocator.compare_exchange_strong(allocator, nullptr);
 +  }
 +
 +}
 diff --git a/src/dxvk/dxvk_autorun_stats.h b/src/dxvk/dxvk_autorun_stats.h
 new file mode 100644
-index 00000000..8d092d7b
+index 00000000..98cfcbce
 --- /dev/null
 +++ b/src/dxvk/dxvk_autorun_stats.h
-@@ -0,0 +1,78 @@
+@@ -0,0 +1,92 @@
 +#pragma once
 +
 +#include <atomic>
 +#include <cstdint>
 +#include <string>
++
++#include "../util/thread.h"
 +
 +namespace dxvk {
 +
@@ -1197,6 +1260,15 @@ index 00000000..8d092d7b
 +    static void setAllocator(DxvkMemoryAllocator* allocator);
 +
 +    /**
++     * \brief Makes an allocator the one reported if none is
++     *
++     * For a caller that holds the allocator's own lock: \c log takes
++     * that lock while it holds this one, so this one is only tried.
++     * \param [in] allocator The allocator
++     */
++    static void claimAllocator(DxvkMemoryAllocator* allocator);
++
++    /**
 +     * \brief Forgets an allocator that goes away
 +     * \param [in] allocator The allocator, if it is the registered one
 +     */
@@ -1215,13 +1287,16 @@ index 00000000..8d092d7b
 +    static std::atomic<uint64_t> s_writesSkipped;
 +    static std::atomic<uint64_t> s_nextReport;
 +
++    /// Held while the allocator is read and asked for its numbers,
++    /// so that it is not destroyed in between
++    static dxvk::mutex s_allocatorMutex;
 +    static std::atomic<DxvkMemoryAllocator*> s_allocator;
 +
 +  };
 +
 +}
 diff --git a/src/dxvk/dxvk_memory.cpp b/src/dxvk/dxvk_memory.cpp
-index fc18044d..3ff64485 100644
+index fc18044d..ec57af5d 100644
 --- a/src/dxvk/dxvk_memory.cpp
 +++ b/src/dxvk/dxvk_memory.cpp
 @@ -4,6 +4,7 @@
@@ -1232,7 +1307,18 @@ index fc18044d..3ff64485 100644
  #include "dxvk_device.h"
  #include "dxvk_memory.h"
  #include "dxvk_sparse.h"
-@@ -745,6 +746,20 @@ namespace dxvk {
+@@ -308,7 +309,10 @@ namespace dxvk {
+ 
+     if (unlikely(m_flags.test(DxvkAllocationFlag::OwnsMemory))) {
+       auto vk = m_allocator->device()->vkd();
++
++      auto start = high_resolution_clock::now();
+       vk->vkFreeMemory(vk->device(), m_memory, nullptr);
++      m_allocator->countAutorunFree(start);
+ 
+       if (unlikely(m_sparsePageTable))
+         delete m_sparsePageTable;
+@@ -745,6 +749,21 @@ namespace dxvk {
      m_memTypeCount = memInfo.memoryTypeCount;
      m_memHeapCount = memInfo.memoryHeapCount;
  
@@ -1249,11 +1335,12 @@ index fc18044d..3ff64485 100644
 +    }
 +
 +    m_nextMemoryReport = DxvkAutorunStats::ReportStep;
++    DxvkAutorunStats::setAllocator(this);
 +
      for (uint32_t i = 0; i < m_memHeapCount; i++) {
        auto& heap = m_memHeaps[i];
  
-@@ -766,6 +781,11 @@ namespace dxvk {
+@@ -766,6 +785,11 @@ namespace dxvk {
        type.devicePool.maxChunkSize = determineMaxChunkSize(type, false);
        type.mappedPool.maxChunkSize = determineMaxChunkSize(type, true);
  
@@ -1265,19 +1352,20 @@ index fc18044d..3ff64485 100644
        // Uncached system memory is going to be used for large temporary allocations
        // during resource creation. Account for that by always using full-sized chunks.
        if ((type.properties.propertyFlags & VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT)
-@@ -787,6 +807,11 @@ namespace dxvk {
+@@ -787,6 +811,12 @@ namespace dxvk {
    DxvkMemoryAllocator::~DxvkMemoryAllocator() {
      auto vk = m_device->vkd();
  
-+    // What the device held at its end, for Autorun's log
-+    std::string summary = getAutorunSummaryLocked();
++    // What the device held at its end, for Autorun's log. Cleared
++    // first: once that returns, no log line is asking this allocator.
 +    DxvkAutorunStats::clearAllocator(this);
++    std::string summary = getAutorunSummaryLocked();
 +    DxvkAutorunStats::log("device destroyed", &summary);
 +
      // Free all resources that are still queued up for relocation
      // before destroying any allocator structures
      m_relocations.clear();
-@@ -876,6 +901,11 @@ namespace dxvk {
+@@ -876,6 +906,11 @@ namespace dxvk {
            maxChunkSize = std::min(maxChunkSize, type.heap->properties.size / MinAllocationsPerHeap);
            maxChunkSize = std::max(maxChunkSize, selectedPool.maxChunkSize);
  
@@ -1289,7 +1377,20 @@ index fc18044d..3ff64485 100644
            // Unlike on system memory heaps, we want to try and fit in multiple
            // allocations into one chunk because these tend to get discarded often.
            minResourcesPerChunk = std::clamp(uint32_t(maxChunkSize / size), 1u, 3u);
-@@ -1453,6 +1483,10 @@ namespace dxvk {
+@@ -1394,10 +1429,10 @@ namespace dxvk {
+     DxvkDeviceMemory result = { };
+     result.size = size;
+ 
+-    if (vk->vkAllocateMemory(vk->device(), &memoryInfo, nullptr, &result.memory)) {
++    if (allocateAutorunTimed(memoryInfo, &result.memory)) {
+       freeEmptyChunksInHeap(*type.heap, VkDeviceSize(-1), high_resolution_clock::time_point());
+ 
+-      if (vk->vkAllocateMemory(vk->device(), &memoryInfo, nullptr, &result.memory))
++      if (allocateAutorunTimed(memoryInfo, &result.memory))
+         return DxvkDeviceMemory();
+     }
+ 
+@@ -1453,6 +1488,10 @@ namespace dxvk {
        assignMemoryDebugName(result, type);
  
      type.stats.memoryAllocated += size;
@@ -1300,8 +1401,14 @@ index fc18044d..3ff64485 100644
      return result;
    }
  
-@@ -1629,6 +1663,9 @@ namespace dxvk {
+@@ -1626,9 +1665,15 @@ namespace dxvk {
+           DxvkDeviceMemory      memory) {
+     auto vk = m_device->vkd();
+     vk->vkDestroyBuffer(vk->device(), memory.buffer, nullptr);
++
++    auto start = high_resolution_clock::now();
      vk->vkFreeMemory(vk->device(), memory.memory, nullptr);
++    countAutorunFree(start);
  
      type.stats.memoryAllocated -= memory.size;
 +
@@ -1310,7 +1417,7 @@ index fc18044d..3ff64485 100644
    }
  
  
-@@ -1658,6 +1695,9 @@ namespace dxvk {
+@@ -1658,6 +1703,9 @@ namespace dxvk {
          if (unlikely(allocation->m_flags.test(DxvkAllocationFlag::OwnsMemory))) {
            // We free the actual allocation later, just update stats here.
            allocation->m_type->stats.memoryAllocated -= allocation->m_size;
@@ -1320,7 +1427,7 @@ index fc18044d..3ff64485 100644
          } else {
            DxvkMemoryPool& pool = allocation->m_mapPtr
              ? allocation->m_type->mappedPool
-@@ -2250,6 +2290,88 @@ namespace dxvk {
+@@ -2250,6 +2298,128 @@ namespace dxvk {
    }
  
  
@@ -1382,14 +1489,54 @@ index fc18044d..3ff64485 100644
 +    else
 +      str << "default";
 +
++    // What chunks of that size cost: the driver calls and their time.
++    str << std::fixed << std::setprecision(1)
++        << "; vkAllocateMemory " << m_allocateCalls.load() << " calls, "
++        << double(m_allocateNs.load()) / 1.0e6 << " ms, longest "
++        << double(m_allocateLongestNs.load()) / 1.0e6 << " ms"
++        << "; vkFreeMemory " << m_freeCalls.load() << " calls, "
++        << double(m_freeNs.load()) / 1.0e6 << " ms";
++
 +    return str.str();
++  }
++
++
++  VkResult DxvkMemoryAllocator::allocateAutorunTimed(
++    const VkMemoryAllocateInfo&   info,
++          VkDeviceMemory*         memory) {
++    auto vk = m_device->vkd();
++
++    auto start = high_resolution_clock::now();
++    VkResult vr = vk->vkAllocateMemory(vk->device(), &info, nullptr, memory);
++    uint64_t ns = std::chrono::duration_cast<std::chrono::nanoseconds>(
++      high_resolution_clock::now() - start).count();
++
++    m_allocateCalls += 1u;
++    m_allocateNs += ns;
++
++    uint64_t longest = m_allocateLongestNs.load();
++
++    while (ns > longest && !m_allocateLongestNs.compare_exchange_weak(longest, ns))
++      continue;
++
++    return vr;
++  }
++
++
++  void DxvkMemoryAllocator::countAutorunFree(high_resolution_clock::time_point start) {
++    uint64_t ns = std::chrono::duration_cast<std::chrono::nanoseconds>(
++      high_resolution_clock::now() - start).count();
++
++    m_freeCalls += 1u;
++    m_freeNs += ns;
 +  }
 +
 +
 +  void DxvkMemoryAllocator::reportAutorunMemory() {
 +    // Called with the lock held, each time device memory is allocated:
-+    // the line once more for every ReportStep taken in all.
-+    DxvkAutorunStats::setAllocator(this);
++    // the line once more for every ReportStep taken in all. The lock
++    // is held, so this allocator is only offered, never waited for.
++    DxvkAutorunStats::claimAllocator(this);
 +
 +    VkDeviceSize allocated = 0u;
 +
@@ -1410,10 +1557,10 @@ index fc18044d..3ff64485 100644
      DxvkSharedAllocationCacheStats result = { };
  
 diff --git a/src/dxvk/dxvk_memory.h b/src/dxvk/dxvk_memory.h
-index a8e4486f..de8b6442 100644
+index a8e4486f..e20081d9 100644
 --- a/src/dxvk/dxvk_memory.h
 +++ b/src/dxvk/dxvk_memory.h
-@@ -1278,6 +1278,18 @@ namespace dxvk {
+@@ -1278,6 +1278,24 @@ namespace dxvk {
       */
      void getAllocationStats(DxvkMemoryAllocationStats& stats);
  
@@ -1429,10 +1576,16 @@ index a8e4486f..de8b6442 100644
 +     */
 +    std::string getAutorunSummary(bool wait);
 +
++    /**
++     * \brief Counts a vkFreeMemory call for Autorun's log line
++     * \param [in] start When the call began
++     */
++    void countAutorunFree(high_resolution_clock::time_point start);
++
      /**
       * \brief Queries shared cache stats
       *
-@@ -1389,6 +1401,15 @@ namespace dxvk {
+@@ -1389,6 +1407,23 @@ namespace dxvk {
  
      uint64_t            m_nextCookie = 0u;
  
@@ -1445,16 +1598,28 @@ index a8e4486f..de8b6442 100644
 +    std::array<VkDeviceSize, VK_MAX_MEMORY_TYPES> m_largestMemory = { };
 +    VkDeviceSize        m_nextMemoryReport = 0u;
 +
++    /// vkAllocateMemory and vkFreeMemory calls and their time in
++    /// nanoseconds, for the log; frees also come without the lock
++    std::atomic<uint64_t> m_allocateCalls     = { 0u };
++    std::atomic<uint64_t> m_allocateNs        = { 0u };
++    std::atomic<uint64_t> m_allocateLongestNs = { 0u };
++    std::atomic<uint64_t> m_freeCalls         = { 0u };
++    std::atomic<uint64_t> m_freeNs            = { 0u };
++
      alignas(CACHE_LINE_SIZE)
      high_resolution_clock::time_point m_taskDeadline = { };
      std::array<DxvkMemoryStats, VK_MAX_MEMORY_HEAPS> m_adapterHeapStats = { };
-@@ -1500,6 +1521,10 @@ namespace dxvk {
+@@ -1500,6 +1535,14 @@ namespace dxvk {
  
      void logMemoryStats() const;
  
 +    std::string getAutorunSummaryLocked() const;
 +
 +    void reportAutorunMemory();
++
++    VkResult allocateAutorunTimed(
++      const VkMemoryAllocateInfo&   info,
++            VkDeviceMemory*         memory);
 +
      uint32_t getMemoryTypeMask(
              VkMemoryPropertyFlags properties) const;

@@ -95,11 +95,24 @@ def patch_checks(text):
     context = added(text, 'src/d3d11/d3d11_context.cpp')
     assert 'if (unlikely(textureResource->IsDownscaled())) {\n        UpdateDownscaledTexture(' in context
     assert 'if (unlikely(dstTexture->IsDownscaled() || srcTexture->IsDownscaled())) {\n' \
-           '        bool handled = CopyDownscaledSubresource(' in context
+           '        auto copy = CopyDownscaledSubresource(' in context
     assert 'if (unlikely(dstTexture->IsDownscaled() || srcTexture->IsDownscaled())) {\n' \
            '        CopyDownscaledResource(dstTexture, srcTexture);' in context
-    assert context.count('DxvkAutorunStats::textureWrite(handled);') == 3
-    assert '     || dstMip.scale != srcMip.scale)\n      return false;' in context
+    assert context.count('DxvkAutorunStats::textureWrite(handled);') == 2
+    # What D3D11 skips anyway (no such subresource, a region starting past
+    # a texture, a box past it, resources of other descriptions) is neither
+    # counted nor logged; a region reaching past the source is cut off.
+    assert '        if (copy != D3D11DownscaledCopy::Ignored)\n' \
+           '          DxvkAutorunStats::textureWrite(copy == D3D11DownscaledCopy::Copied);' in context
+    assert context.count('return D3D11DownscaledCopy::Ignored;') == 2
+    assert '     || DstX >= dstAppExtent.width || DstY >= dstAppExtent.height || DstZ >= dstAppExtent.depth)\n' \
+           '      return D3D11DownscaledCopy::Ignored;' in context
+    assert '      sx1 = std::min(pSrcBox->right,  sx1);' in context
+    assert '    if (dstMip.scale != srcMip.scale)\n      return D3D11DownscaledCopy::Dropped;' in context
+    assert '     || dstAppExtent.height != srcAppExtent.height)\n      return;\n' in context
+    assert '    if (!pSrcData || !D3D11DownscaleMapMip(state, DstSubresource, &mip))\n      return;' in context
+    assert '    if (pDstBox && (pDstBox->right > appExtent.width || pDstBox->bottom > appExtent.height || pDstBox->back > 1u))\n' \
+           '      return;' in context
     assert 'D3D11DownscaleBox2x2(pSrcData, SrcRowPitch, data.data(), pitch, w, h,' in context
     assert 'if (!s_downscaledWriteLogged[uint32_t(Kind)].exchange(true))' in context
     # The allocator: the limit a power of two from the smallest chunk, on
@@ -119,10 +132,30 @@ def patch_checks(text):
         memory.count('m_memoryObjects[allocation->m_type->index] -= 1u;') == 2
     assert '    if (allocated < m_nextMemoryReport)\n      return;' in memory
     assert 'DxvkAutorunStats::log("device destroyed", &summary);' in memory
+    # The allocator log lines ask is never destroyed under them: set where
+    # no lock is held, only offered (try_lock) under the allocator's lock,
+    # cleared before the destructor's own summary.
+    assert '    m_nextMemoryReport = DxvkAutorunStats::ReportStep;\n    DxvkAutorunStats::setAllocator(this);' in memory
+    assert '    DxvkAutorunStats::claimAllocator(this);\n' in memory and 'DxvkAutorunStats::setAllocator(this);' not in \
+        memory.split('void DxvkMemoryAllocator::reportAutorunMemory()', 1)[1]
+    assert '    DxvkAutorunStats::clearAllocator(this);\n    std::string summary = getAutorunSummaryLocked();\n' in memory
+    # The driver calls: every vkAllocateMemory timed, the longest kept,
+    # both vkFreeMemory paths counted.
+    assert memory.count('if (allocateAutorunTimed(memoryInfo, &result.memory))') == 2
+    assert memory.count('vk->vkAllocateMemory(') == 1
+    assert '    while (ns > longest && !m_allocateLongestNs.compare_exchange_weak(longest, ns))' in memory
+    assert '    countAutorunFree(start);\n' in memory and '      m_allocator->countAutorunFree(start);\n' in memory
+    assert '<< "; vkAllocateMemory " << m_allocateCalls.load() << " calls, "' in memory
+    assert '<< "; vkFreeMemory " << m_freeCalls.load() << " calls, "' in memory
     stats = files['src/dxvk/dxvk_autorun_stats.cpp']
     assert 'constexpr static uint64_t ReportStep = 64ull << 20;' in files['src/dxvk/dxvk_autorun_stats.h']
     assert 'DxvkAutorunStats::log("exit", nullptr);' in stats
-    assert 'allocator->getAutorunSummary(std::string(reason) != "exit")' in stats
+    assert '      bool wait = std::string(reason) != "exit";\n' in stats
+    assert '      if (wait)\n        lock.lock();\n      else\n        lock.try_lock();\n' in stats
+    assert '      auto allocator = lock.owns_lock() ? s_allocator.load() : nullptr;\n' in stats
+    assert '        memoryPart = allocator->getAutorunSummary(wait);' in stats
+    assert stats.count('    std::lock_guard<dxvk::mutex> lock(s_allocatorMutex);\n') == 2
+    assert '    if (s_allocator.load() || !s_allocatorMutex.try_lock())\n      return;' in stats
     assert 'if (s_nextReport.compare_exchange_weak(next, (saved / ReportStep + 1u) * ReportStep)) {' in stats
     return files
 
@@ -181,7 +214,26 @@ patch_mutants = {
                                '      m_initializer->InitTexture(texture->GetCommonTexture(), pInitialData);'),
     'views not shifted': ('              *mostDetailed -= 1u;\n', ''),
     'updates not translated': ('        UpdateDownscaledTexture(textureResource,', '        context->UpdateTexture(textureResource,'),
-    'copies of other scale': ('     || dstMip.scale != srcMip.scale)\n      return false;', '     )\n      return false;'),
+    'copies of other scale': ('    if (dstMip.scale != srcMip.scale)\n      return D3D11DownscaledCopy::Dropped;', ''),
+    'ignored copies counted': ('        if (copy != D3D11DownscaledCopy::Ignored)\n', ''),
+    'region past the destination dropped': (
+        '|| DstZ >= dstAppExtent.depth)\n      return D3D11DownscaledCopy::Ignored;',
+        '|| DstZ >= dstAppExtent.depth)\n      return D3D11DownscaledCopy::Dropped;'),
+    'source box not cut off': ('      sx1 = std::min(pSrcBox->right,  sx1);', '      sx1 = pSrcBox->right;'),
+    'other descriptions logged': ('     || dstAppExtent.height != srcAppExtent.height)\n      return;\n',
+                                  '     || dstAppExtent.height != srcAppExtent.height)\n      { }\n'),
+    'update past the texture logged': (
+        '|| pDstBox->back > 1u))\n      return;', '|| pDstBox->back > 1u))\n      { }'),
+    'allocator set under its own lock': ('    DxvkAutorunStats::claimAllocator(this);\n', '    DxvkAutorunStats::setAllocator(this);\n'),
+    'claim waits for the lock': ('|| !s_allocatorMutex.try_lock())', '|| (s_allocatorMutex.lock(), false))'),
+    'cleared after the summary': ('    DxvkAutorunStats::clearAllocator(this);\n    std::string summary = getAutorunSummaryLocked();\n',
+                                  '    std::string summary = getAutorunSummaryLocked();\n    DxvkAutorunStats::clearAllocator(this);\n'),
+    'allocator asked without the lock': ('      auto allocator = lock.owns_lock() ? s_allocator.load() : nullptr;\n',
+                                         '      auto allocator = s_allocator.load();\n'),
+    'retry not timed': ('      if (allocateAutorunTimed(memoryInfo, &result.memory))',
+                        '      if (vk->vkAllocateMemory(vk->device(), &memoryInfo, nullptr, &result.memory))'),
+    'longest not kept': ('    while (ns > longest && !m_allocateLongestNs.compare_exchange_weak(longest, ns))\n      continue;\n', ''),
+    'own memory frees not counted': ('      m_allocator->countAutorunFree(start);', ''),
     'dropped writes logged each time': ('if (!s_downscaledWriteLogged[uint32_t(Kind)].exchange(true))', 'if (true)'),
     'limit not a power of two': ('2u * m_maxChunkSize <= limit', 'm_maxChunkSize <= limit'),
     'host-visible device-local unlimited': ('          if (m_maxChunkSize)\n            maxChunkSize = std::min(maxChunkSize, m_maxChunkSize);', ''),
@@ -189,7 +241,7 @@ patch_mutants = {
     'objects not counted': ('    m_memoryObjects[type.index] += 1u;\n', ''),
     'memory line every allocation': ('    if (allocated < m_nextMemoryReport)\n      return;', ''),
     'no line at exit': ('DxvkAutorunStats::log("exit", nullptr);', ''),
-    'exit waits for the lock': ('allocator->getAutorunSummary(std::string(reason) != "exit")', 'allocator->getAutorunSummary(true)'),
+    'exit waits for the lock': ('      bool wait = std::string(reason) != "exit";\n', '      bool wait = true;\n'),
 }
 for name, (old, new) in patch_mutants.items():
     # The lines are added ones: in the patch each starts with '+'.
