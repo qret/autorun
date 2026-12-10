@@ -908,7 +908,9 @@ static const char *runtime_screen_fit_from = "default";
 /* game-fix=0 in the game's settings, or game-fix-off.txt in its folder: a
  * known game's image is left as its file has it (dlls/ntdll/unix/
  * horizon_game_fix.h, virtual.c: Mewgenics' growth factor counted in
- * integers, not read from an xmm register FEX loses now and then). */
+ * integers, not read from an xmm register FEX loses now and then). game-fix=0
+ * also leaves out a game profile's DXVK and its dxvk.conf lines
+ * (runtime_profile_dxvk). */
 static int runtime_game_fix;
 /* NVK's command buffers and upload streams CPU-cached (nvk-cached-commands in
  * the program's settings, on unless turned off): mesa-switch reads
@@ -2853,13 +2855,20 @@ static int runtime_folder_entries( const char *path )
  * choose, said in the log, but only when it is on the card for the program's
  * machine, else the game keeps its own; the lines go with it, after the
  * launcher's and before the game's own dxvk.conf, which can still turn them
- * off, as later lines win. Returns 0 when the lines do not fit. */
+ * off, as later lines win. game-fix=0 in the game's settings leaves both
+ * out, as it does the fixes in memory. Returns 0 when the lines do not fit. */
 static int runtime_profile_dxvk( const struct game_profile *profile, USHORT machine, char *conf, size_t size )
 {
     char lines[256];
     size_t i;
 
     if (!profile || !profile->dxvk_version) return 1;
+    if (!runtime_game_fix)
+    {
+        log_line( "[PROFILE] %s: game-fix=0 in the game's settings; DXVK %s and its dxvk.conf lines left out, "
+                  "the game's DXVK and settings stay as they are", profile->name, profile->dxvk_version );
+        return 1;
+    }
     if (!dxvk_release_installed( DXVK_SOURCE_OFFICIAL, RUNTIME_DIR, machine, profile->dxvk_version ))
     {
         log_line( "[PROFILE] %s: DXVK %s is not on the card; the game's DXVK and settings stay as they are",

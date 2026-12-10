@@ -115,6 +115,14 @@ def runtime_checks(runtime, launcher, settings):
     # resolved for the options and written to the file DXVK reads.
     fn = runtime.index('static int runtime_profile_dxvk(')
     body = runtime[fn:runtime.index('\n}\n', fn)]
+    # game-fix=0 turns the profile's DXVK off, before anything is taken,
+    # and it is read from the game's settings before the DXVK block.
+    opt_out = body.index('    if (!runtime_game_fix)\n    {\n'
+                         '        log_line( "[PROFILE] %s: game-fix=0 in the game\'s settings; DXVK %s and its dxvk.conf lines left out, "\n'
+                         '                  "the game\'s DXVK and settings stay as they are", profile->name, profile->dxvk_version );\n'
+                         '        return 1;\n    }\n')
+    assert runtime.index('                    runtime_game_fix = strcmp( fix, "0" ) && strcasecmp( fix, "off" );\n') < \
+        runtime.index('                    if (!runtime_profile_dxvk( game_profile_find( target ), machine,\n')
     installed = body.index('    if (!dxvk_release_installed( DXVK_SOURCE_OFFICIAL, RUNTIME_DIR, machine, profile->dxvk_version ))\n'
                            '    {\n        log_line( "[PROFILE] %s: DXVK %s is not on the card;')
     kept = body.index('        return 1;\n    }\n', installed)
@@ -124,7 +132,7 @@ def runtime_checks(runtime, launcher, settings):
     lines = body.index('    if (!launcher_dxvk_config_add( conf, size, profile->dxvk_conf, strlen( profile->dxvk_conf ) )) return 0;\n',
                        taken)
     assert body.index('log_line( "[PROFILE] %s: dxvk.conf gets %s", profile->name, lines );', lines)
-    assert installed < kept < over < taken < lines
+    assert opt_out < installed < kept < over < taken < lines
     read = runtime.index('            memcpy( runtime_dxvk_version, settings.dxvk_version, sizeof(runtime_dxvk_version) );\n')
     launcher_lines = runtime.index('                if (!launcher_dxvk_config( &settings, graphics.text, sizeof(graphics.text) ))\n', read)
     profile = runtime.index('                    if (!runtime_profile_dxvk( game_profile_find( target ), machine,\n'
@@ -229,6 +237,13 @@ source_mutants = {
         '                        log_line( "[DXVK] the game profile\'s settings exceed the configuration limit" );\n'
         '                        return return_to_launcher();\n'
         '                    }\n'),
+    'game-fix=0 does not turn the profile DXVK off': (runtime, 'runtime',
+        '    if (!runtime_game_fix)\n    {\n        log_line( "[PROFILE] %s: game-fix=0',
+        '    if (0)\n    {\n        log_line( "[PROFILE] %s: game-fix=0'),
+    'game-fix read after the profile DXVK': (runtime, 'runtime',
+        '            {\n                char fix[8];\n\n                if (launcher_kv_get( &kv, "game-fix", fix, sizeof(fix) ))\n'
+        '                    runtime_game_fix = strcmp( fix, "0" ) && strcasecmp( fix, "off" );\n            }\n',
+        ''),
     'the profile\'s lines left out': (runtime, 'runtime',
         '    if (!launcher_dxvk_config_add( conf, size, profile->dxvk_conf, strlen( profile->dxvk_conf ) )) return 0;\n', ''),
 }
