@@ -41,6 +41,10 @@ assert 'tools/build-dxvk.sh' in (root / 'build.sh').read_text(), 'build.sh does 
 assert sorted((root / 'horizon-wine/patches/dxvk-3.1.1').glob('*.patch')), 'DXVK 3.1.1 has no patches'
 assert 'echo "$patch_lines"' in build_tool and '[ "$described" = "v$label" ]' in build_tool, \
     'the build does not record its patches or check the version it logs'
+# A change to the script is a new build: its hash is recorded and compared.
+assert 'echo "script $script"' in build_tool and 'grep -qx "script $script" "$info"' in build_tool and \
+    'script="$(sha256sum < "$horizon_wine/tools/build-dxvk.sh"' in build_tool, \
+    'the build does not record the script that made it or rebuilds without it'
 
 
 def pe(machine, text=b''):

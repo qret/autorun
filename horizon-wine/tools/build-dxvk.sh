@@ -15,7 +15,8 @@
 #   sh horizon-wine/tools/build-dxvk.sh [OUT]
 # OUT (default horizon-wine/toolchains/build-dxvk) gets
 # <version>-autorun/{x32,x64}/*.dll, the license and build-info.txt; a version
-# whose build-info.txt names the same commit, image and patches is not built
+# whose build-info.txt names the same commit, image, patches and this script
+# (its SHA-256: a change to how it builds is a new build) is not built
 # again. Needs Docker and git; the checkouts are in WINE_NX_DXVK_SOURCES
 # (default horizon-wine/toolchains), each one this script's own: it resets it
 # to the tag before every build.
@@ -37,6 +38,7 @@ for tool in docker git sha256sum; do
     command -v "$tool" >/dev/null || { echo "Missing $tool." >&2; exit 1; }
 done
 mkdir -p "$out" "$sources"
+script="$(sha256sum < "$horizon_wine/tools/build-dxvk.sh" | cut -d' ' -f1)"
 out="$(CDPATH= cd -- "$out" && pwd)"
 echo "$versions" | while read -r version commit; do
     label="$version-autorun"
@@ -48,6 +50,7 @@ echo "$versions" | while read -r version commit; do
     done)"
     [ -n "$patch_lines" ] || { echo "$patches has no patches." >&2; exit 1; }
     if [ -f "$info" ] && grep -qx "commit $commit" "$info" && grep -qx "image $image" "$info" &&
+       grep -qx "script $script" "$info" &&
        [ "$(grep '^patch ' "$info")" = "$patch_lines" ]; then
         echo "DXVK $label is built"
         continue
@@ -91,6 +94,7 @@ echo "$versions" | while read -r version commit; do
         echo "source $repository v$version"
         echo "commit $commit"
         echo "image $image"
+        echo "script $script"
         echo "$patch_lines"
         (cd "$out/$label.new" && sha256sum x32/*.dll x64/*.dll)
     } > "$out/$label.new/build-info.txt"
