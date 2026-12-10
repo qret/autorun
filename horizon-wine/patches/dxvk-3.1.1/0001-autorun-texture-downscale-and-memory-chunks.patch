@@ -31,7 +31,7 @@ Applied by horizon-wine/tools/build-dxvk.sh on v3.1.1 (b1a1c99a); the
 build logs its version as v3.1.1-autorun.
 
 diff --git a/src/d3d11/d3d11_context.cpp b/src/d3d11/d3d11_context.cpp
-index 487bcf58..daffbfa6 100644
+index 487bcf58..de2cfd05 100644
 --- a/src/d3d11/d3d11_context.cpp
 +++ b/src/d3d11/d3d11_context.cpp
 @@ -1,4 +1,7 @@
@@ -148,7 +148,7 @@ index 487bcf58..daffbfa6 100644
        auto dstDesc = dstTexture->Desc();
        auto srcDesc = srcTexture->Desc();
  
-@@ -4456,6 +4544,198 @@ namespace dxvk {
+@@ -4456,6 +4544,199 @@ namespace dxvk {
    }
  
  
@@ -249,9 +249,10 @@ index 487bcf58..daffbfa6 100644
 +    bool handled = true;
 +
 +    for (uint32_t i = 0; handled && i < mips; i++) {
-+      // A dropped mip 0 lives on only as the smaller mip 1, which the
-+      // next step fills from the source's mip 1.
-+      if (!i && pDstTexture->GetDownscale().mode == D3D11DownscaleMode::DropMip
++      // Dropped mips live on only as the smaller first mip that is
++      // kept, which a later step fills from the source's same mip.
++      if (i < pDstTexture->GetDownscale().dropped
++       && pDstTexture->GetDownscale().mode == D3D11DownscaleMode::DropMip
 +       && !pSrcTexture->IsDownscaled())
 +        continue;
 +
@@ -347,7 +348,7 @@ index 487bcf58..daffbfa6 100644
    template<typename ContextType>
    void D3D11CommonContext<ContextType>::CopyTiledResourceData(
            ID3D11Resource*                   pResource,
-@@ -5822,6 +6102,12 @@ namespace dxvk {
+@@ -5822,6 +6103,12 @@ namespace dxvk {
      } else {
        D3D11CommonTexture* textureResource = GetCommonTexture(pDstResource);
  
@@ -600,10 +601,10 @@ index 97df7a07..b8252d36 100644
      }
 diff --git a/src/d3d11/d3d11_downscale.cpp b/src/d3d11/d3d11_downscale.cpp
 new file mode 100644
-index 00000000..5656740a
+index 00000000..e643fc3c
 --- /dev/null
 +++ b/src/d3d11/d3d11_downscale.cpp
-@@ -0,0 +1,240 @@
+@@ -0,0 +1,241 @@
 +#include <algorithm>
 +#include <cmath>
 +#include <cstring>
@@ -803,11 +804,12 @@ index 00000000..5656740a
 +    if (scale == 1u)
 +      return true;
 +
-+    if (scale != 2u || !IsEven(*x0) || !IsEven(*y0) || !IsEven(*x1) || !IsEven(*y1))
++    if (!scale || (scale & (scale - 1u))
++     || *x0 % scale || *y0 % scale || *x1 % scale || *y1 % scale)
 +      return false;
 +
-+    uint32_t nx0 = *x0 / 2u, ny0 = *y0 / 2u;
-+    uint32_t nx1 = *x1 / 2u, ny1 = *y1 / 2u;
++    uint32_t nx0 = *x0 / scale, ny0 = *y0 / scale;
++    uint32_t nx1 = *x1 / scale, ny1 = *y1 / scale;
 +
 +    if (nx0 >= nx1 || ny0 >= ny1 || nx1 > mipWidth || ny1 > mipHeight)
 +      return false;
@@ -846,7 +848,7 @@ index 00000000..5656740a
 +}
 diff --git a/src/d3d11/d3d11_downscale.h b/src/d3d11/d3d11_downscale.h
 new file mode 100644
-index 00000000..e521ddfc
+index 00000000..7f54970e
 --- /dev/null
 +++ b/src/d3d11/d3d11_downscale.h
 @@ -0,0 +1,194 @@
@@ -1013,7 +1015,7 @@ index 00000000..e521ddfc
 +   * The edges must be multiples of \c scale, and the scaled region
 +   * must start on a block and end on a block or the mip's edge, so
 +   * that the region covers whole texels or blocks of the smaller mip.
-+   * \param [in] scale 1 or 2
++   * \param [in] scale 1, 2, 4 or another power of two
 +   * \param [in] blockWidth Format block width, 1 if uncompressed
 +   * \param [in] blockHeight Format block height
 +   * \param [in] mipWidth Width of the mip being written, scaled

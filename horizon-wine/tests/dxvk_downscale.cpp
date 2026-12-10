@@ -239,6 +239,15 @@ static int regions() {
   x0 = 0u; y0 = 0u; x1 = 12u; y1 = 8u;
   CHECK(D3D11DownscaleRegion(2u, 4u, 4u, 6u, 6u, &x0, &y0, &x1, &y1));
   CHECK(x1 == 6u && y1 == 4u);
+  // A quarter (two mips dropped, or box filtered twice): edges in fours.
+  x0 = 8u; y0 = 4u; x1 = 24u; y1 = 16u;
+  CHECK(D3D11DownscaleRegion(4u, 1u, 1u, 512u, 512u, &x0, &y0, &x1, &y1));
+  CHECK(x0 == 2u && y0 == 1u && x1 == 6u && y1 == 4u);
+  x0 = 2u; y0 = 0u; x1 = 8u; y1 = 8u;
+  CHECK(!D3D11DownscaleRegion(4u, 1u, 1u, 512u, 512u, &x0, &y0, &x1, &y1));
+  // Only powers of two.
+  x0 = 0u; y0 = 0u; x1 = 6u; y1 = 6u;
+  CHECK(!D3D11DownscaleRegion(3u, 1u, 1u, 512u, 512u, &x0, &y0, &x1, &y1));
   return 0;
 }
 

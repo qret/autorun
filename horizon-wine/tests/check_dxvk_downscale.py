@@ -122,6 +122,9 @@ def patch_checks(text):
     assert 'D3D11DownscaleBox2x2(pSrcData, SrcRowPitch, data.data(), pitch, w, h,' in context
     assert '    } else if (mip.scale == 2u) {\n      // Texels of a halved mip' in context
     assert 'if (!s_downscaledWriteLogged[uint32_t(Kind)].exchange(true))' in context
+    # CopyResource to a texture that dropped mips skips all of them.
+    assert '      if (i < pDstTexture->GetDownscale().dropped\n' \
+           '       && pDstTexture->GetDownscale().mode == D3D11DownscaleMode::DropMip' in context
     # The allocator: the limit a power of two from the smallest chunk, on
     # both pools and on the host-visible device-local path, which otherwise
     # takes chunks of up to 256 MB.
@@ -205,7 +208,9 @@ mutants = {
     'mip past the end taken': ('        if (appMip >= state.mipLevels)\n          return false;\n', ''),
     'box mip 1 taken': ('        if (appMip)\n          return false;\n\n        *result = { 0u, 1u << state.dropped };',
                         '        *result = { 0u, 1u << state.dropped };'),
-    'odd region halved': ('!IsEven(*x0) || !IsEven(*y0) || !IsEven(*x1) || !IsEven(*y1)', 'false'),
+    'odd region halved': ('|| *x0 % scale || *y0 % scale || *x1 % scale || *y1 % scale)', ')'),
+    'any scale taken': ('if (!scale || (scale & (scale - 1u))\n', 'if (!scale\n'),
+    'quarter scaled as half': ('uint32_t nx0 = *x0 / scale, ny0 = *y0 / scale;', 'uint32_t nx0 = *x0 / 2u, ny0 = *y0 / 2u;'),
     'blocks not checked': ('    if (nx0 % blockWidth || ny0 % blockHeight\n', '    if (false\n'),
     'block end at the edge refused': ('(nx1 % blockWidth && nx1 != mipWidth)', '(nx1 % blockWidth)'),
     'region past the mip taken': ('|| nx1 > mipWidth || ny1 > mipHeight)', ')'),
@@ -228,6 +233,7 @@ patch_mutants = {
     'state not kept': ('        common->SetDownscale(downscale);\n', ''),
     'original data uploaded': ('      m_initializer->InitTexture(texture->GetCommonTexture(), initialData);',
                                '      m_initializer->InitTexture(texture->GetCommonTexture(), pInitialData);'),
+    'copy skips one dropped mip': ('      if (i < pDstTexture->GetDownscale().dropped\n', '      if (!i\n'),
     'views not shifted': ('              *mostDetailed -= dropped;\n', ''),
     'views lose one mip only': ('*mipLevels = *mipLevels > lost ? *mipLevels - lost : 1u;', '*mipLevels = *mipLevels > 1u ? *mipLevels - 1u : 1u;'),
     'updates not translated': ('        UpdateDownscaledTexture(textureResource,', '        context->UpdateTexture(textureResource,'),
