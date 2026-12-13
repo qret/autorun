@@ -909,6 +909,13 @@ static const char *runtime_screen_fit_from = "default";
  * for events on every call, as Wine does, instead of at most every 8 ms on a
  * thread (win32u input.c, horizon-wine/source/async_key_poll.h). */
 static int runtime_async_key_poll;
+/* allow-1080p=1 in the game's settings, or allow-1080p.txt in its folder:
+ * display modes wider than 1280 or larger than 1280x720 are listed to the game
+ * (win32u sysparams.c, horizon-wine/source/display_modes.h). Off by default:
+ * a game choosing the largest mode on its first run rendered 1920x1080 to be
+ * scaled into the 1280x720 screen. */
+static int runtime_allow_1080p;
+static const char *runtime_allow_1080p_from = "default";
 /* game-fix=0 in the game's settings, or game-fix-off.txt in its folder: a
  * known game's image is left as its file has it (dlls/ntdll/unix/
  * horizon_game_fix.h, virtual.c: Mewgenics' growth factor counted in
@@ -7089,6 +7096,8 @@ int main( int argc, char **argv )
         runtime_screen_fit = 0;
         runtime_screen_fit_from = "default";
         runtime_async_key_poll = 1;
+        runtime_allow_1080p = 0;
+        runtime_allow_1080p_from = "default";
         runtime_game_fix = 1;
         runtime_nvk_cached = 1;
         runtime_locale_setting[0] = 0;
@@ -7161,6 +7170,15 @@ int main( int argc, char **argv )
 
                 if (launcher_kv_get( &kv, "async-key-poll", poll, sizeof(poll) ))
                     runtime_async_key_poll = strcmp( poll, "0" ) && strcasecmp( poll, "off" );
+            }
+            {
+                char allow[8];
+
+                if (launcher_kv_get( &kv, "allow-1080p", allow, sizeof(allow) ))
+                {
+                    runtime_allow_1080p = !strcmp( allow, "1" ) || !strcasecmp( allow, "on" );
+                    runtime_allow_1080p_from = "allow-1080p in the game's settings";
+                }
             }
             {
                 char guard[8];
@@ -7435,6 +7453,22 @@ int main( int argc, char **argv )
         }
         setenv( "WINE_NX_SCREEN_FIT", runtime_screen_fit ? "1" : "0", 1 );
         log_line( "[NXINPUT] screen-fit: %s (%s)", runtime_screen_fit ? "on" : "off", runtime_screen_fit_from );
+    }
+    /* Read by win32u (sysparams.c, nx_allow_large_modes). */
+    {
+        char marker[520];
+        const char *slash = strrchr( target, '/' );
+        int length = slash ? snprintf( marker, sizeof(marker), "%.*sallow-1080p.txt",
+                                       (int)(slash + 1 - target), target ) : -1;
+
+        if (length > 0 && (size_t)length < sizeof(marker) && !access( marker, F_OK ))
+        {
+            runtime_allow_1080p = 1;
+            runtime_allow_1080p_from = "allow-1080p.txt";
+        }
+        setenv( "WINE_NX_ALLOW_1080P", runtime_allow_1080p ? "1" : "0", 1 );
+        log_line( "[NXDRV] display modes above 720p: %s (%s)",
+                  runtime_allow_1080p ? "listed" : "hidden from the list, still accepted", runtime_allow_1080p_from );
     }
     /* Read by win32u (input.c, nx_async_key_poll_due). */
     setenv( "WINE_NX_ASYNC_KEY_POLL", runtime_async_key_poll ? "1" : "0", 1 );
