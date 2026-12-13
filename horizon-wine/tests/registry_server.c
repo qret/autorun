@@ -473,6 +473,72 @@ static void test_fill(void)
     assert(query_reply(other, "Screenmanager Resolution Width_h182942802") == HORIZON_REG_SUCCESS &&
            no_fill_since(before) && !horizon_registry_unity_said);
     horizon_registry_unity_said = 1;
+    /* The first run (horizon-wine/source/first_run.h): the screen size and
+     * mode it asks for and has not saved are 1280x720 in a full-screen
+     * window, persistent, in a [FIRSTRUN] line; a size it saved is kept, and
+     * the quality level's line is still to come. */
+    fill->unity_screen = 1;
+    horizon_registry_unity_said = 0;
+    before = traced_count;
+    assert(query_reply(other, "Screenmanager Resolution Width_h182942802") == HORIZON_REG_SUCCESS &&
+           payload_size == 4 && !payload[0] && !payload[1] && no_fill_since(before));
+    {
+        static const struct { const char *name; unsigned int value; const char *line; } screen[] =
+        {
+            { "Screenmanager Resolution Height_h2627697771", 720, "the height of the Switch's screen" },
+            { "Screenmanager Fullscreen mode_h3630240806", 1, "a full-screen window" },
+            { "Screenmanager Is Fullscreen mode_h3981298716", 1, "full screen" },
+        };
+        unsigned int i;
+
+        for (i = 0; i < sizeof(screen) / sizeof(screen[0]); i++)
+        {
+            char expect[400];
+
+            before = traced_count;
+            assert(query_reply(other, screen[i].name) == HORIZON_REG_SUCCESS);
+            assert(((struct horizon_get_key_value_reply *)last_reply)->type == 4 && payload_size == 4 &&
+                   (payload[0] | payload[1] << 8 | payload[2] << 16 | (unsigned int)payload[3] << 24) ==
+                       screen[i].value);
+            snprintf(expect, sizeof(expect), "[FIRSTRUN] Unity: HKCU\\Software\\Panik Arcade\\CloverPit\\%s = %u "
+                     "(REG_DWORD): %s, for the first run; the game's menu still changes it (the game's key: app.info "
+                     "of its Unity player, \"Panik Arcade\\CloverPit\")", screen[i].name, screen[i].value,
+                     screen[i].line);
+            assert(traced_count == before + 1 && !strcmp(traced[before], expect));
+            before = traced_count;
+            assert(query_reply(other, screen[i].name) == HORIZON_REG_SUCCESS && payload[0] == (screen[i].value & 0xff) &&
+                   no_fill_since(before));
+        }
+    }
+    assert(!horizon_registry_unity_said);
+    /* Not a name without its hash, nor one a digit off, nor its other values. */
+    before = traced_count;
+    assert(query_reply(other, "Screenmanager Resolution Height") == HORIZON_REG_NAME_NOT_FOUND);
+    assert(query_reply(other, "Screenmanager Resolution Height_h2627697772") == HORIZON_REG_NAME_NOT_FOUND);
+    assert(query_reply(other, "Screenmanager Resolution Use Native_h1405027254") == HORIZON_REG_NAME_NOT_FOUND);
+    assert(no_fill_since(before));
+    /* Nor in another key of the game's, named by its program. */
+    snprintf(path, sizeof(path), "%sBaldi", hkcu);
+    assert(query_reply(open_path(0, path), "Screenmanager Resolution Height_h2627697771") ==
+           HORIZON_REG_NAME_NOT_FOUND && no_fill_since(before));
+    /* Later runs: not filled, the player's own size from his menu or none. */
+    fill->unity_screen = 0;
+    assert(horizon_fill_unity(fill, "Basically Games\nBaldi's Basics Plus", 35));
+    snprintf(path, sizeof(path), "%sBasically Games\\Baldi's Basics Plus", hkcu);
+    {
+        unsigned int baldi = open_path(0, path);
+
+        assert(query_reply(baldi, "Screenmanager Resolution Width_h182942802") == HORIZON_REG_NAME_NOT_FOUND &&
+               no_fill_since(before));
+        fill->unity_screen = 1;
+        assert(query_reply(baldi, "Screenmanager Resolution Width_h182942802") == HORIZON_REG_SUCCESS &&
+               payload_size == 4 && payload[0] == (1280 & 0xff) && payload[1] == 1280 >> 8 && payload[2] == 0 &&
+               traced_count == before + 1 && strstr(traced[before], "[FIRSTRUN] Unity: "));
+        before = traced_count;
+    }
+    fill->unity_screen = 0;
+    assert(horizon_fill_unity(fill, "Panik Arcade\nCloverPit\n", 23));
+    horizon_registry_unity_said = 1;
     /* Not the machine's key of that name, a key below it nor the company's. */
     assert(open_status(0, "\\Registry\\Machine\\Software\\Panik Arcade\\CloverPit") == HORIZON_REG_NAME_NOT_FOUND);
     snprintf(path, sizeof(path), "%sPanik Arcade\\CloverPit\\Saves", hkcu);
@@ -493,7 +559,7 @@ static void test_fill(void)
            no_fill_since(before) && !horizon_registry_unity_said);
     memset(fill, 0, sizeof(*fill));
     puts("Registry fill: a copied game's own keys and values made as it asks, persistent; others', values there "
-         "and serials left alone; a Unity player's missing quality level the first passed");
+         "and serials left alone; a Unity player's missing quality level the first, its screen 1280x720 on the first run passed");
 }
 static const unsigned short none[1];
 static struct horizon_reg_key *open_key(struct horizon_reg_key *base, const unsigned short *path, unsigned int len)

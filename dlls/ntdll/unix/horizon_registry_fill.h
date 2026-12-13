@@ -63,6 +63,12 @@ struct horizon_registry_fill
      * it, and as written there for the log. Empty: no Unity player. */
     char unity[2 * HORIZON_FILL_NAME + 2];
     char unity_shown[2 * HORIZON_FILL_NAME + 2];
+    /* The game's first run on the Switch (horizon-wine/source/first_run.h):
+     * the Unity player's screen size and mode it asks for and has not saved
+     * are the screen's, 1280x720 in a full-screen window ([FIRSTRUN] lines).
+     * Set by the runtime only on that run; later runs find what this or the
+     * player saved. */
+    int unity_screen;
 };
 
 /* The value a Unity player keeps its quality level in, the index of one of
@@ -429,6 +435,44 @@ static inline int horizon_fill_unity_quality( const struct horizon_registry_fill
     return fill->unity[0] && !strcmp( normal, fill->unity ) && !strcasecmp( value, quality );
 }
 
+/* The Unity player's screen as PlayerPrefs keeps it, each an int (REG_DWORD)
+ * under its name with "_h" and its djb2 hash: the size, and the mode --
+ * Fullscreen mode, a FullScreenMode, from Unity 2018; Is Fullscreen mode, a
+ * bool, before it. A game's first run starts at the screen's own 1280x720 in
+ * a full-screen window (1 in both): a player whose build asks for more draws
+ * pixels the screen scales away; one that asks for less keeps its own size
+ * once it saves it, as every later run reads it from here. */
+struct horizon_fill_unity_screen_value
+{
+    const char *name;
+    unsigned int data;
+    const char *what;
+};
+
+/* Which of those a value is, in the Unity player's own key on the first run;
+ * NULL for any other. */
+static inline const struct horizon_fill_unity_screen_value *
+horizon_fill_unity_screen( const struct horizon_registry_fill *fill, const char *normal, const char *value )
+{
+    static const struct horizon_fill_unity_screen_value values[] =
+    {
+        { "Screenmanager Resolution Width", 1280, "the width of the Switch's screen" },
+        { "Screenmanager Resolution Height", 720, "the height of the Switch's screen" },
+        { "Screenmanager Fullscreen mode", 1, "a full-screen window" },
+        { "Screenmanager Is Fullscreen mode", 1, "full screen" },
+    };
+    char name[64];
+    size_t i;
+
+    if (!fill->unity_screen || !fill->unity[0] || strcmp( normal, fill->unity )) return NULL;
+    for (i = 0; i < sizeof(values) / sizeof(values[0]); i++)
+    {
+        snprintf( name, sizeof(name), "%s_h%u", values[i].name, horizon_fill_unity_hash( values[i].name ) );
+        if (!strcasecmp( value, name )) return &values[i];
+    }
+    return NULL;
+}
+
 /* What a [UNITY] line says of a quality level the game had saved before and
  * keeps: which, since only the first is filled in. Fears to Fathom and
  * Gloomwood had one saved on their second run and their logs said nothing
@@ -451,13 +495,15 @@ static inline void horizon_fill_unity_saved( unsigned int type, const unsigned c
 }
 
 /* What to write for a value the game's key lacks: 1 with its type, data and
- * size and what it is (2 for a Unity player's quality level), -1 for a serial
- * or key, which is not guessed, 0 for a value nothing is known of. */
+ * size and what it is (2 for a Unity player's quality level, 3 for its screen
+ * on the first run), -1 for a serial or key, which is not guessed, 0 for a
+ * value nothing is known of. */
 static inline int horizon_fill_value( const struct horizon_registry_fill *fill, const char *normal, const char *value,
                                       unsigned int *type, unsigned char *data, unsigned int max, unsigned int *size,
                                       char *what, size_t what_size )
 {
     const struct horizon_fill_known *known = horizon_fill_find_known( normal, value );
+    const struct horizon_fill_unity_screen_value *screen = horizon_fill_unity_screen( fill, normal, value );
     const char *text = NULL, *kind_name = NULL;
 
     *size = 0;
@@ -474,6 +520,18 @@ static inline int horizon_fill_value( const struct horizon_registry_fill *fill, 
         snprintf( what, what_size, "0 (REG_DWORD): the first of its quality levels, as a rule the lowest, "
                   "for less memory; the game's menu still changes it" );
         return 2;
+    }
+    if (screen && max >= 4)
+    {
+        data[0] = screen->data & 0xff;
+        data[1] = (screen->data >> 8) & 0xff;
+        data[2] = (screen->data >> 16) & 0xff;
+        data[3] = screen->data >> 24;
+        *type = 4;  /* REG_DWORD, as PlayerPrefs keeps an int */
+        *size = 4;
+        snprintf( what, what_size, "%u (REG_DWORD): %s, for the first run; the game's menu still changes it",
+                  screen->data, screen->what );
+        return 3;
     }
     if (known)
     {

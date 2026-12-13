@@ -53,6 +53,7 @@ void wine_nx_runtime_trace( const char *msg );
 #include "games/mewgenics.h"
 #include "games/gog_script.h"
 #include "games/unreal.h"
+#include "first_run.h"
 #include "launcher_pe.h"
 #include "horizon_registry_fill.h"
 #include "horizon_exit_notes.h"
@@ -1208,6 +1209,13 @@ static int runtime_async_key_poll;
  * scaled into the 1280x720 screen. */
 static int runtime_allow_1080p;
 static const char *runtime_allow_1080p_from = "default";
+/* first-run-low=0 in the game's settings, or no-first-run-low.txt in its
+ * folder: a Unity or Unreal game's first run keeps the resolution and
+ * graphics settings its build chose (first_run.h, runtime_first_run). On by
+ * default, by decision: 720p and the lowest
+ * settings on a game's first run, what the player or the game set kept. */
+static int runtime_first_run_low = 1;
+static const char *runtime_first_run_low_from = "default";
 /* game-fix=0 in the game's settings, or game-fix-off.txt in its folder: a
  * known game's image is left as its file has it (dlls/ntdll/unix/
  * horizon_game_fix.h, virtual.c: Mewgenics' growth factor counted in
@@ -4918,6 +4926,135 @@ static int runtime_unreal_game( const char *target )
     return unreal_engine_game( target, version );
 }
 
+/* Which Unreal Engine target is (games/unreal.h, first_run.h): 4 or 5 by its
+ * ProductVersion, 0 for one known by its -Win64-Shipping.exe only, -1 for
+ * no Unreal game. */
+static int runtime_unreal_major( const char *target )
+{
+    char version[96] = "";
+    struct launcher_pe pe;
+    unsigned char *data = NULL;
+    uint32_t data_size = 0;
+
+    if (launcher_pe_open( &pe, target ))
+    {
+        if (launcher_pe_load_resource( &pe, LAUNCHER_RT_VERSION, -1, &data, &data_size ))
+        {
+            const char *version_key[] = { "ProductVersion", NULL };
+
+            launcher_version_string( data, data_size, version_key, version, sizeof(version) );
+            free( data );
+        }
+        launcher_pe_close( &pe );
+    }
+    if (!unreal_engine_game( target, version )) return -1;
+    return first_run_unreal_major( version );
+}
+
+/* A Unity or Unreal game's first run: 720p and its engine's lowest graphics
+ * settings where the game has none saved (first_run.h), once, marked beside
+ * its settings file. Called after runtime_registry_fill_prepare, which names
+ * the Unity player's key, and before the program runs, so the registry
+ * server has the flag before the game can ask. */
+static void runtime_first_run( const char *target )
+{
+    struct horizon_registry_fill *fill = &horizon_registry_fill;
+    const char *settings_target = runtime_settings_target[0] ? runtime_settings_target : target;
+    const char *folders[2] = { target, settings_target }, *engine_name;
+    char data[1024], settings[1024], mark[1100], project[256], what[1200], text[1400];
+    int engine, major = -1, marked, i, result;
+
+    /* no-first-run-low.txt beside the program, or beside the bootstrapper an
+     * Unreal game was started in place of, where the player would put it. */
+    for (i = 0; i < 2 && runtime_first_run_low; i++)
+    {
+        const char *slash = strrchr( folders[i], '/' );
+        int length = slash ? snprintf( data, sizeof(data), "%.*sno-first-run-low.txt",
+                                       (int)(slash + 1 - folders[i]), folders[i] ) : -1;
+
+        if (length > 0 && (size_t)length < sizeof(data) && !access( data, F_OK ))
+        {
+            runtime_first_run_low = 0;
+            runtime_first_run_low_from = "no-first-run-low.txt";
+        }
+    }
+    if (game_profile_unity_player( target, data, sizeof(data) )) engine = FIRST_RUN_UNITY;
+    else engine = (major = runtime_unreal_major( target )) >= 0 ? FIRST_RUN_UNREAL : FIRST_RUN_OTHER;
+    engine_name = engine == FIRST_RUN_UNITY ? "Unity" : "Unreal";
+    mark[0] = 0;
+    if (settings_target[1] != ':' &&
+        launcher_program_settings_path( RUNTIME_DIR, settings_target, settings, sizeof(settings) ))
+        first_run_mark_path( settings, mark, sizeof(mark) );
+    marked = mark[0] && !access( mark, F_OK );
+    switch (first_run_step( runtime_first_run_low, marked, engine ))
+    {
+    case FIRST_RUN_SKIP_OFF:
+        log_line( "[FIRSTRUN] off (%s): the game's resolution and graphics settings are left to it",
+                  runtime_first_run_low_from );
+        return;
+    case FIRST_RUN_SKIP_ENGINE:
+        log_line( "[FIRSTRUN] engine not known (neither Unity nor Unreal Engine 4/5): its resolution and graphics "
+                  "settings are left to it" );
+        return;
+    case FIRST_RUN_SKIP_MARKED:
+        log_line( "[FIRSTRUN] %s: done or found set on an earlier run (%s): the game's settings are left to it "
+                  "and the player", engine_name, path_basename( mark ) );
+        return;
+    }
+    if (engine == FIRST_RUN_UNITY)
+    {
+        if (!fill->enabled || !fill->unity[0])
+        {
+            log_line( "[FIRSTRUN] Unity: not applied, %s", !runtime_registry_fill_game ?
+                      "registry-fill=0 in its settings" :
+                      "its key is not known (no app.info naming its company and product)" );
+            return;
+        }
+        /* Read by the registry server under its lock; the game has not
+         * started, so nothing asks yet. */
+        fill->unity_screen = 1;
+        log_line( "[FIRSTRUN] Unity: first run, HKCU\\Software\\%s: a screen size and mode it asks for and has not "
+                  "saved are 1280x720 in a full-screen window, a quality level the first ([UNITY]); what it saved is "
+                  "kept; first-run-low=0 or no-first-run-low.txt turns it off", fill->unity_shown );
+        snprintf( text, sizeof(text), "Unity: HKCU\\Software\\%s, 1280x720 in a full-screen window where not saved",
+                  fill->unity_shown );
+    }
+    else
+    {
+        if (!first_run_unreal_project( target, project, sizeof(project) ))
+        {
+            log_line( "[FIRSTRUN] Unreal: not applied, %s is not in <Project>\\Binaries\\Win64: the folder of its "
+                      "settings is not known", path_basename( target ) );
+            return;
+        }
+        result = first_run_unreal_seed( WINE_USER_DIR "/AppData/Local", project, major, what, sizeof(what) );
+        if (result == FIRST_RUN_UNREAL_FAILED)
+        {
+            log_line( "[FIRSTRUN] Unreal: not applied, %%LOCALAPPDATA%%\\%s; tried again next run", what );
+            return;
+        }
+        if (result == FIRST_RUN_UNREAL_KEPT)
+        {
+            log_line( "[FIRSTRUN] Unreal: %%LOCALAPPDATA%%\\%s is there, the game's own settings: left to it", what );
+            snprintf( text, sizeof(text), "Unreal: %s found, left", what );
+        }
+        else
+        {
+            log_line( "[FIRSTRUN] Unreal%s: first run, %%LOCALAPPDATA%%\\%s written: 1280x720 in a full-screen "
+                      "window, every scalability group 0 (Low), VSync off; the game's menu still changes it; "
+                      "first-run-low=0 or no-first-run-low.txt turns it off",
+                      major == 5 ? " 5" : major == 4 ? " 4" : " (4 or 5, known by its program's name)", what );
+            snprintf( text, sizeof(text), "Unreal: %s written, 1280x720 and every scalability group Low", what );
+        }
+    }
+    if (!mark[0])
+        log_line( "[FIRSTRUN] %s: no settings file to mark beside (%s): the next run looks again, what the game "
+                  "saved kept", engine_name, path_basename( settings_target ) );
+    else if (!first_run_mark_write( mark, text ))
+        log_line( "[FIRSTRUN] %s: mark %s not written: the next run looks again, what the game saved kept",
+                  engine_name, mark );
+}
+
 /* What the registry server needs to fill in the keys of a game copied without
  * its installer (horizon_registry_fill.h), before the game asks: its names,
  * from the version resource of its program, the program's own and its
@@ -7482,6 +7619,8 @@ int main( int argc, char **argv )
         runtime_async_key_poll = 1;
         runtime_allow_1080p = 0;
         runtime_allow_1080p_from = "default";
+        runtime_first_run_low = 1;
+        runtime_first_run_low_from = "default";
         runtime_game_fix = 1;
         runtime_nvk_cached = 1;
         runtime_locale_setting[0] = 0;
@@ -7579,6 +7718,15 @@ int main( int argc, char **argv )
                 {
                     runtime_allow_1080p = !strcmp( allow, "1" ) || !strcasecmp( allow, "on" );
                     runtime_allow_1080p_from = "allow-1080p in the game's settings";
+                }
+            }
+            {
+                char low[8];
+
+                if (launcher_kv_get( &kv, "first-run-low", low, sizeof(low) ))
+                {
+                    runtime_first_run_low = strcmp( low, "0" ) && strcasecmp( low, "off" );
+                    runtime_first_run_low_from = "first-run-low in the game's settings";
                 }
             }
             {
@@ -8348,6 +8496,7 @@ int main( int argc, char **argv )
         runtime_dxhr_settings( target );
         runtime_gog_registry( target );
         runtime_registry_fill_prepare( target );
+        runtime_first_run( target );
         runtime_mewgenics_settings( target );
         runtime_opengl_diagnostics( target );
 

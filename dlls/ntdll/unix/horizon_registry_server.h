@@ -825,8 +825,9 @@ static int horizon_registry_fill_value( struct horizon_reg_key *key, const unsig
         horizon_registry_fill_line( line, size, "%s\\%s not written: status %08x", shown, name, status );
         return 0;
     }
-    if (fill > 1) horizon_registry_unity_said = 1;
-    horizon_registry_fill_line_tagged( line, size, fill > 1 ? "[UNITY]" : "[REGFILL]",
+    if (fill == 2) horizon_registry_unity_said = 1;
+    horizon_registry_fill_line_tagged( line, size,
+                                       fill == 3 ? "[FIRSTRUN] Unity:" : fill > 1 ? "[UNITY]" : "[REGFILL]",
                                        "%s\\%s = %s (the game's key: %s)", shown, name, what, why );
     return 1;
 }
