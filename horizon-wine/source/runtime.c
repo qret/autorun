@@ -54,6 +54,7 @@ void wine_nx_runtime_trace( const char *msg );
 #include "games/gog_script.h"
 #include "launcher_pe.h"
 #include "horizon_registry_fill.h"
+#include "horizon_exit_notes.h"
 #include "games/ff7remake.h"
 #include "fex_options.h"
 #include "../fex/unixlib.h"
@@ -5449,9 +5450,31 @@ void wine_nx_request_quit( const char *why )
 
 /* Wine calls this where it used to park after the program it ran terminated.
  * It cannot return to main from there, so the kernel ends the process. */
+extern unsigned int wine_nx_program_exit_code;
+extern int wine_nx_dll_missing( char *dll, size_t dll_size, char *by, size_t by_size );
+
+/* A program that ended by itself for a reason the player can mend leaves the
+ * launcher a note that says so (horizon_exit_notes.h): DmC without its
+ * steam_api.dll went back to the launcher with nothing said, and the log
+ * named the DLLs looked for last, not the one missing. */
+static void runtime_exit_note( void )
+{
+    char note[sizeof(launch_note)], dll[64], by[96];
+    unsigned int code = wine_nx_program_exit_code;
+
+    if (code == ~0u) return;
+    if (!wine_nx_dll_missing( dll, sizeof(dll), by, sizeof(by) )) dll[0] = by[0] = 0;
+    if (!horizon_exit_note( note, sizeof(note), runtime_program[0] ? path_basename( runtime_program ) : "The game",
+                            code, dll, by ))
+        return;
+    log_line( "[EXIT] the launcher will say: %s", note );
+    if (!write_line( LAUNCH_NOTE, note )) log_line( "[FAIL] could not leave a note for the launcher" );
+}
+
 void wine_nx_leave_process( const char *why )
 {
     log_line( "[EXIT] %s; returning to the launcher", why );
+    runtime_exit_note();
     /* The same road as the chord: the threads stop, this one parks with them if
      * it is not the one that started the program, and that one takes over. */
     wine_nx_request_quit( why );

@@ -2257,7 +2257,7 @@ static unsigned int server_get_unix_name( HANDLE handle, char **unix_name )
  * wine_nx_loader_last_open_path). */
 #define HORIZON_DLL_OPENS 12
 
-static struct
+static struct horizon_dll_open
 {
     char name[264];
     unsigned int status;
@@ -2300,8 +2300,60 @@ static void horizon_note_dll_open( const UNICODE_STRING *name, unsigned int stat
     horizon_dll_opens[slot].status = status;
 }
 
+/* The first import the loader could not find, and the opens that looked for
+ * it, kept when the loader says so (debug.c, wine_nx_dbg_write): the loader
+ * goes on with the other imports, and the system DLLs it then looks for in
+ * the game's folder and the graphics folders first filled the 12 places
+ * before the program ended, so the report named ncrypt.dll and IMM32.dll,
+ * which were found, and not steam_api.dll, which was not (DmC). The first one
+ * is the one to name: a module that needs a missing one is missing next. */
+static char horizon_dll_missing_name[64], horizon_dll_missing_by[96];
+static struct horizon_dll_open horizon_dll_missing_opens[HORIZON_DLL_OPENS];
+static unsigned int horizon_dll_missing_open_count;
+static int horizon_dll_missing_taken;
+
+static BOOL horizon_dll_open_is( const char *path, const char *dll )
+{
+    const char *base = strrchr( path, '\\' );
+
+    for (base = base ? base + 1 : path; *base && *dll; base++, dll++)
+    {
+        char a = *base >= 'A' && *base <= 'Z' ? *base + 'a' - 'A' : *base;
+        char b = *dll >= 'A' && *dll <= 'Z' ? *dll + 'a' - 'A' : *dll;
+        if (a != b) return FALSE;
+    }
+    return !*base && !*dll;
+}
+
+void horizon_note_dll_missing( const char *dll, const char *by )
+{
+    unsigned int i, count, first, kept = 0;
+
+    if (__atomic_exchange_n( &horizon_dll_missing_taken, 1, __ATOMIC_ACQ_REL )) return;
+    snprintf( horizon_dll_missing_name, sizeof(horizon_dll_missing_name), "%s", dll );
+    snprintf( horizon_dll_missing_by, sizeof(horizon_dll_missing_by), "%s", by );
+    count = __atomic_load_n( &horizon_dll_open_count, __ATOMIC_RELAXED );
+    first = count > HORIZON_DLL_OPENS ? count - HORIZON_DLL_OPENS : 0;
+    for (i = first; i != count; i++)
+    {
+        if (!horizon_dll_open_is( horizon_dll_opens[i % HORIZON_DLL_OPENS].name, dll )) continue;
+        horizon_dll_missing_opens[kept++] = horizon_dll_opens[i % HORIZON_DLL_OPENS];
+    }
+    horizon_dll_missing_open_count = kept;
+}
+
+/* For the runtime's note to the launcher (runtime.c). */
+int wine_nx_dll_missing( char *dll, size_t dll_size, char *by, size_t by_size )
+{
+    if (!__atomic_load_n( &horizon_dll_missing_taken, __ATOMIC_ACQUIRE ) || !horizon_dll_missing_name[0]) return 0;
+    snprintf( dll, dll_size, "%s", horizon_dll_missing_name );
+    snprintf( by, by_size, "%s", horizon_dll_missing_by );
+    return 1;
+}
+
 /* For a program that ends because a module was not found (process.c,
- * NtTerminateProcess): where the loader looked last, oldest first. */
+ * NtTerminateProcess): the first import that was not found and where it was
+ * looked for, or else where the loader looked last, oldest first. */
 void wine_nx_report_dll_opens( unsigned int exit_code, void (*trace)( const char *msg ) )
 {
     unsigned int i, count = __atomic_load_n( &horizon_dll_open_count, __ATOMIC_RELAXED );
@@ -2310,6 +2362,21 @@ void wine_nx_report_dll_opens( unsigned int exit_code, void (*trace)( const char
 
     if (exit_code != (unsigned int)STATUS_DLL_NOT_FOUND && exit_code != (unsigned int)STATUS_ENTRYPOINT_NOT_FOUND)
         return;
+    if (exit_code == (unsigned int)STATUS_DLL_NOT_FOUND && horizon_dll_missing_name[0])
+    {
+        snprintf( buf, sizeof(buf), "[LDR] the program ended with %08x; the first import not found was %s, "
+                  "needed by %s; it was looked for at:", exit_code, horizon_dll_missing_name,
+                  horizon_dll_missing_by[0] ? horizon_dll_missing_by : "?" );
+        trace( buf );
+        for (i = 0; i < horizon_dll_missing_open_count; i++)
+        {
+            snprintf( buf, sizeof(buf), "[LDR] dll open=%s status=%08x", horizon_dll_missing_opens[i].name,
+                      horizon_dll_missing_opens[i].status );
+            trace( buf );
+        }
+        if (!horizon_dll_missing_open_count) trace( "[LDR] (no failed open of it among the last 12)" );
+        return;
+    }
     snprintf( buf, sizeof(buf), "[LDR] the program ended with %08x; the last %u opens of a module that failed, "
               "oldest first:", exit_code, count - first );
     trace( buf );

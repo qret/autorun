@@ -40,6 +40,9 @@
 #include "winternl.h"
 #include "unix_private.h"
 #include "wine/debug.h"
+#ifdef __SWITCH__
+#include "horizon_exit_notes.h"
+#endif
 
 WINE_DECLARE_DEBUG_CHANNEL(pid);
 WINE_DECLARE_DEBUG_CHANNEL(timestamp);
@@ -281,6 +284,15 @@ static int wine_nx_dbg_write( const char *str, unsigned int str_len )
     while (len && (buf[len - 1] == '\n' || buf[len - 1] == '\r')) len--;
     buf[len] = 0;
     wine_nx_runtime_trace( buf );
+    {
+        /* file.c: the first import the loader could not find, named in the
+         * note the launcher shows (horizon_exit_notes.h). */
+        extern void horizon_note_dll_missing( const char *dll, const char *by );
+        char dll[64], by[96];
+
+        if (horizon_exit_import_missing( buf, dll, sizeof(dll), by, sizeof(by) ))
+            horizon_note_dll_missing( dll, by );
+    }
     return str_len;
 }
 #endif
