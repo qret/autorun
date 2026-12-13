@@ -1650,6 +1650,28 @@ static NTSTATUS do_setsockopt( HANDLE handle, IO_STATUS_BLOCK *io, int level,
 
     ret = setsockopt( fd, level, option, optval, optlen );
     if (needs_close) close( fd );
+#ifdef __SWITCH__
+    /* A LAN game's multicast (a Steam emulator's discovery on 239.255.77.77):
+     * the console's socket service is asked; where it refuses, the socket
+     * goes on without the group, said once, rather than the game giving up.
+     * Sending to the group is an ordinary sendto. */
+    if (ret && level == IPPROTO_IP &&
+        (option == IP_ADD_MEMBERSHIP || option == IP_DROP_MEMBERSHIP || option == IP_MULTICAST_IF ||
+         option == IP_MULTICAST_TTL || option == IP_MULTICAST_LOOP))
+    {
+        extern void wine_nx_runtime_trace( const char *msg ) __attribute__((weak));
+        static int said;
+        char line[160];
+
+        if (!__atomic_exchange_n( &said, 1, __ATOMIC_RELAXED ) && &wine_nx_runtime_trace)
+        {
+            snprintf( line, sizeof(line), "[NET] the socket service refused multicast option %d (errno %d); "
+                      "the socket goes on without it", option, errno );
+            wine_nx_runtime_trace( line );
+        }
+        ret = 0;
+    }
+#endif
     if (ret) return sock_errno_to_status( errno );
     if (io) io->Status = STATUS_SUCCESS;
     return STATUS_SUCCESS;
