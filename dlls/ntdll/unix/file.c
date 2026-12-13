@@ -2300,6 +2300,34 @@ static void horizon_note_dll_open( const UNICODE_STRING *name, unsigned int stat
     horizon_dll_opens[slot].status = status;
 }
 
+/* For a program that ends because a module was not found (process.c,
+ * NtTerminateProcess): where the loader looked last, oldest first. */
+void wine_nx_report_dll_opens( unsigned int exit_code, void (*trace)( const char *msg ) )
+{
+    unsigned int i, count = __atomic_load_n( &horizon_dll_open_count, __ATOMIC_RELAXED );
+    unsigned int first = count > HORIZON_DLL_OPENS ? count - HORIZON_DLL_OPENS : 0;
+    char buf[400];
+
+    if (exit_code != (unsigned int)STATUS_DLL_NOT_FOUND && exit_code != (unsigned int)STATUS_ENTRYPOINT_NOT_FOUND)
+        return;
+    snprintf( buf, sizeof(buf), "[LDR] the program ended with %08x; the last %u opens of a module that failed, "
+              "oldest first:", exit_code, count - first );
+    trace( buf );
+    for (i = first; i < count; i++)
+    {
+        snprintf( buf, sizeof(buf), "[LDR] dll open=%s status=%08x", horizon_dll_opens[i % HORIZON_DLL_OPENS].name,
+                  horizon_dll_opens[i % HORIZON_DLL_OPENS].status );
+        trace( buf );
+    }
+}
+
+/* The fork's own Windows modules (horizon_fork_dlls.h): the runtime fills the
+ * list before the program's first module is loaded (runtime.c,
+ * runtime_fork_dlls_prepare) and leaves it as it is after that. */
+struct horizon_fork_dlls horizon_fork_dlls;
+/* Which of them an open was given, one bit each (runtime.c reads it). */
+unsigned int horizon_fork_dlls_opened;
+
 /* Bink 2 movies the games open, for the fork's Bink 2 plans
  * the first 44 bytes of each .bk2 once, read on a
  * descriptor of our own so the game's reads and its file position are not
@@ -2353,34 +2381,6 @@ static void horizon_note_bink2( const char *unix_name )
     snprintf( line, sizeof(line), "[BINK2] file %s %s", base ? base + 1 : unix_name, fields );
     wine_nx_runtime_trace( line );
 }
-
-/* For a program that ends because a module was not found (process.c,
- * NtTerminateProcess): where the loader looked last, oldest first. */
-void wine_nx_report_dll_opens( unsigned int exit_code, void (*trace)( const char *msg ) )
-{
-    unsigned int i, count = __atomic_load_n( &horizon_dll_open_count, __ATOMIC_RELAXED );
-    unsigned int first = count > HORIZON_DLL_OPENS ? count - HORIZON_DLL_OPENS : 0;
-    char buf[400];
-
-    if (exit_code != (unsigned int)STATUS_DLL_NOT_FOUND && exit_code != (unsigned int)STATUS_ENTRYPOINT_NOT_FOUND)
-        return;
-    snprintf( buf, sizeof(buf), "[LDR] the program ended with %08x; the last %u opens of a module that failed, "
-              "oldest first:", exit_code, count - first );
-    trace( buf );
-    for (i = first; i < count; i++)
-    {
-        snprintf( buf, sizeof(buf), "[LDR] dll open=%s status=%08x", horizon_dll_opens[i % HORIZON_DLL_OPENS].name,
-                  horizon_dll_opens[i % HORIZON_DLL_OPENS].status );
-        trace( buf );
-    }
-}
-
-/* The fork's own Windows modules (horizon_fork_dlls.h): the runtime fills the
- * list before the program's first module is loaded (runtime.c,
- * runtime_fork_dlls_prepare) and leaves it as it is after that. */
-struct horizon_fork_dlls horizon_fork_dlls;
-/* Which of them an open was given, one bit each (runtime.c reads it). */
-unsigned int horizon_fork_dlls_opened;
 
 /* An open that reads C:\windows\system32\<name> or syswow64\<name> for a
  * module of the list gets the fork's file in its place. */
@@ -5554,6 +5554,8 @@ NTSTATUS WINAPI NtCreateFile( HANDLE *handle, ACCESS_MASK access, OBJECT_ATTRIBU
  done:
 #ifdef __SWITCH__
     horizon_note_dll_open( attr->ObjectName, status );
+#endif
+#ifdef __SWITCH__
     if (!status) horizon_note_bink2( unix_name );
 #endif
     free( unix_name );
