@@ -505,6 +505,17 @@ unsigned int horizon_mapping_mutex_word( void )
     return __atomic_load_n( &mapping_mutex.normal, __ATOMIC_RELAXED );
 }
 
+/* affinity-all-cores-free in settings.json (runtime.c): a program that asks
+ * for every core it may use asks for nothing, as at a thread's start
+ * (server_init_thread). PhysX 2.x's NxThread::setAffinityMask turns a scene's
+ * default mask 0 into 0xffffffff for each of its threads, and games put their
+ * main thread back on all cores after timing it on core 0. Before, such a
+ * thread was pinned as the program's own choice: ideal core 0, left alone by
+ * the placement and the balancer (thread_profile.c, wine_nx_thread_set_affinity).
+ * Mafia II's two busy PhysX threads and its main thread sat at core 0 so, and
+ * ran on it while the placement had given it to the rendering thread. */
+int wine_nx_affinity_all_cores_free = 1;
+
 #define HORIZON_PIPE_BUFFER_SIZE 0x10000
 
 struct horizon_pipe
@@ -4469,6 +4480,8 @@ void horizon_pin_current_thread( ULONG_PTR requested_mask )
     int preferred;
     Result rc;
 
+    /* All of them is no request (wine_nx_affinity_all_cores_free above). */
+    if (mask == system_mask && wine_nx_affinity_all_cores_free) requested_mask = mask = 0;
     if (!mask)
     {
         unsigned int count = horizon_get_processor_count();

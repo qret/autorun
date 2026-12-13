@@ -251,6 +251,9 @@ def runtime_run(name, text):
     part += 'static struct nx_prof_thread registry[NX_PROF_MAX_THREADS];\n'
     part += ('static void profile_report(const struct nx_prof_row *rows, unsigned int count) '
              '{ (void)rows; (void)count; }\n')
+    # [PHYSX] runs in tests/check_physx_threads.py.
+    part += ('static void physx_report(const struct nx_prof_row *rows, unsigned int count) '
+             '{ (void)rows; (void)count; }\n')
     part += ''.join(function(text, f) for f in ('core_note', 'core_ticks_told', 'wine_nx_thread_report'))
     return compile_run('runtime-' + name, {'source/thread_profile.h': header, 'test.c': part + tests},
                        ('mesosphere', 'debug-kernel'), ['-pthread'])

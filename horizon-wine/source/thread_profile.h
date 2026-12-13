@@ -7,6 +7,7 @@
 #define WINE_NX_THREAD_PROFILE_H
 
 #include <stdint.h>
+#include <stdio.h>
 #include <string.h>
 
 int wine_nx_four_cores_available( void );
@@ -37,6 +38,91 @@ static inline int nx_thread_shader_worker( const char *name )
 static inline int nx_thread_helper_available( uint64_t cores, uint64_t priorities )
 {
     return !!(cores & 8) && !!(priorities & (UINT64_C(1) << 63));
+}
+
+/* [PHYSX]: a thread of PhysX or APEX, told by the module its entry point is
+ * in, as [THREADS] names an unnamed one: PhysX 2.x starts each scene's
+ * simulation thread in PhysXCore.dll (Mafia II: 7 threads, two of them busy,
+ * none named), DmC's own 2.8 build is NTPhysX_Core_x86_r.dll, APEX's workers
+ * (PxWorker00...) start in ApexFramework. The generation, from the name alone:
+ * "2.x", "3.x" (PhysX3*.dll), "4.x+" (PhysX_64.dll), "APEX", "" for another
+ * PhysX module (loader, cooking); NULL for none. */
+static inline const char *nx_prof_physx_module( const char *name )
+{
+    char low[64];
+    size_t i;
+
+    for (i = 0; name[i] && i < sizeof(low) - 1; i++)
+        low[i] = name[i] >= 'A' && name[i] <= 'Z' ? (char)(name[i] - 'A' + 'a') : name[i];
+    low[i] = 0;
+    if (!strncmp( low, "apex", 4 )) return "APEX";
+    if (!strstr( low, "physx" )) return NULL;
+    if (strstr( low, "physx3" )) return "3.x";
+    if (strstr( low, "physxcore" ) || strstr( low, "physx_core" )) return "2.x";
+    if (!strncmp( low, "physx_", 6 )) return "4.x+";
+    return "";
+}
+
+#define NX_PROF_PHYSX_MODULES 3
+#define NX_PROF_PHYSX_BUSY    4
+
+struct nx_prof_physx
+{
+    unsigned int threads, permille, busy;
+    unsigned int busy_tid[NX_PROF_PHYSX_BUSY], busy_permille[NX_PROF_PHYSX_BUSY];
+    unsigned int modules;
+    struct { char name[32]; const char *generation; unsigned int threads; } module[NX_PROF_PHYSX_MODULES];
+};
+
+/* One thread of a PhysX module, its load in thousandths of a core; the
+ * busiest kept, in the order given (the report's, busiest first). */
+static inline void nx_prof_physx_add( struct nx_prof_physx *p, const char *module, const char *generation,
+                                      unsigned int tid, unsigned int permille )
+{
+    unsigned int m;
+
+    p->threads++;
+    p->permille += permille;
+    if (permille >= 5 && p->busy < NX_PROF_PHYSX_BUSY)
+    {
+        p->busy_tid[p->busy] = tid;
+        p->busy_permille[p->busy++] = permille;
+    }
+    for (m = 0; m < p->modules; m++)
+        if (!strcmp( p->module[m].name, module )) break;
+    if (m == p->modules)
+    {
+        if (m == NX_PROF_PHYSX_MODULES) return;
+        snprintf( p->module[m].name, sizeof(p->module[m].name), "%s", module );
+        p->module[m].generation = generation;
+        p->modules++;
+    }
+    p->module[m].threads++;
+}
+
+/* The line: threads, the share of a core they took, by module, the busiest;
+ * and how many times the program asked for all cores for a thread, which
+ * PhysX 2.x does for each of its threads, and what came of it. */
+static inline int nx_prof_physx_line( char *line, size_t size, const struct nx_prof_physx *p,
+                                      unsigned int all_cores, int all_cores_free )
+{
+    unsigned int i;
+    int len;
+
+    len = snprintf( line, size, "[PHYSX] %u threads start in PhysX/APEX, %u.%02u cores:", p->threads,
+                    p->permille / 1000, p->permille % 1000 / 10 );
+    for (i = 0; i < p->modules && len > 0 && (size_t)len < size; i++)
+        len += snprintf( line + len, size - len, " %s%s%s%s %u", p->module[i].name,
+                         p->module[i].generation[0] ? " (" : "", p->module[i].generation,
+                         p->module[i].generation[0] ? ")" : "", p->module[i].threads );
+    for (i = 0; i < p->busy && len > 0 && (size_t)len < size; i++)
+        len += snprintf( line + len, size - len, "%s %uw %u.%u%%", i ? "" : "; busiest", p->busy_tid[i],
+                         p->busy_permille[i] / 10, p->busy_permille[i] % 10 );
+    if (len > 0 && (size_t)len < size)
+        len += snprintf( line + len, size - len, "; asked for all cores %u times: %s", all_cores,
+                         all_cores_free ? "the core placement's (affinity-all-cores-free)"
+                                        : "pinned there, as before (affinity-all-cores-free off)" );
+    return len;
 }
 
 /* Called by a thread as it starts and ends; kind is 'w' for Wine threads and
