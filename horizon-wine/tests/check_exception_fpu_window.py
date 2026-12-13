@@ -21,6 +21,9 @@ registers to an st1 and ld1 and the resume's deadline set before its loads:
 A no more than 9, one of them unseen; B no more than 3. Each mutant must
 fail. A run of the counter with no switch also checks the dump, the restore
 and the hand-on to libnx's entry are whole.
+The windows by thread, one line every 10 s when there were any
+(fex_window_tally.h), run first on the host with tests/fex_window_tally.c,
+as it is and as mutants, and their wiring read from fex_exceptions.c.
 Not modelled: the kernel's own part of the window, from setting the
 handler's flag (with interrupts on) to its eret, which no code here can
 shorten or see.
@@ -407,6 +410,73 @@ def judge(numbers):
     return None
 
 
+def tally_check():
+    """The tally on the host (any compiler), with its mutants."""
+    host = os.environ.get('CC') or shutil.which('clang') or 'cc'
+    header = (horizon_wine / 'source/fex_window_tally.h').read_text()
+    test = (horizon_wine / 'tests/fex_window_tally.c').read_text()
+    work = Path(tempfile.mkdtemp(prefix='fex-window-tally-', dir=os.environ.get('TMPDIR')))
+
+    def run_tally(name, text):
+        tree = work / name
+        (tree / 'source').mkdir(parents=True)
+        (tree / 'tests').mkdir()
+        (tree / 'source/fex_window_tally.h').write_text(text)
+        (tree / 'tests/fex_window_tally.c').write_text(test)
+        built = subprocess.run([host, '-std=gnu11', '-Wall', '-Wextra', '-Werror', '-fsanitize=address,undefined',
+                                '-pthread', str(tree / 'tests/fex_window_tally.c'), '-o', str(tree / 'tally')],
+                               capture_output=True, text=True)
+        if built.returncode:
+            return built
+        return subprocess.run([str(tree / 'tally')], capture_output=True, text=True, timeout=120)
+
+    try:
+        ran = run_tally('real', header)
+        print(ran.stdout, end='')
+        assert ran.returncode == 0, ran.stdout + ran.stderr
+        mutants = {
+            'said more often than every 10 s': ('#define FEX_TALLY_PERIOD  (10 * FEX_TALLY_TICKS)',
+                                                '#define FEX_TALLY_PERIOD  (1 * FEX_TALLY_TICKS)'),
+            'said with no windows': ('    if (!a && !b) return 0;\n', ''),
+            'the first look says a line': ('    if (!since) return 0;\n', ''),
+            'B not given to the resumed thread': ('if (resumed) fex_tally_add( t, resumed - 1, 1,',
+                                                               'if (0) fex_tally_add( t, resumed - 1, 1,'),
+            'the resumed thread not kept': ('        __atomic_store_n( &t->resumed, tid + 1, __ATOMIC_RELAXED );\n', ''),
+            'counts kept past a line': ('if ((n = __atomic_exchange_n( &t->a[i], 0, __ATOMIC_RELAXED )))',
+                                        'if ((n = __atomic_load_n( &t->a[i], __ATOMIC_RELAXED )))'),
+            'threads past the table lost': ('        fex_tally_append( line, size, " others x%u", other );\n    fex_tally_append( line, size, "; B',
+                                            '    fex_tally_append( line, size, "; B'),
+            'the table never freed': ('            __atomic_compare_exchange_n( &t->tid[i], &tid, 0, 0, __ATOMIC_RELAXED, __ATOMIC_RELAXED );\n', ''),
+            'a count lost under threads': ('    __atomic_add_fetch( fex_tally_count( t, tid, b ), n, __ATOMIC_RELAXED );',
+                                           '    { unsigned int *c = fex_tally_count( t, tid, b ); unsigned int v = *c; '
+                                           'for (volatile int k = 0; k < 50; k++); *c = v + n; }'),
+        }
+        for name, (old, new) in mutants.items():
+            assert header.count(old) == 1, name
+            ran = run_tally(name.replace(' ', '-').replace(',', ''), header.replace(old, new))
+            assert ran.returncode != 0, f'tally mutant survived: {name}'
+            print(f'caught: tally, {name}')
+    finally:
+        shutil.rmtree(work, ignore_errors=True)
+    # The wiring: A counted for the thread at the fault, B looked at on every
+    # entry and given to the thread at the resume's check, the line out
+    # through the trace that keeps the TLS.
+    wiring = (horizon_wine / 'source/fex_exceptions.c').read_text()
+    check = wiring[wiring.index('static void fex_exception_window_check( const void *dump )'):]
+    check = check[:check.index('\n}\n')]
+    assert check.index('    if (ticks > FEX_WINDOW_TICKS)\n    {\n        fex_tally_add( &window_tally, wine_nx_thread_self_tid(), 0, 1 );') >= 0
+    assert '    fex_tally_reloads( &window_tally, reloads );\n' \
+           '    if (fex_tally_summary( &window_tally, armGetSystemTick(), window_summary, sizeof(window_summary) ))\n' \
+           '        fex_window_trace( window_summary );' in check
+    intact = wiring[wiring.index('int wine_nx_fex_exception_dump_intact( const void *dump )\n{'):]
+    intact = intact[:intact.index('\n}\n')]
+    assert 'fex_tally_resume( &window_tally, wine_nx_thread_self_tid(),' in intact
+    rearm = wiring[wiring.index('int wine_nx_fex_exception_dump_rearm( const void *dump )\n{'):]
+    assert 'if (fex_exception_dump_intact( dump )) return 0;' in rearm[:rearm.index('\n}\n')]
+    print('PASS FPU window tally by thread (%d mutants caught)' % len(mutants))
+
+
+tally_check()
 cc, run = tools()
 if cc is None:
     print('SKIP exception FPU window: needs an AArch64 host or aarch64-linux-gnu-gcc with qemu-aarch64')

@@ -6,6 +6,8 @@
 #include <string.h>
 #include <switch.h>
 
+#include "fex_window_tally.h"
+
 /*
  * Exception slots (fex_context.S, __wrap___libnx_exception_entry): a thread
  * with one takes its faults on a dump and a stack of its own and resumes with
@@ -157,10 +159,9 @@ int wine_nx_fex_exception_slot_kind(void)
     return __atomic_load_n( &slot_from_fex[slot - wine_nx_fex_exception_slots], __ATOMIC_RELAXED ) ? 2 : 1;
 }
 
-/* For the fault handler (horizon.c, horizon_check_exception_dump): 0 when
- * dump is this thread's slot dump and its guard is gone, else 1 -- a nested
- * fault's dump, another dump, a thread without a slot. */
-int wine_nx_fex_exception_dump_intact( const void *dump )
+/* 0 when dump is this thread's slot dump and its guard is gone, else 1 -- a
+ * nested fault's dump, another dump, a thread without a slot. */
+static int fex_exception_dump_intact( const void *dump )
 {
     struct fex_exception_slot *slot;
     const uint64_t *word, *end;
@@ -195,6 +196,11 @@ extern void wine_nx_runtime_trace( const char *message );
 extern unsigned int wine_nx_thread_self_tid( void );
 static unsigned int window_switches;
 static uint64_t window_reloads_said;
+/* By thread, said every 10 s when there were any (fex_window_tally.h). The
+ * line is built in a static buffer, by the one thread the summary goes to, as
+ * the handler's stack is small. */
+static struct fex_window_tally window_tally;
+static char window_summary[512];
 
 static void fex_window_trace( const char *line )
 {
@@ -219,6 +225,7 @@ static void fex_exception_window_check( const void *dump )
 
     if (ticks > FEX_WINDOW_TICKS)
     {
+        fex_tally_add( &window_tally, wine_nx_thread_self_tid(), 0, 1 );
         count = __atomic_add_fetch( &window_switches, 1, __ATOMIC_RELAXED );
         if (fex_window_sampled( count ))
         {
@@ -239,6 +246,19 @@ static void fex_exception_window_check( const void *dump )
                   "them (%llu)", (unsigned long long)reloads );
         fex_window_trace( line );
     }
+    fex_tally_reloads( &window_tally, reloads );
+    if (fex_tally_summary( &window_tally, armGetSystemTick(), window_summary, sizeof(window_summary) ))
+        fex_window_trace( window_summary );
+}
+
+/* For the fault handler before it resumes the thread or hands the fault on
+ * (horizon.c, horizon_check_exception_dump): fex_exception_dump_intact. It is
+ * also the resume's moment for the tally of window B. */
+int wine_nx_fex_exception_dump_intact( const void *dump )
+{
+    fex_tally_resume( &window_tally, wine_nx_thread_self_tid(),
+                      __atomic_load_n( &wine_nx_fex_vector_reloads, __ATOMIC_RELAXED ) );
+    return fex_exception_dump_intact( dump );
 }
 
 /* For the fault handler on entry (horizon.c, __libnx_exception_handler): 1
@@ -251,7 +271,7 @@ int wine_nx_fex_exception_dump_rearm( const void *dump )
     struct fex_exception_slot *slot;
 
     fex_exception_window_check( dump );
-    if (wine_nx_fex_exception_dump_intact( dump )) return 0;
+    if (fex_exception_dump_intact( dump )) return 0;
     if (slot_key < 0 || !(slot = get_slot()) || dump != slot->dump) return 0;
     fex_dump_guard_fill( slot->dump );
     return 1;
