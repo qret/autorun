@@ -2296,8 +2296,12 @@ static void runtime_report_memory( struct mallinfo *heap_out, unsigned long long
 
             if (horizon_memory_map_report && horizon_memory_map_report( map, sizeof(map) ))
             {
+                extern int horizon_memory_detail_report( char *line, size_t size ) __attribute__((weak));
+
                 vk_total = wine_nx_vulkan_total_bytes ? wine_nx_vulkan_total_bytes( &vk_in_program ) : 0;
                 log_line( "%s vk_live_mb=%llu vk_in_program_mb=%llu", map, vk_total >> 20, vk_in_program >> 20 );
+                if (horizon_memory_detail_report && horizon_memory_detail_report( map, sizeof(map) ))
+                    log_line( "%s", map );
             }
             if (runtime_kernel_map( map, sizeof(map) ))
             {

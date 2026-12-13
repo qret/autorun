@@ -503,6 +503,22 @@ static unsigned int segments_held(void)
     return n;
 }
 
+/* The sample's entropy in bits a byte, which [MEMDETAIL] counts the raw
+ * verify by: none for one byte repeated, 1 for two halves, 8 for every byte
+ * value as often. */
+static void test_entropy_bits(void)
+{
+    static unsigned char chunk[CM_CHUNK];
+    size_t i;
+
+    memset( chunk, 0x5a, sizeof(chunk) );
+    assert( cm_entropy_bits( chunk ) < 0.01f && !cm_entropy_raw( chunk ) );
+    for (i = 0; i < sizeof(chunk); i++) chunk[i] = (unsigned char)(i & 1);
+    assert( cm_entropy_bits( chunk ) > 0.99f && cm_entropy_bits( chunk ) < 1.01f );
+    for (i = 0; i < sizeof(chunk); i++) chunk[i] = (unsigned char)i;
+    assert( cm_entropy_bits( chunk ) > 7.99f && cm_entropy_bits( chunk ) < 8.01f && cm_entropy_raw( chunk ) );
+}
+
 /* Compaction short of memory until it does nothing more, a segment let go
  * taken back by the pool at once: how many went. */
 static unsigned int compact_dry( int shift )
@@ -1629,6 +1645,7 @@ int main( int argc, char **argv )
     test_thrash();
     test_expire();
     test_shift();
+    test_entropy_bits();
     test_pace();
     test_sample();
     test_hold();

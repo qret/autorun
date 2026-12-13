@@ -112,6 +112,7 @@
  * never take. Both do nothing until a game starts with it on. */
 extern void horizon_cmem_track( const void *addr, size_t size );
 extern void horizon_cmem_exclude( const void *addr, size_t size );
+extern void horizon_cmem_exclude_stack( const void *addr, size_t size );   /* a stack or TEB, for the log */
 #ifndef PATH_MAX
 #define PATH_MAX 4096
 #endif
@@ -5461,7 +5462,7 @@ struct thread_data *virtual_alloc_first_thread_data(void)
 #if defined(__SWITCH__) && defined(WINE_NX_SWAP_POC)
     horizon_swap_exclude( view->base, view->size );
 #elif defined(__SWITCH__)
-    horizon_cmem_exclude( view->base, view->size );
+    horizon_cmem_exclude_stack( view->base, view->size );
 #endif
     thread_data = init_thread_data( view->base );
     pthread_setspecific( thread_data_key, thread_data );
@@ -5518,7 +5519,7 @@ void virtual_alloc_first_teb(void)
     horizon_swap_exclude( teb_block, 16 * teb_block_size );
     horizon_swap_exclude( user_shared_data, page_size );
 #elif defined(__SWITCH__)
-    horizon_cmem_exclude( teb_block, 16 * teb_block_size );
+    horizon_cmem_exclude_stack( teb_block, 16 * teb_block_size );
     horizon_cmem_exclude( user_shared_data, page_size );
 #endif
 
@@ -5566,7 +5567,7 @@ NTSTATUS virtual_alloc_teb( struct thread_data *data )
 #if defined(__SWITCH__) && defined(WINE_NX_SWAP_POC)
             horizon_swap_exclude( teb_block, 32 * teb_block_size );
 #elif defined(__SWITCH__)
-            horizon_cmem_exclude( teb_block, 32 * teb_block_size );
+            horizon_cmem_exclude_stack( teb_block, 32 * teb_block_size );
 #endif
         }
         ptr = ((char *)teb_block + --teb_block_pos * teb_block_size);
@@ -5618,7 +5619,7 @@ struct thread_data *virtual_alloc_thread_data(void)
 #if defined(__SWITCH__) && defined(WINE_NX_SWAP_POC)
         horizon_swap_exclude( view->base, view->size );
 #elif defined(__SWITCH__)
-        horizon_cmem_exclude( view->base, view->size );
+        horizon_cmem_exclude_stack( view->base, view->size );
 #endif
         data = init_thread_data( view->base );
         VIRTUAL_DEBUG_DUMP_VIEW( view );
@@ -5919,7 +5920,7 @@ NTSTATUS virtual_alloc_thread_stack( INITIAL_TEB *stack, ULONG_PTR limit_low, UL
 #if defined(__SWITCH__) && defined(WINE_NX_SWAP_POC)
     horizon_swap_exclude( view->base, view->size );
 #elif defined(__SWITCH__)
-    horizon_cmem_exclude( view->base, view->size );
+    horizon_cmem_exclude_stack( view->base, view->size );
 #endif
 #ifdef VALGRIND_STACK_REGISTER
     VALGRIND_STACK_REGISTER( view->base, (char *)view->base + view->size );

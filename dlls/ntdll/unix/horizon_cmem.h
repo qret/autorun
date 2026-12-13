@@ -608,8 +608,9 @@ static inline float cm_log2( float x )
  * whole chunk as well as zstd's own sample, ~98 % right either way, at a
  * fraction of the cost: a histogram instead of compressing 4 KB, under
  * mapping_mutex for every chunk the probe looks at (btrfs's heuristic does
- * the same before compressing). */
-static inline int cm_entropy_raw( const void *src )
+ * the same before compressing). cm_entropy_bits is the entropy itself, for
+ * the counts by entropy of [MEMDETAIL]. */
+static inline float cm_entropy_bits( const void *src )
 {
     static float nlogn[CM_SAMPLE + 1];
     static int ready;
@@ -631,7 +632,12 @@ static inline int cm_entropy_raw( const void *src )
     }
     for (i = 0; i < 256; i++) sum += nlogn[counts[i]];
     /* H = log2(N) - sum(c log2 c) / N, N = 4096 */
-    return 12.0f - sum / (float)CM_SAMPLE >= CM_ENTROPY_RAW;
+    return 12.0f - sum / (float)CM_SAMPLE;
+}
+
+static inline int cm_entropy_raw( const void *src )
+{
+    return cm_entropy_bits( src ) >= CM_ENTROPY_RAW;
 }
 
 /* A chunk the sample found not to compress before it was taken out: left

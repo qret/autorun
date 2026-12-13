@@ -4002,6 +4002,12 @@ enum page_out_kind
 
 #define PAGE_OUT_PROGRAM 0x01
 #define PAGE_OUT_KEEP    0x02
+/* With PAGE_OUT_KEEP, for [MEMDETAIL] only: a thread's stack or TEB
+ * (virtual.c), memory lent to a device or another process -- nvmap, so the
+ * host memory Vulkan imports (file_pages_native.c). Neither: a guard page,
+ * FEX's thread state, uncached memory. */
+#define PAGE_OUT_KEEP_STACK  0x04
+#define PAGE_OUT_KEEP_DEVICE 0x08
 
 struct horizon_mapping
 {
@@ -20252,6 +20258,21 @@ static BOOL horizon_fault_is_probe( const struct horizon_kept_fault *fault )
     return !strcmp( fault->state, "mapped" ) && fault->kernel_type != 0xff && !fault->kernel_perm;
 }
 
+/* What compression did to the chunk of an address, for a fault the program
+ * does not survive: the address that failed and the stack, whatever the
+ * dumps above already wrote (HORIZON_FAULT_DUMPS of them at most). FEX's
+ * delivery that failed ended without either. */
+static void horizon_trace_history( const char *what, unsigned long long addr )
+{
+    char buf[320], history[200];
+
+    if (addr < 0x10000 || addr >= (1ull << 39)) return;
+    if (!horizon_page_history( (uintptr_t)addr, history, sizeof(history) ))
+        snprintf( history, sizeof(history), "never compressed lately" );
+    snprintf( buf, sizeof(buf), "[EXC] %s=%#llx %s", what, addr, history );
+    wine_nx_runtime_trace( buf );
+}
+
 /* The lines of a fault: where it was, the x86 registers, the native ones, and
  * what compression did to the pages they point into. */
 static void horizon_write_fault( const struct horizon_kept_fault *fault )
@@ -20760,6 +20781,7 @@ static BOOL horizon_exception_ends_thread( const ThreadExceptionDump *ctx )
  *   building or reading one: horizon_fault_trace puts the TLS back. */
 extern int wine_nx_fex_exception_slot_kind(void) __attribute__((weak));
 static unsigned int horizon_native_faults, horizon_slotless_faults, horizon_locked_read_waits;
+static unsigned int horizon_locked_read_gave_up;   /* [MEMDETAIL] */
 __thread int horizon_program_read_locked;
 /* Where a read under mapping_mutex goes when its page never comes back
  * (horizon_locked_read_fault), and how many waits of 2 s it has had: 6 s
@@ -20830,6 +20852,7 @@ static BOOL horizon_locked_read_fault( ThreadExceptionDump *ctx )
               "came back; the chunk is left alone", (unsigned long long)ctx->far.x,
               horizon_program_read_waited * 2, (unsigned)ctx->esr );
     horizon_fault_trace( buf );
+    __atomic_add_fetch( &horizon_locked_read_gave_up, 1, __ATOMIC_RELAXED );
     horizon_program_read_waited = 0;
     ctx->cpu_gprs[0].x = (ULONG_PTR)horizon_program_read_escape;
     ctx->cpu_gprs[1].x = 1;
@@ -21102,6 +21125,9 @@ unhandled_exception:
         if (wine_nx_box64_describe_native_pc &&
             wine_nx_box64_describe_native_pc( ctx->pc.x, x, buf, sizeof(buf) ))
             wine_nx_runtime_trace( buf );
+        if ((exception_class == 0x24 || exception_class == 0x25) && !(esr & (1u << 10)))
+            horizon_trace_history( "far", ctx->far.x );
+        horizon_trace_history( "sp", ctx->sp.x );
         /* ESR.FnV invalidates FAR. Only data aborts enter the guest fault boundary. */
         if ((exception_class == 0x24 || exception_class == 0x25) && !(esr & (1u << 10)) &&
             wine_nx_box64_handle_fault)
@@ -23878,13 +23904,13 @@ void horizon_file_pages_prepare_read( void *buffer, size_t size )
  * never recorded again until it is unmapped. */
 int horizon_file_pages_exclude( const void *addr, size_t size )
 {
-    extern void horizon_cmem_exclude( const void *addr, size_t size );
+    extern void horizon_cmem_exclude_device( const void *addr, size_t size );
 
     if ((!file_pages_active() && !cmem_active()) || !size) return 0;
     addr = wine_nx_window_address( addr );
     /* Never compressed again; marked first, so it is not taken out again
      * while it comes back. */
-    horizon_cmem_exclude( addr, size );
+    horizon_cmem_exclude_device( addr, size );
     if (horizon_file_pages_resident( addr, size )) return -1;
     if (!file_pages_active()) return 0;
     pthread_mutex_lock( &file_pages_mutex );
@@ -24556,11 +24582,22 @@ static int cmem_sample_raw_locked( uintptr_t addr )
 #define CMEM_RAW_VERIFY_EVERY 512   /* 128 before: zstd-1 of 64 KB under the lock; a count is all it gives */
 static unsigned long long cmem_raw_tested, cmem_raw_fit, cmem_raw_saved;
 static unsigned int cmem_raw_turn;
+/* The same by the sample's entropy, in bits a byte: 6.5 (CM_ENTROPY_RAW) to
+ * 6.9, to 7.2, to 7.5, and more. Which of them still compress is what the
+ * threshold would be moved by; counts only. */
+static unsigned long long cmem_raw_bucket_tested[4], cmem_raw_bucket_fit[4];
+
+static unsigned int cmem_raw_bucket( float bits )
+{
+    return bits < 6.9f ? 0 : bits < 7.2f ? 1 : bits < 7.5f ? 2 : 3;
+}
 
 static void cmem_raw_verify_locked( uintptr_t addr )
 {
+    unsigned int bucket;
     jmp_buf escape;
     size_t length;
+    float bits;
 
     if (++cmem_raw_turn % CMEM_RAW_VERIFY_EVERY) return;
     /* Given up in the middle: the compressor starts its context afresh at
@@ -24571,11 +24608,15 @@ static void cmem_raw_verify_locked( uintptr_t addr )
         return;
     }
     cmem_program_read( 1, &escape );
+    bits = cm_entropy_bits( (const void *)addr );
     length = wine_nx_cmem_compress( CMEM_DIRECT, cmem_direct_out, CM_STORED_MAX, (const void *)addr, CM_CHUNK );
     cmem_program_read( -1, NULL );
     cmem_raw_tested++;
+    bucket = cmem_raw_bucket( bits );
+    cmem_raw_bucket_tested[bucket]++;
     if (!length || length > CM_STORED_MAX) return;
     cmem_raw_fit++;
+    cmem_raw_bucket_fit[bucket]++;
     cmem_raw_saved += CM_CHUNK - length;
 }
 
@@ -25516,6 +25557,23 @@ void horizon_cmem_exclude( const void *addr, size_t size )
     horizon_file_pages_resident( wine_nx_window_address( addr ), size );
 }
 
+/* The same, said to be a thread's stack or TEB (virtual.c). */
+void horizon_cmem_exclude_stack( const void *addr, size_t size )
+{
+    if (!__atomic_load_n( &cmem_on, __ATOMIC_RELAXED ) || !size) return;
+    cmem_mark( addr, size, PAGE_OUT_KEEP | PAGE_OUT_KEEP_STACK );
+    horizon_file_pages_resident( wine_nx_window_address( addr ), size );
+}
+
+/* The same, said to be lent to a device or another process
+ * (horizon_file_pages_exclude). */
+void horizon_cmem_exclude_device( const void *addr, size_t size )
+{
+    if (!__atomic_load_n( &cmem_on, __ATOMIC_RELAXED ) || !size) return;
+    cmem_mark( addr, size, PAGE_OUT_KEEP | PAGE_OUT_KEEP_DEVICE );
+    horizon_file_pages_resident( wine_nx_window_address( addr ), size );
+}
+
 /* [MEMMAP], every 10 s beside [MEMUSE] (runtime.c): the program's memory
  * (program_mb there) by what holds it, walking the mappings. Mewgenics ran
  * out with program_mb at ~2.6 GB and no way to tell how much of it
@@ -25569,9 +25627,35 @@ int horizon_page_history( uintptr_t addr, char *line, size_t size )
     return 1;
 }
 
+/* [MEMDETAIL], made with [MEMMAP] under the same look (horizon_memory_map_report)
+ * and handed out once after it: what never compresses by source, what the
+ * raw verify found by entropy, the pool's arenas and the store's segments by
+ * how full they are -- quarters, the emptiest first -- segments moved down in
+ * place, and probe reads given up. ~300 bytes, 510 with every count at
+ * its widest. */
+static char horizon_memory_detail[640];
+static int horizon_memory_detail_ready;
+
+int horizon_memory_detail_report( char *line, size_t size )
+{
+    if (!__atomic_exchange_n( &horizon_memory_detail_ready, 0, __ATOMIC_ACQUIRE )) return 0;
+    snprintf( line, size, "%s", horizon_memory_detail );
+    return 1;
+}
+
+static unsigned int horizon_quarter( size_t part, size_t whole )
+{
+    unsigned int quarter = whole ? (unsigned int)(part * 4 / whole) : 0;
+
+    return quarter > 3 ? 3 : quarter;
+}
+
 int horizon_memory_map_report( char *line, size_t size )
 {
     static u64 last;
+    unsigned long long keep_stack = 0, keep_device = 0, raw_tested_by[4], raw_fit_by[4], shifts = 0, shifted = 0;
+    unsigned int arenas_by_use[4] = { 0 }, segments_by_use[4] = { 0 };
+    size_t k;
     unsigned long long prog = 0, keep = 0, untracked = 0, untracked_ro = 0, code = 0, section = 0, file = 0;
     unsigned long long probed = 0, out = 0, lazy = 0, segments = 0, pool_free;
     unsigned long long behind, behind_last, raw_tested, raw_fit, raw_saved, repacked = 0, repack_saved = 0,
@@ -25614,7 +25698,12 @@ int horizon_memory_map_report( char *line, size_t size )
          * is set for all), so that says nothing -- an earlier build counted 2 GB as code. */
         else if (mapping->prot & PROT_EXEC) code += bytes;
         else if (mapping->backing->fd != -1 || mapping->file) file += bytes;
-        else if (mapping->page_out_flags & PAGE_OUT_KEEP) keep += bytes;
+        else if (mapping->page_out_flags & PAGE_OUT_KEEP)
+        {
+            keep += bytes;
+            if (mapping->page_out_flags & PAGE_OUT_KEEP_DEVICE) keep_device += bytes;
+            else if (mapping->page_out_flags & PAGE_OUT_KEEP_STACK) keep_stack += bytes;
+        }
         else if (mapping->page_out_flags & PAGE_OUT_PROGRAM) prog += bytes;
         else
         {
@@ -25638,7 +25727,33 @@ int horizon_memory_map_report( char *line, size_t size )
     }
     probe_checked = cmem_probe_checked;
     probe_changed = cmem_probe_changed;
+    for (k = 0; k < 4; k++)
+    {
+        raw_tested_by[k] = cmem_raw_bucket_tested[k];
+        raw_fit_by[k] = cmem_raw_bucket_fit[k];
+    }
+    for (k = 0; k < backing_pages.capacity; k++)
+        if (backing_pages.arenas[k].memory)
+            arenas_by_use[horizon_quarter( HORIZON_POOL_PAGES - backing_pages.arenas[k].free_pages,
+                                           HORIZON_POOL_PAGES )]++;
+    if (cmem)
+    {
+        for (k = 0; k < cmem->segment_count; k++)
+            if (cmem->segments[k].base) segments_by_use[horizon_quarter( cmem->segments[k].live, CM_SEGMENT )]++;
+        shifts = cmem->st.shifts;
+        shifted = cmem->st.shifted_bytes;
+    }
     pthread_mutex_unlock( &mapping_mutex );
+    snprintf( horizon_memory_detail, sizeof(horizon_memory_detail),
+              "[MEMDETAIL] keep_stack_mb=%llu keep_device_mb=%llu keep_other_mb=%llu "
+              "raw_by_entropy=%llu/%llu,%llu/%llu,%llu/%llu,%llu/%llu arenas_by_use=%u,%u,%u,%u "
+              "segments_by_use=%u,%u,%u,%u shifts=%llu shifted_mb=%llu probe_reads_given_up=%u",
+              keep_stack >> 20, keep_device >> 20, (keep - keep_stack - keep_device) >> 20,
+              raw_fit_by[0], raw_tested_by[0], raw_fit_by[1], raw_tested_by[1], raw_fit_by[2], raw_tested_by[2],
+              raw_fit_by[3], raw_tested_by[3], arenas_by_use[0], arenas_by_use[1], arenas_by_use[2],
+              arenas_by_use[3], segments_by_use[0], segments_by_use[1], segments_by_use[2], segments_by_use[3],
+              shifts, shifted >> 20, __atomic_load_n( &horizon_locked_read_gave_up, __ATOMIC_RELAXED ) );
+    __atomic_store_n( &horizon_memory_detail_ready, 1, __ATOMIC_RELEASE );
     /* Faults on threads FEX has not taken, on threads with no slot, and
      * probe reads that waited for a page (horizon_count_fault_slot). */
     horizon_fault_slot_counts( &native_faults, &slotless_faults, &read_waits, &unslotted_threads );
