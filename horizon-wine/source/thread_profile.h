@@ -70,6 +70,14 @@ void wine_nx_thread_parked( int parked );
 /* Where every thread is standing: for a program that has stopped making progress
  * without stopping. One line each, with the frames that could be walked. */
 void wine_nx_threads_report_stalled( void );
+/* The watch file's report (runtime.c), without the log or a lock it cannot
+ * have within 50 ms: a thread's "<tid><kind>" by handle, the registered
+ * handles, and pc/lr of a thread while pausing is allowed (begin/end). */
+int wine_nx_thread_describe( unsigned int handle, char *buf, size_t size );
+unsigned int wine_nx_threads_list( unsigned int *handles, unsigned int max );
+int wine_nx_threads_pause_begin( void );
+void wine_nx_threads_pause_end( void );
+int wine_nx_thread_where_brief( unsigned int handle, char *buf, size_t size );
 /* Where the calling thread's x86 code stands, if it is a 32-bit WoW64 thread
  * inside a system call: "x86 at module+offset < callers | stack: ...", or
  * nothing (0) for any other. teb is the thread's own (64-bit) TEB. */

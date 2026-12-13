@@ -1698,6 +1698,89 @@ void wine_nx_threads_report_stalled( void )
     }
 }
 
+/* For the watch file (runtime.c, runtime_watch_report), which must go on when
+ * the log and its locks have stopped: nothing below waits for a lock it cannot
+ * have within 50 ms, writes to the log or allocates. The registry is read
+ * without registry_mutex: its slots change whole while a thread starts or
+ * ends, and a slot read half-way through only blurs a diagnostic. */
+
+/* "<tid><kind>" of the registered thread with this handle; 0 if none is. */
+int wine_nx_thread_describe( unsigned int handle, char *buf, size_t size )
+{
+    unsigned int i;
+
+    for (i = 0; handle && i < NX_PROF_MAX_THREADS; i++)
+    {
+        if (__atomic_load_n( &registry[i].handle, __ATOMIC_RELAXED ) != handle) continue;
+        snprintf( buf, size, "%u%c", registry[i].tid, registry[i].kind ? registry[i].kind : '?' );
+        return 1;
+    }
+    return 0;
+}
+
+/* The handles of the registered threads, at most max. */
+unsigned int wine_nx_threads_list( unsigned int *handles, unsigned int max )
+{
+    unsigned int i, n = 0;
+
+    for (i = 0; i < NX_PROF_MAX_THREADS && n < max; i++)
+    {
+        Handle handle = __atomic_load_n( &registry[i].handle, __ATOMIC_RELAXED );
+
+        if (handle) handles[n++] = handle;
+    }
+    return n;
+}
+
+/* Whether the report may pause threads: profile_mutex, which the sampler
+ * and the stall report hold while they do, within 50 ms. */
+int wine_nx_threads_pause_begin( void )
+{
+    int i;
+
+    if (!envIsSyscallHinted( 0x32 ) || !envIsSyscallHinted( 0x33 )) return 0;
+    for (i = 0; i < 50; i++)
+    {
+        if (!pthread_mutex_trylock( &profile_mutex )) return 1;
+        svcSleepThread( 1000000LL );
+    }
+    return 0;
+}
+
+void wine_nx_threads_pause_end( void )
+{
+    pthread_mutex_unlock( &profile_mutex );
+}
+
+/* "pc=rt+0x1234 lr=rt+0x5678" (offsets into wine-nx-runtime.elf, as [PROF]
+ * gives them; others as they are) of a thread paused just long enough to read
+ * it, between wine_nx_threads_pause_begin and _end. 0 if it could not be read. */
+int wine_nx_thread_where_brief( unsigned int handle, char *buf, size_t size )
+{
+    ThreadContext ctx;
+    Result rc;
+    int tries, len = 0;
+    uint64_t at[2];
+    unsigned int i;
+
+    if (!handle || handle == threadGetCurHandle()) return 0;
+    if (R_FAILED( svcSetThreadActivity( handle, ThreadActivity_Paused ) )) return 0;
+    for (tries = 0; R_FAILED( rc = svcGetThreadContext3( &ctx, handle ) ) && tries < 4; tries++)
+        svcSleepThread( 0 );
+    svcSetThreadActivity( handle, ThreadActivity_Runnable );
+    if (R_FAILED( rc )) return 0;
+    at[0] = ctx.pc.x;
+    at[1] = ctx.lr;
+    for (i = 0; i < 2 && (size_t)len < size; i++)
+    {
+        if (wine_nx_in_runtime_code( at[i] ))
+            len += snprintf( buf + len, size - len, "%s=rt+%#lx", i ? " lr" : "pc",
+                             (unsigned long)(at[i] - runtime_base) );
+        else len += snprintf( buf + len, size - len, "%s=%#lx", i ? " lr" : "pc", (unsigned long)at[i] );
+    }
+    return 1;
+}
+
 /* Translated code by module, busiest first. */
 static void report_modules( const struct nx_prof_target *target, char *line )
 {
