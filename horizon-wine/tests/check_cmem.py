@@ -322,9 +322,14 @@ def wiring_error_of(t):
     behind = function(h, 'static BOOL cmem_written_behind_locked(')
     if 'changed = fp_xxh64( job->source, CM_CHUNK ) != packed->check;' not in behind or             'if (++cmem_behind_turn % CMEM_BEHIND_EVERY) return FALSE;' not in behind:
         return 'the written-behind check reads the copy, not the pages'
-    # the check looks at every chunk
-    if '#define CMEM_BEHIND_EVERY 1 ' not in h:
-        return 'the written-behind check samples chunks again'
+    # the three checks under the lock, on and cheap -- one
+    # chunk in 16 written behind (an earlier build hashed every one), one probe in 64
+    # fingerprinted, one raw chunk in 512 compressed whole
+    for name, low, high in (('CMEM_BEHIND_EVERY', 16, 16), ('CMEM_PROBE_CHECK_EVERY', 16, 256),
+                            ('CMEM_RAW_VERIFY_EVERY', 256, 4096)):
+        found = re.search(r'#define ' + name + r' (\d+)\b', h)
+        if not found or not low <= int(found.group(1)) <= high:
+            return name + ' off or too dear'
     # a permission fault in map_code_memory_range's window is taken again
     handler = function(h, 'void __libnx_exception_handler(')
     closed = function(h, 'static BOOL horizon_permission_fault_closed(')
@@ -657,8 +662,11 @@ wiring_mutants = {
     'nothing while a range comes back': ('horizon', '    if (!cmem_active()) return 0;\n    /* Copying segments together',
                                          '    if (!cmem_active() || page_out_refilling) return 0;\n    /* Copying segments together'),
     'packing while a range comes back': ('horizon', '    if (page_out_refilling) return freed;\n', ''),
-    # the trap looks at every chunk
-    'trap on one chunk in sixteen': ('horizon', '#define CMEM_BEHIND_EVERY 1 ', '#define CMEM_BEHIND_EVERY 16 '),
+    # the trap on every chunk, and the checks off
+    'trap on every chunk': ('horizon', '#define CMEM_BEHIND_EVERY 16', '#define CMEM_BEHIND_EVERY 1'),
+    'trap off': ('horizon', '#define CMEM_BEHIND_EVERY 16', '#define CMEM_BEHIND_EVERY 1000'),
+    'probe checks every fourth': ('horizon', '#define CMEM_PROBE_CHECK_EVERY 64', '#define CMEM_PROBE_CHECK_EVERY 4'),
+    'raw verify every 128th': ('horizon', '#define CMEM_RAW_VERIFY_EVERY 512', '#define CMEM_RAW_VERIFY_EVERY 128'),
     'permission window to the program': ('horizon', '    if (horizon_permission_fault_closed( ctx->far.x, ctx->esr )) horizon_resume_exception( ctx );\n', ''),
     'permission fault resumed whatever the kernel says': ('horizon', '(info.perm & needed) != needed) return FALSE;', '0) return FALSE;'),
     #
@@ -1619,7 +1627,8 @@ static unsigned int noted, traced;
 static void cmem_history_note( uintptr_t addr, size_t size, enum cmem_event event )
 { (void)addr; (void)size; assert( event == CMEM_EV_BEHIND ); noted++; }
 static void wine_nx_runtime_trace( const char *message ) { assert( strstr( message, "changed while it was out" ) ); traced++; }
-''' + horizon[horizon.index('#define CMEM_PROBE_CHECK_EVERY'):horizon.index('static size_t cmem_take_out_locked(')] + r'''
+''' + re.sub(r'#define CMEM_PROBE_CHECK_EVERY \d+', '#define CMEM_PROBE_CHECK_EVERY 4',
+             horizon[horizon.index('#define CMEM_PROBE_CHECK_EVERY'):horizon.index('static size_t cmem_take_out_locked(')]) + r'''
 static void *seg_alloc( void *ctx ) { (void)ctx; return NULL; }
 static void seg_free( void *ctx, void *s ) { (void)ctx; (void)s; }
 static const struct cm_segment_ops ops = { seg_alloc, seg_free };

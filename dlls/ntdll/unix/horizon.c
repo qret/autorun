@@ -24374,7 +24374,7 @@ static void *cmem_reserve_take_locked( size_t size )
  * the chunk's address and the time of its probe (since_ns), so one probed
  * again since, or packed and given back meanwhile, is not compared. Under
  * mapping_mutex. */
-#define CMEM_PROBE_CHECK_EVERY 4
+#define CMEM_PROBE_CHECK_EVERY 64   /* 4 before: ~3 s of the lock in 272 s, none changed in 85 logs */
 #define CMEM_PROBE_CHECKS 4096
 static struct
 {
@@ -24553,7 +24553,7 @@ static int cmem_sample_raw_locked( uintptr_t addr )
  * [MEMMAP]. Mewgenics ended its loads with 0.95-1.09 GB held so, where a PC
  * found 175 MB of its memory incompressible.
  * Counts only. Under mapping_mutex, the chunk still mapped. */
-#define CMEM_RAW_VERIFY_EVERY 128
+#define CMEM_RAW_VERIFY_EVERY 512   /* 128 before: zstd-1 of 64 KB under the lock; a count is all it gives */
 static unsigned long long cmem_raw_tested, cmem_raw_fit, cmem_raw_saved;
 static unsigned int cmem_raw_turn;
 
@@ -24790,7 +24790,11 @@ static int cmem_job_begin( void *ctx, struct cm_job *job )
  * left alone. Under mapping_mutex. */
 static unsigned long long cmem_behind, cmem_behind_last;
 static unsigned int cmem_behind_turn;
-#define CMEM_BEHIND_EVERY 1    /* every chunk (earlier builds looked at one in 16 and found none): a hash of 64 KB under the lock each */
+/* One chunk in 16, as before. A later build looked at every chunk: a hash of 64 KB
+ * under the lock each, ~6 s of mapping_mutex in 272 s of Mewgenics, and none
+ * written behind in 85 logs. Kept on: a device still
+ * writing is what it catches, not only a bug of ours. */
+#define CMEM_BEHIND_EVERY 16
 
 static BOOL cmem_written_behind_locked( const struct cm_job *job, const struct cm_packed *packed )
 {
