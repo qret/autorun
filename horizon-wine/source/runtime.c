@@ -3875,15 +3875,25 @@ static void runtime_bink_prepare( const char *target, USHORT machine )
         if (old_size != size || memcmp( old, data, size ))
         {
             char temp[sizeof(copy_path) + 8];
+            int written = 0;
 
             mkdir( WINE_USER_DIR "/AppData", 0777 );
             mkdir( WINE_USER_DIR "/AppData/Local", 0777 );
             mkdir( folder, 0777 );
             snprintf( temp, sizeof(temp), "%s.part", copy_path );
-            if (!(file = fopen( temp, "wb" )) || fwrite( data, 1, size, file ) != size || fclose( file ) ||
-                (remove( copy_path ), rename( temp, copy_path )))
+            if ((file = fopen( temp, "wb" )))
             {
-                if (file) remove( temp );
+                written = fwrite( data, 1, size, file ) == size;
+                if (fclose( file )) written = 0;
+                if (written)
+                {
+                    remove( copy_path );
+                    written = !rename( temp, copy_path );
+                }
+                if (!written) remove( temp );
+            }
+            if (!written)
+            {
                 log_line( "[BINK] player=off: RAD's DLL could not be copied to %s; the game's binkw32.dll decodes "
                           "its movies", copy_path );
                 break;
