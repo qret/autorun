@@ -19,6 +19,18 @@
 #include <string.h>
 #include <sys/mman.h>
 #include <zstd.h>
+#include "wine/rbtree.h"
+/* Steps along the tree and lookups in it, counted: what a walk of the store
+ * costs under mapping_mutex (test_expire). */
+static unsigned long long rb_steps, rb_lookups;
+static inline struct rb_entry *counted_rb_next( struct rb_entry *iter ) { rb_steps++; return rb_next( iter ); }
+static inline struct rb_entry *counted_rb_get( const struct rb_tree *tree, const void *key )
+{
+    rb_lookups++;
+    return rb_get( tree, key );
+}
+#define rb_next counted_rb_next
+#define rb_get counted_rb_get
 #include "horizon_cmem.h"
 
 #define CHUNKS 192
@@ -537,6 +549,57 @@ static void test_thrash(void)
         cm_note_unpacked( &store, CM_THRASH_BYTES, (UINT64_C(5000) + i) * CM_SECOND_NS );
     assert( store.st.thrash == 1 && cm_paused( &store, UINT64_C(5002) * CM_SECOND_NS ) );
     assert( !cm_paused( &store, UINT64_C(5002) * CM_SECOND_NS + CM_THRASH_PAUSE_NS ) );
+}
+
+/* ---- Records forgotten as their time runs out (cm_expire), and a range let
+ * go (cm_forget): along the tree from where they start, never from its first
+ * record or a lookup for every 64 KB. An earlier build walked half the tree each round of
+ * the background, ~2.5 ms of mapping_mutex in every 100 ms on Mewgenics'
+ * plateau with ~41,000 records. ---- */
+#define FAR_RECORDS 50000
+static uintptr_t far_addr( unsigned int i ) { return (uintptr_t)0x7000000000ull + (uintptr_t)i * CM_CHUNK; }
+
+static void test_expire(void)
+{
+    uintptr_t cursor;
+    unsigned int i, calls = 0;
+
+    reset();
+    /* Chunks touched lately, far from the guest: left alone a minute. */
+    for (i = 0; i < FAR_RECORDS; i++)
+    {
+        struct cm_chunk *chunk = cm_record( &store, far_addr( i ) );
+        assert( chunk );
+        cm_keep( &store, chunk, now + CM_HOT_NS );
+    }
+    /* A round from near the end looks at its budget of records, no more. */
+    cursor = far_addr( FAR_RECORDS - 1000 );
+    rb_steps = 0;
+    cm_expire( &store, now, 256, &cursor );
+    assert( rb_steps <= 256 && cursor == far_addr( FAR_RECORDS - 1000 + 256 ) );
+    assert( store.records == FAR_RECORDS );   /* nothing ran out yet */
+    /* Once their time is over, rounds from the start forget them all, and the
+     * cursor comes back to 0 at the end of the tree. */
+    cursor = 0;
+    do
+    {
+        cm_expire( &store, now + CM_HOT_NS, 256, &cursor );
+        calls++;
+    } while (cursor && calls < 1000);
+    assert( !cursor && !store.records && calls == (FAR_RECORDS + 255) / 256 );
+    /* A hundred records spread over 100 GB, let go in one call: as many steps,
+     * not a lookup for each of its 1.6 million chunks. */
+    for (i = 0; i < 100; i++)
+    {
+        struct cm_chunk *chunk = cm_record( &store, (uintptr_t)0x100000000000ull + ((uintptr_t)i << 30) );
+        assert( chunk );
+        cm_keep( &store, chunk, now + CM_HOT_NS );
+    }
+    rb_lookups = rb_steps = 0;
+    cm_forget( &store, (uintptr_t)0x100000000000ull - CM_PAGE, (size_t)100 << 30 );
+    assert( !store.records && rb_lookups < 1000 && rb_steps <= 100 );
+    printf( "expiry: a round looks at its 256 records from the cursor on; 100 records over 100 GB let go in "
+            "%llu steps and %llu lookups\n", rb_steps, rb_lookups );
 }
 
 /* ---- The pace (cm_pace), against Mewgenics' loading screen ----
@@ -1459,6 +1522,7 @@ int main( int argc, char **argv )
     test_compact_short();
     test_repack();
     test_thrash();
+    test_expire();
     test_pace();
     test_sample();
     test_hold();

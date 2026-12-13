@@ -8,7 +8,8 @@ Three parts, each with mutants that must fail:
     libzstd: a chunk is checked as it unpacks, a touch during compression
     wins, nothing works above the mark, what did not compress is tried again
     soon under pressure and at once when its memory is freed or allocated
-    again (earlier it was left 300 s), the pace on a recorded trace, and a
+    again (earlier it was left 300 s), records expired and let go along
+    the tree from where they start, the pace on a recorded trace, and a
     random run against a shadow copy of the program's memory reads back
     every byte it wrote.
  2. The wiring in horizon.c, virtual.c, the runtime and the launcher: nothing
@@ -226,6 +227,20 @@ mutants = {
                                     '    double raw = policy->raw_share;'),
     # the count of chunks held goes wrong
     'held chunks miscounted': ('    if (chunk->state == CM_KEEP && chunk->raw) store->raw_chunks--;\n    rb_remove(', '    rb_remove('),
+    # the old expiry walked from the first record to the cursor every round
+    'expiry from the first record': ('    struct cm_chunk *start = cm_first_from( store, *cursor );\n'
+                                     '    struct rb_entry *entry = start ? &start->entry : NULL;\n',
+                                     '    struct rb_entry *entry = rb_head( store->chunks.root );\n\n'
+                                     '    while (entry && RB_ENTRY_VALUE( entry, struct cm_chunk, entry )->addr < *cursor) '
+                                     'entry = rb_next( entry );\n'),
+    # a lookup for every 64 KB of a range let go
+    'forget looks up every chunk': ('    for (chunk = cm_first_from( store, cm_chunk_addr( addr ) ); chunk && chunk->addr < end; chunk = next)\n',
+                                    '    { uintptr_t a; for (a = cm_chunk_addr( addr ); a < end; a += CM_CHUNK) '
+                                    '(void)cm_find( store, a ); }\n'
+                                    '    for (chunk = cm_first_from( store, cm_chunk_addr( addr ) ); chunk && chunk->addr < end; chunk = next)\n'),
+    # ... and one that starts past the chunk its first page is in
+    'forget skips the chunk it starts in': ('cm_first_from( store, cm_chunk_addr( addr ) ); chunk && chunk->addr < end;',
+                                            'cm_first_from( store, addr ); chunk && chunk->addr < end;'),
     # the early rules all together: the loading screen's pictures never compressed
     "early holds": [('    policy->hold_ns = policy->u > 0 ? CM_INCOMPRESSIBLE_SHORT_NS : CM_INCOMPRESSIBLE_NS;',
                      '    policy->hold_ns = CM_INCOMPRESSIBLE_NS;'),
