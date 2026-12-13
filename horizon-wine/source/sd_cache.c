@@ -108,8 +108,11 @@ static unsigned long long sd_lock_held_max;  /* ticks, since the last report */
 static const char *sd_lock_held_max_func;
 static unsigned int sd_lock_held_max_line;
 
+static inline void sd_cache_held_note(void);
+
 static inline void sd_lock_taken( const char *func, unsigned int line )
 {
+    sd_cache_held_note();
     sd_lock_since = armGetSystemTick();
     sd_lock_func = func;
     sd_lock_line = line;
@@ -223,7 +226,36 @@ static void sd_stat_changed( const char *path )
     else sd_stat_forget_all( &sd_stat_cache );
 }
 
-/* The read path's lock, counted as every other take of it (sd_lock_counted). */
+/* Who has sd_cache_mutex and since when, for the watch file (runtime.c,
+ * runtime_watch_look): the holder is the mutex's own word (libnx's Mutex
+ * keeps the owner's handle there), so only when it took it is noted here,
+ * right after taking it. Holders that do not note show as "at least since the
+ * watch first saw them" (watch_rules.h, watch_held_since). A note is two
+ * stores, no lock. */
+static unsigned int sd_cache_noted_owner;
+static u64 sd_cache_noted_tick;
+
+static inline void sd_cache_held_note(void)
+{
+#ifdef __SWITCH__
+    __atomic_store_n( &sd_cache_noted_tick, armGetSystemTick(), __ATOMIC_RELAXED );
+    __atomic_store_n( &sd_cache_noted_owner, (unsigned int)threadGetCurHandle(), __ATOMIC_RELEASE );
+#endif
+}
+
+void wine_nx_sd_cache_holder( unsigned int *word, unsigned int *noted, unsigned long long *noted_tick )
+{
+#ifdef __SWITCH__
+    *word = __atomic_load_n( &sd_cache_mutex.normal, __ATOMIC_RELAXED );
+#else
+    *word = 0;
+#endif
+    *noted = __atomic_load_n( &sd_cache_noted_owner, __ATOMIC_ACQUIRE );
+    *noted_tick = __atomic_load_n( &sd_cache_noted_tick, __ATOMIC_RELAXED );
+}
+
+/* The read path's lock, counted as every other take of it (sd_lock_counted),
+ * which also notes the holder for the watch file (sd_lock_taken). */
 static void sd_cache_lock(void)
 {
     pthread_mutex_lock( &sd_cache_mutex );

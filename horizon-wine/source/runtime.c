@@ -70,6 +70,7 @@ void wine_nx_runtime_trace( const char *msg );
 #include "wine_mono.h"
 #include "thread_profile.h"
 #include "stall_rules.h"
+#include "watch_rules.h"
 #include "dxvk_releases.h"
 #include "horizon_dlls.h"
 #include "horizon_dll_features.h"
@@ -272,6 +273,18 @@ static unsigned int wine_nx_fb_frames; /* frames queued to the display, for [PRO
 static pthread_mutex_t log_mutex = PTHREAD_MUTEX_INITIALIZER;
 static char log_file_buffer[64 * 1024];
 static int log_flusher_running;
+
+/* When log_mutex's holder took it, for the watch file (watch_rules.h,
+ * watch_held_since); who holds it is the mutex's own word. Noted by a line
+ * and by the flusher, the two that hold it to write to the card. */
+static unsigned int log_mutex_noted_owner;
+static u64 log_mutex_noted_tick;
+
+static void log_mutex_note( void )
+{
+    __atomic_store_n( &log_mutex_noted_tick, armGetSystemTick(), __ATOMIC_RELAXED );
+    __atomic_store_n( &log_mutex_noted_owner, (unsigned int)threadGetCurHandle(), __ATOMIC_RELEASE );
+}
 
 /* Lines that must reach the SD card even if the process dies right after. */
 /* [STALL] and [WAIT] (stall_watch, on a core of its own) and [HMAP] say where
@@ -526,6 +539,42 @@ static void runtime_sync_auto_check( void )
                   "the next run uses Standard", pool_refused );
 }
 
+/* Where log_flusher is and when it last went round, for the watch file
+ * (runtime_watch_look): a flusher that stops says in which step. */
+static unsigned int log_flusher_handle;
+static int log_flusher_phase;
+static u64 log_flusher_beat;
+static struct watch_flush log_flusher_wait;
+
+static void log_flusher_at( int phase )
+{
+    if (!log_flusher_handle) __atomic_store_n( &log_flusher_handle, threadGetCurHandle(), __ATOMIC_RELAXED );
+    /* Asleep: the pass before is done. */
+    if (phase == WATCH_PHASE_ASLEEP) __atomic_store_n( &log_flusher_beat, armGetSystemTick(), __ATOMIC_RELAXED );
+    __atomic_store_n( &log_flusher_phase, phase, __ATOMIC_RELAXED );
+}
+
+/* The flusher's hold on log_mutex, within 50 ms as a line's
+ * (log_lock_bounded): it writes to the card under it, and when a holder does
+ * not come back -- another thread's urgent line in a write that does not
+ * return -- waiting for good would stop the flusher's other work too, the SD
+ * cache's held writes among them. A pass without it flushes nothing and is
+ * counted (watch_flush_result), not taken for a dropped line; the watch file
+ * says when it has gone on for over 5 s. */
+static int log_flusher_lock( void )
+{
+    int i, taken = 0;
+
+    for (i = 0; i < 50 && !taken; i++)
+    {
+        if (!pthread_mutex_trylock( &log_mutex )) taken = 1;
+        else svcSleepThread( 1000000LL );
+    }
+    watch_flush_result( &log_flusher_wait, taken, armGetSystemTick() );
+    if (taken) log_mutex_note();
+    return taken;
+}
+
 static void *log_flusher( void *arg )
 {
     unsigned int ticks = 0;
@@ -533,16 +582,20 @@ static void *log_flusher( void *arg )
     (void)arg;
     while (!__atomic_load_n( &log_flusher_quit, __ATOMIC_RELAXED ))
     {
+        log_flusher_at( WATCH_PHASE_ASLEEP );
         svcSleepThread( 200000000LL );
+        log_flusher_at( WATCH_PHASE_STREAMS );
         runtime_tick_std_streams();
         if (runtime_memory_report_due( armGetSystemTick() ))
         {
+            log_flusher_at( WATCH_PHASE_MEMORY );
             log_line( "[MEMSHORT] memory refused (%u lines so far): what holds it now",
                       __atomic_load_n( &runtime_memory_refusals, __ATOMIC_RELAXED ) );
             runtime_report_memory( NULL, NULL );
         }
         if (++ticks % 25 == 0)
         {
+            log_flusher_at( WATCH_PHASE_TEN_S );
             /* Just before [MEMUSE], which comes every other time. */
             if (ticks % 50 == 0)
                 runtime_reserve.held = wine_nx_native_ballast_tick( &runtime_reserve.given, &runtime_reserve.taken,
@@ -561,22 +614,29 @@ static void *log_flusher( void *arg )
         if (ticks % 5 == 0)
         {
             extern int horizon_registry_flush(void);
+            log_flusher_at( WATCH_PHASE_REGISTRY );
             horizon_registry_flush();
         }
         if (ticks % 10 == 0)
         {
+            log_flusher_at( WATCH_PHASE_BALANCE );
             wine_nx_thread_balance();
             wine_nx_threads_report_ending();
         }
         runtime_alternate_clean();
         /* The game's own log too: a run that hangs or ends the console loses
          * what is still in its buffer, the last lines before it stopped. */
-        pthread_mutex_lock( &log_mutex );
-        fflush( log_file );
-        if (game_log_file) fflush( game_log_file );
-        pthread_mutex_unlock( &log_mutex );
+        log_flusher_at( WATCH_PHASE_LOG_LOCK );
+        if (log_flusher_lock())
+        {
+            log_flusher_at( WATCH_PHASE_LOG_FLUSH );
+            fflush( log_file );
+            if (game_log_file) fflush( game_log_file );
+            pthread_mutex_unlock( &log_mutex );
+        }
         /* Writes held back from the card, the log's own among them: they
          * reach it as soon as they did when every write went straight out. */
+        log_flusher_at( WATCH_PHASE_SD_FLUSH );
         wine_nx_sd_cache_flush();
     }
     return NULL;
@@ -658,6 +718,7 @@ static void log_line( const char *fmt, ... )
         /* One write per line, so concurrent threads never interleave. */
         unsigned int dropped = __atomic_exchange_n( &log_lines_dropped, 0, __ATOMIC_RELAXED );
 
+        log_mutex_note();
         if (dropped) fprintf( log_file, "[LOG] %u lines dropped while the card was busy\n", dropped );
         fwrite( line, 1, len, log_file );
         if (!log_flusher_running || log_line_is_urgent( line )) fflush( log_file );
@@ -677,6 +738,7 @@ static void log_line( const char *fmt, ... )
  * next run opens autorun_runtime.log afresh, and without this the run that
  * mattered is gone before it can be read off the card. */
 extern int wine_nx_runtime_verbose;
+static void runtime_watch_open( const char *log_path );
 
 static void open_game_log( const char *target )
 {
@@ -712,6 +774,7 @@ static void open_game_log( const char *target )
     if (game_log_file) fflush( game_log_file );
     pthread_mutex_unlock( &log_mutex );
     log_line( "[LOG] this run is kept in %s", path );
+    runtime_watch_open( path );
 }
 
 /* The threads' report, after its first line: where each one stands and,
@@ -746,6 +809,220 @@ static unsigned int runtime_io_count( void )
 static volatile int runtime_crash_pending;
 extern volatile int wine_nx_quit_requested;
 
+/***********************************************************************
+ * The watch file
+ *
+ * <game>.watch.txt beside the game's log (open_game_log), written by the stall
+ * watch every five seconds on an FS session of its own (watch_file.c) and
+ * never through log_line, newlib's FILE, the SD cache or log_mutex: records
+ * that go on past the end of the log mean the console was alive while the
+ * log stood still, and say which lock stood (watch_rules.h). Everything here
+ * reads words and counters without taking a lock; the report of where the
+ * threads stand pauses them only with profile_mutex had within 50 ms
+ * (thread_profile.c). On unless no-watch-file.txt is in the game's folder.
+ */
+extern int wine_nx_watch_file_open( const char *path );
+extern int wine_nx_watch_file_write( unsigned int offset, const void *data, unsigned int size );
+extern void wine_nx_watch_file_close( void );
+extern void wine_nx_sd_cache_holder( unsigned int *word, unsigned int *noted, unsigned long long *noted_tick );
+extern unsigned int horizon_mapping_mutex_word( void );
+
+static int runtime_watch_on = 1;
+static int runtime_watch_ready;           /* the file is open: the stall watch may write */
+static unsigned int runtime_watch_self;   /* the stall watch's handle */
+static u64 runtime_watch_start;
+static struct watch_state runtime_watch_state;
+static struct watch_held runtime_watch_held[3];
+static struct watch_sample runtime_watch_sample;
+static char runtime_watch_record[WATCH_RECORD_SIZE];
+static char runtime_watch_report_text[WATCH_DUMP_SIZE];
+
+static void runtime_watch_who( unsigned int handle, char *buf, size_t size )
+{
+    buf[0] = 0;
+    if (!handle) return;
+    if (handle == __atomic_load_n( &log_flusher_handle, __ATOMIC_RELAXED )) snprintf( buf, size, "flusher" );
+    else if (handle == runtime_watch_self) snprintf( buf, size, "watch" );
+    else if (!wine_nx_thread_describe( handle, buf, size )) snprintf( buf, size, "h%#x", handle );
+}
+
+static void runtime_watch_lock( unsigned int i, const char *name, unsigned int word, unsigned int noted,
+                                unsigned long long noted_tick, u64 now )
+{
+    struct watch_lock_view *view = &runtime_watch_sample.locks[i];
+    int exact;
+    u64 since = watch_held_since( &runtime_watch_held[i], word, noted, noted_tick, now, &exact );
+
+    view->name = name;
+    runtime_watch_who( watch_mutex_owner( word ), view->who, sizeof(view->who) );
+    view->held_s = (unsigned int)(armTicksToNs( now - since ) / 1000000000ull);
+    view->exact = exact;
+    view->waiters = (word & WATCH_MUTEX_WAITERS) != 0;
+}
+
+/* The record's numbers as they stand, at a look of the stall watch. */
+static void runtime_watch_take( unsigned int frames, unsigned int noframe_s )
+{
+    struct watch_sample *s = &runtime_watch_sample;
+    unsigned long long noted_tick, waiting;
+    unsigned int word, noted;
+    u64 now = armGetSystemTick();
+
+    s->t_s = (unsigned int)(armTicksToNs( now - runtime_watch_start ) / 1000000000ull);
+    s->frames = frames;
+    s->noframe_s = noframe_s;
+    s->flusher = log_flusher_running;
+    s->flusher_ms = s->flusher ? (unsigned int)(armTicksToNs( now - __atomic_load_n( &log_flusher_beat,
+                                                                                    __ATOMIC_RELAXED ) ) / 1000000ull)
+                               : 0;
+    s->phase = __atomic_load_n( &log_flusher_phase, __ATOMIC_RELAXED );
+    waiting = __atomic_load_n( &log_flusher_wait.waiting_since, __ATOMIC_RELAXED );
+    s->flush_wait_s = waiting && now > waiting ? (unsigned int)(armTicksToNs( now - waiting ) / 1000000000ull) : 0;
+    s->flush_skipped = __atomic_load_n( &log_flusher_wait.skipped, __ATOMIC_RELAXED );
+    s->dropped = __atomic_load_n( &log_lines_dropped, __ATOMIC_RELAXED );
+    runtime_watch_lock( 0, "log", __atomic_load_n( &log_mutex.normal, __ATOMIC_RELAXED ),
+                        __atomic_load_n( &log_mutex_noted_owner, __ATOMIC_ACQUIRE ),
+                        __atomic_load_n( &log_mutex_noted_tick, __ATOMIC_RELAXED ), now );
+    wine_nx_sd_cache_holder( &word, &noted, &noted_tick );
+    runtime_watch_lock( 1, "sd", word, noted, noted_tick, now );
+    runtime_watch_lock( 2, "map", horizon_mapping_mutex_word(), 0, 0, now );
+}
+
+/* One record, the next in the ring, from the last look's numbers. */
+static void runtime_watch_put( char kind, const char *note )
+{
+    static unsigned long long seq;
+    struct watch_sample *s = &runtime_watch_sample;
+
+    s->seq = seq++;
+    s->kind = kind;
+    s->note = note;
+    watch_format( runtime_watch_record, sizeof(runtime_watch_record), s );
+    watch_pad( runtime_watch_record, sizeof(runtime_watch_record), runtime_watch_record );
+    wine_nx_watch_file_write( watch_record_offset( s->seq ), runtime_watch_record, sizeof(runtime_watch_record) );
+}
+
+/* Where every thread stands -- the program's, the flusher and whoever holds
+ * the three locks -- in the area after the records: the last report only. */
+static void runtime_watch_report( void )
+{
+    static unsigned int handles[160];
+    char *out = runtime_watch_report_text, where[64], who[24];
+    size_t size = sizeof(runtime_watch_report_text) - 1, len;
+    unsigned int n, i, j;
+
+    runtime_watch_sample.kind = 'R';
+    runtime_watch_sample.note = "where the threads stand:";
+    len = (size_t)watch_format( out, size, &runtime_watch_sample );
+    n = wine_nx_threads_list( handles, sizeof(handles) / sizeof(handles[0]) - 4 );
+    handles[n++] = __atomic_load_n( &log_flusher_handle, __ATOMIC_RELAXED );
+    for (i = 0; i < 3; i++)
+    {
+        unsigned int word = i == 0 ? __atomic_load_n( &log_mutex.normal, __ATOMIC_RELAXED )
+                          : i == 2 ? horizon_mapping_mutex_word() : 0;
+
+        if (i == 1)
+        {
+            unsigned long long tick;
+            unsigned int noted;
+
+            wine_nx_sd_cache_holder( &word, &noted, &tick );
+        }
+        handles[n++] = watch_mutex_owner( word );
+    }
+    if (!wine_nx_threads_pause_begin())
+        len += snprintf( out + len, size - len, "\nthreads not read: pausing not allowed or the sampler busy" );
+    else
+    {
+        for (i = 0; i < n && len < size; i++)
+        {
+            for (j = 0; j < i && handles[j] != handles[i]; j++) {}
+            if (!handles[i] || j < i) continue;
+            runtime_watch_who( handles[i], who, sizeof(who) );
+            if (!wine_nx_thread_where_brief( handles[i], where, sizeof(where) )) snprintf( where, sizeof(where), "-" );
+            len += snprintf( out + len, size - len, "\n%s %s", who, where );
+        }
+        wine_nx_threads_pause_end();
+    }
+    if (len > size) len = size;
+    out[len] = 0;
+    watch_pad( out, sizeof(runtime_watch_report_text), out );
+    wine_nx_watch_file_write( WATCH_RING_SIZE, out, sizeof(runtime_watch_report_text) );
+}
+
+/* The stall watch, every five seconds: the record, and what watch_step says
+ * besides. No report once a thread has crashed or the program is closing,
+ * as with [STALL]: a stopped thread must not be paused and read under it. */
+static void runtime_watch_look( unsigned int frames, unsigned int noframe_s )
+{
+    unsigned int say;
+
+    if (!__atomic_load_n( &runtime_watch_ready, __ATOMIC_ACQUIRE )) return;
+    runtime_watch_take( frames, noframe_s );
+    runtime_watch_put( 'W', NULL );
+    say = watch_step( &runtime_watch_state, runtime_watch_sample.t_s,
+                      runtime_watch_sample.flusher ? runtime_watch_sample.flusher_ms / 1000 : 0,
+                      runtime_watch_sample.locks[0].who[0] ? runtime_watch_sample.locks[0].held_s : 0,
+                      runtime_watch_sample.flush_wait_s );
+    if (say & WATCH_SAY_FLUSH_LATE)
+        runtime_watch_put( 'L', "the flusher has not had log_mutex for over 5 s: the log is not written" );
+    if ((say & WATCH_SAY_REPORT) && !__atomic_load_n( &runtime_crash_pending, __ATOMIC_ACQUIRE ) &&
+        !wine_nx_quit_requested)
+    {
+        runtime_watch_report();
+        runtime_watch_put( 'R', "the log stands still: where the threads stand is at the end of this file" );
+    }
+}
+
+/* Before the [STALL] report of the log, which waits for locks of its own: a
+ * file that ends here had the watch stuck in that report, not the console. */
+static void runtime_watch_event( char kind, const char *note )
+{
+    if (__atomic_load_n( &runtime_watch_ready, __ATOMIC_ACQUIRE )) runtime_watch_put( kind, note );
+}
+
+static void runtime_watch_begin( void )
+{
+    runtime_watch_self = threadGetCurHandle();
+}
+
+/* From open_game_log: the file beside the game's log, log_path ending in .log. */
+static void runtime_watch_open( const char *log_path )
+{
+    static char note[WATCH_RECORD_SIZE];
+    char path[512];
+    size_t len = strlen( log_path );
+
+    if (!runtime_watch_on)
+    {
+        log_line( "[WATCH] watch file off (no-watch-file.txt in the game's folder)" );
+        return;
+    }
+    if (len < 4 || len - 4 + sizeof(".watch.txt") > sizeof(path)) return;
+    snprintf( path, sizeof(path), "%.*s.watch.txt", (int)(len - 4), log_path );
+    if (wine_nx_watch_file_open( path ))
+    {
+        log_line( "[WATCH] could not open %s on an FS session of its own: no watch file this run", path );
+        return;
+    }
+    snprintf( note, sizeof(note), "watch file of %s, build %s", log_path, WINE_NX_RUNTIME_BUILD );
+    runtime_watch_start = armGetSystemTick();
+    runtime_watch_take( 0, 0 );
+    runtime_watch_put( 'S', note );
+    __atomic_store_n( &runtime_watch_ready, 1, __ATOMIC_RELEASE );
+    log_line( "[WATCH] %s: a record every 5 s past the log, its locks and the SD cache; records that go on "
+              "past the end of this log mean the console was alive (no-watch-file.txt in the game's folder "
+              "turns it off)", path );
+}
+
+/* The stall watch's last: the end, said, and the file closed. */
+static void runtime_watch_end( void )
+{
+    if (!__atomic_exchange_n( &runtime_watch_ready, 0, __ATOMIC_ACQ_REL )) return;
+    runtime_watch_put( 'E', "the watch ends" );
+    wine_nx_watch_file_close();
+}
+
 static void stall_watch( void *arg )
 {
     extern unsigned int wine_nx_gl_swaps __attribute__((weak));
@@ -755,6 +1032,7 @@ static void stall_watch( void *arg )
 
     (void)arg;
     memset( &reads, 0, sizeof(reads) );
+    runtime_watch_begin();
     while (!__atomic_load_n( (int *)&stall_watch_quit, __ATOMIC_RELAXED ))
     {
         unsigned int frames, still;
@@ -770,6 +1048,8 @@ static void stall_watch( void *arg )
         if (frames != last_frames) { quiet = 0; reported = 0; }
         else quiet++;
         last_frames = frames;
+        /* First, before anything here that can wait: the watch file's record. */
+        runtime_watch_look( frames, quiet * 5 );
         /* No report once a thread has crashed or the program is closing: the
          * crashed thread is stopped where it was, perhaps holding what the
          * report takes (virtual_mutex, to name an address), and this thread
@@ -780,6 +1060,7 @@ static void stall_watch( void *arg )
         if (quiet >= 2 && reported < 3)
         {
             log_line( "[STALL] no frame drawn for %u s; where the threads are standing", quiet * 5 );
+            runtime_watch_event( 'T', "into the [STALL] report of the log (no frame)" );
             stall_dump();
             reported++;
         }
@@ -791,9 +1072,11 @@ static void stall_watch( void *arg )
         {
             log_line( "[STALL] frames are drawn but nothing has been read for %u s; where the threads are standing",
                       still );
+            runtime_watch_event( 'T', "into the [STALL] report of the log (nothing read)" );
             stall_dump();
         }
     }
+    runtime_watch_end();
 }
 
 
@@ -7407,6 +7690,15 @@ int main( int argc, char **argv )
                                        (int)(slash + 1 - target), target ) : -1;
 
         if (length > 0 && (size_t)length < sizeof(marker) && !access( marker, F_OK )) runtime_va_pack = 0;
+    }
+    /* The watch file left off for one game: no-watch-file.txt in its folder. */
+    {
+        char marker[520];
+        const char *slash = strrchr( target, '/' );
+        int length = slash ? snprintf( marker, sizeof(marker), "%.*sno-watch-file.txt",
+                                       (int)(slash + 1 - target), target ) : -1;
+
+        if (length > 0 && (size_t)length < sizeof(marker) && !access( marker, F_OK )) runtime_watch_on = 0;
     }
     /* [XMMGUARD] for one game: no-xmm-guard.txt in its folder turns it off,
      * xmm-guard-log.txt leaves it saying only. */

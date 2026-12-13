@@ -497,6 +497,14 @@ static ULONG_PTR cached_affinity_mask;
 static LONG next_core_index;
 static pthread_mutex_t mapping_mutex = PTHREAD_MUTEX_INITIALIZER;
 
+/* The watch file (runtime.c, runtime_watch_look): who has mapping_mutex, read
+ * from its word -- libnx's Mutex keeps the owner's handle there -- without
+ * taking it or counting anything on the way in. */
+unsigned int horizon_mapping_mutex_word( void )
+{
+    return __atomic_load_n( &mapping_mutex.normal, __ATOMIC_RELAXED );
+}
+
 #define HORIZON_PIPE_BUFFER_SIZE 0x10000
 
 struct horizon_pipe

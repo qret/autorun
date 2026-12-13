@@ -87,6 +87,7 @@ job 'TMPDIR="$build" python3 "$root/horizon-wine/tests/check_dialog_answer.py"'
 # the builder part needs the loader NPDM of a build ($WINE_NX_HBL_NPDM).
 job 'TMPDIR="$build" python3 "$root/horizon-wine/tests/check_forwarder_update.py"'
 job 'TMPDIR="$build" python3 "$root/horizon-wine/tests/check_stall_watch.py"'
+job 'TMPDIR="$build" python3 "$root/horizon-wine/tests/check_watch_file.py"'
 job 'TMPDIR="$build" python3 "$root/horizon-wine/tests/check_crash_close.py"'
 job 'TMPDIR="$build" python3 "$root/horizon-wine/tests/check_guest_x86.py"'
 job 'TMPDIR="$build" python3 "$root/horizon-wine/tests/check_nx_edid.py"'

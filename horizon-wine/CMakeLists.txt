@@ -951,6 +951,8 @@ else()
 endif()
 # File pages read back on an FS session of their own, in every build.
 target_sources(wine-nx-runtime PRIVATE source/file_pages_io.c)
+# The watch file, on an FS session of its own too (runtime.c, runtime_watch_look).
+target_sources(wine-nx-runtime PRIVATE source/watch_file.c)
 # Compressed memory's compressor (zstd, already linked: SWITCH_ZSTD).
 target_sources(wine-nx-runtime PRIVATE source/cmem_zstd.c)
 # svcArbitrateLock and svcWaitProcessWideKeyAtomic: the lock boost (thread_profile.c).

@@ -108,6 +108,12 @@ static void runtime_tick_std_streams( void ) {}
 static void runtime_sync_auto_check( void ) {}
 static void runtime_report_interpreter( void ) { interpreter_reports++; }
 static void runtime_alternate_clean( void ) {}
+/* The watch file's marks (watch_rules.h, runtime.c log_flusher_at) as nothing,
+ * and the flusher's bounded hold on log_mutex as one that always has it:
+ * tests/check_watch_file.py runs those. */
+#include "WATCH_RULES"
+static void log_flusher_at( int phase ) { (void)phase; }
+static int log_flusher_lock( void ) { pthread_mutex_lock( &log_mutex ); return 1; }
 static size_t wine_nx_native_ballast_tick( unsigned int *given, unsigned int *taken, size_t *largest )
 { (void)given; (void)taken; (void)largest; return 0; }
 int horizon_registry_flush( void ) { return 0; }
@@ -184,6 +190,7 @@ int main( void )
     return 0;
 }
 '''
+fixture = fixture.replace('WATCH_RULES', str(root / 'horizon-wine/source/watch_rules.h'))
 
 
 def run(name, text):

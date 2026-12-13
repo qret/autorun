@@ -260,6 +260,12 @@ static void wine_nx_sd_cache_flush( void )
     pthread_mutex_unlock( &sd_cache_mutex );
 }
 
+/* The watch file (runtime.c; tests/check_watch_file.py runs it): as nothing. */
+static void runtime_watch_begin( void ) {}
+static void runtime_watch_look( unsigned int frames, unsigned int noframe_s ) { (void)frames; (void)noframe_s; }
+static void runtime_watch_event( char kind, const char *note ) { (void)kind; (void)note; }
+static void runtime_watch_end( void ) {}
+
 static int closing_ok( void );
 static void svcExitProcess( void ) { _exit( closing_ok() ); }
 '''
