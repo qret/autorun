@@ -554,6 +554,7 @@ struct horizon_fd_queue
 #define HORIZON_REQ_GET_PROCESS_DEBUG_INFO 10
 #define HORIZON_REQ_GET_PROCESS_IMAGE_NAME 11
 #define HORIZON_REQ_GET_PROCESS_VM_COUNTERS 12
+#define HORIZON_REQ_PROCESS_IN_JOB 287
 #define HORIZON_REQ_GET_THREAD_INFO 14
 #define HORIZON_REQ_GET_THREAD_TIMES 15
 #define HORIZON_REQ_SET_THREAD_INFO 16
@@ -8292,6 +8293,29 @@ static int horizon_server_handle_get_process_vm_counters( struct horizon_server_
         reply.pagefile_usage = counters.PagefileUsage;
         reply.peak_pagefile_usage = counters.PeakPagefileUsage;
     }
+    return horizon_server_write_reply( connection->reply_fd, &reply, sizeof(reply), NULL, 0 );
+}
+
+/* IsProcessInJob counts STATUS_PROCESS_NOT_IN_JOB and STATUS_PROCESS_IN_JOB as
+ * answers and anything else as a failure, and Chromium (NW.js, Electron:
+ * Welcome to Elderfield) stops the program when that call fails; this request
+ * used to get STATUS_NOT_IMPLEMENTED. There are no job objects here, so the
+ * answer is wineserver's for a process outside every job, after the same
+ * checks: the process handle first, then a job handle, which can name no job. */
+static int horizon_server_handle_process_in_job( struct horizon_server_connection *connection,
+                                                 const unsigned char *message )
+{
+    const struct horizon_process_in_job_request *request = (const void *)message;
+    struct horizon_server_reply_header reply = { 0, 0 };
+
+    if (!(reply.error = horizon_server_check_process_handle( request->process )) && request->job)
+    {
+        pthread_mutex_lock( &horizon_server_objects_mutex );
+        reply.error = horizon_server_find_handle_locked( request->job ) ? HORIZON_STATUS_OBJECT_TYPE_MISMATCH
+                                                                       : HORIZON_STATUS_INVALID_HANDLE;
+        pthread_mutex_unlock( &horizon_server_objects_mutex );
+    }
+    if (!reply.error) reply.error = HORIZON_STATUS_PROCESS_NOT_IN_JOB;
     return horizon_server_write_reply( connection->reply_fd, &reply, sizeof(reply), NULL, 0 );
 }
 
@@ -19197,6 +19221,9 @@ static int horizon_server_serve_one( struct horizon_server_connection *connectio
             break;
         case HORIZON_REQ_GET_PROCESS_VM_COUNTERS:
             status = horizon_server_handle_get_process_vm_counters( connection, message );
+            break;
+        case HORIZON_REQ_PROCESS_IN_JOB:
+            status = horizon_server_handle_process_in_job( connection, message );
             break;
         case HORIZON_REQ_OPEN_THREAD:
             status = horizon_server_handle_open_thread( connection, message );
