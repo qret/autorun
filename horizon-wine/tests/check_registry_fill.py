@@ -6,7 +6,9 @@ names names it, persistent, and a value it asks for in such a key is written
 when its name or its key says what it holds; others' keys, values already
 there and serials are left alone. A Unity player's key, named by its
 app.info, is the game's, and the quality level it lacks there is the first
-(DWORD 0, a [UNITY] line). Runs tests/registry_server.c (test_fill) as
+(DWORD 0, a [UNITY] line); on the game's first run (first_run.h) its
+screen size and mode it lacks are 1280x720 in a full-screen window (a
+[FIRSTRUN] Unity: line). Runs tests/registry_server.c (test_fill) as
 it is, then makes sure each of a few mutants of the two headers fails it, and
 that runtime.c gives the server the game's names before the game starts and
 leaves Zero Hour to its own fix.
@@ -137,7 +139,19 @@ mutants = {
     'Unity product line taken whole': ('f', [('    if ((end = memchr( second, \'\\n\', rest ))) rest = end - second;\n', '')]),
     'Unity one line taken': ('f', [('    if (!end) return 0;\n    first = end - text;',
                                     '    if (!end) end = text + len;\n    first = end - text;')]),
-    'Unity line tagged as the others': ('s', [('fill > 1 ? "[UNITY]" : "[REGFILL]"', '"[REGFILL]"')]),
+    'Unity line tagged as the others': ('s', [('fill == 3 ? "[FIRSTRUN] Unity:" : fill > 1 ? "[UNITY]" : "[REGFILL]"',
+                                               '"[REGFILL]"')]),
+    'Unity screen on every run': ('f', [('    if (!fill->unity_screen || !fill->unity[0] || strcmp( normal, fill->unity )) return NULL;',
+                                         '    if (!fill->unity[0] || strcmp( normal, fill->unity )) return NULL;')]),
+    'Unity screen in any key': ('f', [('    if (!fill->unity_screen || !fill->unity[0] || strcmp( normal, fill->unity )) return NULL;',
+                                       '    if (!fill->unity_screen || !fill->unity[0] || !normal) return NULL;')]),
+    'Unity screen 1080p': ('f', [('{ "Screenmanager Resolution Height", 720,', '{ "Screenmanager Resolution Height", 1080,')]),
+    'Unity screen exclusive': ('f', [('{ "Screenmanager Fullscreen mode", 1,', '{ "Screenmanager Fullscreen mode", 0,')]),
+    'Unity screen byte order': ('f', [('        data[1] = (screen->data >> 8) & 0xff;\n', '        data[1] = 0;\n')]),
+    'Unity screen by name without hash': ('f', [('        if (!strcasecmp( value, name )) return &values[i];',
+                                                 '        if (!strncasecmp( value, name, strlen( values[i].name ) )) return &values[i];')]),
+    'Unity screen counted as the quality level': ('s', [('    if (fill == 2) horizon_registry_unity_said = 1;',
+                                                         '    if (fill > 1) horizon_registry_unity_said = 1;')]),
     'line written under the lock': ('s', [('    if (fill[0] && &wine_nx_runtime_trace) wine_nx_runtime_trace( fill );\n', ''),
                                           ('done:\n    pthread_mutex_unlock( &horizon_server_objects_mutex );\n',
                                            'done:\n    if (fill[0] && &wine_nx_runtime_trace) wine_nx_runtime_trace( fill );\n'
