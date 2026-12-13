@@ -152,6 +152,7 @@ struct cm_stats
     unsigned long long unheld_new, unheld_freed;   /* raw chunks let go: allocated again, freed */
     unsigned long long unheld_regions;             /* regions let go so */
     unsigned long long repacked, repack_saved, repack_raced;   /* packed again at the full level (cm_repack_put) */
+    unsigned long long shifts, shifted_bytes;      /* segments moved down in place (cm_shift_segment) */
 };
 
 struct cm_region
@@ -188,6 +189,7 @@ struct cm_store
     uint64_t hold_ns;                /* for how long, now: CM_INCOMPRESSIBLE_NS or the short one (cm_pace) */
     int rush;                        /* memory about to run short (cm_pace): what was touched is left alone briefly */
     int acute;                       /* memory running out now: what was unpacked may go again too (cm_keep_over) */
+    int no_shift;                    /* never move a segment down in place (cm_shift_segment): a switch */
     struct cm_stats st;
 };
 
@@ -606,8 +608,9 @@ static inline float cm_log2( float x )
  * whole chunk as well as zstd's own sample, ~98 % right either way, at a
  * fraction of the cost: a histogram instead of compressing 4 KB, under
  * mapping_mutex for every chunk the probe looks at (btrfs's heuristic does
- * the same before compressing). */
-static inline int cm_entropy_raw( const void *src )
+ * the same before compressing). cm_entropy_bits is the entropy itself, for
+ * the counts by entropy of [MEMDETAIL]. */
+static inline float cm_entropy_bits( const void *src )
 {
     static float nlogn[CM_SAMPLE + 1];
     static int ready;
@@ -629,7 +632,12 @@ static inline int cm_entropy_raw( const void *src )
     }
     for (i = 0; i < 256; i++) sum += nlogn[counts[i]];
     /* H = log2(N) - sum(c log2 c) / N, N = 4096 */
-    return 12.0f - sum / (float)CM_SAMPLE >= CM_ENTROPY_RAW;
+    return 12.0f - sum / (float)CM_SAMPLE;
+}
+
+static inline int cm_entropy_raw( const void *src )
+{
+    return cm_entropy_bits( src ) >= CM_ENTROPY_RAW;
 }
 
 /* A chunk the sample found not to compress before it was taken out: left
@@ -919,17 +927,22 @@ static inline unsigned int cm_unhold( struct cm_store *store, uintptr_t addr, si
  * there is tried again. Returns how many pages given up were in it. */
 static inline unsigned int cm_forget( struct cm_store *store, uintptr_t addr, size_t size )
 {
-    uintptr_t at = cm_chunk_addr( addr ), end = addr + size;
+    uintptr_t end = addr + size;
     unsigned int forgotten = 0;
+    struct cm_chunk *chunk, *next;
 
     cm_unhold_regions( store, addr, size );
     if (!size || end < addr || !store->records) return 0;
-    for (; at < end; at += CM_CHUNK)
+    /* The records in the range, along the tree, as cm_unhold walks them: an earlier build
+     * looked up every 64 KB of it, 65,536 lookups under mapping_mutex for a
+     * reservation of 4 GB freed, most of them for nothing. */
+    for (chunk = cm_first_from( store, cm_chunk_addr( addr ) ); chunk && chunk->addr < end; chunk = next)
     {
-        struct cm_chunk *chunk = cm_find( store, at );
+        struct rb_entry *after = rb_next( &chunk->entry );
+        uintptr_t at = chunk->addr;
         uint16_t pages;
 
-        if (!chunk) continue;
+        next = after ? RB_ENTRY_VALUE( after, struct cm_chunk, entry ) : NULL;
         if (chunk->state == CM_STORED || chunk->state == CM_SAME)
         {
             pages = cm_pages( at, addr, size ) & chunk->out;
@@ -947,9 +960,53 @@ static inline unsigned int cm_forget( struct cm_store *store, uintptr_t addr, si
     return forgotten;
 }
 
+/* What is live in a segment moved down to its start, where nothing else can
+ * take it: no spare, no arena for a new segment, the open one full. Copying
+ * together needs a segment to copy into, and short of memory there was none:
+ * segments half empty stayed so while the probes found no room (raw
+ * The chunks go in the order they were placed -- every one
+ * is appended at used, so the list is by offset, checked first -- each down
+ * over free space only: memmove, as a chunk may overlap where it was. The
+ * segment becomes the open one when it then has more room than that. Under
+ * the store's lock: a fill reads the bytes under it, and a repack puts its
+ * result back only at the offset it took the chunk from (cm_repack_put).
+ * Returns the bytes gained. */
+static inline uint32_t cm_shift_segment( struct cm_store *store, unsigned int index )
+{
+    struct cm_segment *seg = &store->segments[index];
+    struct cm_chunk *chunk;
+    uint32_t at = 0, gained;
+    int open = store->open;
+
+    if (store->no_shift || !seg->base || seg->used == seg->live) return 0;
+    LIST_FOR_EACH_ENTRY( chunk, &seg->chunks, struct cm_chunk, link )
+    {
+        if (chunk->offset < at) return 0;   /* not by offset: left as it is */
+        at = chunk->offset + cm_slot( chunk->length );
+    }
+    at = 0;
+    LIST_FOR_EACH_ENTRY( chunk, &seg->chunks, struct cm_chunk, link )
+    {
+        if (chunk->offset != at) memmove( seg->base + at, seg->base + chunk->offset, chunk->length );
+        chunk->offset = at;
+        at += cm_slot( chunk->length );
+    }
+    gained = seg->used - at;
+    seg->used = at;
+    store->st.shifts++;
+    store->st.shifted_bytes += at;
+    if ((int)index != open && (open < 0 || store->segments[open].used > seg->used))
+    {
+        if (open >= 0 && !store->segments[open].live) cm_segment_release( store, (unsigned int)open );
+        store->open = (int)index;
+    }
+    return gained;
+}
+
 /* Copies what is live in the least used segment, if less than max_live of it
- * is, into the open one, and gives it back (*released). Returns the bytes
- * copied. */
+ * is, into the open one, and gives it back (*released). With no room for it
+ * anywhere, moves it down in place instead (cm_shift_segment). Returns the
+ * bytes copied. */
 static inline size_t cm_compact_below( struct cm_store *store, size_t max_live, int *released )
 {
     unsigned int i, best = CM_MAX_SEGMENTS;
@@ -970,7 +1027,11 @@ static inline size_t cm_compact_below( struct cm_store *store, size_t max_live, 
         uint32_t offset;
 
         /* Never into itself: it is not the open one, and has a base. */
-        if (cm_place( store, chunk->length, &segment, &offset )) break;
+        if (cm_place( store, chunk->length, &segment, &offset ))
+        {
+            cm_shift_segment( store, best );
+            break;
+        }
         memcpy( store->segments[segment].base + offset, store->segments[best].base + chunk->offset, chunk->length );
         store->segments[best].live -= cm_slot( chunk->length );
         chunk->segment = segment;
@@ -1086,10 +1147,14 @@ static inline int cm_repack_put( struct cm_store *store, const struct cm_repack 
 /* Forgets up to budget records left alone whose time ran out, from cursor on. */
 static inline void cm_expire( struct cm_store *store, uint64_t now, unsigned int budget, uintptr_t *cursor )
 {
-    struct rb_entry *entry = rb_head( store->chunks.root );
-    uintptr_t from = *cursor;
+    /* From the cursor down the tree, as cm_repack_take does: an earlier build walked
+     * every record before the cursor first, half the tree a round on average.
+     * On Mewgenics' plateau with ~41,000 records that held mapping_mutex
+     * ~2.5 ms of every 100 ms round with nothing to compress, 90 s of the
+     * lock in an hour. */
+    struct cm_chunk *start = cm_first_from( store, *cursor );
+    struct rb_entry *entry = start ? &start->entry : NULL;
 
-    while (entry && RB_ENTRY_VALUE( entry, struct cm_chunk, entry )->addr < from) entry = rb_next( entry );
     while (entry && budget--)
     {
         struct cm_chunk *chunk = RB_ENTRY_VALUE( entry, struct cm_chunk, entry );

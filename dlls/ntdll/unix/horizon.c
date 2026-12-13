@@ -4002,6 +4002,12 @@ enum page_out_kind
 
 #define PAGE_OUT_PROGRAM 0x01
 #define PAGE_OUT_KEEP    0x02
+/* With PAGE_OUT_KEEP, for [MEMDETAIL] only: a thread's stack or TEB
+ * (virtual.c), memory lent to a device or another process -- nvmap, so the
+ * host memory Vulkan imports (file_pages_native.c). Neither: a guard page,
+ * FEX's thread state, uncached memory. */
+#define PAGE_OUT_KEEP_STACK  0x04
+#define PAGE_OUT_KEEP_DEVICE 0x08
 
 struct horizon_mapping
 {
@@ -20252,6 +20258,21 @@ static BOOL horizon_fault_is_probe( const struct horizon_kept_fault *fault )
     return !strcmp( fault->state, "mapped" ) && fault->kernel_type != 0xff && !fault->kernel_perm;
 }
 
+/* What compression did to the chunk of an address, for a fault the program
+ * does not survive: the address that failed and the stack, whatever the
+ * dumps above already wrote (HORIZON_FAULT_DUMPS of them at most). FEX's
+ * delivery that failed ended without either. */
+static void horizon_trace_history( const char *what, unsigned long long addr )
+{
+    char buf[320], history[200];
+
+    if (addr < 0x10000 || addr >= (1ull << 39)) return;
+    if (!horizon_page_history( (uintptr_t)addr, history, sizeof(history) ))
+        snprintf( history, sizeof(history), "never compressed lately" );
+    snprintf( buf, sizeof(buf), "[EXC] %s=%#llx %s", what, addr, history );
+    wine_nx_runtime_trace( buf );
+}
+
 /* The lines of a fault: where it was, the x86 registers, the native ones, and
  * what compression did to the pages they point into. */
 static void horizon_write_fault( const struct horizon_kept_fault *fault )
@@ -20760,7 +20781,14 @@ static BOOL horizon_exception_ends_thread( const ThreadExceptionDump *ctx )
  *   building or reading one: horizon_fault_trace puts the TLS back. */
 extern int wine_nx_fex_exception_slot_kind(void) __attribute__((weak));
 static unsigned int horizon_native_faults, horizon_slotless_faults, horizon_locked_read_waits;
+static unsigned int horizon_locked_read_gave_up;   /* [MEMDETAIL] */
 __thread int horizon_program_read_locked;
+/* Where a read under mapping_mutex goes when its page never comes back
+ * (horizon_locked_read_fault), and how many waits of 2 s it has had: 6 s
+ * at most a read, whatever pages it waits for. */
+__thread jmp_buf *horizon_program_read_escape;
+__thread unsigned int horizon_program_read_waited;
+#define HORIZON_READ_GIVE_UP 3
 
 static void horizon_fault_trace( const char *message )
 {
@@ -20790,7 +20818,7 @@ static void horizon_count_fault_slot( const ThreadExceptionDump *ctx )
     horizon_fault_trace( buf );
 }
 
-static BOOL horizon_locked_read_fault( const ThreadExceptionDump *ctx )
+static BOOL horizon_locked_read_fault( ThreadExceptionDump *ctx )
 {
     unsigned int exception_class = ctx->esr >> 26, count, i;
     MemoryInfo info;
@@ -20807,15 +20835,29 @@ static BOOL horizon_locked_read_fault( const ThreadExceptionDump *ctx )
                   "waited for the page (%u so far)", (unsigned long long)ctx->far.x, (unsigned)ctx->esr, count );
         horizon_fault_trace( buf );
     }
-    /* Up to 2 s, then the read is taken again, faults again and waits again:
-     * a page that never comes back is seen in the log, not a silent hang. */
+    /* Up to 2 s, then the read is taken again, faults again and waits again,
+     * HORIZON_READ_GIVE_UP times: a page that never comes back is given up
+     * where the read set somewhere to go (cmem_sample_raw_locked), with a
+     * line; an earlier build waited for it for ever, mapping_mutex held, and every thread
+     * that wanted the lock with it. */
     for (i = 0; i < 20000; i++)
     {
         if (R_SUCCEEDED( svcQueryMemory( &info, &page_info, ctx->far.x ) ) && (info.perm & Perm_R) &&
             !(info.attr & MemAttr_IsIpcMapped))
-            break;
+            return TRUE;
         svcSleepThread( 100000ULL );
     }
+    if (++horizon_program_read_waited < HORIZON_READ_GIVE_UP || !horizon_program_read_escape) return TRUE;
+    snprintf( buf, sizeof(buf), "[CMEM] a probe's read at 0x%llx gave up after %u s (esr=0x%x): the page never "
+              "came back; the chunk is left alone", (unsigned long long)ctx->far.x,
+              horizon_program_read_waited * 2, (unsigned)ctx->esr );
+    horizon_fault_trace( buf );
+    __atomic_add_fetch( &horizon_locked_read_gave_up, 1, __ATOMIC_RELAXED );
+    horizon_program_read_waited = 0;
+    ctx->cpu_gprs[0].x = (ULONG_PTR)horizon_program_read_escape;
+    ctx->cpu_gprs[1].x = 1;
+    ctx->pc.x = (ULONG_PTR)longjmp;
+    horizon_program_read_escape = NULL;
     return TRUE;
 }
 
@@ -21083,6 +21125,9 @@ unhandled_exception:
         if (wine_nx_box64_describe_native_pc &&
             wine_nx_box64_describe_native_pc( ctx->pc.x, x, buf, sizeof(buf) ))
             wine_nx_runtime_trace( buf );
+        if ((exception_class == 0x24 || exception_class == 0x25) && !(esr & (1u << 10)))
+            horizon_trace_history( "far", ctx->far.x );
+        horizon_trace_history( "sp", ctx->sp.x );
         /* ESR.FnV invalidates FAR. Only data aborts enter the guest fault boundary. */
         if ((exception_class == 0x24 || exception_class == 0x25) && !(esr & (1u << 10)) &&
             wine_nx_box64_handle_fault)
@@ -21476,6 +21521,7 @@ static void write_fd_at( int fd, const void *buffer, size_t size, off_t offset )
 #define FILE_PAGES_BATCH       ((size_t)16 * 1048576)
 
 int wine_nx_file_pages_verify;          /* debugging: compare with the file byte for byte as well */
+int wine_nx_cmem_no_shift;              /* no-cmem-shift.txt: segments never moved down in place */
 unsigned long long horizon_file_pages_freed_bytes;  /* given up now, of every kind; read without a lock */
 static unsigned long long page_out_bytes[PAGE_OUT_KINDS];  /* given up now, by kind */
 /* Set once, when a game starts with file pages on (horizon_file_pages_configure).
@@ -21564,8 +21610,10 @@ static void page_out_defer_mark( const void *addr, size_t size, unsigned char fl
         page_out_marks[i].addr = addr;
         page_out_marks[i].size = size;
         page_out_marks[i].flag = flag;
-        __atomic_store_n( &page_out_marks[i].state, 2, __ATOMIC_RELEASE );
+        /* Counted before it can be applied: a drain in between took the
+         * count below zero for a moment. */
         __atomic_add_fetch( &page_out_marks_pending, 1, __ATOMIC_RELEASE );
+        __atomic_store_n( &page_out_marks[i].state, 2, __ATOMIC_RELEASE );
         __atomic_add_fetch( &page_out_marks_deferred, 1, __ATOMIC_RELAXED );
         return;
     }
@@ -22573,13 +22621,16 @@ static struct horizon_backing *create_backing_locked( size_t size, int prot, int
          * allocation left to take it. Compression
          * comes after them, a few rounds at most: it costs processor time
          * where they cost none. A range coming back may have the last of
-         * compression's reserve, and compresses nothing itself. */
+         * compression's reserve, and compresses nothing itself. File pages
+         * that found nothing are asked again only after 100 ms, as under
+         * pressure (file_pages_empty_lately). */
         file_pages_pressure_locked( size );
         cmem_pressure_locked( size );
         if (wine_nx_native_ballast_keep) wine_nx_native_ballast_keep( 1 );
         backing->heap_addr = horizon_pages_alloc_any( &backing_pages, size );
-        while (!backing->heap_addr && (file_pages_reclaim_locked( size, FALSE ) ||
-                                       (tries++ < CMEM_SYNC_TRIES && cmem_reclaim_locked( size, TRUE ))))
+        while (!backing->heap_addr &&
+               ((!file_pages_empty_lately( armGetSystemTick() ) && file_pages_reclaim_locked( size, FALSE )) ||
+                (tries++ < CMEM_SYNC_TRIES && cmem_reclaim_locked( size, TRUE ))))
             backing->heap_addr = horizon_pages_alloc_any( &backing_pages, size );
         if (wine_nx_native_ballast_keep) wine_nx_native_ballast_keep( 0 );
         if (!backing->heap_addr) backing->heap_addr = horizon_pages_alloc_any( &backing_pages, size );
@@ -23520,6 +23571,15 @@ static size_t file_pages_reclaim_locked( size_t size, BOOL try_store )
     return freed;
 }
 
+/* A reclaim found nothing less than 100 ms ago: another would hash the same
+ * pages for nothing. Every refused allocation of Replaced asked again,
+ * 15.7 s of hashing under mapping_mutex after memory ran out
+ * (c)); fp_reclaim leaves extents with nothing to try alone besides. */
+static BOOL file_pages_empty_lately( u64 now )
+{
+    return file_pages_profile.last_empty_tick && armTicksToNs( now - file_pages_profile.last_empty_tick ) < 100000000;
+}
+
 /* Before a backing is made (create_backing_locked): when the heap and the
  * pool hold less than the request and 128 MB, give pages up, up to 16 MB. A
  * reclaim that found nothing is not tried again for 100 ms, nor the heap
@@ -23536,8 +23596,7 @@ static void file_pages_pressure_locked( size_t size )
     available = wine_nx_native_heap_free_estimate( &lower_bound ) + file_pages_pool_free();
     if (available >= target) return;
     now = armGetSystemTick();
-    if (file_pages_profile.last_empty_tick && armTicksToNs( now - file_pages_profile.last_empty_tick ) < 100000000)
-        return;
+    if (file_pages_empty_lately( now )) return;
     if (armTicksToNs( now - file_pages_profile.last_exact_tick ) >= 50000000)
     {
         file_pages_profile.last_exact_tick = now;
@@ -23845,13 +23904,13 @@ void horizon_file_pages_prepare_read( void *buffer, size_t size )
  * never recorded again until it is unmapped. */
 int horizon_file_pages_exclude( const void *addr, size_t size )
 {
-    extern void horizon_cmem_exclude( const void *addr, size_t size );
+    extern void horizon_cmem_exclude_device( const void *addr, size_t size );
 
     if ((!file_pages_active() && !cmem_active()) || !size) return 0;
     addr = wine_nx_window_address( addr );
     /* Never compressed again; marked first, so it is not taken out again
      * while it comes back. */
-    horizon_cmem_exclude( addr, size );
+    horizon_cmem_exclude_device( addr, size );
     if (horizon_file_pages_resident( addr, size )) return -1;
     if (!file_pages_active()) return 0;
     pthread_mutex_lock( &file_pages_mutex );
@@ -24341,7 +24400,7 @@ static void *cmem_reserve_take_locked( size_t size )
  * the chunk's address and the time of its probe (since_ns), so one probed
  * again since, or packed and given back meanwhile, is not compared. Under
  * mapping_mutex. */
-#define CMEM_PROBE_CHECK_EVERY 4
+#define CMEM_PROBE_CHECK_EVERY 64   /* 4 before: ~3 s of the lock in 272 s, none changed in 85 logs */
 #define CMEM_PROBE_CHECKS 4096
 static struct
 {
@@ -24454,27 +24513,63 @@ static uintptr_t cmem_window_end( const struct horizon_mapping *mapping, uintptr
  * fault there must not take the lock (horizon_locked_read_fault). The
  * fences keep the compiler from moving the read across the mark. */
 extern __thread int horizon_program_read_locked;
+extern __thread jmp_buf *horizon_program_read_escape;
+extern __thread unsigned int horizon_program_read_waited;
 
-static inline void cmem_program_read( int delta )
+/* A read begins (delta 1) with escape, where a page that never comes back
+ * sends it (horizon_locked_read_fault), or ends (-1). */
+static inline void cmem_program_read( int delta, jmp_buf *escape )
 {
     __atomic_signal_fence( __ATOMIC_SEQ_CST );
+    horizon_program_read_escape = escape;
+    horizon_program_read_waited = 0;
     horizon_program_read_locked += delta;
     __atomic_signal_fence( __ATOMIC_SEQ_CST );
+}
+
+/* Whether the kernel lets the program read [addr, addr + size) now: mapped
+ * readable and not lent to IPC. The probe's read of a chunk the kernel had
+ * lent to a call faulted under mapping_mutex and waited for it -- for ever
+ * when the call never ended; one asked first is left
+ * alone. The kernel may still lend it between the two: the wait is bounded
+ * then (horizon_locked_read_fault). */
+static BOOL cmem_readable_locked( uintptr_t addr, size_t size )
+{
+    uintptr_t end = addr + size;
+    MemoryInfo info;
+    u32 page_info;
+
+    while (addr < end)
+    {
+        if (R_FAILED( svcQueryMemory( &info, &page_info, addr ) ) || !(info.perm & Perm_R) ||
+            (info.attr & MemAttr_IsIpcMapped) || info.addr + info.size <= addr)
+            return FALSE;
+        addr = info.addr + info.size;
+    }
+    return TRUE;
 }
 
 /* Whether the chunk at addr, still mapped, does not compress, by its
  * sample's entropy (cm_entropy_raw; earlier builds compressed the sample with zstd,
  * and the probe looked at ~50 MB/s), read where the program sees it: its
- * source is the kernel's while aliased. Under mapping_mutex. */
-static BOOL cmem_sample_raw_locked( uintptr_t addr )
+ * source is the kernel's while aliased. 1 raw, 0 not, -1 when it cannot be
+ * read: lent to IPC, or its page never came back. Under mapping_mutex. */
+static int cmem_sample_raw_locked( uintptr_t addr )
 {
+    jmp_buf escape;
     BOOL raw;
 
+    if (!cmem_readable_locked( addr, CM_CHUNK )) return -1;
+    if (setjmp( escape ))
+    {
+        cmem_program_read( -1, NULL );
+        return -1;
+    }
     /* A fault here waits for the page, mapping_mutex held
      * (horizon_locked_read_fault). */
-    cmem_program_read( 1 );
+    cmem_program_read( 1, &escape );
     raw = cm_entropy_raw( (const void *)addr );
-    cmem_program_read( -1 );
+    cmem_program_read( -1, NULL );
     return raw;
 }
 
@@ -24484,21 +24579,44 @@ static BOOL cmem_sample_raw_locked( uintptr_t addr )
  * [MEMMAP]. Mewgenics ended its loads with 0.95-1.09 GB held so, where a PC
  * found 175 MB of its memory incompressible.
  * Counts only. Under mapping_mutex, the chunk still mapped. */
-#define CMEM_RAW_VERIFY_EVERY 128
+#define CMEM_RAW_VERIFY_EVERY 512   /* 128 before: zstd-1 of 64 KB under the lock; a count is all it gives */
 static unsigned long long cmem_raw_tested, cmem_raw_fit, cmem_raw_saved;
 static unsigned int cmem_raw_turn;
+/* The same by the sample's entropy, in bits a byte: 6.5 (CM_ENTROPY_RAW) to
+ * 6.9, to 7.2, to 7.5, and more. Which of them still compress is what the
+ * threshold would be moved by; counts only. */
+static unsigned long long cmem_raw_bucket_tested[4], cmem_raw_bucket_fit[4];
+
+static unsigned int cmem_raw_bucket( float bits )
+{
+    return bits < 6.9f ? 0 : bits < 7.2f ? 1 : bits < 7.5f ? 2 : 3;
+}
 
 static void cmem_raw_verify_locked( uintptr_t addr )
 {
+    unsigned int bucket;
+    jmp_buf escape;
     size_t length;
+    float bits;
 
     if (++cmem_raw_turn % CMEM_RAW_VERIFY_EVERY) return;
-    cmem_program_read( 1 );
+    /* Given up in the middle: the compressor starts its context afresh at
+     * every call, and holds no lock. */
+    if (setjmp( escape ))
+    {
+        cmem_program_read( -1, NULL );
+        return;
+    }
+    cmem_program_read( 1, &escape );
+    bits = cm_entropy_bits( (const void *)addr );
     length = wine_nx_cmem_compress( CMEM_DIRECT, cmem_direct_out, CM_STORED_MAX, (const void *)addr, CM_CHUNK );
-    cmem_program_read( -1 );
+    cmem_program_read( -1, NULL );
     cmem_raw_tested++;
+    bucket = cmem_raw_bucket( bits );
+    cmem_raw_bucket_tested[bucket]++;
     if (!length || length > CM_STORED_MAX) return;
     cmem_raw_fit++;
+    cmem_raw_bucket_fit[bucket]++;
     cmem_raw_saved += CM_CHUNK - length;
 }
 
@@ -24510,6 +24628,7 @@ static void cmem_raw_verify_locked( uintptr_t addr )
 static size_t cmem_probe_locked( size_t budget, uint64_t min_age, uint64_t now, u64 deadline )
 {
     u64 young = armNsToTicks( min_age ), tick = armGetSystemTick();
+    uintptr_t origin = cmem_cursor;
     size_t probed = 0;
     BOOL wrapped = FALSE;
 
@@ -24521,10 +24640,14 @@ static size_t cmem_probe_locked( size_t budget, uint64_t min_age, uint64_t now, 
     cmem_profile.skip_raw = cmem_profile.skip_hot = cmem_profile.skip_reg_raw = cmem_profile.skip_reg_hot = 0;
     while (probed < budget && armGetSystemTick() < deadline)
     {
-        struct horizon_mapping *mapping = find_overlap_mapping( (void *)cmem_cursor, ~(uintptr_t)0 - cmem_cursor );
+        struct horizon_mapping *mapping;
         uintptr_t map_start, map_end, at, run, limit;
         BOOL raw = FALSE;
 
+        /* Once round: past where it began, it would look at the same chunks
+         * again and count each of them twice. */
+        if (wrapped && cmem_cursor >= origin) break;
+        mapping = find_overlap_mapping( (void *)cmem_cursor, ~(uintptr_t)0 - cmem_cursor );
         if (!mapping)
         {
             if (wrapped || !cmem_cursor) break;
@@ -24534,6 +24657,8 @@ static size_t cmem_probe_locked( size_t budget, uint64_t min_age, uint64_t now, 
         }
         map_start = (uintptr_t)mapping->addr;
         map_end = map_start + mapping->size;
+        if (wrapped && map_start >= origin) break;
+        if (wrapped && map_end > origin) map_end = origin;
         if (!cmem_usable( mapping ) || (mapping->backing->born && tick - mapping->backing->born < young))
         {
             if (cmem_usable( mapping )) cmem_profile.young_bytes += mapping->size;
@@ -24559,10 +24684,24 @@ static size_t cmem_probe_locked( size_t budget, uint64_t min_age, uint64_t now, 
         for (run = at; run + CM_CHUNK <= map_end && run < limit && run - at < CMEM_PROBE_RUN &&
                        run - at < budget - probed && cm_candidate( cmem, run, now ); run += CM_CHUNK)
         {
-            if (!cmem_sample_raw_locked( run )) continue;
-            cmem_raw_verify_locked( run );
-            cm_note_raw( cmem, run, now );
-            cm_pace_packed( &cmem_policy, 0, TRUE );
+            int sample = cmem_sample_raw_locked( run );
+
+            if (!sample) continue;
+            if (sample > 0)
+            {
+                cmem_raw_verify_locked( run );
+                cm_note_raw( cmem, run, now );
+                cm_pace_packed( &cmem_policy, 0, TRUE );
+            }
+            else
+            {
+                /* Lent to IPC, as when the kernel refuses to take it out
+                 * (cmem_take_out_locked): left alone a while. */
+                struct cm_chunk *chunk = cm_record( cmem, run );
+
+                if (chunk) cm_keep( cmem, chunk, now + CM_HOT_NS );
+                cmem_profile.busy++;
+            }
             raw = TRUE;
             break;
         }
@@ -24692,7 +24831,11 @@ static int cmem_job_begin( void *ctx, struct cm_job *job )
  * left alone. Under mapping_mutex. */
 static unsigned long long cmem_behind, cmem_behind_last;
 static unsigned int cmem_behind_turn;
-#define CMEM_BEHIND_EVERY 1    /* every chunk (earlier builds looked at one in 16 and found none): a hash of 64 KB under the lock each */
+/* One chunk in 16, as before. A later build looked at every chunk: a hash of 64 KB
+ * under the lock each, ~6 s of mapping_mutex in 272 s of Mewgenics, and none
+ * written behind in 85 logs. Kept on: a device still
+ * writing is what it catches, not only a bug of ours. */
+#define CMEM_BEHIND_EVERY 16
 
 static BOOL cmem_written_behind_locked( const struct cm_job *job, const struct cm_packed *packed )
 {
@@ -24826,13 +24969,25 @@ static size_t cmem_compact_locked( size_t want, BOOL short_of_memory )
 
     for (i = 0; i < segments && (!want || freed < want); i++)
     {
+        unsigned long long shifts = cmem->st.shifts;
         int released;
 
         cm_compact_below( cmem, max_live, &released );
-        if (!released) break;
-        freed += CM_SEGMENT;
+        /* A segment moved down in place frees nothing yet, but takes what the
+         * next one holds: go on. */
+        if (released) freed += CM_SEGMENT;
+        else if (cmem->st.shifts == shifts) break;
     }
     return freed;
+}
+
+/* What compression saves now, as memory: what is out less the segments that
+ * hold it. The bytes in them alone left out the room compaction had not
+ * given back, and the pace took segments half empty for memory saved (raw
+ * */
+static unsigned long long cmem_saved_locked(void)
+{
+    return cmem->out_bytes > cmem->segment_bytes ? cmem->out_bytes - cmem->segment_bytes : 0;
 }
 
 static size_t cmem_reclaim_locked( size_t size, BOOL may_probe )
@@ -24906,7 +25061,7 @@ static BOOL cmem_sample_locked( size_t heap, uint64_t now )
     feedback.probed = cmem->st.probed;
     feedback.stall_ns = armTicksToNs( __atomic_load_n( &cmem_profile.restore_ticks, __ATOMIC_RELAXED ) +
                                       __atomic_load_n( &cmem_profile.direct_ticks, __ATOMIC_RELAXED ) );
-    background = cm_pace( &cmem_policy, cmem_profile.free, heap, cmem->out_bytes - cmem->stored_bytes, &feedback, now );
+    background = cm_pace( &cmem_policy, cmem_profile.free, heap, cmem_saved_locked(), &feedback, now );
     /* What did not compress is tried again soon under pressure (cm_pace). */
     cmem->hold_ns = cmem_policy.hold_ns;
     cmem->rush = cmem_policy.rush;
@@ -25314,6 +25469,7 @@ int horizon_cmem_configure( int on, char *line, size_t size )
     {
         pthread_mutex_lock( &mapping_mutex );
         cm_store_init( cmem, &cmem_segment_ops, NULL );
+        cmem->no_shift = wine_nx_cmem_no_shift;
         cm_pace_init( &cmem_policy, file_pages_now(), cmem_learned_t_hi_ns );
         cmem_policy.learned = cmem_learned_need > CMEM_LEARN_MAX ? CMEM_LEARN_MAX : cmem_learned_need;
         cmem_refill_locked();
@@ -25353,7 +25509,7 @@ int horizon_cmem_configure( int on, char *line, size_t size )
         __atomic_store_n( &horizon_file_pages_armed, 1, __ATOMIC_RELEASE );
         snprintf( line, size, "[INIT] compressed memory (compress-memory): on=1 algo=zstd-1 chunk=64K "
                   "bench_comp_mbs=%llu bench_decomp_mbs=%llu bench_ratio=%llu.%llu contexts_kb=%llu reserve_mb=%u "
-                  "spare_mb=%u low_mb=%u direct_mb=%u t_hi_s=%llu learned_need_mb=%llu helper_core=%d fast_level=%s: only as memory is about to "
+                  "spare_mb=%u low_mb=%u direct_mb=%u t_hi_s=%llu learned_need_mb=%llu helper_core=%d fast_level=%s shift=%d: only as memory is about to "
                   "run short, memory the game has not touched for a while is compressed, as fast as it grows, and "
                   "unpacked when touched; nothing is written to the card",
                   cmem_profile.bench_comp_mbs, cmem_profile.bench_decomp_mbs, cmem_profile.bench_ratio10 / 10,
@@ -25361,7 +25517,7 @@ int horizon_cmem_configure( int on, char *line, size_t size )
                   (unsigned int)((cmem_reserve_count * CM_CHUNK) >> 20), cmem->spare ? 2 : 0,
                   (unsigned int)(CM_LOW_MIN >> 20), (unsigned int)(CM_DIRECT_BELOW >> 20),
                   (unsigned long long)(cmem_policy.t_hi_ns / CM_SECOND_NS), cmem_learned_need >> 20,
-                  cmem_helper_core, cmem_fast_ok ? "-3" : "off" );
+                  cmem_helper_core, cmem_fast_ok ? "-3" : "off", !cmem->no_shift );
     }
     else snprintf( line, size, "[INIT] compressed memory (compress-memory): off%s%s", why ? ": " : "", why ? why : "" );
     return on;
@@ -25398,6 +25554,23 @@ void horizon_cmem_exclude( const void *addr, size_t size )
 {
     if (!__atomic_load_n( &cmem_on, __ATOMIC_RELAXED ) || !size) return;
     cmem_mark( addr, size, PAGE_OUT_KEEP );
+    horizon_file_pages_resident( wine_nx_window_address( addr ), size );
+}
+
+/* The same, said to be a thread's stack or TEB (virtual.c). */
+void horizon_cmem_exclude_stack( const void *addr, size_t size )
+{
+    if (!__atomic_load_n( &cmem_on, __ATOMIC_RELAXED ) || !size) return;
+    cmem_mark( addr, size, PAGE_OUT_KEEP | PAGE_OUT_KEEP_STACK );
+    horizon_file_pages_resident( wine_nx_window_address( addr ), size );
+}
+
+/* The same, said to be lent to a device or another process
+ * (horizon_file_pages_exclude). */
+void horizon_cmem_exclude_device( const void *addr, size_t size )
+{
+    if (!__atomic_load_n( &cmem_on, __ATOMIC_RELAXED ) || !size) return;
+    cmem_mark( addr, size, PAGE_OUT_KEEP | PAGE_OUT_KEEP_DEVICE );
     horizon_file_pages_resident( wine_nx_window_address( addr ), size );
 }
 
@@ -25454,9 +25627,35 @@ int horizon_page_history( uintptr_t addr, char *line, size_t size )
     return 1;
 }
 
+/* [MEMDETAIL], made with [MEMMAP] under the same look (horizon_memory_map_report)
+ * and handed out once after it: what never compresses by source, what the
+ * raw verify found by entropy, the pool's arenas and the store's segments by
+ * how full they are -- quarters, the emptiest first -- segments moved down in
+ * place, and probe reads given up. ~300 bytes, 510 with every count at
+ * its widest. */
+static char horizon_memory_detail[640];
+static int horizon_memory_detail_ready;
+
+int horizon_memory_detail_report( char *line, size_t size )
+{
+    if (!__atomic_exchange_n( &horizon_memory_detail_ready, 0, __ATOMIC_ACQUIRE )) return 0;
+    snprintf( line, size, "%s", horizon_memory_detail );
+    return 1;
+}
+
+static unsigned int horizon_quarter( size_t part, size_t whole )
+{
+    unsigned int quarter = whole ? (unsigned int)(part * 4 / whole) : 0;
+
+    return quarter > 3 ? 3 : quarter;
+}
+
 int horizon_memory_map_report( char *line, size_t size )
 {
     static u64 last;
+    unsigned long long keep_stack = 0, keep_device = 0, raw_tested_by[4], raw_fit_by[4], shifts = 0, shifted = 0;
+    unsigned int arenas_by_use[4] = { 0 }, segments_by_use[4] = { 0 };
+    size_t k;
     unsigned long long prog = 0, keep = 0, untracked = 0, untracked_ro = 0, code = 0, section = 0, file = 0;
     unsigned long long probed = 0, out = 0, lazy = 0, segments = 0, pool_free;
     unsigned long long behind, behind_last, raw_tested, raw_fit, raw_saved, repacked = 0, repack_saved = 0,
@@ -25499,7 +25698,12 @@ int horizon_memory_map_report( char *line, size_t size )
          * is set for all), so that says nothing -- an earlier build counted 2 GB as code. */
         else if (mapping->prot & PROT_EXEC) code += bytes;
         else if (mapping->backing->fd != -1 || mapping->file) file += bytes;
-        else if (mapping->page_out_flags & PAGE_OUT_KEEP) keep += bytes;
+        else if (mapping->page_out_flags & PAGE_OUT_KEEP)
+        {
+            keep += bytes;
+            if (mapping->page_out_flags & PAGE_OUT_KEEP_DEVICE) keep_device += bytes;
+            else if (mapping->page_out_flags & PAGE_OUT_KEEP_STACK) keep_stack += bytes;
+        }
         else if (mapping->page_out_flags & PAGE_OUT_PROGRAM) prog += bytes;
         else
         {
@@ -25523,7 +25727,33 @@ int horizon_memory_map_report( char *line, size_t size )
     }
     probe_checked = cmem_probe_checked;
     probe_changed = cmem_probe_changed;
+    for (k = 0; k < 4; k++)
+    {
+        raw_tested_by[k] = cmem_raw_bucket_tested[k];
+        raw_fit_by[k] = cmem_raw_bucket_fit[k];
+    }
+    for (k = 0; k < backing_pages.capacity; k++)
+        if (backing_pages.arenas[k].memory)
+            arenas_by_use[horizon_quarter( HORIZON_POOL_PAGES - backing_pages.arenas[k].free_pages,
+                                           HORIZON_POOL_PAGES )]++;
+    if (cmem)
+    {
+        for (k = 0; k < cmem->segment_count; k++)
+            if (cmem->segments[k].base) segments_by_use[horizon_quarter( cmem->segments[k].live, CM_SEGMENT )]++;
+        shifts = cmem->st.shifts;
+        shifted = cmem->st.shifted_bytes;
+    }
     pthread_mutex_unlock( &mapping_mutex );
+    snprintf( horizon_memory_detail, sizeof(horizon_memory_detail),
+              "[MEMDETAIL] keep_stack_mb=%llu keep_device_mb=%llu keep_other_mb=%llu "
+              "raw_by_entropy=%llu/%llu,%llu/%llu,%llu/%llu,%llu/%llu arenas_by_use=%u,%u,%u,%u "
+              "segments_by_use=%u,%u,%u,%u shifts=%llu shifted_mb=%llu probe_reads_given_up=%u",
+              keep_stack >> 20, keep_device >> 20, (keep - keep_stack - keep_device) >> 20,
+              raw_fit_by[0], raw_tested_by[0], raw_fit_by[1], raw_tested_by[1], raw_fit_by[2], raw_tested_by[2],
+              raw_fit_by[3], raw_tested_by[3], arenas_by_use[0], arenas_by_use[1], arenas_by_use[2],
+              arenas_by_use[3], segments_by_use[0], segments_by_use[1], segments_by_use[2], segments_by_use[3],
+              shifts, shifted >> 20, __atomic_load_n( &horizon_locked_read_gave_up, __ATOMIC_RELAXED ) );
+    __atomic_store_n( &horizon_memory_detail_ready, 1, __ATOMIC_RELEASE );
     /* Faults on threads FEX has not taken, on threads with no slot, and
      * probe reads that waited for a page (horizon_count_fault_slot). */
     horizon_fault_slot_counts( &native_faults, &slotless_faults, &read_waits, &unslotted_threads );
@@ -25718,8 +25948,11 @@ int horizon_cmem_memory( unsigned long long *need_mb, unsigned int *saved_pct )
         if (need < more) need = more;
     }
     *need_mb = need >> 20;
-    /* Per byte tried, as cm_learned_t_hi counts: what did not compress saved nothing. */
-    *saved_pct = (unsigned int)(cmem_policy.s_est * (1 - cmem_policy.raw_share) * 100 + 0.5);
+    /* Per byte tried, as cm_learned_t_hi counts: what did not compress saved
+     * nothing -- as the pace counts it (cm_saved_share), the raw share at
+     * CM_RAW_SHARE_MAX at most: a run of mostly raw data told the next one
+     * compression saves next to nothing. */
+    *saved_pct = (unsigned int)(cm_saved_share( &cmem_policy ) * 100 + 0.5);
     pthread_mutex_unlock( &mapping_mutex );
     return *need_mb > 0;
 }

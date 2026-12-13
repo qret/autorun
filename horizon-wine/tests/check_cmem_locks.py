@@ -118,6 +118,7 @@ static void virtmemUnlock( void ) { wine_nx_virtmem_held( 0 ); pthread_mutex_unl
     + function(horizon, 'int horizon_file_pages_resident(') \
     + function(horizon, 'static void cmem_mark(') \
     + function(horizon, 'void horizon_cmem_exclude(') \
+    + maybe(horizon, 'void horizon_cmem_exclude_device(') \
     + function(horizon, 'int horizon_file_pages_exclude(') + r'''
 #ifndef PAGE_OUT_MARKS
 static void page_out_drain_marks_locked( void ) {}
@@ -294,7 +295,7 @@ for name, (old, new) in mutants.items():
 # call in turn, never wait for mapping_mutex without asking first.
 called = set(re.findall(r'extern [^;(]*?\b(horizon_\w+)\s*\(', native))
 reach = {'horizon_file_pages_resident', 'horizon_file_pages_exclude', 'horizon_file_pages_enabled',
-         'horizon_cmem_exclude', 'cmem_mark'}
+         'horizon_cmem_exclude', 'horizon_cmem_exclude_device', 'cmem_mark'}
 assert called <= reach, f'file_pages_native.c calls {called - reach}: add them to the check'
 
 
@@ -307,7 +308,8 @@ def static_error(text, native_text, cmake_text):
 
 def static_error_of(text, native_text, cmake_text):
     for name in sorted(reach):
-        head = ('static void ' if name == 'cmem_mark' else 'int ' if name != 'horizon_cmem_exclude' else 'void ') + name + '('
+        head = ('static void ' if name == 'cmem_mark' else 'void ' if name.startswith('horizon_cmem_exclude') else 'int ') \
+            + name + '('
         body = function(text, head)
         if 'pthread_mutex_lock( &mapping_mutex )' in body:
             return f'{name} waits for mapping_mutex'

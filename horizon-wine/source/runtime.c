@@ -175,6 +175,7 @@ static int runtime_file_pages = 1;
  * and unpacked when touched; nothing above the mark. On for every game unless
  * compress-memory=0 in its settings or no-compress-memory.txt in its folder. */
 extern int horizon_cmem_configure( int on, char *line, size_t size );
+extern int wine_nx_cmem_no_shift;
 extern int horizon_cmem_report( char *line, size_t size );
 extern int horizon_cmem_crash_line( char *line, size_t size );
 static int runtime_compress_memory = 1;
@@ -2295,8 +2296,12 @@ static void runtime_report_memory( struct mallinfo *heap_out, unsigned long long
 
             if (horizon_memory_map_report && horizon_memory_map_report( map, sizeof(map) ))
             {
+                extern int horizon_memory_detail_report( char *line, size_t size ) __attribute__((weak));
+
                 vk_total = wine_nx_vulkan_total_bytes ? wine_nx_vulkan_total_bytes( &vk_in_program ) : 0;
                 log_line( "%s vk_live_mb=%llu vk_in_program_mb=%llu", map, vk_total >> 20, vk_in_program >> 20 );
+                if (horizon_memory_detail_report && horizon_memory_detail_report( map, sizeof(map) ))
+                    log_line( "%s", map );
             }
             if (runtime_kernel_map( map, sizeof(map) ))
             {
@@ -7298,6 +7303,11 @@ int main( int argc, char **argv )
                                        (int)(slash + 1 - target), target ) : -1;
 
         if (length > 0 && (size_t)length < sizeof(marker) && !access( marker, F_OK )) runtime_compress_memory = 0;
+        /* Its segments never moved down in place when there is no room
+         * (cm_shift_segment): no-cmem-shift.txt. */
+        length = slash ? snprintf( marker, sizeof(marker), "%.*sno-cmem-shift.txt",
+                                   (int)(slash + 1 - target), target ) : -1;
+        wine_nx_cmem_no_shift = length > 0 && (size_t)length < sizeof(marker) && !access( marker, F_OK );
     }
     /* The fork's own ntdll.dll with the heap traps for one 64-bit game:
      * fork-ntdll.txt in its folder (runtime_fork_dlls_prepare). Apart from

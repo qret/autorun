@@ -8,7 +8,8 @@ Three parts, each with mutants that must fail:
     libzstd: a chunk is checked as it unpacks, a touch during compression
     wins, nothing works above the mark, what did not compress is tried again
     soon under pressure and at once when its memory is freed or allocated
-    again (earlier it was left 300 s), the pace on a recorded trace, and a
+    again (earlier it was left 300 s), records expired and let go along
+    the tree from where they start, the pace on a recorded trace, and a
     random run against a shadow copy of the program's memory reads back
     every byte it wrote.
  2. The wiring in horizon.c, virtual.c, the runtime and the launcher: nothing
@@ -113,8 +114,9 @@ mutants = {
     # a game that ran short waits as long as any
     'learned wait ignored': ('    if (learned && age > CM_PROBE_AGE_LOW_NS) age = CM_PROBE_AGE_LOW_NS;', ''),
     # an entropy threshold that calls everything raw, or nothing
-    'entropy calls all raw': ('    return 12.0f - sum / (float)CM_SAMPLE >= CM_ENTROPY_RAW;', '    return sum >= 0;'),
-    'entropy calls none raw': ('    return 12.0f - sum / (float)CM_SAMPLE >= CM_ENTROPY_RAW;', '    return sum < 0;'),
+    'entropy calls all raw': ('    return cm_entropy_bits( src ) >= CM_ENTROPY_RAW;', '    return cm_entropy_bits( src ) >= 0;'),
+    'entropy calls none raw': ('    return cm_entropy_bits( src ) >= CM_ENTROPY_RAW;', '    return cm_entropy_bits( src ) < 0;'),
+    'entropy miscounted': ('    return 12.0f - sum / (float)CM_SAMPLE;', '    return 11.0f - sum / (float)CM_SAMPLE;'),
     # a clock behind the last look wraps dt to 2^64
     'time going back taken in': ('    if (now <= policy->last_ns) return policy->background;\n', ''),
     # stuck below the floor with no growth, the budget fell to nothing
@@ -226,6 +228,26 @@ mutants = {
                                     '    double raw = policy->raw_share;'),
     # the count of chunks held goes wrong
     'held chunks miscounted': ('    if (chunk->state == CM_KEEP && chunk->raw) store->raw_chunks--;\n    rb_remove(', '    rb_remove('),
+    # no room anywhere, and segments half empty stay so
+    'no move in place': ('            cm_shift_segment( store, best );\n            break;', '            break;'),
+    'move in place with memcpy': ('if (chunk->offset != at) memmove(', 'if (chunk->offset != at) memcpy('),
+    'move in place leaves the offset': ('        chunk->offset = at;\n        at += cm_slot', '        at += cm_slot'),
+    'moved segment never opened': ('        store->open = (int)index;\n    }\n    return gained;', '    }\n    return gained;'),
+    'move in place with the switch off': ('if (store->no_shift || !seg->base', 'if (!seg->base'),
+    # the old expiry walked from the first record to the cursor every round
+    'expiry from the first record': ('    struct cm_chunk *start = cm_first_from( store, *cursor );\n'
+                                     '    struct rb_entry *entry = start ? &start->entry : NULL;\n',
+                                     '    struct rb_entry *entry = rb_head( store->chunks.root );\n\n'
+                                     '    while (entry && RB_ENTRY_VALUE( entry, struct cm_chunk, entry )->addr < *cursor) '
+                                     'entry = rb_next( entry );\n'),
+    # a lookup for every 64 KB of a range let go
+    'forget looks up every chunk': ('    for (chunk = cm_first_from( store, cm_chunk_addr( addr ) ); chunk && chunk->addr < end; chunk = next)\n',
+                                    '    { uintptr_t a; for (a = cm_chunk_addr( addr ); a < end; a += CM_CHUNK) '
+                                    '(void)cm_find( store, a ); }\n'
+                                    '    for (chunk = cm_first_from( store, cm_chunk_addr( addr ) ); chunk && chunk->addr < end; chunk = next)\n'),
+    # ... and one that starts past the chunk its first page is in
+    'forget skips the chunk it starts in': ('cm_first_from( store, cm_chunk_addr( addr ) ); chunk && chunk->addr < end;',
+                                            'cm_first_from( store, addr ); chunk && chunk->addr < end;'),
     # the early rules all together: the loading screen's pictures never compressed
     "early holds": [('    policy->hold_ns = policy->u > 0 ? CM_INCOMPRESSIBLE_SHORT_NS : CM_INCOMPRESSIBLE_NS;',
                      '    policy->hold_ns = CM_INCOMPRESSIBLE_NS;'),
@@ -301,9 +323,14 @@ def wiring_error_of(t):
     behind = function(h, 'static BOOL cmem_written_behind_locked(')
     if 'changed = fp_xxh64( job->source, CM_CHUNK ) != packed->check;' not in behind or             'if (++cmem_behind_turn % CMEM_BEHIND_EVERY) return FALSE;' not in behind:
         return 'the written-behind check reads the copy, not the pages'
-    # the check looks at every chunk
-    if '#define CMEM_BEHIND_EVERY 1 ' not in h:
-        return 'the written-behind check samples chunks again'
+    # the three checks under the lock, on and cheap -- one
+    # chunk in 16 written behind (an earlier build hashed every one), one probe in 64
+    # fingerprinted, one raw chunk in 512 compressed whole
+    for name, low, high in (('CMEM_BEHIND_EVERY', 16, 16), ('CMEM_PROBE_CHECK_EVERY', 16, 256),
+                            ('CMEM_RAW_VERIFY_EVERY', 256, 4096)):
+        found = re.search(r'#define ' + name + r' (\d+)\b', h)
+        if not found or not low <= int(found.group(1)) <= high:
+            return name + ' off or too dear'
     # a permission fault in map_code_memory_range's window is taken again
     handler = function(h, 'void __libnx_exception_handler(')
     closed = function(h, 'static BOOL horizon_permission_fault_closed(')
@@ -320,6 +347,21 @@ def wiring_error_of(t):
     if 'freed += cmem_compact_locked( 0, cmem_policy.u >= CM_RUSH_U || cmem_policy.assist );' not in function(h, 'static BOOL cmem_round(') or \
             'size_t max_live = short_of_memory ? CM_COMPACT_LIVE_SHORT : CM_SEGMENT / 2;' not in function(h, 'static size_t cmem_compact_locked('):
         return 'compaction not stepped up short of memory'
+    # a segment moved down in place goes on to the next one;
+    # the switch reaches the store; the pace counts segments, not the bytes in them
+    compact = function(h, 'static size_t cmem_compact_locked(')
+    if 'if (released) freed += CM_SEGMENT;\n        else if (cmem->st.shifts == shifts) break;' not in compact:
+        return 'compaction stops after a move in place'
+    if 'cmem->no_shift = wine_nx_cmem_no_shift;' not in function(h, 'int horizon_cmem_configure(') or \
+            '"%.*sno-cmem-shift.txt"' not in rt or \
+            'wine_nx_cmem_no_shift = length > 0 && (size_t)length < sizeof(marker) && !access( marker, F_OK );' not in rt or \
+            rt.index('"%.*sno-cmem-shift.txt"') > rt.index('horizon_cmem_configure( runtime_compress_memory'):
+        return 'no-cmem-shift.txt ignored'
+    if 'cm_pace( &cmem_policy, cmem_profile.free, heap, cmem_saved_locked(), &feedback, now );' not in \
+            function(h, 'static BOOL cmem_sample_locked(') or \
+            'return cmem->out_bytes > cmem->segment_bytes ? cmem->out_bytes - cmem->segment_bytes : 0;' not in \
+            function(h, 'static unsigned long long cmem_saved_locked('):
+        return 'the pace counts compressed bytes, not segments'
     # Before the game starts nothing runs: one word tested, first.
     if not first_statement(function(h, 'static void cmem_mark(')).startswith(
             'if (!__atomic_load_n( &cmem_on, __ATOMIC_RELAXED ) || !size) return;'):
@@ -338,7 +380,7 @@ def wiring_error_of(t):
     # a chunk is sampled while mapped, before it is taken out, and
     # a run stays inside one 2 MB window of its destination and its source.
     probe = function(h, 'static size_t cmem_probe_locked(')
-    if 'if (!cmem_sample_raw_locked( run )) continue;' not in probe or \
+    if 'int sample = cmem_sample_raw_locked( run );' not in probe or 'if (!sample) continue;' not in probe or \
             'cm_note_raw( cmem, run, now );' not in probe or \
             'cm_pace_packed( &cmem_policy, 0, TRUE );' not in probe or \
             'if (cm_region_of( cmem, at )->raw_ns) cmem_profile.skip_reg_raw++;' not in probe or \
@@ -352,7 +394,7 @@ def wiring_error_of(t):
         return 'a run across 2 MB windows'
     if 'cmem_cursor = raw ? at + CM_CHUNK : map_end;' not in probe:
         return 'a first chunk raw skips its mapping'
-    if 'raw = cm_entropy_raw( (const void *)addr );' not in function(h, 'static BOOL cmem_sample_raw_locked('):
+    if 'raw = cm_entropy_raw( (const void *)addr );' not in function(h, 'static int cmem_sample_raw_locked('):
         return 'the sample read from the source'
     # a helper compresses under pressure only, with a context of its
     # own, outside every lock; nothing waits after the probe in a rush
@@ -435,10 +477,39 @@ def wiring_error_of(t):
         if need not in usable:
             return 'compresses what is not the program\'s heap: ' + need
     if 'horizon_cmem_track(' in function(v, 'NTSTATUS virtual_alloc_thread_stack(') or \
-            'horizon_cmem_exclude( view->base, view->size );' not in function(v, 'NTSTATUS virtual_alloc_thread_stack('):
+            'horizon_cmem_exclude_stack( view->base, view->size );' not in function(v, 'NTSTATUS virtual_alloc_thread_stack('):
         return 'a thread\'s stack may be compressed'
-    if 'horizon_cmem_exclude( teb_block, 32 * teb_block_size );' not in function(v, 'NTSTATUS virtual_alloc_teb('):
+    if 'horizon_cmem_exclude_stack( teb_block, 32 * teb_block_size );' not in function(v, 'NTSTATUS virtual_alloc_teb('):
         return 'a TEB may be compressed'
+    # what never compresses, by source, for [MEMDETAIL]; kept all the same
+    for head, kind in (('void horizon_cmem_exclude_stack(', 'PAGE_OUT_KEEP_STACK'),
+                       ('void horizon_cmem_exclude_device(', 'PAGE_OUT_KEEP_DEVICE')):
+        body = function(h, head)
+        if not first_statement(body).startswith('if (!__atomic_load_n( &cmem_on, __ATOMIC_RELAXED ) || !size) return;') or \
+                'cmem_mark( addr, size, PAGE_OUT_KEEP | ' + kind + ' );' not in body:
+            return 'kept memory not said where from: ' + head
+    if v.count('horizon_cmem_exclude_stack(') != 6:   # the declaration and five stacks and TEBs
+        return 'a stack or TEB not said to be one'
+    memmap = function(h, 'int horizon_memory_map_report(')
+    if 'if (mapping->page_out_flags & PAGE_OUT_KEEP_DEVICE) keep_device += bytes;' not in memmap or \
+            'else if (mapping->page_out_flags & PAGE_OUT_KEEP_STACK) keep_stack += bytes;' not in memmap or \
+            '__atomic_store_n( &horizon_memory_detail_ready, 1, __ATOMIC_RELEASE );' not in memmap:
+        return '[MEMDETAIL] not made with [MEMMAP]'
+    if 'if (horizon_memory_detail_report && horizon_memory_detail_report( map, sizeof(map) ))' not in rt:
+        return '[MEMDETAIL] never written'
+    verify = function(h, 'static void cmem_raw_verify_locked(')
+    if 'cmem_raw_bucket_tested[bucket]++;' not in verify or 'cmem_raw_bucket_fit[bucket]++;' not in verify or \
+            not (verify.index('cmem_program_read( 1, &escape );') < verify.index('bits = cm_entropy_bits(') <
+                 verify.index('cmem_program_read( -1, NULL );\n    cmem_raw_tested++;')):
+        return 'the raw verify not counted by entropy'
+    unhandled = h[h.index('unhandled_exception:'):]
+    unhandled = unhandled[:unhandled.index('wine_nx_native_crash( (unsigned)status')]
+    if 'horizon_trace_history( "far", ctx->far.x );' not in unhandled or \
+            'horizon_trace_history( "sp", ctx->sp.x );' not in unhandled:
+        return 'a fatal fault without what compression did there'
+    if '__atomic_add_fetch( &horizon_locked_read_gave_up, 1, __ATOMIC_RELAXED );' not in \
+            function(h, 'static BOOL horizon_locked_read_fault('):
+        return 'probe reads given up not counted'
     if v.count('horizon_cmem_track( base, size );') != 1:
         return 'memory marked as the program\'s elsewhere'
     alloc = function(v, 'static NTSTATUS allocate_virtual_memory(')
@@ -500,7 +571,7 @@ def wiring_error_of(t):
     if 'return file_pages_active() || cmem_active();' not in function(h, 'int horizon_file_pages_enabled('):
         return 'memory lent to a device not kept'
     excl = function(h, 'int horizon_file_pages_exclude(')
-    if excl.index('horizon_cmem_exclude( addr, size );') > excl.index('horizon_file_pages_resident( addr, size )'):
+    if excl.index('    horizon_cmem_exclude_device( addr, size );') > excl.index('horizon_file_pages_resident( addr, size )'):
         return 'kept only after it came back'
     if 'cmem_forget_locked( addr, size );' not in function(h, 'static int unmap_range_locked('):
         return 'a decommitted range comes back compressed'
@@ -523,8 +594,18 @@ def wiring_error_of(t):
     if 'cm_pace_packed( &cmem_policy, 0, 1 );' not in end or \
             'packed->kind == CM_PACK_DATA ? CM_CHUNK - packed->length : CM_CHUNK, 0 );' not in end:
         return 'what did not compress counted as saving nothing'
-    if 'cmem_policy.s_est * (1 - cmem_policy.raw_share)' not in function(h, 'int horizon_cmem_memory('):
+    if '*saved_pct = (unsigned int)(cm_saved_share( &cmem_policy ) * 100 + 0.5);' not in function(h, 'int horizon_cmem_memory('):
         return 'the next run learns what compressing saves, not what trying does'
+    # a mark counted before it can be applied
+    defer = function(h, 'static void page_out_defer_mark(')
+    if defer.index('__atomic_add_fetch( &page_out_marks_pending, 1, __ATOMIC_RELEASE );') > \
+            defer.index('__atomic_store_n( &page_out_marks[i].state, 2, __ATOMIC_RELEASE );'):
+        return 'a mark applied before it is counted'
+    # a probe goes once round, not past where it began
+    if 'if (wrapped && cmem_cursor >= origin) break;' not in function(h, 'static size_t cmem_probe_locked(') or \
+            'if (wrapped && map_end > origin) map_end = origin;' not in function(h, 'static size_t cmem_probe_locked(') or \
+            'uintptr_t origin = cmem_cursor;' not in function(h, 'static size_t cmem_probe_locked('):
+        return 'a probe goes round twice'
     if 'cmem_reclaim_locked( min( size - trimmed + FILE_PAGES_CHUNK, FILE_PAGES_BATCH ), FALSE )' not in \
             function(h, 'size_t horizon_file_pages_native_reclaim('):
         return 'the runtime\'s heap probes while refused'
@@ -537,13 +618,25 @@ def wiring_error_of(t):
         return 'a probe read faulting under mapping_mutex takes it again'
     if 'if (!horizon_program_read_locked) return FALSE;' not in function(h, 'static BOOL horizon_locked_read_fault('):
         return 'every fault waits as a probe read'
-    sample = function(h, 'static BOOL cmem_sample_raw_locked(')
-    if not (sample.index('cmem_program_read( 1 );') < sample.index('cm_entropy_raw(') < sample.index('cmem_program_read( -1 );')):
+    sample = function(h, 'static int cmem_sample_raw_locked(')
+    if not (sample.index('cmem_program_read( 1, &escape );') < sample.index('cm_entropy_raw(') <
+            sample.rindex('cmem_program_read( -1, NULL );')):
         return 'the probe sample read unmarked'
     verify = function(h, 'static void cmem_raw_verify_locked(')
-    if not (verify.index('cmem_program_read( 1 );') < verify.index('wine_nx_cmem_compress(') <
-            verify.index('cmem_program_read( -1 );')):
+    if not (verify.index('cmem_program_read( 1, &escape );') < verify.index('wine_nx_cmem_compress(') <
+            verify.rindex('cmem_program_read( -1, NULL );')):
         return 'the raw verify read unmarked'
+    # a chunk lent to IPC is not read; a page that
+    # never comes back is given up where the read said, with a line
+    if sample.index('if (!cmem_readable_locked( addr, CM_CHUNK )) return -1;') > sample.index('cm_entropy_raw('):
+        return 'the sample reads a chunk lent to IPC'
+    for body in (sample, verify):
+        if 'if (setjmp( escape ))\n    {\n        cmem_program_read( -1, NULL );' not in body:
+            return 'a read under mapping_mutex with nowhere to give up to'
+    wait = function(h, 'static BOOL horizon_locked_read_fault(')
+    if 'if (++horizon_program_read_waited < HORIZON_READ_GIVE_UP || !horizon_program_read_escape) return TRUE;' not in wait \
+            or 'ctx->pc.x = (ULONG_PTR)longjmp;' not in wait or 'gave up after' not in wait:
+        return 'a probe read waits for ever'
     # a fault's repeats counted per thread, not for the process
     for head in ('static BOOL horizon_fault_repeats(', 'static BOOL horizon_transient_page_fault('):
         if 'static __thread unsigned int repeats;' not in function(h, head):
@@ -599,8 +692,11 @@ wiring_mutants = {
     'nothing while a range comes back': ('horizon', '    if (!cmem_active()) return 0;\n    /* Copying segments together',
                                          '    if (!cmem_active() || page_out_refilling) return 0;\n    /* Copying segments together'),
     'packing while a range comes back': ('horizon', '    if (page_out_refilling) return freed;\n', ''),
-    # the trap looks at every chunk
-    'trap on one chunk in sixteen': ('horizon', '#define CMEM_BEHIND_EVERY 1 ', '#define CMEM_BEHIND_EVERY 16 '),
+    # the trap on every chunk, and the checks off
+    'trap on every chunk': ('horizon', '#define CMEM_BEHIND_EVERY 16', '#define CMEM_BEHIND_EVERY 1'),
+    'trap off': ('horizon', '#define CMEM_BEHIND_EVERY 16', '#define CMEM_BEHIND_EVERY 1000'),
+    'probe checks every fourth': ('horizon', '#define CMEM_PROBE_CHECK_EVERY 64', '#define CMEM_PROBE_CHECK_EVERY 4'),
+    'raw verify every 128th': ('horizon', '#define CMEM_RAW_VERIFY_EVERY 512', '#define CMEM_RAW_VERIFY_EVERY 128'),
     'permission window to the program': ('horizon', '    if (horizon_permission_fault_closed( ctx->far.x, ctx->esr )) horizon_resume_exception( ctx );\n', ''),
     'permission fault resumed whatever the kernel says': ('horizon', '(info.perm & needed) != needed) return FALSE;', '0) return FALSE;'),
     #
@@ -608,6 +704,14 @@ wiring_mutants = {
                                '            cmem_put_back_locked( mapping, (char *)job->addr, CM_CHUNK, TRUE );' + chr(10), ''),
     'written behind against the copy': ('horizon', 'changed = fp_xxh64( job->source, CM_CHUNK ) != packed->check;',
                                         'changed = 0 * fp_xxh64( job->source, CM_CHUNK ) != packed->check;'),
+    #
+    'stop after a move in place': ('horizon', '        else if (cmem->st.shifts == shifts) break;\n', '        else break;\n'),
+    'shift switch not read': ('runtime', 'wine_nx_cmem_no_shift = length > 0 &&', 'wine_nx_cmem_no_shift = 0 && length > 0 &&'),
+    'shift switch not passed': ('horizon', '        cmem->no_shift = wine_nx_cmem_no_shift;\n', ''),
+    'saved as bytes in segments': ('horizon', 'cm_pace( &cmem_policy, cmem_profile.free, heap, cmem_saved_locked(),',
+                                   'cm_pace( &cmem_policy, cmem_profile.free, heap, cmem->out_bytes - cmem->stored_bytes,'),
+    'saved below zero': ('horizon', 'return cmem->out_bytes > cmem->segment_bytes ? cmem->out_bytes - cmem->segment_bytes : 0;',
+                         'return cmem->out_bytes - cmem->segment_bytes;'),
     #
     'no compaction in the reclaim path': ('horizon', '    freed = cmem_compact_locked( size, TRUE );\n', '    freed = 0;\n'),
     'compaction in the round never short': ('horizon', 'freed += cmem_compact_locked( 0, cmem_policy.u >= CM_RUSH_U || cmem_policy.assist );',
@@ -638,7 +742,7 @@ wiring_mutants = {
                                         'start + armNsToTicks( CMEM_PROBE_NS )'),
     'probe time not by pressure': ('horizon', 'return CMEM_PROBE_NS + (u64)((CMEM_PROBE_MAX_NS - CMEM_PROBE_NS) * u);',
                                    'return CMEM_PROBE_NS;'),
-    'taken out unsampled': ('horizon', '            if (!cmem_sample_raw_locked( run )) continue;\n', ''),
+    'taken out unsampled': ('horizon', 'int sample = cmem_sample_raw_locked( run );', 'int sample = 0;'),
     'runs across windows': ('horizon', 'run + CM_CHUNK <= map_end && run < limit &&', 'run + CM_CHUNK <= map_end &&'),
     'a raw first chunk skips the mapping': ('horizon', 'cmem_cursor = raw ? at + CM_CHUNK : map_end;', 'cmem_cursor = map_end;'),
     'compressed before the game starts': ('horizon', '    if (!cmem_active() || page_out_refilling) return;\n    if (!cmem_last_sample',
@@ -656,7 +760,7 @@ wiring_mutants = {
     'setting not read': ('runtime', 'runtime_compress_memory = settings.compress_memory;', ''),
     'stack compressed': ('horizon', '    if ((mapping->page_out_flags & (PAGE_OUT_PROGRAM | PAGE_OUT_KEEP)) != PAGE_OUT_PROGRAM) return FALSE;\n',
                          '    if (mapping->page_out_flags & PAGE_OUT_KEEP) return FALSE;\n'),
-    'thread stack tracked': ('virtual', '#elif defined(__SWITCH__)\n    horizon_cmem_exclude( view->base, view->size );\n'
+    'thread stack tracked': ('virtual', '#elif defined(__SWITCH__)\n    horizon_cmem_exclude_stack( view->base, view->size );\n'
                              '#endif\n#ifdef VALGRIND_STACK_REGISTER',
                              '#elif defined(__SWITCH__)\n    horizon_cmem_track( view->base, view->size );\n'
                              '#endif\n#ifdef VALGRIND_STACK_REGISTER'),
@@ -689,13 +793,38 @@ wiring_mutants = {
                                   'cmem_policy.background &&\n            cm_can_accept'),
     'paused as noted': ('horizon', '        paused = cmem_paused( now );', '        paused = cm_paused( cmem, now );'),
     'raw counted as saving nothing': ('horizon', 'cm_pace_packed( &cmem_policy, 0, 1 );', 'cm_pace_packed( &cmem_policy, 0, 0 );'),
-    'the next run learns s_est alone': ('horizon', 'cmem_policy.s_est * (1 - cmem_policy.raw_share) * 100',
-                                        'cmem_policy.s_est * 100'),
+    'the next run learns s_est alone': ('horizon', '*saved_pct = (unsigned int)(cm_saved_share( &cmem_policy ) * 100 + 0.5);',
+                                        '*saved_pct = (unsigned int)(cmem_policy.s_est * 100 + 0.5);'),
+    'the next run learns the whole raw share': ('horizon', '*saved_pct = (unsigned int)(cm_saved_share( &cmem_policy ) * 100 + 0.5);',
+                                                '*saved_pct = (unsigned int)(cmem_policy.s_est * (1 - cmem_policy.raw_share) * 100 + 0.5);'),
+    #
+    'mark applied before it is counted': ('horizon', '        __atomic_add_fetch( &page_out_marks_pending, 1, __ATOMIC_RELEASE );\n'
+                                          '        __atomic_store_n( &page_out_marks[i].state, 2, __ATOMIC_RELEASE );\n',
+                                          '        __atomic_store_n( &page_out_marks[i].state, 2, __ATOMIC_RELEASE );\n'
+                                          '        __atomic_add_fetch( &page_out_marks_pending, 1, __ATOMIC_RELEASE );\n'),
+    #
+    'probe goes round twice': ('horizon', '        if (wrapped && cmem_cursor >= origin) break;\n', ''),
     #
     'probe read fault takes mapping_mutex again': ('horizon', '    if (horizon_locked_read_fault( ctx )) horizon_resume_exception( ctx );\n', ''),
     'every fault waits as a probe read': ('horizon', '    if (!horizon_program_read_locked) return FALSE;\n', ''),
-    'probe sample unmarked': ('horizon', '    cmem_program_read( 1 );\n    raw = cm_entropy_raw(', '    raw = cm_entropy_raw('),
-    'raw verify unmarked': ('horizon', '    cmem_program_read( 1 );\n    length = wine_nx_cmem_compress(', '    length = wine_nx_cmem_compress('),
+    'probe sample unmarked': ('horizon', '    cmem_program_read( 1, &escape );\n    raw = cm_entropy_raw(', '    raw = cm_entropy_raw('),
+    'raw verify unmarked': ('horizon', '    cmem_program_read( 1, &escape );\n    bits = cm_entropy_bits(', '    bits = cm_entropy_bits('),
+    #
+    'device memory kept as other': ('horizon', '    horizon_cmem_exclude_device( addr, size );\n', '    horizon_cmem_exclude( addr, size );\n'),
+    'a stack kept as other': ('virtual', '            horizon_cmem_exclude_stack( teb_block, 32 * teb_block_size );',
+                              '            horizon_cmem_exclude( teb_block, 32 * teb_block_size );'),
+    'stack kept without its kind': ('horizon', 'cmem_mark( addr, size, PAGE_OUT_KEEP | PAGE_OUT_KEEP_STACK );',
+                                    'cmem_mark( addr, size, PAGE_OUT_KEEP );'),
+    'keep by source not counted': ('horizon', '            if (mapping->page_out_flags & PAGE_OUT_KEEP_DEVICE) keep_device += bytes;\n', ''),
+    'raw verify not by entropy': ('horizon', '    cmem_raw_bucket_fit[bucket]++;', ''),
+    'the detail never written': ('runtime', '                if (horizon_memory_detail_report && horizon_memory_detail_report( map, sizeof(map) ))\n'
+                                 '                    log_line( "%s", map );\n', ''),
+    'no history of the stack at a fatal fault': ('horizon', '        horizon_trace_history( "sp", ctx->sp.x );\n', ''),
+    'given up uncounted': ('horizon', '    __atomic_add_fetch( &horizon_locked_read_gave_up, 1, __ATOMIC_RELAXED );\n', ''),
+    #
+    'sample reads a chunk lent to IPC': ('horizon', '    if (!cmem_readable_locked( addr, CM_CHUNK )) return -1;\n', ''),
+    'probe read waits for ever': ('horizon', 'if (++horizon_program_read_waited < HORIZON_READ_GIVE_UP || !horizon_program_read_escape) return TRUE;',
+                                  'return TRUE;'),
     'repeats for the process': ('horizon', '    static __thread unsigned long long last_page;\n    static __thread unsigned int repeats;',
                                 '    static unsigned long long last_page;\n    static unsigned int repeats;'),
     'transient repeats for the process': ('horizon', '    static __thread u64 last_address;\n    static __thread unsigned int repeats;',
@@ -749,8 +878,15 @@ for field in ('[CMEM] on=1', 'active=', 'active_s=', 'first_active_s=', 'free_mb
               # whether what was learned counts
               'learn='):
     assert field in report, field
-# The way back of a compressed chunk step by step, in [MEMMAP] ([CMEM] is full)
+# [MEMDETAIL] fits its buffer and a log line with every count at its widest
 memmap = function(horizon, 'int horizon_memory_map_report(')
+detail = memmap[memmap.index('"[MEMDETAIL]'):memmap.index('probe_reads_given_up=%u"') + len('probe_reads_given_up=%u"')]
+detail = ''.join(re.findall(r'"([^"]*)"', detail))
+widest = detail.replace('%llu', '1' * 20).replace('%u', '1' * 10)
+size = int(re.search(r'static char horizon_memory_detail\[(\d+)\];', horizon).group(1))
+assert len(widest) < size <= 768 and 'sizeof(horizon_memory_detail)' in memmap, (len(widest), size)
+print('[MEMDETAIL] at its widest: %d bytes' % len(widest))
+# The way back of a compressed chunk step by step, in [MEMMAP] ([CMEM] is full)
 for field in ('restore_steps_ms=%llu/%llu/%llu/%llu fault_wait_ms=%llu', 'page_out_step_ticks[PAGE_OUT_STEP_BACKING]',
               'page_out_step_ticks[PAGE_OUT_STEP_UNPACK]', 'page_out_step_ticks[PAGE_OUT_STEP_MAP]',
               'page_out_step_ticks[PAGE_OUT_STEP_PUT_BACK]', 'page_out_step_ticks[PAGE_OUT_STEP_WAIT]'):
@@ -1075,6 +1211,7 @@ typedef struct { int unused; } Thread, Mutex, CondVar;
 static struct horizon_page_pool backing_pages;
 static pthread_mutex_t mapping_mutex = PTHREAD_MUTEX_INITIALIZER;
 static int horizon_file_pages_armed;
+static int wine_nx_cmem_no_shift;
 static u64 ticks;
 static u64 armGetSystemTick( void ) { return ticks += 1000; }
 static u64 armTicksToNs( u64 t ) { return t * 52; }
@@ -1539,7 +1676,8 @@ static unsigned int noted, traced;
 static void cmem_history_note( uintptr_t addr, size_t size, enum cmem_event event )
 { (void)addr; (void)size; assert( event == CMEM_EV_BEHIND ); noted++; }
 static void wine_nx_runtime_trace( const char *message ) { assert( strstr( message, "changed while it was out" ) ); traced++; }
-''' + horizon[horizon.index('#define CMEM_PROBE_CHECK_EVERY'):horizon.index('static size_t cmem_take_out_locked(')] + r'''
+''' + re.sub(r'#define CMEM_PROBE_CHECK_EVERY \d+', '#define CMEM_PROBE_CHECK_EVERY 4',
+             horizon[horizon.index('#define CMEM_PROBE_CHECK_EVERY'):horizon.index('static size_t cmem_take_out_locked(')]) + r'''
 static void *seg_alloc( void *ctx ) { (void)ctx; return NULL; }
 static void seg_free( void *ctx, void *s ) { (void)ctx; (void)s; }
 static const struct cm_segment_ops ops = { seg_alloc, seg_free };
@@ -1607,6 +1745,277 @@ probe_check_mutants = {
 }
 for name, result in each(probe_check_mutants.items(), lambda name, change: run_host('probe-check-' + name.replace(' ', '-'), 
         mutate(probe_check_host, name, change))):
+    assert result.returncode != 0, f'mutant survived: {name}\n{result.stdout}{result.stderr}'
+    print(f'mutant fails as it should: {name}')
+
+# The probe itself, the real cmem_probe_locked over mappings of ordinary
+# memory: once round from where it began, never past it;
+# a chunk lent to IPC is not read, and a read whose page never comes back is
+# given up after HORIZON_READ_GIVE_UP waits -- the real fault handler's part,
+# from a SIGSEGV on a page made unreadable.
+def define(name):
+    line = horizon[horizon.index('#define ' + name + ' '):]
+    return line[:line.index('\n') + 1]
+
+
+probe_slice = horizon[horizon.index('/* The end of the 2 MB window at addr'):
+                      horizon.index('/* Maps a probed range back as it was')]
+probe_slice = re.sub(r'#define CMEM_RAW_VERIFY_EVERY \d+', '#define CMEM_RAW_VERIFY_EVERY 1', probe_slice)
+read_vars = horizon[horizon.index('__thread int horizon_program_read_locked;\n'):
+                    horizon.index('#define HORIZON_READ_GIVE_UP')]
+read_vars += define('HORIZON_READ_GIVE_UP')
+probe_host = r'''
+#include <assert.h>
+#include <setjmp.h>
+#include <signal.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/mman.h>
+#include <unistd.h>
+typedef uint64_t u64;
+typedef uint32_t u32;
+typedef uint32_t Result;
+typedef uintptr_t ULONG_PTR;
+typedef int BOOL;
+#define TRUE 1
+#define FALSE 0
+#define R_FAILED( rc ) ((rc) != 0)
+#define R_SUCCEEDED( rc ) ((rc) == 0)
+#define Perm_R 1
+#define MemAttr_IsIpcMapped 4
+#define max( a, b ) ((a) > (b) ? (a) : (b))
+typedef struct { u64 addr, size; u32 type, attr, perm; } MemoryInfo;
+typedef struct { struct { u64 x; } cpu_gprs[29], pc, far; u32 esr; } ThreadExceptionDump;
+#include "horizon_cmem.h"
+static unsigned int horizon_locked_read_waits, horizon_locked_read_gave_up, faults, sleeps;
+static char traced[300];
+static void horizon_fault_trace( const char *message ) { snprintf( traced, sizeof(traced), "%s", message ); }
+static void svcSleepThread( u64 ns ) { (void)ns; sleeps++; }
+/* The kernel's view: a page lent to IPC, at once or after the first time it
+ * is asked about (lent between the probe's question and its read). */
+static uintptr_t lent_page;
+static int lent_late, lent_asked, lent_for = -1;   /* back after that many questions, if not -1 */
+static Result svcQueryMemory( MemoryInfo *info, u32 *page_info, u64 addr )
+{
+    *page_info = 0;
+    info->addr = addr & ~(u64)4095;
+    info->size = 4096;
+    info->type = 1;
+    info->perm = Perm_R;
+    info->attr = 0;
+    if (lent_page && info->addr == lent_page && (!lent_late || lent_asked++))
+    {
+        if (lent_for < 0 || lent_asked <= lent_for) info->attr = MemAttr_IsIpcMapped;
+        else
+        {
+            assert( !mprotect( (void *)lent_page, 4096, PROT_READ | PROT_WRITE ) );
+            lent_page = 0;
+        }
+    }
+    return 0;
+}
+''' + read_vars + function(horizon, 'static BOOL horizon_locked_read_fault(') + r'''
+/* The exception handler's part: the fault taken as a probe's read, resumed,
+ * or sent where the read gave up to. */
+static void segv( int sig, siginfo_t *info, void *uc )
+{
+    ThreadExceptionDump ctx;
+    (void)sig; (void)uc;
+    memset( &ctx, 0, sizeof(ctx) );
+    faults++;
+    ctx.esr = 0x24u << 26;
+    ctx.far.x = (u64)(uintptr_t)info->si_addr;
+    if (!horizon_locked_read_fault( &ctx )) abort();
+    if (ctx.pc.x == (ULONG_PTR)longjmp) longjmp( *(jmp_buf *)ctx.cpu_gprs[0].x, (int)ctx.cpu_gprs[1].x );
+}
+''' + define('CMEM_DIRECT') + define('CMEM_PROBE_RUN') + define('CMEM_WINDOW') + r'''
+struct horizon_backing { void *heap_addr; u64 born; };
+struct horizon_mapping { void *addr; size_t size; size_t source_offset; struct horizon_backing *backing; };
+#define MAPS 3
+#define MAP_CHUNKS 16
+static unsigned char *guest;
+static struct horizon_backing backing;
+static struct horizon_mapping maps[MAPS];
+static struct cm_store *cmem;
+static struct cm_policy cmem_policy;
+static uintptr_t cmem_cursor;
+static unsigned char *cmem_direct_out;
+static struct { unsigned long long young_bytes, skip_raw, skip_hot, skip_reg_raw, skip_reg_hot, busy; } cmem_profile;
+static int page_out_marks_lost;
+static size_t taken;
+static unsigned int taken_runs;
+__thread int horizon_program_read_locked;
+static void page_out_drain_marks_locked( void ) {}
+static u64 armNsToTicks( u64 ns ) { return ns; }
+static u64 armGetSystemTick( void ) { return 1; }
+static BOOL cmem_usable( const struct horizon_mapping *mapping ) { (void)mapping; return TRUE; }
+static struct horizon_mapping *find_overlap_mapping( void *addr, size_t size )
+{
+    unsigned int i;
+    (void)size;
+    for (i = 0; i < MAPS; i++)
+        if ((uintptr_t)maps[i].addr + maps[i].size > (uintptr_t)addr) return &maps[i];
+    return NULL;
+}
+static size_t cmem_take_out_locked( struct horizon_mapping *mapping, char *start, size_t size, uint64_t now )
+{
+    uintptr_t at;
+    (void)mapping;
+    for (at = (uintptr_t)start; at < (uintptr_t)start + size; at += CM_CHUNK) cm_probe_note( cmem, at, now );
+    taken += size;
+    taken_runs++;
+    return size;
+}
+static size_t wine_nx_cmem_compress( int which, void *dst, size_t capacity, const void *src, size_t size )
+{
+    const volatile unsigned char *at = src;
+    unsigned char sum = 0;
+    size_t i;
+    (void)which; (void)dst; (void)capacity;
+    for (i = 0; i < size; i++) sum += at[i];   /* reads all of it, as zstd does */
+    return sum ? 0 : 0;
+}
+''' + probe_slice + r'''
+static void *seg_alloc( void *ctx ) { (void)ctx; return NULL; }
+static void seg_free( void *ctx, void *s ) { (void)ctx; (void)s; }
+static const struct cm_segment_ops ops = { seg_alloc, seg_free };
+static uintptr_t chunk( unsigned int map, unsigned int c ) { return (uintptr_t)maps[map].addr + (uintptr_t)c * CM_CHUNK; }
+
+int main( void )
+{
+    unsigned int m, c;
+    uint64_t now = 1000 * CM_SECOND_NS;
+
+    guest = mmap( NULL, (MAPS * 2 + 1) * MAP_CHUNKS * CM_CHUNK + CMEM_WINDOW, PROT_READ | PROT_WRITE,
+                  MAP_PRIVATE | MAP_ANONYMOUS, -1, 0 );
+    assert( guest != MAP_FAILED );
+    guest = (unsigned char *)(((uintptr_t)guest + CMEM_WINDOW - 1) & ~(CMEM_WINDOW - 1));
+    backing.heap_addr = guest;
+    for (m = 0; m < MAPS; m++)
+    {
+        /* 1 MB each with 1 MB between: three windows of 2 MB. */
+        maps[m].addr = guest + (size_t)m * 2 * MAP_CHUNKS * CM_CHUNK;
+        maps[m].size = MAP_CHUNKS * CM_CHUNK;
+        maps[m].source_offset = (uintptr_t)maps[m].addr - (uintptr_t)guest;
+        maps[m].backing = &backing;
+    }
+    cmem = calloc( 1, sizeof(*cmem) );
+    cmem_direct_out = malloc( CM_STORED_MAX );
+    cm_store_init( cmem, &ops, NULL );
+
+    /* Every chunk touched lately: nothing taken, and each passed over once,
+     * from the middle of the second mapping round to it again. */
+    for (m = 0; m < MAPS; m++)
+        for (c = 0; c < MAP_CHUNKS; c++) cm_keep( cmem, cm_record( cmem, chunk( m, c ) ), now + CM_HOT_NS );
+    cmem_cursor = chunk( 1, 8 );
+    assert( !cmem_probe_locked( SIZE_MAX, 0, now, ~(u64)0 ) );
+    assert( cmem_profile.skip_hot == MAPS * MAP_CHUNKS );
+    assert( cmem_cursor == chunk( 1, 8 ) );
+    /* The next probe goes on from there, and takes what is cold again. */
+    now += CM_HOT_NS;
+    assert( cmem_probe_locked( SIZE_MAX, 0, now, ~(u64)0 ) == MAPS * MAP_CHUNKS * CM_CHUNK );
+    assert( taken == MAPS * MAP_CHUNKS * CM_CHUNK && !cmem_profile.skip_hot );
+    puts( "probe: once round from where it began, each chunk looked at once" );
+
+    /* A chunk lent to IPC before the probe: never read, left alone. */
+    {
+        struct sigaction action;
+        memset( &action, 0, sizeof(action) );
+        action.sa_sigaction = segv;
+        action.sa_flags = SA_SIGINFO | SA_NODEFER;
+        assert( !sigaction( SIGSEGV, &action, NULL ) );
+        alarm( 20 );   /* a read that waits for ever fails here */
+    }
+    cm_forget( cmem, (uintptr_t)guest, (size_t)MAPS * 2 * MAP_CHUNKS * CM_CHUNK );
+    cmem_cursor = chunk( 0, 0 );
+    taken = 0;
+    lent_page = chunk( 0, 4 ) + CM_CHUNK / 8;   /* where the sample reads */
+    assert( !mprotect( (void *)lent_page, 4096, PROT_NONE ) );
+    assert( cmem_probe_locked( SIZE_MAX, 0, now, ~(u64)0 ) == (MAPS * MAP_CHUNKS - 1) * CM_CHUNK );
+    assert( !faults && cmem_profile.busy == 1 );
+    assert( cm_find( cmem, chunk( 0, 4 ) )->state == CM_KEEP && cm_find( cmem, chunk( 0, 5 ) )->state == CM_PROBED );
+
+    /* Lent between the question and the read: the read waits 2 s at a time,
+     * three times, and gives up -- the lock, the mark and the escape back as
+     * they were. */
+    assert( !mprotect( (void *)lent_page, 4096, PROT_READ | PROT_WRITE ) );
+    cm_forget( cmem, (uintptr_t)guest, (size_t)MAPS * 2 * MAP_CHUNKS * CM_CHUNK );
+    cmem_cursor = chunk( 0, 0 );
+    lent_page = chunk( 0, 6 ) + CM_CHUNK / 8;
+    lent_late = 1;
+    lent_asked = 0;
+    assert( !mprotect( (void *)lent_page, 4096, PROT_NONE ) );
+    assert( cmem_probe_locked( SIZE_MAX, 0, now, ~(u64)0 ) == (MAPS * MAP_CHUNKS - 1) * CM_CHUNK );
+    assert( faults == HORIZON_READ_GIVE_UP && sleeps == HORIZON_READ_GIVE_UP * 20000 );
+    assert( strstr( traced, "gave up after 6 s" ) && cmem_profile.busy == 2 && horizon_locked_read_gave_up == 1 );
+    assert( !horizon_program_read_locked && !horizon_program_read_escape && !horizon_program_read_waited );
+    assert( cm_find( cmem, chunk( 0, 6 ) )->state == CM_KEEP );
+
+    /* The check of a raw chunk, its page lent as it is compressed: given up too. */
+    assert( !mprotect( (void *)lent_page, 4096, PROT_READ | PROT_WRITE ) );
+    cm_forget( cmem, (uintptr_t)guest, (size_t)MAPS * 2 * MAP_CHUNKS * CM_CHUNK );
+    cmem_cursor = chunk( 0, 0 );
+    for (c = 0; c < CM_CHUNK; c++) guest[chunk( 0, 9 ) - (uintptr_t)guest + c] = (unsigned char)rand();
+    lent_page = chunk( 0, 9 );   /* not where the sample reads */
+    lent_asked = 0;
+    faults = 0;
+    assert( !mprotect( (void *)lent_page, 4096, PROT_NONE ) );
+    cmem_probe_locked( SIZE_MAX, 0, now, ~(u64)0 );
+    assert( faults == HORIZON_READ_GIVE_UP && !cmem_raw_tested && cm_find( cmem, chunk( 0, 9 ) )->raw );
+    assert( !horizon_program_read_locked && !horizon_program_read_escape );
+    assert( !mprotect( (void *)lent_page, 4096, PROT_READ | PROT_WRITE ) );
+    memset( (void *)chunk( 0, 9 ), 0, CM_CHUNK );
+
+    /* A page back after one wait: read; the next read counts its waits from
+     * none, not from that one. */
+    cm_forget( cmem, (uintptr_t)guest, (size_t)MAPS * 2 * MAP_CHUNKS * CM_CHUNK );
+    cmem_cursor = chunk( 0, 0 );
+    lent_page = chunk( 0, 12 ) + CM_CHUNK / 8;
+    lent_asked = 0;
+    lent_for = 20001;
+    faults = 0;
+    assert( !mprotect( (void *)lent_page, 4096, PROT_NONE ) );
+    assert( cmem_probe_locked( SIZE_MAX, 0, now, ~(u64)0 ) == MAPS * MAP_CHUNKS * CM_CHUNK );
+    assert( faults == 2 && !lent_page );
+    cm_forget( cmem, (uintptr_t)guest, (size_t)MAPS * 2 * MAP_CHUNKS * CM_CHUNK );
+    cmem_cursor = chunk( 0, 0 );
+    lent_page = chunk( 0, 13 ) + CM_CHUNK / 8;
+    lent_asked = 0;
+    lent_for = -1;
+    faults = 0;
+    assert( !mprotect( (void *)lent_page, 4096, PROT_NONE ) );
+    cmem_probe_locked( SIZE_MAX, 0, now, ~(u64)0 );
+    assert( faults == HORIZON_READ_GIVE_UP );
+    assert( !mprotect( (void *)lent_page, 4096, PROT_READ | PROT_WRITE ) );
+    puts( "probe: a chunk lent to IPC is not read, and a read whose page never comes back gives up" );
+    return 0;
+}
+'''
+result = run_host('probe', probe_host)
+print(result.stdout, end='')
+assert result.returncode == 0, result.stdout + result.stderr
+probe_mutants = {
+    'round past where it began': ('        if (wrapped && map_end > origin) map_end = origin;\n', ''),
+    'read lent to IPC': ('    if (!cmem_readable_locked( addr, CM_CHUNK )) return -1;\n', ''),
+    'readable whatever IPC holds': ('            (info.attr & MemAttr_IsIpcMapped) || info.addr + info.size <= addr)',
+                                    '            info.addr + info.size <= addr)'),
+    'waits for ever': ('if (++horizon_program_read_waited < HORIZON_READ_GIVE_UP || !horizon_program_read_escape) return TRUE;',
+                       'return TRUE;'),
+    'gives up at once': ('#define HORIZON_READ_GIVE_UP 3', '#define HORIZON_READ_GIVE_UP 1'),
+    'the mark left on after giving up': ('    if (setjmp( escape ))\n    {\n        cmem_program_read( -1, NULL );\n        return -1;',
+                                         '    if (setjmp( escape ))\n    {\n        return -1;'),
+    'the waits never start again': ('    horizon_program_read_waited = 0;\n    horizon_program_read_locked += delta;',
+                                    '    horizon_program_read_locked += delta;'),
+    'an unreadable chunk taken out': ('                if (chunk) cm_keep( cmem, chunk, now + CM_HOT_NS );\n                cmem_profile.busy++;\n',
+                                      '                (void)chunk;\n                continue;\n'),
+    'the check of a raw chunk with nowhere to go': ('    if (setjmp( escape ))\n    {\n        cmem_program_read( -1, NULL );\n        return;\n    }\n', ''),
+    'the mapping it began in skipped': ('        if (wrapped && map_start >= origin) break;\n        if (wrapped && map_end > origin) map_end = origin;\n',
+                                        '        if (wrapped && map_start >= origin) break;\n        if (wrapped && map_end > origin) break;\n'),
+}
+for name, result in each(probe_mutants.items(), lambda name, change: run_host('probe-' + name.replace(' ', '-'),
+        mutate(probe_host, name, change))):
     assert result.returncode != 0, f'mutant survived: {name}\n{result.stdout}{result.stderr}'
     print(f'mutant fails as it should: {name}')
 

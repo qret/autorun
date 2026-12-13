@@ -19,6 +19,18 @@
 #include <string.h>
 #include <sys/mman.h>
 #include <zstd.h>
+#include "wine/rbtree.h"
+/* Steps along the tree and lookups in it, counted: what a walk of the store
+ * costs under mapping_mutex (test_expire). */
+static unsigned long long rb_steps, rb_lookups;
+static inline struct rb_entry *counted_rb_next( struct rb_entry *iter ) { rb_steps++; return rb_next( iter ); }
+static inline struct rb_entry *counted_rb_get( const struct rb_tree *tree, const void *key )
+{
+    rb_lookups++;
+    return rb_get( tree, key );
+}
+#define rb_next counted_rb_next
+#define rb_get counted_rb_get
 #include "horizon_cmem.h"
 
 #define CHUNKS 192
@@ -472,6 +484,127 @@ static void test_compact_short(void)
             half >> 10, after >> 10, rounds );
 }
 
+/* Chunk c filled with r random bytes in every KB, the rest a pattern: r = 16
+ * packs to ~1 KB, r = 600 to ~40 KB. */
+static void fill_random( unsigned int c, unsigned int r )
+{
+    size_t i;
+    unsigned char *at = guest + (size_t)c * CM_CHUNK;
+
+    for (i = 0; i < CM_CHUNK; i++) at[i] = (unsigned char)(i % 1024 < r ? rnd() : (i / 512) ^ c);
+    memcpy( shadow + (size_t)c * CM_CHUNK, at, CM_CHUNK );
+}
+
+static unsigned int segments_held(void)
+{
+    unsigned int i, n = 0;
+
+    for (i = 0; i < store.segment_count; i++) n += !!store.segments[i].base;
+    return n;
+}
+
+/* The sample's entropy in bits a byte, which [MEMDETAIL] counts the raw
+ * verify by: none for one byte repeated, 1 for two halves, 8 for every byte
+ * value as often. */
+static void test_entropy_bits(void)
+{
+    static unsigned char chunk[CM_CHUNK];
+    size_t i;
+
+    memset( chunk, 0x5a, sizeof(chunk) );
+    assert( cm_entropy_bits( chunk ) < 0.01f && !cm_entropy_raw( chunk ) );
+    for (i = 0; i < sizeof(chunk); i++) chunk[i] = (unsigned char)(i & 1);
+    assert( cm_entropy_bits( chunk ) > 0.99f && cm_entropy_bits( chunk ) < 1.01f );
+    for (i = 0; i < sizeof(chunk); i++) chunk[i] = (unsigned char)i;
+    assert( cm_entropy_bits( chunk ) > 7.99f && cm_entropy_bits( chunk ) < 8.01f && cm_entropy_raw( chunk ) );
+}
+
+/* Compaction short of memory until it does nothing more, a segment let go
+ * taken back by the pool at once: how many went. */
+static unsigned int compact_dry( int shift )
+{
+    unsigned int freed = 0, rounds = 0;
+    int released;
+
+    store.no_shift = !shift;
+    for (;;)
+    {
+        unsigned long long shifts = store.st.shifts;
+
+        cm_compact_below( &store, CM_COMPACT_LIVE_SHORT, &released );
+        if (store.spare)
+        {
+            seg_free( NULL, store.spare );
+            store.spare = NULL;
+            store.segment_bytes -= CM_SEGMENT;
+            freed++;
+        }
+        if ((!released && store.st.shifts == shifts) || ++rounds == 256) break;
+    }
+    assert( rounds < 256 );
+    store.no_shift = 0;
+    return freed;
+}
+
+/* With no spare, no arena for a segment and the open one full, compaction had
+ * nowhere to copy to, and segments half empty stayed so while the probes
+ * found no room: a segment is moved down in place
+ * instead, and takes what the next one holds. */
+static void test_shift(void)
+{
+    unsigned int c, held, plain, freed;
+    uint32_t gap, gained;
+
+    /* One segment: a small chunk at its start back with the program, the big
+     * one after it moved down over it -- overlapping where it was. */
+    reset();
+    for (c = 32; c < 42; c++)
+    {
+        fill_random( c, c == 32 ? 16 : 600 );
+        assert( probe( c ) );
+    }
+    now += CM_PROBE_AGE_NS;
+    while (pack_one( CM_PROBE_AGE_NS, 0 )) {}
+    assert( cm_find( &store, chunk_addr( 32 ) )->state == CM_STORED );
+    gap = cm_slot( cm_find( &store, chunk_addr( 32 ) )->length );
+    assert( gap < cm_find( &store, chunk_addr( 33 ) )->length );
+    for (c = 0; c < CM_CHUNK_PAGES; c++) fault( 32 * CM_CHUNK_PAGES + c );
+    gained = cm_shift_segment( &store, cm_find( &store, chunk_addr( 33 ) )->segment );
+    assert( gained == gap && cm_find( &store, chunk_addr( 33 ) )->offset == 0 );
+    assert( store.st.shifts == 1 );
+    check_all();
+
+    /* Segments three fifths live, nothing to copy into: no arena for a new
+     * segment, and a segment let go is taken by the pool at once. */
+    reset();
+    for (c = 0; c < CHUNKS; c++)
+    {
+        fill_random( c, 600 );
+        assert( probe( c ) );
+    }
+    now += CM_PROBE_AGE_NS;
+    while (pack_one( CM_PROBE_AGE_NS, 0 )) {}
+    assert( segments_held() >= 3 );
+    for (c = 0; c < CHUNKS; c++)
+    {
+        unsigned int p;
+
+        if (c % 5 >= 2) continue;
+        for (p = 0; p < CM_CHUNK_PAGES; p++) fault( c * CM_CHUNK_PAGES + p );
+    }
+    fail_segments = 1;
+    held = segments_held();
+    /* Without the move: what the open one takes, then nothing. */
+    plain = compact_dry( 0 );
+    assert( !store.st.shifts && !plain );
+    /* With it: segments go. */
+    freed = compact_dry( 1 );
+    assert( store.st.shifts && freed );
+    check_all();
+    printf( "shift: of %u segments three fifths live, none given back without moving down in place, %u with it "
+            "(%llu moves, %llu KB moved)\n", held, freed, store.st.shifts, store.st.shifted_bytes >> 10 );
+}
+
 /* Chunks a rush packed at the fast level are packed again from their own
  * bytes when the helper is idle: smaller, still right after an
  * unpack, and a chunk unpacked or moved in between is left as it is. */
@@ -537,6 +670,57 @@ static void test_thrash(void)
         cm_note_unpacked( &store, CM_THRASH_BYTES, (UINT64_C(5000) + i) * CM_SECOND_NS );
     assert( store.st.thrash == 1 && cm_paused( &store, UINT64_C(5002) * CM_SECOND_NS ) );
     assert( !cm_paused( &store, UINT64_C(5002) * CM_SECOND_NS + CM_THRASH_PAUSE_NS ) );
+}
+
+/* ---- Records forgotten as their time runs out (cm_expire), and a range let
+ * go (cm_forget): along the tree from where they start, never from its first
+ * record or a lookup for every 64 KB. An earlier build walked half the tree each round of
+ * the background, ~2.5 ms of mapping_mutex in every 100 ms on Mewgenics'
+ * plateau with ~41,000 records. ---- */
+#define FAR_RECORDS 50000
+static uintptr_t far_addr( unsigned int i ) { return (uintptr_t)0x7000000000ull + (uintptr_t)i * CM_CHUNK; }
+
+static void test_expire(void)
+{
+    uintptr_t cursor;
+    unsigned int i, calls = 0;
+
+    reset();
+    /* Chunks touched lately, far from the guest: left alone a minute. */
+    for (i = 0; i < FAR_RECORDS; i++)
+    {
+        struct cm_chunk *chunk = cm_record( &store, far_addr( i ) );
+        assert( chunk );
+        cm_keep( &store, chunk, now + CM_HOT_NS );
+    }
+    /* A round from near the end looks at its budget of records, no more. */
+    cursor = far_addr( FAR_RECORDS - 1000 );
+    rb_steps = 0;
+    cm_expire( &store, now, 256, &cursor );
+    assert( rb_steps <= 256 && cursor == far_addr( FAR_RECORDS - 1000 + 256 ) );
+    assert( store.records == FAR_RECORDS );   /* nothing ran out yet */
+    /* Once their time is over, rounds from the start forget them all, and the
+     * cursor comes back to 0 at the end of the tree. */
+    cursor = 0;
+    do
+    {
+        cm_expire( &store, now + CM_HOT_NS, 256, &cursor );
+        calls++;
+    } while (cursor && calls < 1000);
+    assert( !cursor && !store.records && calls == (FAR_RECORDS + 255) / 256 );
+    /* A hundred records spread over 100 GB, let go in one call: as many steps,
+     * not a lookup for each of its 1.6 million chunks. */
+    for (i = 0; i < 100; i++)
+    {
+        struct cm_chunk *chunk = cm_record( &store, (uintptr_t)0x100000000000ull + ((uintptr_t)i << 30) );
+        assert( chunk );
+        cm_keep( &store, chunk, now + CM_HOT_NS );
+    }
+    rb_lookups = rb_steps = 0;
+    cm_forget( &store, (uintptr_t)0x100000000000ull - CM_PAGE, (size_t)100 << 30 );
+    assert( !store.records && rb_lookups < 1000 && rb_steps <= 100 );
+    printf( "expiry: a round looks at its 256 records from the cursor on; 100 records over 100 GB let go in "
+            "%llu steps and %llu lookups\n", rb_steps, rb_lookups );
 }
 
 /* ---- The pace (cm_pace), against Mewgenics' loading screen ----
@@ -1459,6 +1643,9 @@ int main( int argc, char **argv )
     test_compact_short();
     test_repack();
     test_thrash();
+    test_expire();
+    test_shift();
+    test_entropy_bits();
     test_pace();
     test_sample();
     test_hold();

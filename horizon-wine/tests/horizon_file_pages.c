@@ -101,7 +101,9 @@ static int release( void *ctx, uintptr_t addr, size_t size, const void *source )
     return 0;
 }
 
-static int expired( void *ctx ) { (void)ctx; return 0; }
+/* The time budget, spent after expire_after more looks when it is not -1. */
+static int expire_after = -1;
+static int expired( void *ctx ) { (void)ctx; return expire_after >= 0 && expire_after-- == 0; }
 
 static int verify_calls, verify_differs;
 static int verify( void *ctx, struct fp_source *source, uint64_t offset, const void *data, size_t size )
@@ -175,6 +177,7 @@ static void reset(void)
     memset( guest, 0, GUEST_PAGES * 4096 );
     write_during_detach = -1;
     fail_release = 0;
+    expire_after = -1;
     detaches = releases = attaches = 0;
 }
 
@@ -433,6 +436,70 @@ static void test_verify_mode(void)
     file_a[0x10000 + 1] ^= 1;
 }
 
+/* An extent whose clean pages lie only in runs too short is hashed once, not
+ * at every refused allocation: left alone FP_IDLE_NS, or until it grows or a
+ * page of it comes back. Replaced hashed ~7.6 MB a refusal for nothing
+ * after memory ran out. A try that failed, or a pass cut
+ * short, is not a pass with nothing to try. */
+static void test_idle(void)
+{
+    unsigned long long hashed;
+    unsigned int i;
+
+    reset();
+    assert( !game_read( src_a, 0x100000, 0, 0x40000 ) );   /* 64 pages */
+    for (i = 7; i < 64; i += 8) guest[0x100000 + (size_t)i * 4096] ^= 1;   /* clean runs of 7 */
+    now += FP_MIN_AGE_NS;
+    hashed = store.st.hash_bytes;
+    assert( fp_reclaim( &store, SIZE_MAX, now, &ops, NULL ) == 0 && !detaches && store.st.hash_bytes > hashed );
+    /* The next refusals hash nothing of it ... */
+    hashed = store.st.hash_bytes;
+    assert( fp_reclaim( &store, SIZE_MAX, now + 1, &ops, NULL ) == 0 );
+    assert( fp_reclaim( &store, SIZE_MAX, now + FP_IDLE_NS - 1, &ops, NULL ) == 0 );
+    assert( store.st.hash_bytes == hashed );
+    /* ... until its time is over. */
+    now += FP_IDLE_NS;
+    assert( fp_reclaim( &store, SIZE_MAX, now, &ops, NULL ) == 0 && store.st.hash_bytes > hashed );
+    /* Grown by a read that carries on: looked at again, and the new run goes. */
+    assert( !game_read( src_a, 0x140000, 0x40000, 0x10000 ) );
+    assert( fp_find( &store, gaddr( 0x140000 ) ) == fp_find( &store, gaddr( 0x100000 ) ) );
+    now += FP_MIN_AGE_NS;
+    assert( fp_reclaim( &store, SIZE_MAX, now, &ops, NULL ) == 0x10000 && page_freed[0x140] );
+
+    /* A run given up and read back: looked at again as soon as it may go. */
+    reset();
+    assert( !game_read( src_a, 0x100000, 0, 0x20000 ) );   /* 32 pages */
+    guest[0x100000 + 20 * 4096] ^= 1;                      /* the second 64 KB: runs of 4 and 11 */
+    now += FP_MIN_AGE_NS;
+    assert( fp_reclaim( &store, SIZE_MAX, now, &ops, NULL ) == 0x10000 );
+    assert( fp_reclaim( &store, SIZE_MAX, now, &ops, NULL ) == 0 );   /* nothing to try: idle */
+    assert( refault( 0x100000, 0x10000 ) == FP_FILL_OK );
+    now += FP_MIN_AGE_NS;
+    assert( fp_reclaim( &store, SIZE_MAX, now, &ops, NULL ) == 0x10000 );
+
+    /* A try the kernel refused (lent to IPC) may go at the next refusal. */
+    reset();
+    assert( !game_read( src_a, 0x100000, 0, 0x10000 ) );
+    now += FP_MIN_AGE_NS;
+    page_busy[0x103] = 1;
+    assert( fp_reclaim( &store, SIZE_MAX, now, &ops, NULL ) == 0 && store.st.busy == 1 );
+    page_busy[0x103] = 0;
+    assert( fp_reclaim( &store, SIZE_MAX, now, &ops, NULL ) == 0x10000 );
+
+    /* A pass the time budget cut short looks at the rest next time. */
+    reset();
+    assert( !game_read( src_a, 0x100000, 0, 0x40000 ) );
+    for (i = 7; i < 64; i += 8) guest[0x100000 + (size_t)i * 4096] ^= 1;
+    now += FP_MIN_AGE_NS;
+    expire_after = 2;
+    assert( fp_reclaim( &store, SIZE_MAX, now, &ops, NULL ) == 0 );
+    expire_after = -1;
+    hashed = store.st.hash_bytes;
+    assert( fp_reclaim( &store, SIZE_MAX, now, &ops, NULL ) == 0 && store.st.hash_bytes > hashed );
+    printf( "file pages: an extent with nothing to try is hashed once in %llu s, or again once it grows or a page "
+            "of it comes back\n", (unsigned long long)(FP_IDLE_NS / 1000000000) );
+}
+
 static void test_thrash_and_limits(void)
 {
     unsigned int i;
@@ -480,6 +547,7 @@ int main(void)
     test_edges_and_whole();
     test_forget_and_written();
     test_verify_mode();
+    test_idle();
     test_thrash_and_limits();
     reset();
     while (!list_empty( &store.sources ))
