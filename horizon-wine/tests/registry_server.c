@@ -596,6 +596,42 @@ static void test_documents_parsing(void)
     check_value(machine_key(), path, sizeof(path) - 2, name, sizeof(name) - 2, HORIZON_REG_SZ, none, sizeof(none));
     puts("My Documents parsing: seeded, saved value kept, missing value restored passed");
 }
+/* The Visual C++ runtime in the seed, as wine.inf writes it and as Unreal's
+ * BootstrapPackagedGame reads it through the server: Major, Minor, Bld and
+ * Rbld of the x64 key; x86 for 32-bit programs, also under Wow6432Node. */
+static void test_vc_runtime(void)
+{
+    static const char *keys[] = {
+        "\\Registry\\Machine\\Software\\Microsoft\\VisualStudio\\14.0\\VC\\Runtimes\\x64",
+        "\\Registry\\Machine\\SOFTWARE\\Microsoft\\VisualStudio\\14.0\\VC\\Runtimes\\x86",
+        "\\Registry\\Machine\\Software\\Wow6432Node\\Microsoft\\VisualStudio\\14.0\\VC\\Runtimes\\x86",
+    };
+    static const struct { const char *name; unsigned int value; } dwords[] = {
+        { "Installed", 1 }, { "Major", 14 }, { "Minor", 42 }, { "Bld", 34433 }, { "Rbld", 0 },
+    };
+    static const unsigned short version[] = u"14.42.34433.0";
+    struct horizon_get_key_value_request get = {{REQ_get_key_value,0,sizeof(payload)},0};
+    unsigned short name[64];
+    unsigned int i, j, value;
+
+    for (i = 0; i < sizeof(keys) / sizeof(keys[0]); i++)
+    {
+        get.hkey = open_path(0, keys[i]);
+        assert(get.hkey);
+        for (j = 0; j < sizeof(dwords) / sizeof(dwords[0]); j++)
+        {
+            horizon_server_handle_registry(&connection, (void *)&get, (void *)name, wide(name, dwords[j].name));
+            assert(!status() && ((struct horizon_get_key_value_reply *)last_reply)->type == HORIZON_REG_DWORD);
+            assert(payload_size == 4);
+            memcpy(&value, payload, 4);
+            assert(value == dwords[j].value);
+        }
+        horizon_server_handle_registry(&connection, (void *)&get, (void *)name, wide(name, "Version"));
+        assert(!status() && ((struct horizon_get_key_value_reply *)last_reply)->type == HORIZON_REG_SZ);
+        assert(payload_size == sizeof(version) && !memcmp(payload, version, sizeof(version)));
+    }
+    puts("VC++ runtime: x64 and x86 keys with wine.inf's 14.42.34433.0, as BootstrapPackagedGame reads them passed");
+}
 /* The Windows Runtime classes in the seed, read as combase's
  * get_library_for_classid reads them: ApiInformation in wintypes.dll and the
  * eight windows.gaming.input.dll serves. */
@@ -1069,6 +1105,7 @@ int main(void)
     test_machine_identity();
     test_documents_parsing();
     test_session_key();
+    test_vc_runtime();
     test_winrt_class();
     test_hid_devices();
     test_wic_registry();

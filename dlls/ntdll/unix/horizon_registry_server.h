@@ -340,6 +340,28 @@ static unsigned int horizon_registry_init(void)
              * III say "Windows Virtual Memory must be enabled". */
             "[System\\\\CurrentControlSet\\\\Control\\\\Session Manager\\\\Memory Management]\n"
             "\"PagingFiles\"=\"C:\\\\pagefile.sys 27 77\"\n"
+            /* The Visual C++ runtime, as wine.inf's VCRuntime.ntamd64 and
+             * VCRuntime.ntx86 write it at wineboot: the same version, as the
+             * DLLs that answer for it are Wine's own (msvcp140, msvcp140_2,
+             * vcruntime140, and vcruntime140_1 for 64-bit, in the DLL
+             * repository). Unreal Engine's BootstrapPackagedGame reads Major,
+             * Minor, Bld and Rbld of the x64 key before it starts the game,
+             * and, finding none, said "Microsoft Visual C++ Runtime" was
+             * required (Queen's Domain). The registry has one view, so x86 is
+             * both where a 32-bit program asks for it and under Wow6432Node,
+             * where a 64-bit one does. */
+#define WINE_NX_VC_RUNTIME(key) \
+            "[" key "]\n" \
+            "\"Bld\"=dword:00008681\n" \
+            "\"Installed\"=dword:00000001\n" \
+            "\"Major\"=dword:0000000e\n" \
+            "\"Minor\"=dword:0000002a\n" \
+            "\"Rbld\"=dword:00000000\n" \
+            "\"Version\"=\"14.42.34433.0\"\n"
+            WINE_NX_VC_RUNTIME("Software\\\\Microsoft\\\\VisualStudio\\\\14.0\\\\VC\\\\Runtimes\\\\x64")
+            WINE_NX_VC_RUNTIME("Software\\\\Microsoft\\\\VisualStudio\\\\14.0\\\\VC\\\\Runtimes\\\\x86")
+            WINE_NX_VC_RUNTIME("Software\\\\Wow6432Node\\\\Microsoft\\\\VisualStudio\\\\14.0\\\\VC\\\\Runtimes\\\\x86")
+#undef WINE_NX_VC_RUNTIME
             /* A Windows Runtime class, which wintypes' DllRegisterServer
              * writes at wineboot (the registry script widl makes of its
              * classes.idl) and the DLL repository's classes.reg, COM only,
