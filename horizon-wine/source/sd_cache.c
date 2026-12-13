@@ -69,6 +69,25 @@ unsigned int wine_nx_sd_read_at_failed;
 static unsigned int sd_card_inflight;
 
 extern void wine_nx_runtime_trace( const char *msg );
+
+/* The first reads at an offset the FS service refused, with what it said:
+ * Fallout 4 had 416 of 4925 and the count alone says nothing of why (a buffer
+ * the service cannot map, a read past the end, the card). A few lines a run;
+ * the count goes on in [PROGRESS] (sd_at_failed). Nothing is held here: the
+ * line may wait for the log's lock, which a write to the card may hold. */
+#define SD_READ_AT_NOTES 4
+
+static void sd_read_at_refused( const char *who, Result rc, long long offset, size_t size, const void *buf )
+{
+    unsigned int n = __atomic_add_fetch( &wine_nx_sd_read_at_failed, 1, __ATOMIC_RELAXED );
+    char message[200];
+
+    if (n > SD_READ_AT_NOTES) return;
+    snprintf( message, sizeof(message), "[FS] a read at an offset was refused (%s): rc=0x%x size=%zu offset=%lld "
+              "buf=%p%s", who, (unsigned int)rc, size, offset, buf,
+              n == SD_READ_AT_NOTES ? "; no more of these this run, sd_at_failed counts them" : "" );
+    wine_nx_runtime_trace( message );
+}
 /* native_heap.c: a failed allocation of the cache costs only time, and must not
  * take the heap's reserve. */
 extern void wine_nx_native_ballast_keep( int keep ) __attribute__((weak));
@@ -244,7 +263,7 @@ static long long sd_cache_card_read_at( struct _reent *r, void *fd, long long of
 
         sd_card_end( start, R_SUCCEEDED( rc ) ? (long long)out : -1, size );
         if (R_SUCCEEDED( rc )) return (long long)out;
-        __atomic_add_fetch( &wine_nx_sd_read_at_failed, 1, __ATOMIC_RELAXED );
+        sd_read_at_refused( "a reader's, retried by a seek", rc, offset, size, buf );
     }
     pthread_mutex_lock( &sd_cache_seek_mutex );
     if ((saved = sd_cache_base->seek_r( r, fd, 0, SEEK_CUR )) == -1 ||
@@ -672,7 +691,7 @@ static long long sd_ahead_read( void *key, long long offset, char *buf, size_t s
 
     sd_card_end( start, R_SUCCEEDED( rc ) ? (long long)out : -1, size );
     if (R_SUCCEEDED( rc )) return (long long)out;
-    __atomic_add_fetch( &wine_nx_sd_read_at_failed, 1, __ATOMIC_RELAXED );
+    sd_read_at_refused( "reading ahead, not retried", rc, offset, size, buf );
     return -1;
 }
 

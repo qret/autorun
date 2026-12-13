@@ -14,7 +14,8 @@ together keep every byte right (ahead-stress). The fills and races the cache
 had before are run again with it (large-in-order ... stress), and a mutant is
 the source with one safeguard taken out, built and run like the real one.
 Built with AddressSanitizer, and the races once more with ThreadSanitizer when
-the compiler has it."""
+the compiler has it. The first refusals of a read at an offset are said in
+the log with the card's answer, a few a run (pread), with mutants too."""
 from pathlib import Path
 import os
 import shutil
@@ -109,6 +110,12 @@ mutants = {
     'the thread asks again what a reader has out': {'sd_read_cache.h': [(
         '        if (file->fill_to && at >= file->fill_at && at < file->fill_to)\n',
         '        if (0)\n')]},
+    'refused reads at an offset not said': {'sd_cache.c': [(
+        '    if (n > SD_READ_AT_NOTES) return;', '    if (n) return;')]},
+    'every refused read said': {'sd_cache.c': [(
+        '    if (n > SD_READ_AT_NOTES) return;', '    if (!n) return;')]},
+    'the card\'s answer not said': {'sd_cache.c': [(
+        'who, (unsigned int)rc, size, offset, buf,', 'who, 0u, size, offset, buf,')]},
     'the pool\'s limit ignored by the thread': {'sd_read_cache.h': [(
         '        while (pool->used + pool->flying + need > pool->max && (old = sd_cache_oldest( pool )))',
         '        while (pool->used + need > pool->max && (old = sd_cache_oldest( pool )))')]},

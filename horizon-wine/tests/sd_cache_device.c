@@ -65,7 +65,15 @@ static unsigned int inside, want_inside, waited_out;
 static __handle handles[8];
 
 int FindDevice( const char *name ) { return strcmp( name, "sdmc:" ) ? -1 : 0; }
-void wine_nx_runtime_trace( const char *msg ) { (void)msg; }
+/* The log's lines, the last 64; how many said a read at an offset was refused. */
+static char traced[64][256];
+static unsigned int traced_count, traced_refusals;
+void wine_nx_runtime_trace( const char *msg )
+{
+    if (!strncmp( msg, "[FS] a read at an offset was refused", 36 ))
+        __atomic_add_fetch( &traced_refusals, 1, __ATOMIC_RELAXED );
+    snprintf( traced[__atomic_fetch_add( &traced_count, 1, __ATOMIC_RELAXED ) % 64], sizeof(traced[0]), "%s", msg );
+}
 
 static int card_open( struct _reent *r, void *fd, const char *path, int flags, int mode )
 {
@@ -659,7 +667,7 @@ static void test_pread(void)
 {
     static char big[300 * 1024];
     char buf[3000];
-    unsigned int before;
+    unsigned int before, lines, i;
 
     assert( !sd_cache_open( &test_reent, &reader, "sdmc:/cache.bin", O_RDONLY, 0 ) );
     assert( !sd_cache_open( &test_reent, &writer, "sdmc:/log.txt", O_WRONLY | O_CREAT, 0 ) );
@@ -677,11 +685,28 @@ static void test_pread(void)
 
     fail_read_at = 1;
     before = wine_nx_sd_read_at_failed;
+    lines = traced_refusals;
     assert( wine_nx_sd_cache_pread( 3, buf, 100, 3 * SD_CACHE_CHUNK + 5 ) == 100 );
+    /* Said, with what the card answered, while there are lines left. */
+    if (before < 4)
+    {
+        char want[160];
+
+        snprintf( want, sizeof(want), "[FS] a read at an offset was refused (a reader's, retried by a seek): "
+                  "rc=0x2ee202 size=%u offset=%u buf=", (unsigned int)SD_CACHE_CHUNK, 3 * SD_CACHE_CHUNK );
+        assert( traced_refusals == lines + 1 );
+        assert( !strncmp( traced[(traced_count - 1) % 64], want, strlen( want ) ) );
+    }
     assert( !memcmp( buf, data + 3 * SD_CACHE_CHUNK + 5, 100 ) && reader.pos == 77 );
     assert( wine_nx_sd_cache_pread( 3, big, sizeof(big), 9 * SD_CACHE_CHUNK ) == (ssize_t)sizeof(big) );
     assert( !memcmp( big, data + 9 * SD_CACHE_CHUNK, sizeof(big) ) && reader.pos == 77 );
     assert( wine_nx_sd_read_at_failed == before + 2 );
+    /* A few lines a run, however many refusals; counted all the same. */
+    for (i = 0; i < 6; i++)
+        assert( wine_nx_sd_cache_pread( 3, big, sizeof(big), (i + 12) * SD_CACHE_CHUNK ) == (ssize_t)sizeof(big) );
+    assert( wine_nx_sd_read_at_failed == before + 8 );
+    assert( traced_refusals - lines == (before >= 4 ? 0 : 4 - before) );
+    if (before < 4) assert( strstr( traced[(traced_count - 1) % 64], "; no more of these this run" ) );
     fail_read_at = 0;
 
     /* Not open for reading: the card's refusal, and no cache for it. */
