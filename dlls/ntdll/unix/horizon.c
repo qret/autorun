@@ -20761,6 +20761,12 @@ static BOOL horizon_exception_ends_thread( const ThreadExceptionDump *ctx )
 extern int wine_nx_fex_exception_slot_kind(void) __attribute__((weak));
 static unsigned int horizon_native_faults, horizon_slotless_faults, horizon_locked_read_waits;
 __thread int horizon_program_read_locked;
+/* Where a read under mapping_mutex goes when its page never comes back
+ * (horizon_locked_read_fault), and how many waits of 2 s it has had: 6 s
+ * at most a read, whatever pages it waits for. */
+__thread jmp_buf *horizon_program_read_escape;
+__thread unsigned int horizon_program_read_waited;
+#define HORIZON_READ_GIVE_UP 3
 
 static void horizon_fault_trace( const char *message )
 {
@@ -20790,7 +20796,7 @@ static void horizon_count_fault_slot( const ThreadExceptionDump *ctx )
     horizon_fault_trace( buf );
 }
 
-static BOOL horizon_locked_read_fault( const ThreadExceptionDump *ctx )
+static BOOL horizon_locked_read_fault( ThreadExceptionDump *ctx )
 {
     unsigned int exception_class = ctx->esr >> 26, count, i;
     MemoryInfo info;
@@ -20807,15 +20813,28 @@ static BOOL horizon_locked_read_fault( const ThreadExceptionDump *ctx )
                   "waited for the page (%u so far)", (unsigned long long)ctx->far.x, (unsigned)ctx->esr, count );
         horizon_fault_trace( buf );
     }
-    /* Up to 2 s, then the read is taken again, faults again and waits again:
-     * a page that never comes back is seen in the log, not a silent hang. */
+    /* Up to 2 s, then the read is taken again, faults again and waits again,
+     * HORIZON_READ_GIVE_UP times: a page that never comes back is given up
+     * where the read set somewhere to go (cmem_sample_raw_locked), with a
+     * line; an earlier build waited for it for ever, mapping_mutex held, and every thread
+     * that wanted the lock with it. */
     for (i = 0; i < 20000; i++)
     {
         if (R_SUCCEEDED( svcQueryMemory( &info, &page_info, ctx->far.x ) ) && (info.perm & Perm_R) &&
             !(info.attr & MemAttr_IsIpcMapped))
-            break;
+            return TRUE;
         svcSleepThread( 100000ULL );
     }
+    if (++horizon_program_read_waited < HORIZON_READ_GIVE_UP || !horizon_program_read_escape) return TRUE;
+    snprintf( buf, sizeof(buf), "[CMEM] a probe's read at 0x%llx gave up after %u s (esr=0x%x): the page never "
+              "came back; the chunk is left alone", (unsigned long long)ctx->far.x,
+              horizon_program_read_waited * 2, (unsigned)ctx->esr );
+    horizon_fault_trace( buf );
+    horizon_program_read_waited = 0;
+    ctx->cpu_gprs[0].x = (ULONG_PTR)horizon_program_read_escape;
+    ctx->cpu_gprs[1].x = 1;
+    ctx->pc.x = (ULONG_PTR)longjmp;
+    horizon_program_read_escape = NULL;
     return TRUE;
 }
 
@@ -24468,27 +24487,63 @@ static uintptr_t cmem_window_end( const struct horizon_mapping *mapping, uintptr
  * fault there must not take the lock (horizon_locked_read_fault). The
  * fences keep the compiler from moving the read across the mark. */
 extern __thread int horizon_program_read_locked;
+extern __thread jmp_buf *horizon_program_read_escape;
+extern __thread unsigned int horizon_program_read_waited;
 
-static inline void cmem_program_read( int delta )
+/* A read begins (delta 1) with escape, where a page that never comes back
+ * sends it (horizon_locked_read_fault), or ends (-1). */
+static inline void cmem_program_read( int delta, jmp_buf *escape )
 {
     __atomic_signal_fence( __ATOMIC_SEQ_CST );
+    horizon_program_read_escape = escape;
+    horizon_program_read_waited = 0;
     horizon_program_read_locked += delta;
     __atomic_signal_fence( __ATOMIC_SEQ_CST );
+}
+
+/* Whether the kernel lets the program read [addr, addr + size) now: mapped
+ * readable and not lent to IPC. The probe's read of a chunk the kernel had
+ * lent to a call faulted under mapping_mutex and waited for it -- for ever
+ * when the call never ended; one asked first is left
+ * alone. The kernel may still lend it between the two: the wait is bounded
+ * then (horizon_locked_read_fault). */
+static BOOL cmem_readable_locked( uintptr_t addr, size_t size )
+{
+    uintptr_t end = addr + size;
+    MemoryInfo info;
+    u32 page_info;
+
+    while (addr < end)
+    {
+        if (R_FAILED( svcQueryMemory( &info, &page_info, addr ) ) || !(info.perm & Perm_R) ||
+            (info.attr & MemAttr_IsIpcMapped) || info.addr + info.size <= addr)
+            return FALSE;
+        addr = info.addr + info.size;
+    }
+    return TRUE;
 }
 
 /* Whether the chunk at addr, still mapped, does not compress, by its
  * sample's entropy (cm_entropy_raw; earlier builds compressed the sample with zstd,
  * and the probe looked at ~50 MB/s), read where the program sees it: its
- * source is the kernel's while aliased. Under mapping_mutex. */
-static BOOL cmem_sample_raw_locked( uintptr_t addr )
+ * source is the kernel's while aliased. 1 raw, 0 not, -1 when it cannot be
+ * read: lent to IPC, or its page never came back. Under mapping_mutex. */
+static int cmem_sample_raw_locked( uintptr_t addr )
 {
+    jmp_buf escape;
     BOOL raw;
 
+    if (!cmem_readable_locked( addr, CM_CHUNK )) return -1;
+    if (setjmp( escape ))
+    {
+        cmem_program_read( -1, NULL );
+        return -1;
+    }
     /* A fault here waits for the page, mapping_mutex held
      * (horizon_locked_read_fault). */
-    cmem_program_read( 1 );
+    cmem_program_read( 1, &escape );
     raw = cm_entropy_raw( (const void *)addr );
-    cmem_program_read( -1 );
+    cmem_program_read( -1, NULL );
     return raw;
 }
 
@@ -24504,12 +24559,20 @@ static unsigned int cmem_raw_turn;
 
 static void cmem_raw_verify_locked( uintptr_t addr )
 {
+    jmp_buf escape;
     size_t length;
 
     if (++cmem_raw_turn % CMEM_RAW_VERIFY_EVERY) return;
-    cmem_program_read( 1 );
+    /* Given up in the middle: the compressor starts its context afresh at
+     * every call, and holds no lock. */
+    if (setjmp( escape ))
+    {
+        cmem_program_read( -1, NULL );
+        return;
+    }
+    cmem_program_read( 1, &escape );
     length = wine_nx_cmem_compress( CMEM_DIRECT, cmem_direct_out, CM_STORED_MAX, (const void *)addr, CM_CHUNK );
-    cmem_program_read( -1 );
+    cmem_program_read( -1, NULL );
     cmem_raw_tested++;
     if (!length || length > CM_STORED_MAX) return;
     cmem_raw_fit++;
@@ -24580,10 +24643,24 @@ static size_t cmem_probe_locked( size_t budget, uint64_t min_age, uint64_t now, 
         for (run = at; run + CM_CHUNK <= map_end && run < limit && run - at < CMEM_PROBE_RUN &&
                        run - at < budget - probed && cm_candidate( cmem, run, now ); run += CM_CHUNK)
         {
-            if (!cmem_sample_raw_locked( run )) continue;
-            cmem_raw_verify_locked( run );
-            cm_note_raw( cmem, run, now );
-            cm_pace_packed( &cmem_policy, 0, TRUE );
+            int sample = cmem_sample_raw_locked( run );
+
+            if (!sample) continue;
+            if (sample > 0)
+            {
+                cmem_raw_verify_locked( run );
+                cm_note_raw( cmem, run, now );
+                cm_pace_packed( &cmem_policy, 0, TRUE );
+            }
+            else
+            {
+                /* Lent to IPC, as when the kernel refuses to take it out
+                 * (cmem_take_out_locked): left alone a while. */
+                struct cm_chunk *chunk = cm_record( cmem, run );
+
+                if (chunk) cm_keep( cmem, chunk, now + CM_HOT_NS );
+                cmem_profile.busy++;
+            }
             raw = TRUE;
             break;
         }

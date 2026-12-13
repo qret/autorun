@@ -374,7 +374,7 @@ def wiring_error_of(t):
     # a chunk is sampled while mapped, before it is taken out, and
     # a run stays inside one 2 MB window of its destination and its source.
     probe = function(h, 'static size_t cmem_probe_locked(')
-    if 'if (!cmem_sample_raw_locked( run )) continue;' not in probe or \
+    if 'int sample = cmem_sample_raw_locked( run );' not in probe or 'if (!sample) continue;' not in probe or \
             'cm_note_raw( cmem, run, now );' not in probe or \
             'cm_pace_packed( &cmem_policy, 0, TRUE );' not in probe or \
             'if (cm_region_of( cmem, at )->raw_ns) cmem_profile.skip_reg_raw++;' not in probe or \
@@ -388,7 +388,7 @@ def wiring_error_of(t):
         return 'a run across 2 MB windows'
     if 'cmem_cursor = raw ? at + CM_CHUNK : map_end;' not in probe:
         return 'a first chunk raw skips its mapping'
-    if 'raw = cm_entropy_raw( (const void *)addr );' not in function(h, 'static BOOL cmem_sample_raw_locked('):
+    if 'raw = cm_entropy_raw( (const void *)addr );' not in function(h, 'static int cmem_sample_raw_locked('):
         return 'the sample read from the source'
     # a helper compresses under pressure only, with a context of its
     # own, outside every lock; nothing waits after the probe in a rush
@@ -583,13 +583,25 @@ def wiring_error_of(t):
         return 'a probe read faulting under mapping_mutex takes it again'
     if 'if (!horizon_program_read_locked) return FALSE;' not in function(h, 'static BOOL horizon_locked_read_fault('):
         return 'every fault waits as a probe read'
-    sample = function(h, 'static BOOL cmem_sample_raw_locked(')
-    if not (sample.index('cmem_program_read( 1 );') < sample.index('cm_entropy_raw(') < sample.index('cmem_program_read( -1 );')):
+    sample = function(h, 'static int cmem_sample_raw_locked(')
+    if not (sample.index('cmem_program_read( 1, &escape );') < sample.index('cm_entropy_raw(') <
+            sample.rindex('cmem_program_read( -1, NULL );')):
         return 'the probe sample read unmarked'
     verify = function(h, 'static void cmem_raw_verify_locked(')
-    if not (verify.index('cmem_program_read( 1 );') < verify.index('wine_nx_cmem_compress(') <
-            verify.index('cmem_program_read( -1 );')):
+    if not (verify.index('cmem_program_read( 1, &escape );') < verify.index('wine_nx_cmem_compress(') <
+            verify.rindex('cmem_program_read( -1, NULL );')):
         return 'the raw verify read unmarked'
+    # a chunk lent to IPC is not read; a page that
+    # never comes back is given up where the read said, with a line
+    if sample.index('if (!cmem_readable_locked( addr, CM_CHUNK )) return -1;') > sample.index('cm_entropy_raw('):
+        return 'the sample reads a chunk lent to IPC'
+    for body in (sample, verify):
+        if 'if (setjmp( escape ))\n    {\n        cmem_program_read( -1, NULL );' not in body:
+            return 'a read under mapping_mutex with nowhere to give up to'
+    wait = function(h, 'static BOOL horizon_locked_read_fault(')
+    if 'if (++horizon_program_read_waited < HORIZON_READ_GIVE_UP || !horizon_program_read_escape) return TRUE;' not in wait \
+            or 'ctx->pc.x = (ULONG_PTR)longjmp;' not in wait or 'gave up after' not in wait:
+        return 'a probe read waits for ever'
     # a fault's repeats counted per thread, not for the process
     for head in ('static BOOL horizon_fault_repeats(', 'static BOOL horizon_transient_page_fault('):
         if 'static __thread unsigned int repeats;' not in function(h, head):
@@ -692,7 +704,7 @@ wiring_mutants = {
                                         'start + armNsToTicks( CMEM_PROBE_NS )'),
     'probe time not by pressure': ('horizon', 'return CMEM_PROBE_NS + (u64)((CMEM_PROBE_MAX_NS - CMEM_PROBE_NS) * u);',
                                    'return CMEM_PROBE_NS;'),
-    'taken out unsampled': ('horizon', '            if (!cmem_sample_raw_locked( run )) continue;\n', ''),
+    'taken out unsampled': ('horizon', 'int sample = cmem_sample_raw_locked( run );', 'int sample = 0;'),
     'runs across windows': ('horizon', 'run + CM_CHUNK <= map_end && run < limit &&', 'run + CM_CHUNK <= map_end &&'),
     'a raw first chunk skips the mapping': ('horizon', 'cmem_cursor = raw ? at + CM_CHUNK : map_end;', 'cmem_cursor = map_end;'),
     'compressed before the game starts': ('horizon', '    if (!cmem_active() || page_out_refilling) return;\n    if (!cmem_last_sample',
@@ -757,8 +769,12 @@ wiring_mutants = {
     #
     'probe read fault takes mapping_mutex again': ('horizon', '    if (horizon_locked_read_fault( ctx )) horizon_resume_exception( ctx );\n', ''),
     'every fault waits as a probe read': ('horizon', '    if (!horizon_program_read_locked) return FALSE;\n', ''),
-    'probe sample unmarked': ('horizon', '    cmem_program_read( 1 );\n    raw = cm_entropy_raw(', '    raw = cm_entropy_raw('),
-    'raw verify unmarked': ('horizon', '    cmem_program_read( 1 );\n    length = wine_nx_cmem_compress(', '    length = wine_nx_cmem_compress('),
+    'probe sample unmarked': ('horizon', '    cmem_program_read( 1, &escape );\n    raw = cm_entropy_raw(', '    raw = cm_entropy_raw('),
+    'raw verify unmarked': ('horizon', '    cmem_program_read( 1, &escape );\n    length = wine_nx_cmem_compress(', '    length = wine_nx_cmem_compress('),
+    #
+    'sample reads a chunk lent to IPC': ('horizon', '    if (!cmem_readable_locked( addr, CM_CHUNK )) return -1;\n', ''),
+    'probe read waits for ever': ('horizon', 'if (++horizon_program_read_waited < HORIZON_READ_GIVE_UP || !horizon_program_read_escape) return TRUE;',
+                                  'return TRUE;'),
     'repeats for the process': ('horizon', '    static __thread unsigned long long last_page;\n    static __thread unsigned int repeats;',
                                 '    static unsigned long long last_page;\n    static unsigned int repeats;'),
     'transient repeats for the process': ('horizon', '    static __thread u64 last_address;\n    static __thread unsigned int repeats;',
@@ -1675,7 +1691,10 @@ for name, result in each(probe_check_mutants.items(), lambda name, change: run_h
     print(f'mutant fails as it should: {name}')
 
 # The probe itself, the real cmem_probe_locked over mappings of ordinary
-# memory: once round from where it began, never past it.
+# memory: once round from where it began, never past it;
+# a chunk lent to IPC is not read, and a read whose page never comes back is
+# given up after HORIZON_READ_GIVE_UP waits -- the real fault handler's part,
+# from a SIGSEGV on a page made unreadable.
 def define(name):
     line = horizon[horizon.index('#define ' + name + ' '):]
     return line[:line.index('\n') + 1]
@@ -1683,6 +1702,10 @@ def define(name):
 
 probe_slice = horizon[horizon.index('/* The end of the 2 MB window at addr'):
                       horizon.index('/* Maps a probed range back as it was')]
+probe_slice = re.sub(r'#define CMEM_RAW_VERIFY_EVERY \d+', '#define CMEM_RAW_VERIFY_EVERY 1', probe_slice)
+read_vars = horizon[horizon.index('__thread int horizon_program_read_locked;\n'):
+                    horizon.index('#define HORIZON_READ_GIVE_UP')]
+read_vars += define('HORIZON_READ_GIVE_UP')
 probe_host = r'''
 #include <assert.h>
 #include <setjmp.h>
@@ -1692,12 +1715,63 @@ probe_host = r'''
 #include <stdlib.h>
 #include <string.h>
 #include <sys/mman.h>
+#include <unistd.h>
 typedef uint64_t u64;
+typedef uint32_t u32;
+typedef uint32_t Result;
+typedef uintptr_t ULONG_PTR;
 typedef int BOOL;
 #define TRUE 1
 #define FALSE 0
+#define R_FAILED( rc ) ((rc) != 0)
+#define R_SUCCEEDED( rc ) ((rc) == 0)
+#define Perm_R 1
+#define MemAttr_IsIpcMapped 4
 #define max( a, b ) ((a) > (b) ? (a) : (b))
+typedef struct { u64 addr, size; u32 type, attr, perm; } MemoryInfo;
+typedef struct { struct { u64 x; } cpu_gprs[29], pc, far; u32 esr; } ThreadExceptionDump;
 #include "horizon_cmem.h"
+static unsigned int horizon_locked_read_waits, faults, sleeps;
+static char traced[300];
+static void horizon_fault_trace( const char *message ) { snprintf( traced, sizeof(traced), "%s", message ); }
+static void svcSleepThread( u64 ns ) { (void)ns; sleeps++; }
+/* The kernel's view: a page lent to IPC, at once or after the first time it
+ * is asked about (lent between the probe's question and its read). */
+static uintptr_t lent_page;
+static int lent_late, lent_asked, lent_for = -1;   /* back after that many questions, if not -1 */
+static Result svcQueryMemory( MemoryInfo *info, u32 *page_info, u64 addr )
+{
+    *page_info = 0;
+    info->addr = addr & ~(u64)4095;
+    info->size = 4096;
+    info->type = 1;
+    info->perm = Perm_R;
+    info->attr = 0;
+    if (lent_page && info->addr == lent_page && (!lent_late || lent_asked++))
+    {
+        if (lent_for < 0 || lent_asked <= lent_for) info->attr = MemAttr_IsIpcMapped;
+        else
+        {
+            assert( !mprotect( (void *)lent_page, 4096, PROT_READ | PROT_WRITE ) );
+            lent_page = 0;
+        }
+    }
+    return 0;
+}
+''' + read_vars + function(horizon, 'static BOOL horizon_locked_read_fault(') + r'''
+/* The exception handler's part: the fault taken as a probe's read, resumed,
+ * or sent where the read gave up to. */
+static void segv( int sig, siginfo_t *info, void *uc )
+{
+    ThreadExceptionDump ctx;
+    (void)sig; (void)uc;
+    memset( &ctx, 0, sizeof(ctx) );
+    faults++;
+    ctx.esr = 0x24u << 26;
+    ctx.far.x = (u64)(uintptr_t)info->si_addr;
+    if (!horizon_locked_read_fault( &ctx )) abort();
+    if (ctx.pc.x == (ULONG_PTR)longjmp) longjmp( *(jmp_buf *)ctx.cpu_gprs[0].x, (int)ctx.cpu_gprs[1].x );
+}
 ''' + define('CMEM_DIRECT') + define('CMEM_PROBE_RUN') + define('CMEM_WINDOW') + r'''
 struct horizon_backing { void *heap_addr; u64 born; };
 struct horizon_mapping { void *addr; size_t size; size_t source_offset; struct horizon_backing *backing; };
@@ -1738,8 +1812,12 @@ static size_t cmem_take_out_locked( struct horizon_mapping *mapping, char *start
 }
 static size_t wine_nx_cmem_compress( int which, void *dst, size_t capacity, const void *src, size_t size )
 {
-    (void)which; (void)dst; (void)capacity; (void)src; (void)size;
-    return 0;
+    const volatile unsigned char *at = src;
+    unsigned char sum = 0;
+    size_t i;
+    (void)which; (void)dst; (void)capacity;
+    for (i = 0; i < size; i++) sum += at[i];   /* reads all of it, as zstd does */
+    return sum ? 0 : 0;
 }
 ''' + probe_slice + r'''
 static void *seg_alloc( void *ctx ) { (void)ctx; return NULL; }
@@ -1782,6 +1860,78 @@ int main( void )
     assert( cmem_probe_locked( SIZE_MAX, 0, now, ~(u64)0 ) == MAPS * MAP_CHUNKS * CM_CHUNK );
     assert( taken == MAPS * MAP_CHUNKS * CM_CHUNK && !cmem_profile.skip_hot );
     puts( "probe: once round from where it began, each chunk looked at once" );
+
+    /* A chunk lent to IPC before the probe: never read, left alone. */
+    {
+        struct sigaction action;
+        memset( &action, 0, sizeof(action) );
+        action.sa_sigaction = segv;
+        action.sa_flags = SA_SIGINFO | SA_NODEFER;
+        assert( !sigaction( SIGSEGV, &action, NULL ) );
+        alarm( 20 );   /* a read that waits for ever fails here */
+    }
+    cm_forget( cmem, (uintptr_t)guest, (size_t)MAPS * 2 * MAP_CHUNKS * CM_CHUNK );
+    cmem_cursor = chunk( 0, 0 );
+    taken = 0;
+    lent_page = chunk( 0, 4 ) + CM_CHUNK / 8;   /* where the sample reads */
+    assert( !mprotect( (void *)lent_page, 4096, PROT_NONE ) );
+    assert( cmem_probe_locked( SIZE_MAX, 0, now, ~(u64)0 ) == (MAPS * MAP_CHUNKS - 1) * CM_CHUNK );
+    assert( !faults && cmem_profile.busy == 1 );
+    assert( cm_find( cmem, chunk( 0, 4 ) )->state == CM_KEEP && cm_find( cmem, chunk( 0, 5 ) )->state == CM_PROBED );
+
+    /* Lent between the question and the read: the read waits 2 s at a time,
+     * three times, and gives up -- the lock, the mark and the escape back as
+     * they were. */
+    assert( !mprotect( (void *)lent_page, 4096, PROT_READ | PROT_WRITE ) );
+    cm_forget( cmem, (uintptr_t)guest, (size_t)MAPS * 2 * MAP_CHUNKS * CM_CHUNK );
+    cmem_cursor = chunk( 0, 0 );
+    lent_page = chunk( 0, 6 ) + CM_CHUNK / 8;
+    lent_late = 1;
+    lent_asked = 0;
+    assert( !mprotect( (void *)lent_page, 4096, PROT_NONE ) );
+    assert( cmem_probe_locked( SIZE_MAX, 0, now, ~(u64)0 ) == (MAPS * MAP_CHUNKS - 1) * CM_CHUNK );
+    assert( faults == HORIZON_READ_GIVE_UP && sleeps == HORIZON_READ_GIVE_UP * 20000 );
+    assert( strstr( traced, "gave up after 6 s" ) && cmem_profile.busy == 2 );
+    assert( !horizon_program_read_locked && !horizon_program_read_escape && !horizon_program_read_waited );
+    assert( cm_find( cmem, chunk( 0, 6 ) )->state == CM_KEEP );
+
+    /* The check of a raw chunk, its page lent as it is compressed: given up too. */
+    assert( !mprotect( (void *)lent_page, 4096, PROT_READ | PROT_WRITE ) );
+    cm_forget( cmem, (uintptr_t)guest, (size_t)MAPS * 2 * MAP_CHUNKS * CM_CHUNK );
+    cmem_cursor = chunk( 0, 0 );
+    for (c = 0; c < CM_CHUNK; c++) guest[chunk( 0, 9 ) - (uintptr_t)guest + c] = (unsigned char)rand();
+    lent_page = chunk( 0, 9 );   /* not where the sample reads */
+    lent_asked = 0;
+    faults = 0;
+    assert( !mprotect( (void *)lent_page, 4096, PROT_NONE ) );
+    cmem_probe_locked( SIZE_MAX, 0, now, ~(u64)0 );
+    assert( faults == HORIZON_READ_GIVE_UP && !cmem_raw_tested && cm_find( cmem, chunk( 0, 9 ) )->raw );
+    assert( !horizon_program_read_locked && !horizon_program_read_escape );
+    assert( !mprotect( (void *)lent_page, 4096, PROT_READ | PROT_WRITE ) );
+    memset( (void *)chunk( 0, 9 ), 0, CM_CHUNK );
+
+    /* A page back after one wait: read; the next read counts its waits from
+     * none, not from that one. */
+    cm_forget( cmem, (uintptr_t)guest, (size_t)MAPS * 2 * MAP_CHUNKS * CM_CHUNK );
+    cmem_cursor = chunk( 0, 0 );
+    lent_page = chunk( 0, 12 ) + CM_CHUNK / 8;
+    lent_asked = 0;
+    lent_for = 20001;
+    faults = 0;
+    assert( !mprotect( (void *)lent_page, 4096, PROT_NONE ) );
+    assert( cmem_probe_locked( SIZE_MAX, 0, now, ~(u64)0 ) == MAPS * MAP_CHUNKS * CM_CHUNK );
+    assert( faults == 2 && !lent_page );
+    cm_forget( cmem, (uintptr_t)guest, (size_t)MAPS * 2 * MAP_CHUNKS * CM_CHUNK );
+    cmem_cursor = chunk( 0, 0 );
+    lent_page = chunk( 0, 13 ) + CM_CHUNK / 8;
+    lent_asked = 0;
+    lent_for = -1;
+    faults = 0;
+    assert( !mprotect( (void *)lent_page, 4096, PROT_NONE ) );
+    cmem_probe_locked( SIZE_MAX, 0, now, ~(u64)0 );
+    assert( faults == HORIZON_READ_GIVE_UP );
+    assert( !mprotect( (void *)lent_page, 4096, PROT_READ | PROT_WRITE ) );
+    puts( "probe: a chunk lent to IPC is not read, and a read whose page never comes back gives up" );
     return 0;
 }
 '''
@@ -1790,6 +1940,19 @@ print(result.stdout, end='')
 assert result.returncode == 0, result.stdout + result.stderr
 probe_mutants = {
     'round past where it began': ('        if (wrapped && map_end > origin) map_end = origin;\n', ''),
+    'read lent to IPC': ('    if (!cmem_readable_locked( addr, CM_CHUNK )) return -1;\n', ''),
+    'readable whatever IPC holds': ('            (info.attr & MemAttr_IsIpcMapped) || info.addr + info.size <= addr)',
+                                    '            info.addr + info.size <= addr)'),
+    'waits for ever': ('if (++horizon_program_read_waited < HORIZON_READ_GIVE_UP || !horizon_program_read_escape) return TRUE;',
+                       'return TRUE;'),
+    'gives up at once': ('#define HORIZON_READ_GIVE_UP 3', '#define HORIZON_READ_GIVE_UP 1'),
+    'the mark left on after giving up': ('    if (setjmp( escape ))\n    {\n        cmem_program_read( -1, NULL );\n        return -1;',
+                                         '    if (setjmp( escape ))\n    {\n        return -1;'),
+    'the waits never start again': ('    horizon_program_read_waited = 0;\n    horizon_program_read_locked += delta;',
+                                    '    horizon_program_read_locked += delta;'),
+    'an unreadable chunk taken out': ('                if (chunk) cm_keep( cmem, chunk, now + CM_HOT_NS );\n                cmem_profile.busy++;\n',
+                                      '                (void)chunk;\n                continue;\n'),
+    'the check of a raw chunk with nowhere to go': ('    if (setjmp( escape ))\n    {\n        cmem_program_read( -1, NULL );\n        return;\n    }\n', ''),
     'the mapping it began in skipped': ('        if (wrapped && map_start >= origin) break;\n        if (wrapped && map_end > origin) map_end = origin;\n',
                                         '        if (wrapped && map_start >= origin) break;\n        if (wrapped && map_end > origin) break;\n'),
 }
