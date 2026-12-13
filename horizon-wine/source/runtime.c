@@ -1868,7 +1868,7 @@ static void runtime_report_interpreter(void)
                                      ? __atomic_load_n( &wine_nx_file_read_100ns, __ATOMIC_RELAXED ) / 10000 : 0;
         unsigned int syscalls = &wine_nx_syscalls ? __atomic_load_n( &wine_nx_syscalls, __ATOMIC_RELAXED ) : 0;
         char native[384] = "", gl[512] = "", vk[256] = "", clk[48] = "", audio[32] = "", systop[128] = "", usb[128] = "";
-        char sd[192] = "", pace[80] = "";
+        char sd[288] = "", pace[80] = "";
 
         if (!start) start = now;
         if (++calls % 2) return;

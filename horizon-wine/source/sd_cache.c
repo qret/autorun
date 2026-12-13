@@ -65,6 +65,7 @@ unsigned int wine_nx_sd_sizes[4];
 unsigned int wine_nx_sd_parallel;
 unsigned int wine_nx_sd_lock_waits;
 unsigned long long wine_nx_sd_lock_wait_ns;
+unsigned long long wine_nx_sd_lock_held_ns;  /* how long the lock was held, in all */
 unsigned int wine_nx_sd_read_at_failed;
 static unsigned int sd_card_inflight;
 
@@ -89,6 +90,92 @@ static int sd_cache_index = -1;       /* the device's place in devoptab_list */
  * fsdev_read reads with fsFileRead on it, at the offset kept beside it). */
 static int sd_cache_positional;
 static pthread_mutex_t sd_cache_mutex = PTHREAD_MUTEX_INITIALIZER;
+
+/* Every take of the cache's lock is counted, not only the read path's: a
+ * thread waiting while a flush held it for the card's writes went unseen in
+ * sd_lock_ms. From here on in this file
+ * pthread_mutex_lock, pthread_mutex_trylock, pthread_mutex_unlock and
+ * pthread_cond_wait count sd_cache_mutex and pass any other straight on, as
+ * horizon.c counts the server's lock, so no caller changes. Counted: the
+ * waits and their time, the time held, and the longest hold since the last
+ * report with the function and line that took the lock. A sleep in a
+ * condition variable is no hold; the wait to take the lock back after it is
+ * not seen. */
+static u64 sd_lock_since;              /* when the holder took it, 0 if not counted; under the lock */
+static const char *sd_lock_func;       /* where it took it; under the lock */
+static unsigned int sd_lock_line;
+static unsigned long long sd_lock_held_max;  /* ticks, since the last report */
+static const char *sd_lock_held_max_func;
+static unsigned int sd_lock_held_max_line;
+
+static inline void sd_lock_taken( const char *func, unsigned int line )
+{
+    sd_lock_since = armGetSystemTick();
+    sd_lock_func = func;
+    sd_lock_line = line;
+}
+
+static inline void sd_lock_released(void)
+{
+    unsigned long long held;
+
+    if (!sd_lock_since) return;
+    held = armGetSystemTick() - sd_lock_since;
+    sd_lock_since = 0;
+    __atomic_add_fetch( &wine_nx_sd_lock_held_ns, armTicksToNs( held ), __ATOMIC_RELAXED );
+    if (held <= __atomic_load_n( &sd_lock_held_max, __ATOMIC_RELAXED )) return;
+    __atomic_store_n( &sd_lock_held_max_func, sd_lock_func, __ATOMIC_RELAXED );
+    __atomic_store_n( &sd_lock_held_max_line, sd_lock_line, __ATOMIC_RELAXED );
+    __atomic_store_n( &sd_lock_held_max, held, __ATOMIC_RELAXED );
+}
+
+static inline int sd_lock_counted( pthread_mutex_t *mutex, const char *func, unsigned int line )
+{
+    u64 start;
+    int ret;
+
+    if (mutex != &sd_cache_mutex) return (pthread_mutex_lock)( mutex );
+    if ((pthread_mutex_trylock)( mutex ))
+    {
+        start = armGetSystemTick();
+        if ((ret = (pthread_mutex_lock)( mutex ))) return ret;
+        __atomic_add_fetch( &wine_nx_sd_lock_waits, 1, __ATOMIC_RELAXED );
+        __atomic_add_fetch( &wine_nx_sd_lock_wait_ns, armTicksToNs( armGetSystemTick() - start ), __ATOMIC_RELAXED );
+    }
+    sd_lock_taken( func, line );
+    return 0;
+}
+
+static inline int sd_trylock_counted( pthread_mutex_t *mutex, const char *func, unsigned int line )
+{
+    int ret = (pthread_mutex_trylock)( mutex );
+
+    if (!ret && mutex == &sd_cache_mutex) sd_lock_taken( func, line );
+    return ret;
+}
+
+static inline int sd_unlock_counted( pthread_mutex_t *mutex )
+{
+    if (mutex == &sd_cache_mutex) sd_lock_released();
+    return (pthread_mutex_unlock)( mutex );
+}
+
+static inline int sd_cond_wait_counted( pthread_cond_t *cond, pthread_mutex_t *mutex, const char *func,
+                                        unsigned int line )
+{
+    int ret;
+
+    if (mutex != &sd_cache_mutex) return (pthread_cond_wait)( cond, mutex );
+    sd_lock_released();
+    ret = (pthread_cond_wait)( cond, mutex );
+    sd_lock_taken( func, line );
+    return ret;
+}
+
+#define pthread_mutex_lock( mutex ) sd_lock_counted( mutex, __func__, __LINE__ )
+#define pthread_mutex_trylock( mutex ) sd_trylock_counted( mutex, __func__, __LINE__ )
+#define pthread_mutex_unlock( mutex ) sd_unlock_counted( mutex )
+#define pthread_cond_wait( cond, mutex ) sd_cond_wait_counted( cond, mutex, __func__, __LINE__ )
 static struct sd_cache_file *sd_cache_files;
 static u64 sd_cache_settled_at;
 /* Whole chunks on every miss (fill_min 0). Readahead from 16 KB halved the
@@ -136,16 +223,10 @@ static void sd_stat_changed( const char *path )
     else sd_stat_forget_all( &sd_stat_cache );
 }
 
-/* The read path's lock, counting how long a thread waited for it. */
+/* The read path's lock, counted as every other take of it (sd_lock_counted). */
 static void sd_cache_lock(void)
 {
-    u64 start;
-
-    if (!pthread_mutex_trylock( &sd_cache_mutex )) return;
-    start = armGetSystemTick();
     pthread_mutex_lock( &sd_cache_mutex );
-    __atomic_add_fetch( &wine_nx_sd_lock_waits, 1, __ATOMIC_RELAXED );
-    __atomic_add_fetch( &wine_nx_sd_lock_wait_ns, armTicksToNs( armGetSystemTick() - start ), __ATOMIC_RELAXED );
 }
 
 static void sd_cache_lock_again( void *ctx )
@@ -364,6 +445,20 @@ void wine_nx_sd_cache_report( char *buffer, size_t size )
               __atomic_load_n( &wine_nx_sd_lock_wait_ns, __ATOMIC_RELAXED ) / 1000000, fills, bytes >> 20, hits );
     if (failed && strlen( buffer ) + 32 < size)
         snprintf( buffer + strlen( buffer ), size - strlen( buffer ), " sd_at_failed=%u", failed );
+    /* The lock held, in all and at most since the last report, and where the
+     * longest hold took it. */
+    {
+        unsigned long long held_max = __atomic_exchange_n( &sd_lock_held_max, 0, __ATOMIC_RELAXED );
+        const char *func = __atomic_exchange_n( &sd_lock_held_max_func, NULL, __ATOMIC_RELAXED );
+        unsigned int line = __atomic_exchange_n( &sd_lock_held_max_line, 0, __ATOMIC_RELAXED );
+        size_t len = strlen( buffer );
+
+        snprintf( buffer + len, size - len, " sd_held_ms=%llu sd_held_max_us=%llu",
+                  __atomic_load_n( &wine_nx_sd_lock_held_ns, __ATOMIC_RELAXED ) / 1000000,
+                  (unsigned long long)armTicksToNs( held_max ) / 1000 );
+        len = strlen( buffer );
+        if (func && held_max) snprintf( buffer + len, size - len, " sd_held_at=%s:%u", func, line );
+    }
 }
 
 static long long sd_cache_fill( void *ctx, long long offset, char *buf, size_t size )

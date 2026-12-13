@@ -4,6 +4,8 @@
 #include <stdlib.h>
 #include <string.h>
 #include <time.h>
+#include <sched.h>
+#include <unistd.h>
 
 static int fail_calloc, fail_strdup;
 
@@ -1559,6 +1561,95 @@ static void test_dir_absent(void)
     assert( gone_opens == 8 && gone_stats == 25 && sd_stat_cache.absent_lists == 1 );
 }
 
+/* Every take of the cache's lock is counted (sd_lock_counted): a stat that
+ * waits while another thread holds it is a wait; with the real clock
+ * (SD_TEST_REAL_CLOCK, check_sd_cache_lock.py) the hold is timed and named,
+ * from a lock and from a trylock, and a sleep in a condition variable is no
+ * hold. */
+static int lock_holding;
+#ifdef SD_TEST_REAL_CLOCK
+static pthread_cond_t lock_cond = PTHREAD_COND_INITIALIZER;
+#endif
+
+static void lock_hold_long(void)
+{
+    pthread_mutex_lock( &sd_cache_mutex );
+    __atomic_store_n( &lock_holding, 1, __ATOMIC_SEQ_CST );
+    usleep( 30000 );
+    pthread_mutex_unlock( &sd_cache_mutex );
+}
+
+static void *lock_holder( void *arg )
+{
+    (void)arg;
+    lock_hold_long();
+    return NULL;
+}
+
+#ifdef SD_TEST_REAL_CLOCK
+static void lock_try_hold(void)
+{
+    assert( !pthread_mutex_trylock( &sd_cache_mutex ) );
+    usleep( 20000 );
+    pthread_mutex_unlock( &sd_cache_mutex );
+}
+
+static void *lock_sleeper( void *arg )
+{
+    (void)arg;
+    pthread_mutex_lock( &sd_cache_mutex );
+    __atomic_store_n( &lock_holding, 1, __ATOMIC_SEQ_CST );
+    while (__atomic_load_n( &lock_holding, __ATOMIC_SEQ_CST ) == 1) pthread_cond_wait( &lock_cond, &sd_cache_mutex );
+    pthread_mutex_unlock( &sd_cache_mutex );
+    __atomic_store_n( &lock_holding, 3, __ATOMIC_SEQ_CST );
+    return NULL;
+}
+#endif
+
+static void test_lock_counted(void)
+{
+    char report[512];
+    unsigned int waits = wine_nx_sd_lock_waits;
+    unsigned long long held = wine_nx_sd_lock_held_ns;
+    pthread_t thread;
+    struct stat st;
+
+    __atomic_store_n( &lock_holding, 0, __ATOMIC_SEQ_CST );
+    assert( !pthread_create( &thread, NULL, lock_holder, NULL ) );
+    while (!__atomic_load_n( &lock_holding, __ATOMIC_SEQ_CST )) sched_yield();
+    sd_cache_stat( &test_reent, "sdmc:/mods/held.gon", &st );
+    assert( !pthread_join( thread, NULL ) );
+    assert( wine_nx_sd_lock_waits == waits + 1 );
+    wine_nx_sd_cache_report( report, sizeof(report) );
+    assert( strstr( report, " sd_held_ms=" ) && strstr( report, " sd_held_max_us=" ) );
+#ifdef SD_TEST_REAL_CLOCK
+    assert( wine_nx_sd_lock_wait_ns >= 10000000 && wine_nx_sd_lock_held_ns - held >= 25000000 );
+    assert( strstr( report, " sd_held_at=lock_hold_long:" ) );
+    /* The report starts the longest over: a trylock's shorter hold is the longest next. */
+    lock_try_hold();
+    wine_nx_sd_cache_report( report, sizeof(report) );
+    assert( strstr( report, " sd_held_at=lock_try_hold:" ) );
+    /* 50 ms asleep in a condition variable: no hold of that length. */
+    held = wine_nx_sd_lock_held_ns;
+    __atomic_store_n( &lock_holding, 0, __ATOMIC_SEQ_CST );
+    assert( !pthread_create( &thread, NULL, lock_sleeper, NULL ) );
+    while (!__atomic_load_n( &lock_holding, __ATOMIC_SEQ_CST )) sched_yield();
+    /* Nobody takes the lock meanwhile: woken without it. */
+    usleep( 50000 );
+    __atomic_store_n( &lock_holding, 2, __ATOMIC_SEQ_CST );
+    while (__atomic_load_n( &lock_holding, __ATOMIC_SEQ_CST ) != 3)
+    {
+        pthread_cond_signal( &lock_cond );
+        usleep( 1000 );
+    }
+    assert( !pthread_join( thread, NULL ) );
+    assert( wine_nx_sd_lock_held_ns - held < 25000000 );
+    printf( "the lock: a wait of %llu ms seen, its holder named\n", wine_nx_sd_lock_wait_ns / 1000000 );
+#else
+    (void)held;
+#endif
+}
+
 int main( int argc, char **argv )
 {
     static const struct { const char *name; void (*run)(void); } tests[] = {
@@ -1576,6 +1667,7 @@ int main( int argc, char **argv )
         { "dir-listing", test_dir_listing }, { "dir-names-made", test_dir_names_made },
         { "dir-made-during-listing", test_dir_made_during_listing }, { "dir-too-big", test_dir_too_big },
         { "dir-read-fails", test_dir_read_fails }, { "dir-absent", test_dir_absent },
+        { "lock-counted", test_lock_counted },
         { "ahead-in-order", test_ahead_in_order }, { "ahead-wait", test_ahead_wait },
         { "ahead-close", test_ahead_close }, { "ahead-write", test_ahead_write },
         { "ahead-random", test_ahead_random }, { "ahead-off", test_ahead_off },

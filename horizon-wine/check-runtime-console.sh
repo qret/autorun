@@ -49,6 +49,8 @@ job '"${CC:-clang}" $flags -pthread -Wno-deprecated-declarations -Wno-sign-compa
 job 'TMPDIR="$build" python3 "$root/horizon-wine/tests/check_sd_dir_listing.py"'
 # Reading the card ahead in the background (sd_ahead_main), against mutants.
 job 'TMPDIR="$build" python3 "$root/horizon-wine/tests/check_sd_readahead.py"'
+# Every take of the cache's lock counted (sd_lock_counted), against mutants.
+job 'TMPDIR="$build" python3 "$root/horizon-wine/tests/check_sd_cache_lock.py"'
 job '"${CC:-clang}" $flags "$root/horizon-wine/tests/box64_code_arena.c" -o "$build/box64_code_arena" && "$build/box64_code_arena"'
 job '"${CC:-clang}" $flags "$root/horizon-wine/tests/horizon_registry.c" -o "$build/registry" && "$build/registry"'
 job '"${CC:-clang}" $flags "$root/horizon-wine/tests/registry_paths.c" -o "$build/registry_paths" && "$build/registry_paths"'
