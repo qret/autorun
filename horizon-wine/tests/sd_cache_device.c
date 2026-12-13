@@ -562,6 +562,61 @@ static void test_append(void)
     assert( !sd_cache_stat( &test_reent, "sdmc:/cache.bin", &st ) && st.st_size == 1025 );
 }
 
+/* Appending to a file open once (a+, a log a line at a time): held, at the
+ * file's end whatever the position, and on the card before a read of the same
+ * open, a seek from the end, a second open of the path and the close. */
+static void test_append_held(void)
+{
+    unsigned int writes = wine_nx_sd_writes;
+    struct stat st;
+    char byte;
+
+    data_size = 1024;
+    assert( !sd_cache_open( &test_reent, &writer, "sdmc:/game.log", O_RDWR | O_APPEND, 0 ) );
+    assert( sd_cache_write_file( &test_reent, &writer, "AB", 2 ) == 2 );
+    assert( sd_cache_write_file( &test_reent, &writer, "C", 1 ) == 1 );
+    assert( wine_nx_sd_writes == writes && data_size == 1024 );
+    assert( !sd_cache_fstat( &test_reent, &writer, &st ) && st.st_size == 1027 );
+    /* A read of the same open sees them. */
+    assert( sd_cache_seek( &test_reent, &writer, 1024, SEEK_SET ) == 1024 );
+    assert( sd_cache_read_file( &test_reent, &writer, &byte, 1 ) == 1 && byte == 'A' );
+    assert( data_size == 1027 && !memcmp( data + 1024, "ABC", 3 ) );
+    /* At the end, not at the position the read left. */
+    writes = wine_nx_sd_writes;
+    assert( sd_cache_write_file( &test_reent, &writer, "D", 1 ) == 1 && wine_nx_sd_writes == writes );
+    assert( data[1025] == 'B' && data_size == 1027 );
+    /* From the end: the card's size, with what was held on it. */
+    assert( sd_cache_seek( &test_reent, &writer, 0, SEEK_END ) == 1028 && data[1027] == 'D' );
+    /* A seek back while bytes are held: the next append still goes at the end. */
+    assert( sd_cache_write_file( &test_reent, &writer, "E", 1 ) == 1 );
+    assert( !sd_cache_seek( &test_reent, &writer, 0, SEEK_SET ) );
+    assert( sd_cache_write_file( &test_reent, &writer, "F", 1 ) == 1 );
+    assert( sd_cache_seek( &test_reent, &writer, 0, SEEK_CUR ) == 1030 );
+    assert( data_size == 1028 && data[0] != 'E' && data[0] != 'F' );
+    /* A second open of the path finds them on the card. */
+    assert( !sd_cache_open( &test_reent, &reader, "sdmc:/GAME.LOG", O_RDONLY, 0 ) );
+    assert( data_size == 1030 && !memcmp( data + 1028, "EF", 2 ) );
+    assert( sd_cache_seek( &test_reent, &reader, 1029, SEEK_SET ) == 1029 );
+    assert( sd_cache_read_file( &test_reent, &reader, &byte, 1 ) == 1 && byte == 'F' );
+    /* Open twice now, appends go straight to the card. */
+    writes = wine_nx_sd_writes;
+    assert( sd_cache_write_file( &test_reent, &writer, "G", 1 ) == 1 );
+    assert( wine_nx_sd_writes == writes + 1 && data_size == 1031 && data[1030] == 'G' );
+    assert( !sd_cache_close( &test_reent, &reader ) );
+    assert( !sd_cache_close( &test_reent, &writer ) );
+    /* Open once again: held, and on the card at the close. */
+    assert( !sd_cache_open( &test_reent, &writer, "sdmc:/game.log", O_WRONLY | O_APPEND, 0 ) );
+    assert( sd_cache_write_file( &test_reent, &writer, "HI", 2 ) == 2 && data_size == 1031 );
+    assert( !sd_cache_close( &test_reent, &writer ) );
+    assert( data_size == 1033 && !memcmp( data + 1031, "HI", 2 ) );
+    /* sd-write-append false: straight to the card, as before. */
+    sd_write_append = 0;
+    assert( !sd_cache_open( &test_reent, &writer, "sdmc:/game.log", O_WRONLY | O_APPEND, 0 ) );
+    assert( sd_cache_write_file( &test_reent, &writer, "J", 1 ) == 1 && data_size == 1034 && data[1033] == 'J' );
+    assert( !sd_cache_close( &test_reent, &writer ) );
+    sd_write_append = 1;
+}
+
 static void test_tiny_reads(void)
 {
     const size_t sizes[] = { 1, 4, 16 };
@@ -1491,7 +1546,7 @@ int main( int argc, char **argv )
         { "open-writer", test_open_writer }, { "open-failure", test_open_failure },
         { "tracking-failure", test_tracking_failure }, { "truncate", test_truncate },
         { "held-write", test_held_write }, { "shared-write", test_shared_write },
-        { "append", test_append }, { "tiny-reads", test_tiny_reads },
+        { "append", test_append }, { "append-held", test_append_held }, { "tiny-reads", test_tiny_reads },
         { "read-other-file", test_read_other_file }, { "held-during-open", test_held_during_open },
         { "large-in-order", test_large_in_order }, { "end-in-order", test_end_in_order },
         { "pread", test_pread }, { "refused-pread-parallel", test_refused_pread_parallel },
