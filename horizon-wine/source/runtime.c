@@ -5452,11 +5452,13 @@ void wine_nx_request_quit( const char *why )
  * It cannot return to main from there, so the kernel ends the process. */
 extern unsigned int wine_nx_program_exit_code;
 extern int wine_nx_dll_missing( char *dll, size_t dll_size, char *by, size_t by_size );
+extern int wine_nx_d3d12_wine_adapter_refused( void );
 
 /* A program that ended by itself for a reason the player can mend leaves the
  * launcher a note that says so (horizon_exit_notes.h): DmC without its
  * steam_api.dll went back to the launcher with nothing said, and the log
- * named the DLLs looked for last, not the one missing. */
+ * named the DLLs looked for last, not the one missing; RE2 under Direct3D
+ * DXVK said only "D3D12CreateDeviceFailed. Please restart your computer". */
 static void runtime_exit_note( void )
 {
     char note[sizeof(launch_note)], dll[64], by[96];
@@ -5465,7 +5467,8 @@ static void runtime_exit_note( void )
     if (code == ~0u) return;
     if (!wine_nx_dll_missing( dll, sizeof(dll), by, sizeof(by) )) dll[0] = by[0] = 0;
     if (!horizon_exit_note( note, sizeof(note), runtime_program[0] ? path_basename( runtime_program ) : "The game",
-                            code, dll, by ))
+                            code, dll, by, wine_nx_d3d12_wine_adapter_refused(),
+                            runtime_d3d == LAUNCHER_D3D_DXVK ))
         return;
     log_line( "[EXIT] the launcher will say: %s", note );
     if (!write_line( LAUNCH_NOTE, note )) log_line( "[FAIL] could not leave a note for the launcher" );

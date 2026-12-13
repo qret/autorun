@@ -22,6 +22,12 @@ X, Y and the opens that looked for X, the report names them, and the runtime
 leaves the launcher a note with them when the program ends with
 STATUS_DLL_NOT_FOUND (runtime.c, runtime_exit_note).
 
+RE2 under Direct3D DXVK: Wine's d3d12.dll asks DXVK's dxgi.dll for Wine's own
+adapter, DXVK says it does not know the interface, and the game says only
+"D3D12CreateDeviceFailed". That line now gives a [D3D12] line in the log, and
+a game that then ends with an error code, under Direct3D DXVK only, leaves
+the note to choose DXVK + VKD3D.
+
 The scratch folders are left in a new temporary directory, named at the end."""
 from pathlib import Path
 import os
@@ -154,16 +160,16 @@ int main( void )
         assert( count == 13 && strstr( lines[0], "the last 12 opens" ) );
         assert( wine_nx_dll_missing( dll, sizeof(dll), by, sizeof(by) ) );
         assert( !strcmp( dll, "steam_api.dll" ) && !strcmp( by, "DMC-DevilMayCry.exe" ) );
-        assert( horizon_exit_note( note, sizeof(note), "DMC-DevilMayCry.exe", 0xc0000135, dll, by ) > 0 );
+        assert( horizon_exit_note( note, sizeof(note), "DMC-DevilMayCry.exe", 0xc0000135, dll, by, 1, 1 ) > 0 );
         assert( !strcmp( note, "DMC-DevilMayCry.exe could not start: steam_api.dll, which DMC-DevilMayCry.exe "
                                "needs, was not found. Check that the game's copy is complete (an antivirus may "
                                "have removed the file). The log in switch/wine/logs says where it was looked for." ) );
         assert( strlen( note ) < 400 );
-        assert( horizon_exit_note( note, sizeof(note), "a.exe", 0xc0000135, "", "" ) > 0 &&
+        assert( horizon_exit_note( note, sizeof(note), "a.exe", 0xc0000135, "", "", 0, 0 ) > 0 &&
                 strstr( note, "a library it needs was not found" ) );
-        assert( !horizon_exit_note( note, sizeof(note), "a.exe", 0, dll, by ) );
-        assert( !horizon_exit_note( note, sizeof(note), "a.exe", 1, dll, by ) );
-        assert( !horizon_exit_note( note, sizeof(note), "a.exe", 0xc0000139, dll, by ) );
+        assert( !horizon_exit_note( note, sizeof(note), "a.exe", 0, dll, by, 0, 0 ) );
+        assert( !horizon_exit_note( note, sizeof(note), "a.exe", 1, dll, by, 0, 1 ) );
+        assert( !horizon_exit_note( note, sizeof(note), "a.exe", 0xc0000139, dll, by, 0, 0 ) );
         printf( "DmC: steam_api.dll named, with where it was looked for, past the probes after it; the note\n" );
     }
     /* The loader's line as the 64-bit one gives it, cut short, and others. */
@@ -186,6 +192,29 @@ int main( void )
         assert( !horizon_exit_import_missing( "warn:  Library x.dll (which is needed by y) not found", dll, sizeof(dll),
                                               by, sizeof(by) ) );
         printf( "the loader's line read for the library and who needed it, and nothing else\n" );
+    }
+    /* RE2 under Direct3D DXVK: DXVK's dxgi.dll does not know Wine's adapter. */
+    {
+        char note[400];
+
+        assert( horizon_exit_wine_adapter_refused( "warn:  17399d75-964e-4c03-99f8-9d4fd196dd62" ) );
+        assert( horizon_exit_wine_adapter_refused( "warn:  DxgiAdapter::QueryInterface: Unknown interface query\n"
+                                                   "warn:  17399d75-964e-4c03-99f8-9d4fd196dd62\n" ) );
+        assert( !horizon_exit_wine_adapter_refused( "warn:  f0db4c7f-fe5a-42a2-bd62-f2a6cf6fc83e" ) );
+        assert( !horizon_exit_wine_adapter_refused( "warn:  DxgiAdapter::QueryInterface: Unknown interface query" ) );
+        assert( !horizon_exit_wine_adapter_refused( "info:  17399d75-964e-4c03-99f8-9d4fd196dd62" ) );
+        assert( horizon_exit_note( note, sizeof(note), "re2.exe", 1, "", "", 1, 1 ) > 0 );
+        assert( !strcmp( note, "re2.exe needs Direct3D 12, which Direct3D DXVK does not give. Choose Direct3D "
+                               "renderer > DXVK + VKD3D in the game's settings." ) );
+        /* Quit normally, after Direct3D 11 took over. */
+        assert( !horizon_exit_note( note, sizeof(note), "re2.exe", 0, "", "", 1, 1 ) );
+        /* DXVK + VKD3D chosen already, or Wine's renderer. */
+        assert( !horizon_exit_note( note, sizeof(note), "re2.exe", 1, "", "", 1, 0 ) );
+        assert( !horizon_exit_note( note, sizeof(note), "re2.exe", 1, "", "", 0, 1 ) );
+        /* A missing library says so first. */
+        assert( horizon_exit_note( note, sizeof(note), "re2.exe", 0xc0000135, "x.dll", "re2.exe", 1, 1 ) > 0 &&
+                strstr( note, "x.dll" ) );
+        printf( "RE2: Direct3D 12 asked of DXVK's dxgi.dll; the note under Direct3D DXVK when the game failed\n" );
     }
     return 0;
 }
@@ -235,6 +264,12 @@ def hooks(debug_text, runtime_text):
     note = function(runtime_text, 'static void runtime_exit_note( void )')
     assert 'if (code == ~0u) return;' in note
     assert 'if (!write_line( LAUNCH_NOTE, note ))' in note
+    assert 'wine_nx_d3d12_wine_adapter_refused(),\n                            runtime_d3d == LAUNCHER_D3D_DXVK ))' in note
+    assert write.index('horizon_note_dll_missing( dll, by );') < write.index(
+        'else if (horizon_exit_wine_adapter_refused( buf ) &&\n'
+        '                 !__atomic_exchange_n( &wine_nx_d3d12_refused, 1, __ATOMIC_RELAXED ))\n'
+        '            wine_nx_runtime_trace( "[D3D12] ')
+    assert 'return __atomic_load_n( &wine_nx_d3d12_refused, __ATOMIC_RELAXED );' in debug_text
     leave = function(runtime_text, 'void wine_nx_leave_process( const char *why )\n{')
     assert leave.index('runtime_exit_note();') < leave.index('wine_nx_request_quit( why );')
 
@@ -277,6 +312,9 @@ note_mutants = {
     'a failed load taken for a missing one': ('    if (!(path_end = strstr( path, tail ))) return 0;\n', '    if (!(path_end = strstr( path, tail ))) path_end = path + strlen( path );\n'),
     'any line naming a library': ('":err:module:import_dll Library "', '"Library "'),
     'no note without a name': ('    if (exit_code == HORIZON_EXIT_DLL_NOT_FOUND)\n        return', '    if (0)\n        return'),
+    'Direct3D 12 for any GUID': ('strstr( line, "17399d75-964e-4c03-99f8-9d4fd196dd62" )', 'strstr( line, "-" )'),
+    'Direct3D 12 for any program': ('    if (exit_code && wine_adapter_refused && dxvk_only)', '    if (wine_adapter_refused && dxvk_only)'),
+    'Direct3D 12 under any renderer': ('    if (exit_code && wine_adapter_refused && dxvk_only)', '    if ((void)dxvk_only, exit_code && wine_adapter_refused)'),
     'a note for any exit': ('    if (exit_code == HORIZON_EXIT_DLL_NOT_FOUND && dll && dll[0])', '    if (dll && dll[0])'),
 }
 for name, (old, new) in note_mutants.items():
@@ -287,6 +325,8 @@ for name, (old, new) in note_mutants.items():
 for name, (text, old, new) in {
     'the debug output not read': (debug_c, '            horizon_note_dll_missing( dll, by );\n', '            (void)0;\n'),
     'no note before leaving': (runtime_c, '    runtime_exit_note();\n', ''),
+    'Direct3D 12 under DXVK + VKD3D too': (runtime_c, 'runtime_d3d == LAUNCHER_D3D_DXVK ))', 'runtime_d3d != LAUNCHER_D3D_WINE ))'),
+    'no [D3D12] line': (debug_c, '            wine_nx_runtime_trace( "[D3D12] ', '            (void)( "[D3D12] '),
     'a note while the program runs': (runtime_c, '    if (code == ~0u) return;\n', ''),
 }.items():
     assert text.count(old) == 1, name
