@@ -41,11 +41,15 @@ if not files:
     sys.exit('no movies')
 
 MUTANTS = {
-    'Cr and Cb swapped': ('    static const unsigned int order[3] = { 0, 2, 1 };',
+    'Cr and Cb swapped': ('bink_unix.c', '    static const unsigned int order[3] = { 0, 2, 1 };',
                           '    static const unsigned int order[3] = { 0, 1, 2 };'),
-    'frames numbered from 0': ('        number = s->packet->pts + 1;', '        number = s->packet->pts;'),
-    'no seek on a rewind': ('    if (av_seek_frame( s->format, s->video, 0, AVSEEK_FLAG_BACKWARD ) < 0) return -1;\n', ''),
+    'frames numbered from 0': ('bink_ffmpeg.c', '        number = s->packet->pts + 1;', '        number = s->packet->pts;'),
+    'no seek on a rewind': ('bink_ffmpeg.c',
+                            '    if (av_seek_frame( s->format, s->video, 0, AVSEEK_FLAG_BACKWARD ) < 0) return -1;\n', ''),
+    'YV12 chroma planes swapped': ('bink_unix.c', '        movie->copy.plane[1] = movie->copy_planes + (size_t)w * h;\n',
+                                   '        movie->copy.plane[1] = movie->copy_planes + (size_t)w * h + (size_t)cw * ch;\n'),
 }
+SOURCES = ('bink_unix.c', 'bink_ffmpeg.c')
 tmp = Path(tempfile.mkdtemp(prefix='bink-corpus.'))
 atexit.register(shutil.rmtree, tmp, ignore_errors=True)
 binary = tmp / 'bink_corpus'
@@ -55,15 +59,15 @@ if args.asan:
     flags += ['-fsanitize=address,undefined', '-fno-omit-frame-pointer']
 
 
-def build(source, out):
-    subprocess.run(['cc', *flags, f'-I{root}/horizon-wine/source', str(source),
+def build(sources, out):
+    subprocess.run(['cc', *flags, f'-I{root}/horizon-wine/source', *map(str, sources),
                     str(root / 'horizon-wine/tests/bink_corpus.c'),
                     f'{prefix}/lib/libavformat.a', f'{prefix}/lib/libavcodec.a',
                     f'{prefix}/lib/libswresample.a', f'{prefix}/lib/libavutil.a',
                     '-lm', '-o', str(out)], check=True)
 
 
-build(root / 'horizon-wine/source/bink_unix.c', binary)
+build([root / 'horizon-wine/source' / name for name in SOURCES], binary)
 
 
 def reference(path):
@@ -93,13 +97,17 @@ def check(path):
 
 
 if args.mutants:
-    unix = (root / 'horizon-wine/source/bink_unix.c').read_text()
-    unix = unix.replace('#include "../../dlls/binkw32/unixlib.h"', f'#include "{root}/dlls/binkw32/unixlib.h"')
-    source = tmp / 'bink_unix_mutant.c'
-    for name, (old, new) in MUTANTS.items():
-        assert unix.count(old) == 1, old
-        source.write_text(unix.replace(old, new))
-        build(source, tmp / 'mutant')
+    for name, (file, old, new) in MUTANTS.items():
+        sources = []
+        for each in SOURCES:
+            text = (root / 'horizon-wine/source' / each).read_text()
+            text = text.replace('#include "../../dlls/', f'#include "{root}/dlls/')
+            if each == file:
+                assert text.count(old) == 1, old
+                text = text.replace(old, new)
+            (tmp / each).write_text(text)
+            sources.append(tmp / each)
+        build(sources, tmp / 'mutant')
         caught = 0
         for path in files[:args.mutants]:
             want, (status, hashes, _) = reference(path), ours(path, tmp / 'mutant')

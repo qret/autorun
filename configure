@@ -1040,6 +1040,7 @@ enable_avrt
 enable_bcp47langs
 enable_bcrypt
 enable_binkw32
+enable_binkw64
 enable_bcryptprimitives
 enable_bluetoothapis
 enable_browseui
@@ -21216,6 +21217,7 @@ esac
 
 enable_winebox64=${enable_winebox64:-no}
 enable_binkw32=${enable_binkw32:-i386}
+enable_binkw64=${enable_binkw64:-aarch64,arm64ec}
 enable_winebox64ec=${enable_winebox64ec:-no}
 
 enable_vcruntime140_1=${enable_vcruntime140_1:-x86_64,arm64ec,aarch64}
@@ -21358,6 +21360,7 @@ wine_fn_config_makefile dlls/bcp47langs enable_bcp47langs
 wine_fn_config_makefile dlls/bcp47langs/tests enable_tests
 wine_fn_config_makefile dlls/bcrypt enable_bcrypt
 wine_fn_config_makefile dlls/binkw32 enable_binkw32
+wine_fn_config_makefile dlls/binkw64 enable_binkw64
 wine_fn_config_makefile dlls/bcrypt/tests enable_tests
 wine_fn_config_makefile dlls/bcryptprimitives enable_bcryptprimitives
 wine_fn_config_makefile dlls/bluetoothapis enable_bluetoothapis

@@ -1,15 +1,15 @@
 /*
- * Our Bink player's native half: FFmpeg's Bink 1 decoder on a thread of its
- * own, behind binkw32.dll (dlls/binkw32/main.c), which leaves RAD's DLL the
- * file, the sound, the clock and the BINK structure and takes only the
- * pictures. The queue is bink_player.h; this is the
- * FFmpeg source of its pictures, the calls the DLL makes, the core the thread
- * runs on and the [BINK] lines.
+ * Our Bink player's native half: a decoder on a thread of its own, behind
+ * binkw32.dll and binkw64.dll (dlls/binkw32/main.c), which leave RAD's DLL
+ * the file, the sound, the clock and the BINK structure and take only the
+ * pictures. The queue is bink_player.h, the
+ * decoders bink_decoder.h (Bink 1: bink_ffmpeg.c); this is the calls the DLLs
+ * make, the copies into the game's buffers (bink_copy.h for
+ * BinkCopyToBuffer), the core the thread runs on and the [BINK] lines, the
+ * same for every decoder.
  *
- * Built into the runtime (cmake/Media.cmake) with the FFmpeg it links, on
- * the host for the tests (tests/check_bink_player.py, tests/bink_corpus.c),
- * and with BINK_PC into the Windows build of the DLL that runs the game on a
- * PC (tests/bink-pc).
+ * Built into the runtime (cmake/Media.cmake) with the FFmpeg it links, and on
+ * the host for the tests (tests/check_bink_corpus.py, tests/bink_corpus.c).
  */
 
 #include <stdarg.h>
@@ -17,25 +17,18 @@
 #include <stdint.h>
 #include <stdlib.h>
 #include <string.h>
-#include <libavformat/avformat.h>
-#include <libavcodec/avcodec.h>
 
-#ifdef BINK_PC
-#include <windows.h>
-typedef NTSTATUS (*unixlib_entry_t)( void *args );
-extern void wine_nx_runtime_trace( const char *msg );
-#define BINK_TRACE_AVAILABLE 1
-#else
 #include "ntstatus.h"
 #define WIN32_NO_STATUS
 #include "windef.h"
 #include "winbase.h"
 #include "wine/unixlib.h"
+#include "../../dlls/binkw32/unixlib.h"
+#include "../../dlls/binkw32/bink_copy.h"
+#include "bink_decoder.h"
+
 extern void wine_nx_runtime_trace( const char *msg ) __attribute__((weak));
 #define BINK_TRACE_AVAILABLE (&wine_nx_runtime_trace != NULL)
-#endif
-#include "../../dlls/binkw32/unixlib.h"
-#include "bink_player.h"
 
 #define BINK_PLAYERS 8
 /* Six frames: four decoded ahead of the one shown, which absorb a slower
@@ -56,230 +49,6 @@ static void bink_log( const char *format, ... )
     vsnprintf( line, sizeof(line), format, args );
     va_end( args );
     wine_nx_runtime_trace( line );
-}
-
-/* ---- FFmpeg as the source of pictures ---- */
-
-struct ff_source
-{
-    struct bink_source base;
-    AVFormatContext *format;
-    AVIOContext *io;
-    AVCodecContext *codec;
-    AVPacket *packet;
-    AVFrame *frame, *shown;
-    FILE *file;
-    const uint8_t *data;
-    int64_t size, pos;
-    int video;
-    unsigned int errors;
-};
-
-static int ff_read( void *opaque, uint8_t *buffer, int size )
-{
-    struct ff_source *s = opaque;
-    int64_t left;
-
-    if (s->file)
-    {
-        size_t got = fread( buffer, 1, (size_t)size, s->file );
-
-        return got ? (int)got : AVERROR_EOF;
-    }
-    left = s->size - s->pos;
-    if (left <= 0) return AVERROR_EOF;
-    if (size > left) size = (int)left;
-    memcpy( buffer, s->data + s->pos, (size_t)size );
-    s->pos += size;
-    return size;
-}
-
-static int64_t ff_seek( void *opaque, int64_t offset, int whence )
-{
-    struct ff_source *s = opaque;
-    int64_t to;
-
-    if (whence & AVSEEK_SIZE) return s->size;
-    switch (whence & ~AVSEEK_FORCE)
-    {
-    case SEEK_SET: to = offset; break;
-    case SEEK_CUR: to = (s->file ? (int64_t)ftello( s->file ) : s->pos) + offset; break;
-    case SEEK_END: to = s->size + offset; break;
-    default: return -1;
-    }
-    if (to < 0 || to > s->size) return -1;
-    if (s->file) return fseeko( s->file, (off_t)to, SEEK_SET ) ? -1 : to;
-    s->pos = to;
-    return to;
-}
-
-static void ff_picture( struct ff_source *s, struct bink_picture *picture )
-{
-    int i;
-
-    for (i = 0; i < 3; i++)
-    {
-        picture->plane[i] = s->shown->data[i];
-        picture->stride[i] = s->shown->linesize[i];
-    }
-}
-
-/* A frame FFmpeg refuses keeps the picture before it, under the frame's own
- * number: the frames after it still match RAD's count. */
-static int ff_next( struct bink_source *base, struct bink_picture *picture )
-{
-    struct ff_source *s = (struct ff_source *)base;
-
-    for (;;)
-    {
-        int64_t number;
-        int status = av_read_frame( s->format, s->packet );
-
-        if (status == AVERROR_EOF) return 0;
-        if (status < 0) return -1;
-        if (s->packet->stream_index != s->video)
-        {
-            av_packet_unref( s->packet );
-            continue;
-        }
-        number = s->packet->pts + 1;
-        status = avcodec_send_packet( s->codec, s->packet );
-        av_packet_unref( s->packet );
-        if (status >= 0) status = avcodec_receive_frame( s->codec, s->frame );
-        if (status >= 0)
-        {
-            av_frame_unref( s->shown );
-            av_frame_move_ref( s->shown, s->frame );
-        }
-        else
-        {
-            s->errors++;
-            if (!s->shown->data[0]) return -1;
-        }
-        if (number < 1 || number > INT32_MAX) return -1;
-        ff_picture( s, picture );
-        return (int)number;
-    }
-}
-
-static int ff_rewind( struct bink_source *base )
-{
-    struct ff_source *s = (struct ff_source *)base;
-
-    if (av_seek_frame( s->format, s->video, 0, AVSEEK_FLAG_BACKWARD ) < 0) return -1;
-    avcodec_flush_buffers( s->codec );
-    return 0;
-}
-
-static void ff_destroy( struct bink_source *base )
-{
-    struct ff_source *s = (struct ff_source *)base;
-
-    av_frame_free( &s->frame );
-    av_frame_free( &s->shown );
-    av_packet_free( &s->packet );
-    avcodec_free_context( &s->codec );
-    if (s->format) avformat_close_input( &s->format );
-    if (s->io) av_freep( &s->io->buffer );
-    avio_context_free( &s->io );
-    if (s->file) fclose( s->file );
-    free( s );
-}
-
-struct ff_info
-{
-    unsigned int width, height, frames, tracks;
-    AVRational rate;
-};
-
-static struct bink_source *ff_open( const char *path, const void *data, uint32_t size, struct ff_info *info,
-                                    enum bink_reason *reason )
-{
-    struct ff_source *s = calloc( 1, sizeof(*s) );
-    const AVCodec *decoder;
-    unsigned char *buffer;
-    AVStream *stream;
-    unsigned int i;
-
-    *reason = BINK_REASON_MEMORY;
-    if (!s) return NULL;
-    s->base.next = ff_next;
-    s->base.rewind = ff_rewind;
-    s->base.destroy = ff_destroy;
-    s->video = -1;
-    if (path)
-    {
-        if (!(s->file = fopen( path, "rb" )))
-        {
-            *reason = BINK_REASON_OPEN;
-            goto failed;
-        }
-        setvbuf( s->file, NULL, _IOFBF, 128 * 1024 );
-        if (fseeko( s->file, 0, SEEK_END ) || (s->size = (int64_t)ftello( s->file )) <= 0 ||
-            fseeko( s->file, 0, SEEK_SET ))
-        {
-            *reason = BINK_REASON_OPEN;
-            goto failed;
-        }
-    }
-    else
-    {
-        s->data = data;
-        s->size = size;
-    }
-    if (!(buffer = av_malloc( 64 * 1024 ))) goto failed;
-    if (!(s->io = avio_alloc_context( buffer, 64 * 1024, 0, s, ff_read, NULL, ff_seek )))
-    {
-        av_free( buffer );
-        goto failed;
-    }
-    if (!(s->format = avformat_alloc_context())) goto failed;
-    s->format->pb = s->io;
-    s->format->flags |= AVFMT_FLAG_CUSTOM_IO;
-    if (avformat_open_input( &s->format, NULL, av_find_input_format( "bink" ), NULL ) < 0)
-    {
-        /* avformat_open_input frees the context it fails with. */
-        s->format = NULL;
-        *reason = BINK_REASON_FORMAT;
-        goto failed;
-    }
-    for (i = 0; i < s->format->nb_streams; i++)
-    {
-        if (s->format->streams[i]->codecpar->codec_type == AVMEDIA_TYPE_VIDEO && s->video < 0) s->video = (int)i;
-        else s->format->streams[i]->discard = AVDISCARD_ALL;
-    }
-    *reason = BINK_REASON_FORMAT;
-    if (s->video < 0) goto failed;
-    stream = s->format->streams[s->video];
-    if (stream->codecpar->codec_id != AV_CODEC_ID_BINKVIDEO || stream->duration <= 0 ||
-        stream->duration > INT32_MAX || !(decoder = avcodec_find_decoder( AV_CODEC_ID_BINKVIDEO )))
-        goto failed;
-    /* The video flags open the extradata (libavcodec/bink.c, decode_init). */
-    if (stream->codecpar->extradata_size >= 4 && (stream->codecpar->extradata[2] & 0x10))
-    {
-        *reason = BINK_REASON_ALPHA;
-        goto failed;
-    }
-    *reason = BINK_REASON_MEMORY;
-    if (!(s->codec = avcodec_alloc_context3( decoder ))) goto failed;
-    *reason = BINK_REASON_FORMAT;
-    if (avcodec_parameters_to_context( s->codec, stream->codecpar ) < 0) goto failed;
-    s->codec->thread_count = 1;
-    s->codec->pkt_timebase = stream->time_base;
-    if (avcodec_open2( s->codec, decoder, NULL ) < 0 || s->codec->pix_fmt != AV_PIX_FMT_YUV420P) goto failed;
-    *reason = BINK_REASON_MEMORY;
-    if (!(s->packet = av_packet_alloc()) || !(s->frame = av_frame_alloc()) || !(s->shown = av_frame_alloc()))
-        goto failed;
-    info->width = (unsigned int)stream->codecpar->width;
-    info->height = (unsigned int)stream->codecpar->height;
-    info->frames = (unsigned int)stream->duration;
-    info->tracks = s->format->nb_streams - 1;
-    info->rate = stream->avg_frame_rate;
-    *reason = BINK_REASON_NONE;
-    return &s->base;
-failed:
-    ff_destroy( &s->base );
-    return NULL;
 }
 
 /* ---- The core the decoder runs on ---- */
@@ -338,8 +107,13 @@ struct bink_movie
 {
     struct bink_player player;
     struct bink_core core;
+    const struct bink_decoder *decoder;
     char name[64];
-    struct ff_info info;
+    struct bink_decoder_info info;
+    /* BinkCopyToBuffer: the frame last given, converted from here */
+    uint8_t *copy_planes;
+    struct bink_copy_frame copy;
+    unsigned int copy_frame;
     uint64_t opened, stats_at, frames_given, stats_given;
     uint64_t decode_max_ns;   /* over the movie, for [BINK] bench */
     unsigned int last_frame;
@@ -351,8 +125,17 @@ static struct bink_movie *bink_movies[BINK_PLAYERS];
 
 static const char *const bink_reasons[] =
 {
-    "none", "off", "open", "format", "size", "alpha", "memory", "thread",
+    "none", "off", "open", "format", "size", "alpha", "memory", "thread", "codec",
 };
+
+static const struct bink_decoder *bink_decoder_for( unsigned int codec )
+{
+    switch (codec)
+    {
+    case BINK_CODEC_BINK1: return &bink_decoder_bink1;
+    }
+    return NULL;
+}
 
 static void bink_name( char *out, size_t size, const char *name )
 {
@@ -386,7 +169,7 @@ static NTSTATUS bink_open( void *args )
 {
     struct bink_open_params *params = args;
     const char *path = (const char *)(uintptr_t)params->path;
-    enum bink_reason reason;
+    unsigned int reason;
     struct bink_source *source;
     struct bink_movie *movie;
     char name[64];
@@ -400,8 +183,13 @@ static NTSTATUS bink_open( void *args )
         goto fallback;
     }
     memcpy( movie->name, name, sizeof(name) );
-    if (!(source = ff_open( params->data ? NULL : path, (const void *)(uintptr_t)params->data, params->size,
-                            &movie->info, &reason )))
+    if (!(movie->decoder = bink_decoder_for( params->codec )))
+    {
+        reason = BINK_REASON_CODEC;
+        goto fallback;
+    }
+    if (!(source = movie->decoder->open( params->data ? NULL : path, (const void *)(uintptr_t)params->data,
+                                         params->size, &movie->info, &reason )))
         goto fallback;
     if (params->width && (params->width != movie->info.width || params->height != movie->info.height ||
                           params->frames != movie->info.frames))
@@ -438,9 +226,9 @@ static NTSTATUS bink_open( void *args )
     movie->opened = movie->stats_at = bink_now_ns();
     params->handle = (UINT64)(uintptr_t)movie;
     params->reason = BINK_REASON_NONE;
-    bink_log( "[BINK] open %s %ux%u %.2f frames=%u tracks=%u flags=%#x native=1 core=%d slots=%u",
-              movie->name, movie->info.width, movie->info.height,
-              movie->info.rate.den ? (double)movie->info.rate.num / movie->info.rate.den : 0.0,
+    bink_log( "[BINK] open %s %s %ux%u %.2f frames=%u tracks=%u flags=%#x native=1 core=%d slots=%u",
+              movie->name, movie->decoder->name, movie->info.width, movie->info.height,
+              movie->info.rate_den ? (double)movie->info.rate_num / movie->info.rate_den : 0.0,
               movie->info.frames, movie->info.tracks, (unsigned int)params->flags, movie->core.core, BINK_SLOTS );
     return STATUS_SUCCESS;
 
@@ -469,7 +257,7 @@ static void bink_stats_line( struct bink_movie *movie, int closing )
               st->copies ? st->copy_ns * ms / st->copies : 0.0,
               st->copies ? st->wait_ns * ms / st->copies : 0.0, st->wait_max_ns * ms,
               (unsigned long long)st->late, (unsigned long long)st->missed, (unsigned long long)st->restarts,
-              (unsigned long long)st->skipped, ((struct ff_source *)movie->player.source)->errors,
+              (unsigned long long)st->skipped, movie->decoder->errors( movie->player.source ),
               movie->core.core, movie->core.moves,
               movie->player.failed ? " failed=" : "", movie->player.failed ? movie->player.failure : "" );
     /* Each line covers the time since the one before. */
@@ -477,6 +265,30 @@ static void bink_stats_line( struct bink_movie *movie, int closing )
     bink_unlock( &movie->player.lock );
     movie->stats_given = movie->frames_given;
     movie->stats_at = now;
+}
+
+/* Frame n into out, as the queue gives it, with what goes with each frame
+ * given: the decoder's core, the failure line, the stats line. */
+static int bink_give( struct bink_movie *movie, unsigned int n, const struct bink_plane_out out[3],
+                      unsigned int *delivered )
+{
+    int result;
+
+    *delivered = 0;
+#ifdef __SWITCH__
+    bink_follow_caller( &movie->player );
+#endif
+    result = bink_player_frame( &movie->player, n, out, delivered );
+    if (result == BINK_FRAME) movie->frames_given++;
+    movie->last_frame = n;
+    if (result == BINK_FAILED && !movie->failure_said)
+    {
+        movie->failure_said = 1;
+        bink_log( "[BINK] fallback %s reason=%s at frame %u: the decoder gave up; the picture stays",
+                  movie->name, movie->player.failure ? movie->player.failure : "?", n );
+    }
+    if (bink_now_ns() - movie->stats_at >= BINK_STATS_NS) bink_stats_line( movie, 0 );
+    return result;
 }
 
 static NTSTATUS bink_frame( void *args )
@@ -503,23 +315,61 @@ static NTSTATUS bink_frame( void *args )
         out[i].width = plane->width;
         out[i].height = plane->height;
     }
-#ifdef __SWITCH__
-    bink_follow_caller( &movie->player );
-#endif
-    params->result = bink_player_frame( &movie->player, params->frame, out, &delivered );
-    if (params->result == BINK_FRAME)
+    params->result = bink_give( movie, params->frame, out, &delivered );
+    params->delivered = delivered;
+    return STATUS_SUCCESS;
+}
+
+/* BinkCopyToBuffer(Rect): the frame into planes of the movie's own, then
+ * converted into the game's buffer; with none newer there in time, the one
+ * before again, as the game's buffer may hold nothing of it (a texture
+ * locked with DISCARD). */
+static NTSTATUS bink_copy_call( void *args )
+{
+    struct bink_copy_params *params = args;
+    struct bink_movie *movie = bink_find( params->handle );
+    struct bink_plane_out out[3];
+    unsigned int i, delivered, w, h, cw, ch;
+
+    params->delivered = 0;
+    if (!movie)
     {
-        params->delivered = delivered;
-        movie->frames_given++;
+        params->result = BINK_FAILED;
+        return STATUS_INVALID_HANDLE;
     }
-    movie->last_frame = params->frame;
-    if (params->result == BINK_FAILED && !movie->failure_said)
+    w = movie->info.width;
+    h = movie->info.height;
+    cw = (w + 1) / 2;
+    ch = (h + 1) / 2;
+    if (!movie->copy_planes)
     {
-        movie->failure_said = 1;
-        bink_log( "[BINK] fallback %s reason=%s at frame %u: the decoder gave up; the picture stays",
-                  movie->name, movie->player.failure ? movie->player.failure : "?", params->frame );
+        if (!(movie->copy_planes = malloc( (size_t)w * h + 2 * (size_t)cw * ch )))
+        {
+            params->result = BINK_FAILED;
+            return STATUS_SUCCESS;
+        }
+        movie->copy.plane[0] = movie->copy_planes;
+        movie->copy.plane[1] = movie->copy_planes + (size_t)w * h;
+        movie->copy.plane[2] = movie->copy_planes + (size_t)w * h + (size_t)cw * ch;
+        movie->copy.stride[0] = w;
+        movie->copy.stride[1] = movie->copy.stride[2] = cw;
+        movie->copy.width = w;
+        movie->copy.height = h;
     }
-    if (bink_now_ns() - movie->stats_at >= BINK_STATS_NS) bink_stats_line( movie, 0 );
+    for (i = 0; i < 3; i++)
+    {
+        out[i].data = (uint8_t *)movie->copy.plane[i];
+        out[i].pitch = (unsigned int)movie->copy.stride[i];
+        out[i].width = i ? cw : w;
+        out[i].height = i ? ch : h;
+    }
+    params->result = bink_give( movie, params->frame, out, &delivered );
+    if (params->result == BINK_FRAME) movie->copy_frame = delivered;
+    params->delivered = delivered;
+    if (movie->copy_frame && bink_copy( &movie->copy, params->src_x, params->src_y, params->src_w, params->src_h,
+                                        (uint8_t *)(uintptr_t)params->dest, params->pitch, params->dest_height,
+                                        params->dest_x, params->dest_y, params->flags ))
+        params->result = BINK_FAILED;
     return STATUS_SUCCESS;
 }
 
@@ -541,6 +391,7 @@ static NTSTATUS bink_close( void *args )
     if (!movie) return STATUS_INVALID_HANDLE;
     bink_stats_line( movie, 1 );
     bink_player_stop( &movie->player );
+    free( movie->copy_planes );
     seconds = (bink_now_ns() - movie->opened) * 1e-9;
     bink_log( "[BINK] bench %s %ux%u frames_given=%llu in %.1fs dec_max=%.1fms core=%d moves=%u",
               movie->name, movie->info.width, movie->info.height, (unsigned long long)movie->frames_given,
@@ -570,6 +421,7 @@ const unixlib_entry_t wine_nx_bink_unix_funcs[] =
     bink_frame,
     bink_close,
     bink_note,
+    bink_copy_call,
 };
 
 C_ASSERT( sizeof(wine_nx_bink_unix_funcs) / sizeof(wine_nx_bink_unix_funcs[0]) == bink_call_count );

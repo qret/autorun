@@ -175,6 +175,7 @@ int main( int argc, char **argv )
         open.width = header[20] | header[21] << 8;
         open.height = header[24] | header[25] << 8;
         open.flags = 0x204400;
+        open.codec = BINK_CODEC_BINK1;
         wine_nx_bink_unix_funcs[bink_call_open]( &open );
         if (!open.handle) FAIL( "not opened, reason %u", open.reason );
         frames = open.frames;
@@ -211,6 +212,54 @@ int main( int argc, char **argv )
             get( path, open.handle, &b, walk[i], frames );
             frame_md5( &b, hash );
             if (strcmp( hash, hashes[walk[i]] )) FAIL( "walk step %u: frame %u differs", i, walk[i] );
+        }
+        /* BinkCopyToBuffer's YV12 is the frame itself, in RAD's layout
+         * (bink_copy.h): the same hash, and the rest of the buffer untouched. */
+        if (!(open.width & 1) && !(open.height & 1))
+        {
+            unsigned int w = open.width, h = open.height, steps[3] = { 1, frames / 2 ? frames / 2 : 1, 2 }, k;
+            size_t size = (size_t)w * h * 3 / 2;
+            uint8_t *yv12 = malloc( size + 64 );
+
+            for (k = 0; k < 3; k++)
+            {
+                struct bink_copy_params c;
+                struct AVMD5 *md5 = av_md5_alloc();
+                uint8_t digest[16];
+                unsigned int tries;
+
+                memset( yv12, 0x3c, size + 64 );
+                for (tries = 0; tries < 100000; tries++)
+                {
+                    memset( &c, 0, sizeof(c) );
+                    c.handle = open.handle;
+                    c.dest = (UINT64)(uintptr_t)yv12;
+                    c.pitch = w;
+                    c.dest_height = h;
+                    c.src_w = w;
+                    c.src_h = h;
+                    c.flags = 0x8000000f;
+                    c.frame = steps[k];
+                    if (wine_nx_bink_unix_funcs[bink_call_copy]( &c ) || c.result < 0) FAIL( "copy refused" );
+                    if (c.result == 1 && c.delivered == steps[k]) break;
+                }
+                av_md5_init( md5 );
+                av_md5_update( md5, yv12, w * h );
+                av_md5_update( md5, yv12 + (size_t)w * h + (size_t)(w / 2) * (h / 2), (w / 2) * (h / 2) );
+                av_md5_update( md5, yv12 + (size_t)w * h, (w / 2) * (h / 2) );
+                av_md5_final( md5, digest );
+                av_free( md5 );
+                for (i = 0; i < 16; i++) sprintf( hash + 2 * i, "%02x", digest[i] );
+                if (strcmp( hash, hashes[steps[k]] )) FAIL( "YV12 copy of frame %u differs", steps[k] );
+                for (i = 0; i < 64; i++) if (yv12[size + i] != 0x3c) FAIL( "YV12 copy past the buffer" );
+                /* a copy of a kind RAD keeps: refused, nothing written */
+                c.flags = 0x10000003;
+                c.dest_height = 1;
+                memset( yv12, 0x3c, 16 );
+                wine_nx_bink_unix_funcs[bink_call_copy]( &c );
+                if (c.result >= 0 || yv12[0] != 0x3c) FAIL( "a scaled copy was taken" );
+            }
+            free( yv12 );
         }
         close.handle = open.handle;
         if (wine_nx_bink_unix_funcs[bink_call_close]( &close )) FAIL( "close refused" );

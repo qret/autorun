@@ -1,0 +1,5 @@
+MODULE    = binkw64.dll
+PARENTSRC = ../binkw32
+
+SOURCES = \
+	main.c

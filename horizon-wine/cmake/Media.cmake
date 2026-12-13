@@ -47,10 +47,10 @@ target_include_directories(wine-media-unix PRIVATE ${WINE_SWITCH_WIN32U_INCLUDES
     "${media_install}/include")
 target_compile_options(wine-media-unix PRIVATE -std=gnu11 -Werror=implicit-function-declaration)
 target_sources(wine-nx-runtime PRIVATE $<TARGET_OBJECTS:wine-media-unix>)
-# The fork's Bink player (dlls/binkw32): FFmpeg's Bink video decoder and
-# demuxer, in the same static, LGPL 2.1+ libraries as the rest.
-target_sources(wine-nx-runtime PRIVATE source/bink_unix.c)
-set_source_files_properties(source/bink_unix.c PROPERTIES COMPILE_DEFINITIONS WINE_UNIX_LIB)
+# The fork's Bink player (dlls/binkw32, dlls/binkw64): FFmpeg's Bink video
+# decoder and demuxer, in the same static, LGPL 2.1+ libraries as the rest.
+target_sources(wine-nx-runtime PRIVATE source/bink_unix.c source/bink_ffmpeg.c)
+set_source_files_properties(source/bink_unix.c source/bink_ffmpeg.c PROPERTIES COMPILE_DEFINITIONS WINE_UNIX_LIB)
 add_dependencies(wine-nx-runtime wine-media)
 target_include_directories(wine-nx-runtime PRIVATE "${media_install}/include")
 target_link_libraries(wine-nx-runtime PRIVATE "${media_install}/lib/libavformat.a"

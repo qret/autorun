@@ -991,6 +991,7 @@ extern const unixlib_entry_t wine_nx_winebox64ec_unix_funcs[];
 #ifdef WINE_NX_FEX
 extern const unixlib_entry_t wine_nx_fex_unix_funcs[];
 #endif
+extern const unixlib_entry_t wine_nx_bink_unix_funcs[];
 
 static const struct
 {
@@ -1029,6 +1030,8 @@ static const struct
     { "xinput1_4.dll", wine_nx_xinput_unix_funcs },
     { "dinput.dll", wine_nx_xinput_unix_funcs },
     { "dinput8.dll", wine_nx_xinput_unix_funcs },
+    /* the fork's Bink player for 64-bit games (dlls/binkw64, source/bink_unix.c) */
+    { "binkw64.dll", wine_nx_bink_unix_funcs },
 #ifdef WINE_NX_MESA_SWITCH
     { "winevulkan.dll", wine_nx_winevulkan_unix_funcs },
 #endif
@@ -1051,7 +1054,6 @@ extern const unixlib_entry_t wine_nx_secur32_wow64_unix_funcs[];
 extern const unsigned int wine_nx_secur32_wow64_unix_count;
 extern const unixlib_entry_t wine_nx_xinput_wow64_unix_funcs[];
 extern const unsigned int wine_nx_xinput_wow64_unix_count;
-extern const unixlib_entry_t wine_nx_bink_unix_funcs[];
 extern const unsigned int wine_nx_bink_unix_count;
 #ifdef WINE_NX_MESA_SWITCH
 extern const unixlib_entry_t wine_nx_winevulkan_wow64_unix_funcs[];

@@ -914,8 +914,8 @@ static const char *runtime_screen_fit_from = "default";
  * (runtime_profile_dxvk). */
 static int runtime_game_fix;
 /* bink-player=0 in the game's settings, or no-bink-player.txt in its folder:
- * the game's own binkw32.dll decodes its movies on the thread that shows
- * them, as before, in place of the fork's player (bink_setup.h,
+ * the game's own binkw32.dll or binkw64.dll decodes its movies on the thread
+ * that shows them, as before, in place of the fork's player (bink_setup.h,
  * runtime_bink_prepare). On by default. */
 static int runtime_bink_player = 1;
 static const char *runtime_bink_player_from = "default";
@@ -3806,63 +3806,77 @@ static int runtime_fork_dll_index( const char *path )
     return -1;
 }
 
-/* The fork's Bink player for a 32-bit game with the binkw32.dll it was made
- * for (bink_setup.h), after the fork's modules are listed and before Wine
+/* The fork's Bink player for a game with RAD's binkw32.dll (32-bit) or
+ * binkw64.dll (64-bit) beside it, of a version the player was checked
+ * against (bink_setup.h), after the fork's modules are listed and before Wine
  * reads WINEDLLOVERRIDES (loadorder.c, init_load_order, at its first module).
  * RAD's DLL goes on doing the file, the sound and the clock from a copy
- * beside the launcher's settings, written once, and the fork's binkw32.dll
- * takes the game's file's place and the pictures off its render thread
+ * beside the launcher's settings, written when it differs, and the fork's
+ * DLL takes the game's file's place and the pictures off its render thread
  * (dlls/binkw32/main.c, source/bink_unix.c). */
 static void runtime_bink_prepare( const char *target, USHORT machine )
 {
     static const char folder[] = WINE_USER_DIR "/AppData/Local/Autorun";
-    static const char copy_path[] = WINE_USER_DIR "/AppData/Local/Autorun/" BINK_SETUP_RAD_NAME;
+    const struct bink_setup_arch *arch;
     const char *slash = strrchr( target, '/' );
-    char rad[520], marker[520], sha256[65] = "", overrides[1024];
-    unsigned char digest[32], *data = NULL, *old = NULL;
+    char rad[520], marker[520], copy_path[sizeof(folder) + 32], overrides[1024];
+    unsigned char *data = NULL, *old = NULL;
     size_t size = 0, old_size = 0;
+    struct bink_setup_pe pe;
     enum bink_setup setup;
+    int length, parsed = 0;
     struct stat st;
     FILE *file;
-    int length;
 
-    if (!slash || machine != IMAGE_FILE_MACHINE_I386) return;
-    length = snprintf( rad, sizeof(rad), "%.*sbinkw32.dll", (int)(slash + 1 - target), target );
+    if (!slash) return;
+    if (machine == IMAGE_FILE_MACHINE_I386) arch = &bink_setup_archs[0];
+    else if (machine == IMAGE_FILE_MACHINE_AMD64) arch = &bink_setup_archs[1];
+    else return;
+    length = snprintf( rad, sizeof(rad), "%.*s%s", (int)(slash + 1 - target), target, arch->dll );
     if (length <= 0 || (size_t)length >= sizeof(rad) || stat( rad, &st ) || !S_ISREG( st.st_mode )) return;
+    snprintf( copy_path, sizeof(copy_path), "%s/%s", folder, arch->rad );
     length = snprintf( marker, sizeof(marker), "%.*sno-bink-player.txt", (int)(slash + 1 - target), target );
     if (length > 0 && (size_t)length < sizeof(marker) && !access( marker, F_OK ))
     {
         runtime_bink_player = 0;
         runtime_bink_player_from = "no-bink-player.txt";
     }
+    memset( &pe, 0, sizeof(pe) );
     if (runtime_bink_player && st.st_size > 0 && st.st_size <= BINK_SETUP_MAX_SIZE &&
         (data = malloc( st.st_size )) && (file = fopen( rad, "rb" )))
     {
         size = fread( data, 1, st.st_size, file );
         fclose( file );
-        if (size == (size_t)st.st_size)
-        {
-            sha256CalculateHash( digest, data, size );
-            bink_setup_hex( digest, sha256 );
-        }
+        if (size == (size_t)st.st_size) parsed = bink_setup_parse( data, size, arch->bits, &pe );
     }
-    setup = bink_setup_decide( 1, 1, runtime_bink_player, runtime_fork_dll_index( BINK_SETUP_MODULE ) >= 0,
-                               sha256[0] ? sha256 : NULL );
+    setup = bink_setup_decide( arch, 1, runtime_bink_player, runtime_fork_dll_index( arch->module ) >= 0,
+                               parsed, &pe );
     switch (setup)
     {
     case BINK_SETUP_NONE:
         break;
     case BINK_SETUP_OFF:
-        log_line( "[BINK] player=off (%s): the game's binkw32.dll decodes its movies", runtime_bink_player_from );
+        log_line( "[BINK] player=off (%s): the game's %s decodes its movies", runtime_bink_player_from, arch->dll );
         break;
     case BINK_SETUP_NO_MODULE:
-        log_line( "[BINK] player=off: the fork's " BINK_SETUP_MODULE " is not ready ([FORKDLL] says why); "
-                  "the game's binkw32.dll decodes its movies" );
+        log_line( "[BINK] player=off: the fork's %s is not ready ([FORKDLL] says why); the game's %s decodes "
+                  "its movies", arch->module, arch->dll );
+        break;
+    case BINK_SETUP_FILE:
+        log_line( "[BINK] fallback reason=file: the game's %s (%lld bytes, machine %#x) is not a %u-bit DLL "
+                  "this reads; it decodes its movies", arch->dll, (long long)st.st_size, pe.machine, arch->bits );
+        break;
+    case BINK_SETUP_EXPORTS:
+        log_line( "[BINK] fallback reason=exports: the game's %s (%u.%u.%u.%u) has %u exports, %u not ours "
+                  "(first %s); it decodes its movies", arch->dll, pe.file_ms >> 16, pe.file_ms & 0xffff,
+                  pe.file_ls >> 16, pe.file_ls & 0xffff, pe.exports, pe.unknown,
+                  pe.first_unknown[0] ? pe.first_unknown : "-" );
         break;
     case BINK_SETUP_VERSION:
-        log_line( "[BINK] fallback reason=rad-version: the game's binkw32.dll (%lld bytes, sha256 %.16s) is not "
-                  "the one the player was made for; it decodes its movies", (long long)st.st_size,
-                  sha256[0] ? sha256 : "unread" );
+        log_line( "[BINK] fallback reason=version %u.%u.%u.%u: the game's %s (%lld bytes, %u-bit) is not a "
+                  "version the player was checked against (bink_versions.h); it decodes its movies",
+                  pe.file_ms >> 16, pe.file_ms & 0xffff, pe.file_ls >> 16, pe.file_ls & 0xffff, arch->dll,
+                  (long long)st.st_size, arch->bits );
         break;
     case BINK_SETUP_ON:
         /* RAD's copy, unless the one there is the same file. */
@@ -3894,21 +3908,23 @@ static void runtime_bink_prepare( const char *target, USHORT machine )
             }
             if (!written)
             {
-                log_line( "[BINK] player=off: RAD's DLL could not be copied to %s; the game's binkw32.dll decodes "
-                          "its movies", copy_path );
+                log_line( "[BINK] player=off: RAD's DLL could not be copied to %s; the game's %s decodes "
+                          "its movies", copy_path, arch->dll );
                 break;
             }
             log_line( "[BINK] RAD's DLL copied to %s (%zu bytes)", copy_path, size );
         }
-        if (!bink_setup_overrides( overrides, sizeof(overrides), getenv( "WINEDLLOVERRIDES" ) ))
+        if (!bink_setup_overrides( overrides, sizeof(overrides), getenv( "WINEDLLOVERRIDES" ), arch->base ))
         {
-            log_line( "[BINK] player=off: WINEDLLOVERRIDES names binkw32 already (%s)", getenv( "WINEDLLOVERRIDES" ) );
+            log_line( "[BINK] player=off: WINEDLLOVERRIDES names %s already (%s)", arch->base,
+                      getenv( "WINEDLLOVERRIDES" ) );
             break;
         }
         setenv( "WINEDLLOVERRIDES", overrides, 1 );
-        log_line( "[BINK] player=on (%s): binkw32.dll is the fork's (" BINK_SETUP_MODULE "), RAD's keeps the "
-                  "file, the sound and the clock; bink-player=0 or no-bink-player.txt turns it off",
-                  runtime_bink_player_from );
+        log_line( "[BINK] player=on (%s): %s %u.%u.%u.%u is the fork's (%s), RAD's keeps the file, the sound "
+                  "and the clock; bink-player=0 or no-bink-player.txt turns it off", runtime_bink_player_from,
+                  arch->dll, pe.file_ms >> 16, pe.file_ms & 0xffff, pe.file_ls >> 16, pe.file_ls & 0xffff,
+                  arch->module );
         break;
     }
     free( old );

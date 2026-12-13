@@ -55,7 +55,7 @@ bink = (root / 'horizon-wine/source/bink_unix.c').read_text()
 assert 'C_ASSERT( sizeof(wine_nx_bink_unix_funcs) / sizeof(wine_nx_bink_unix_funcs[0]) == bink_call_count );' in bink
 assert 'const unsigned int wine_nx_bink_unix_count = sizeof(wine_nx_bink_unix_funcs) / ' \
        'sizeof(wine_nx_bink_unix_funcs[0]);' in bink
-assert enum_count('dlls/binkw32/unixlib.h', 'bink_call', 'bink_call_count') == 4
+assert enum_count('dlls/binkw32/unixlib.h', 'bink_call', 'bink_call_count') == 5
 xinput = (root / 'horizon-wine/source/xinput_unix.c').read_text()
 for table in ('wine_nx_xinput_unix_funcs', 'wine_nx_xinput_wow64_unix_funcs'):
     assert f'C_ASSERT( ARRAY_SIZE({table}) == nx_xinput_funcs_count );' in xinput, \

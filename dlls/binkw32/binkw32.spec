@@ -1,7 +1,6 @@
 # RAD's binkw32.dll 1.99r (2011), as DmC ships it: its 77 exports, by the same
-# ordinals. Most go straight on to RAD's DLL (main.c, the thunks); the ones a
-# movie's pictures pass through are ours.
-
+# ordinals (bink_exports.h). Most go straight on to RAD's DLL (main.c, the
+# thunks); the ones a movie's pictures pass through are ours.
 1 stdcall -norelay _BinkBufferBlit@12(long long long) thunk_BinkBufferBlit
 2 stdcall -norelay _BinkBufferCheckWinPos@12(long long long) thunk_BinkBufferCheckWinPos
 3 stdcall -norelay _BinkBufferClear@8(long long) thunk_BinkBufferClear
@@ -21,8 +20,8 @@
 17 stdcall -norelay _BinkCloseTrack@4(long) thunk_BinkCloseTrack
 18 stdcall -norelay _BinkControlBackgroundIO@8(long long) thunk_BinkControlBackgroundIO
 19 stdcall -norelay _BinkControlPlatformFeatures@8(long long) thunk_BinkControlPlatformFeatures
-20 stdcall -norelay _BinkCopyToBuffer@28(long long long long long long long) thunk_BinkCopyToBuffer
-21 stdcall -norelay _BinkCopyToBufferRect@44(long long long long long long long long long long long) thunk_BinkCopyToBufferRect
+20 stdcall -norelay _BinkCopyToBuffer@28(ptr ptr long long long long long) hybrid_BinkCopyToBuffer
+21 stdcall -norelay _BinkCopyToBufferRect@44(ptr ptr long long long long long long long long long) hybrid_BinkCopyToBufferRect
 22 stdcall -norelay _BinkDDSurfaceType@4(long) thunk_BinkDDSurfaceType
 23 stdcall -norelay _BinkDX8SurfaceType@4(long) thunk_BinkDX8SurfaceType
 24 stdcall -norelay _BinkDX9SurfaceType@4(long) thunk_BinkDX9SurfaceType
