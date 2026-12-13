@@ -2387,6 +2387,8 @@ esac
 dnl *** Check for modules to disable by default
 
 enable_winebox64=${enable_winebox64:-no}
+dnl binkw32: the Autorun fork's Bink player, for 32-bit games only
+enable_binkw32=${enable_binkw32:-i386}
 enable_winebox64ec=${enable_winebox64ec:-no}
 
 enable_vcruntime140_1=${enable_vcruntime140_1:-x86_64,arm64ec,aarch64}
@@ -2535,6 +2537,7 @@ WINE_CONFIG_MAKEFILE(dlls/avrt)
 WINE_CONFIG_MAKEFILE(dlls/bcp47langs)
 WINE_CONFIG_MAKEFILE(dlls/bcp47langs/tests)
 WINE_CONFIG_MAKEFILE(dlls/bcrypt)
+WINE_CONFIG_MAKEFILE(dlls/binkw32)
 WINE_CONFIG_MAKEFILE(dlls/bcrypt/tests)
 WINE_CONFIG_MAKEFILE(dlls/bcryptprimitives)
 WINE_CONFIG_MAKEFILE(dlls/bluetoothapis)

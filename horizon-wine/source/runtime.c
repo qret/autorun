@@ -31,6 +31,7 @@ void wine_nx_runtime_trace( const char *msg );
 #include "horizon_runtime_paths.h"
 #include "horizon_cdrom.h"
 #include "horizon_fork_dlls.h"
+#include "bink_setup.h"
 #include "launcher.h"
 #include "low_window.h"
 #include "autorun_install.h"
@@ -912,6 +913,12 @@ static const char *runtime_screen_fit_from = "default";
  * also leaves out a game profile's DXVK and its dxvk.conf lines
  * (runtime_profile_dxvk). */
 static int runtime_game_fix;
+/* bink-player=0 in the game's settings, or no-bink-player.txt in its folder:
+ * the game's own binkw32.dll decodes its movies on the thread that shows
+ * them, as before, in place of the fork's player (bink_setup.h,
+ * runtime_bink_prepare). On by default. */
+static int runtime_bink_player = 1;
+static const char *runtime_bink_player_from = "default";
 /* NVK's command buffers and upload streams CPU-cached (nvk-cached-commands in
  * the program's settings, on unless turned off): mesa-switch reads
  * NVK_SWITCH_CPU_WRITE_MEM_UNCACHED each time a Vulkan device is made
@@ -3797,6 +3804,105 @@ static int runtime_fork_dll_index( const char *path )
     for (i = 0; i < horizon_fork_dlls.count; i++)
         if (!strcmp( horizon_fork_dlls.dlls[i].path, path )) return i;
     return -1;
+}
+
+/* The fork's Bink player for a 32-bit game with the binkw32.dll it was made
+ * for (bink_setup.h), after the fork's modules are listed and before Wine
+ * reads WINEDLLOVERRIDES (loadorder.c, init_load_order, at its first module).
+ * RAD's DLL goes on doing the file, the sound and the clock from a copy
+ * beside the launcher's settings, written once, and the fork's binkw32.dll
+ * takes the game's file's place and the pictures off its render thread
+ * (dlls/binkw32/main.c, source/bink_unix.c). */
+static void runtime_bink_prepare( const char *target, USHORT machine )
+{
+    static const char folder[] = WINE_USER_DIR "/AppData/Local/Autorun";
+    static const char copy_path[] = WINE_USER_DIR "/AppData/Local/Autorun/" BINK_SETUP_RAD_NAME;
+    const char *slash = strrchr( target, '/' );
+    char rad[520], marker[520], sha256[65] = "", overrides[1024];
+    unsigned char digest[32], *data = NULL, *old = NULL;
+    size_t size = 0, old_size = 0;
+    enum bink_setup setup;
+    struct stat st;
+    FILE *file;
+    int length;
+
+    if (!slash || machine != IMAGE_FILE_MACHINE_I386) return;
+    length = snprintf( rad, sizeof(rad), "%.*sbinkw32.dll", (int)(slash + 1 - target), target );
+    if (length <= 0 || (size_t)length >= sizeof(rad) || stat( rad, &st ) || !S_ISREG( st.st_mode )) return;
+    length = snprintf( marker, sizeof(marker), "%.*sno-bink-player.txt", (int)(slash + 1 - target), target );
+    if (length > 0 && (size_t)length < sizeof(marker) && !access( marker, F_OK ))
+    {
+        runtime_bink_player = 0;
+        runtime_bink_player_from = "no-bink-player.txt";
+    }
+    if (runtime_bink_player && st.st_size > 0 && st.st_size <= BINK_SETUP_MAX_SIZE &&
+        (data = malloc( st.st_size )) && (file = fopen( rad, "rb" )))
+    {
+        size = fread( data, 1, st.st_size, file );
+        fclose( file );
+        if (size == (size_t)st.st_size)
+        {
+            sha256CalculateHash( digest, data, size );
+            bink_setup_hex( digest, sha256 );
+        }
+    }
+    setup = bink_setup_decide( 1, 1, runtime_bink_player, runtime_fork_dll_index( BINK_SETUP_MODULE ) >= 0,
+                               sha256[0] ? sha256 : NULL );
+    switch (setup)
+    {
+    case BINK_SETUP_NONE:
+        break;
+    case BINK_SETUP_OFF:
+        log_line( "[BINK] player=off (%s): the game's binkw32.dll decodes its movies", runtime_bink_player_from );
+        break;
+    case BINK_SETUP_NO_MODULE:
+        log_line( "[BINK] player=off: the fork's " BINK_SETUP_MODULE " is not ready ([FORKDLL] says why); "
+                  "the game's binkw32.dll decodes its movies" );
+        break;
+    case BINK_SETUP_VERSION:
+        log_line( "[BINK] fallback reason=rad-version: the game's binkw32.dll (%lld bytes, sha256 %.16s) is not "
+                  "the one the player was made for; it decodes its movies", (long long)st.st_size,
+                  sha256[0] ? sha256 : "unread" );
+        break;
+    case BINK_SETUP_ON:
+        /* RAD's copy, unless the one there is the same file. */
+        if (!stat( copy_path, &st ) && (size_t)st.st_size == size && (old = malloc( size )) &&
+            (file = fopen( copy_path, "rb" )))
+        {
+            old_size = fread( old, 1, size, file );
+            fclose( file );
+        }
+        if (old_size != size || memcmp( old, data, size ))
+        {
+            char temp[sizeof(copy_path) + 8];
+
+            mkdir( WINE_USER_DIR "/AppData", 0777 );
+            mkdir( WINE_USER_DIR "/AppData/Local", 0777 );
+            mkdir( folder, 0777 );
+            snprintf( temp, sizeof(temp), "%s.part", copy_path );
+            if (!(file = fopen( temp, "wb" )) || fwrite( data, 1, size, file ) != size || fclose( file ) ||
+                (remove( copy_path ), rename( temp, copy_path )))
+            {
+                if (file) remove( temp );
+                log_line( "[BINK] player=off: RAD's DLL could not be copied to %s; the game's binkw32.dll decodes "
+                          "its movies", copy_path );
+                break;
+            }
+            log_line( "[BINK] RAD's DLL copied to %s (%zu bytes)", copy_path, size );
+        }
+        if (!bink_setup_overrides( overrides, sizeof(overrides), getenv( "WINEDLLOVERRIDES" ) ))
+        {
+            log_line( "[BINK] player=off: WINEDLLOVERRIDES names binkw32 already (%s)", getenv( "WINEDLLOVERRIDES" ) );
+            break;
+        }
+        setenv( "WINEDLLOVERRIDES", overrides, 1 );
+        log_line( "[BINK] player=on (%s): binkw32.dll is the fork's (" BINK_SETUP_MODULE "), RAD's keeps the "
+                  "file, the sound and the clock; bink-player=0 or no-bink-player.txt turns it off",
+                  runtime_bink_player_from );
+        break;
+    }
+    free( old );
+    free( data );
 }
 
 /* Whether the fork's module path opened from fork-dlls (file.c). */
@@ -7164,6 +7270,15 @@ int main( int argc, char **argv )
                 if (launcher_kv_get( &kv, "game-fix", fix, sizeof(fix) ))
                     runtime_game_fix = strcmp( fix, "0" ) && strcasecmp( fix, "off" );
             }
+            {
+                char bink[8];
+
+                if (launcher_kv_get( &kv, "bink-player", bink, sizeof(bink) ))
+                {
+                    runtime_bink_player = bink_setup_setting( bink );
+                    runtime_bink_player_from = "bink-player in the game's settings";
+                }
+            }
             if (settings.verbose >= 0) wine_nx_runtime_verbose = settings.verbose;
             if (settings.profile >= 0) runtime_profile = settings.profile;
             if (settings.framebuffer >= 0) wine_nx_compositor_mode = !settings.framebuffer;
@@ -7667,6 +7782,7 @@ int main( int argc, char **argv )
                          runtime_fex ? "FEX-2609" : "Box64" );
     runtime_fork_dlls_prepare( runtime_fork_dlls && runtime_fork_game, runtime_fex_window || runtime_fex_fork,
                                target_machine );
+    runtime_bink_prepare( target, target_machine );
     /* fork-ntdll.txt, and the fork's ntdll.dll is not going to run the game:
      * the lines above say why (no list, off for it, another build, size). */
     if (runtime_fork_ntdll && runtime_fork_dll_index( "system32/ntdll.dll" ) < 0)

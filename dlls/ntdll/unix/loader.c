@@ -1308,6 +1308,26 @@ static NTSTATUS find_builtin_dll( UNICODE_STRING *nt_name, ANSI_STRING *exp_name
     status = open_builtin_pe_file( ptr, &attr, module, size_ptr, image_info, limit_low, limit_high,
                                    load_machine, prefer_native, offset );
     if (status != STATUS_DLL_NOT_FOUND) goto done;
+    {
+        /* A module of the fork's own the DLL repository has none of, such as
+         * binkw32.dll, the fork's Bink player (dlls/binkw32), which a game's
+         * own binkw32.dll loads as through WINEDLLOVERRIDES (runtime.c,
+         * runtime_bink_prepare): from fork-dlls, where the fork keeps it
+         * (horizon_fork_dlls.h). A module the DLL repository has is found
+         * above, as before. */
+        extern struct horizon_fork_dlls horizon_fork_dlls;
+        int index = horizon_fork_dlls_find( &horizon_fork_dlls, WINE_NX_RUNTIME_WINDOWS, ptr );
+        char *fork;
+
+        if (index >= 0 && asprintf( &fork, "%s/%s/%s", WINE_NX_SHARED_ROOT, HORIZON_FORK_DLLS_FOLDER,
+                                    horizon_fork_dlls.dlls[index].path ) > 0)
+        {
+            status = open_builtin_pe_file( fork, &attr, module, size_ptr, image_info, limit_low, limit_high,
+                                           load_machine, prefer_native, offset );
+            free( fork );
+            if (status != STATUS_DLL_NOT_FOUND) goto done;
+        }
+    }
 #endif
 
     if (build_dir)

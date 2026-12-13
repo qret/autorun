@@ -1051,6 +1051,8 @@ extern const unixlib_entry_t wine_nx_secur32_wow64_unix_funcs[];
 extern const unsigned int wine_nx_secur32_wow64_unix_count;
 extern const unixlib_entry_t wine_nx_xinput_wow64_unix_funcs[];
 extern const unsigned int wine_nx_xinput_wow64_unix_count;
+extern const unixlib_entry_t wine_nx_bink_unix_funcs[];
+extern const unsigned int wine_nx_bink_unix_count;
 #ifdef WINE_NX_MESA_SWITCH
 extern const unixlib_entry_t wine_nx_winevulkan_wow64_unix_funcs[];
 extern const unsigned int wine_nx_winevulkan_wow64_unix_count;
@@ -1079,6 +1081,8 @@ static const struct
     { "xinput1_4.dll", wine_nx_xinput_wow64_unix_funcs, &wine_nx_xinput_wow64_unix_count },
     { "dinput.dll", wine_nx_xinput_wow64_unix_funcs, &wine_nx_xinput_wow64_unix_count },
     { "dinput8.dll", wine_nx_xinput_wow64_unix_funcs, &wine_nx_xinput_wow64_unix_count },
+    /* the fork's Bink player for 32-bit games (dlls/binkw32, source/bink_unix.c) */
+    { "binkw32.dll", wine_nx_bink_unix_funcs, &wine_nx_bink_unix_count },
 #ifdef WINE_NX_MESA_SWITCH
     /* runtimes linked with mesa-switch: Vulkan through its NVK */
     { "winevulkan.dll", wine_nx_winevulkan_wow64_unix_funcs, &wine_nx_winevulkan_wow64_unix_count },

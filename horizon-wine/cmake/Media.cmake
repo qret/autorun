@@ -23,8 +23,8 @@ ExternalProject_Add(wine-media
         --enable-pthreads --disable-w32threads --disable-os2threads
         --disable-shared --enable-static --enable-avformat --enable-avcodec
         --enable-avutil --enable-swresample --enable-swscale
-        --enable-decoder=h264,aac,wmav1,wmav2,wmapro,wmalossless
-        --enable-demuxer=mov --enable-parser=h264,aac --enable-bsf=h264_mp4toannexb
+        --enable-decoder=h264,aac,wmav1,wmav2,wmapro,wmalossless,bink
+        --enable-demuxer=mov,bink --enable-parser=h264,aac --enable-bsf=h264_mp4toannexb
         "--extra-cflags=-O2 -march=armv8-a+crc+crypto -mtune=cortex-a57 -mtp=soft -fPIE -ffixed-x18 -ffunction-sections -fdata-sections -D__SWITCH__ -I${LIBNX}/include"
         "--extra-ldflags=-march=armv8-a+crc+crypto -mtp=soft -fPIE -specs=${LIBNX}/switch.specs -L${LIBNX}/lib"
         "--extra-libs=-lnx -lm"
@@ -47,6 +47,10 @@ target_include_directories(wine-media-unix PRIVATE ${WINE_SWITCH_WIN32U_INCLUDES
     "${media_install}/include")
 target_compile_options(wine-media-unix PRIVATE -std=gnu11 -Werror=implicit-function-declaration)
 target_sources(wine-nx-runtime PRIVATE $<TARGET_OBJECTS:wine-media-unix>)
+# The fork's Bink player (dlls/binkw32): FFmpeg's Bink video decoder and
+# demuxer, in the same static, LGPL 2.1+ libraries as the rest.
+target_sources(wine-nx-runtime PRIVATE source/bink_unix.c)
+set_source_files_properties(source/bink_unix.c PROPERTIES COMPILE_DEFINITIONS WINE_UNIX_LIB)
 add_dependencies(wine-nx-runtime wine-media)
 target_include_directories(wine-nx-runtime PRIVATE "${media_install}/include")
 target_link_libraries(wine-nx-runtime PRIVATE "${media_install}/lib/libavformat.a"
