@@ -227,6 +227,62 @@ mutants = {
         "(p[base_len] == '=' || p[base_len] == ',' || p[base_len] == '.')) return 0;", '0) return 0;')]},
 }
 
+# --- the [BINK2] probe's header reading (ntdll/unix/file.c) ----------------
+
+file_c = text(root / 'dlls/ntdll/unix/file.c')
+header_fn = file_c[file_c.index('static int horizon_bink2_header('):]
+header_fn = header_fn[:header_fn.index('\n}\n') + 3]
+assert 'if (!status) horizon_note_bink2( unix_name );' in file_c and 'pread( fd, header, sizeof(header), 0 )' in file_c
+assert 'horizon_bink2_probe = runtime_bink_player;' in runtime
+BINK2_TEST = r"""
+#include <stdio.h>
+#include <string.h>
+%s
+static void put( unsigned char *h, int at, unsigned int v ) { h[at] = v; h[at + 1] = v >> 8; h[at + 2] = v >> 16; h[at + 3] = v >> 24; }
+int main( void )
+{
+    unsigned char h[44] = "KB2j";
+    char out[200];
+
+    put( h, 8, 1234 ); put( h, 20, 1920 ); put( h, 24, 1080 ); put( h, 28, 30000 ); put( h, 32, 1001 );
+    put( h, 36, 0x100000 ); put( h, 40, 2 );
+    if (!horizon_bink2_header( h, 44, out, sizeof(out) ) ||
+        strcmp( out, "sig=KB2j 1920x1080 frames=1234 fps=30000/1001 flags=0x100000 tracks=2" )) return 1;
+    if (horizon_bink2_header( h, 43, out, sizeof(out) )) return 2;
+    memcpy( h, "BIKi", 4 );
+    if (horizon_bink2_header( h, 44, out, sizeof(out) )) return 3;
+    memcpy( h, "KB2\x01", 4 );
+    if (!horizon_bink2_header( h, 44, out, sizeof(out) ) || strncmp( out, "sig=KB2? ", 9 )) return 4;
+    puts( "PASS" );
+    return 0;
+}
+"""
+BINK2_MUTANTS = {
+    'Bink 1 files taken for Bink 2': ("h[0] != 'K' || h[1] != 'B' || h[2] != '2'", "0"),
+    'width and height swapped': ('U32( 20 ),\n              U32( 24 )', 'U32( 24 ),\n              U32( 20 )'),
+    'a short read taken': ('size < 44 ||', ''),
+}
+
+
+def bink2_ok(body):
+    where = Path(tempfile.mkdtemp(prefix='bink2-'))
+    try:
+        (where / 't.c').write_text(BINK2_TEST % body)
+        built = subprocess.run([cc, '-std=gnu11', '-Wall', '-Werror', '-fsanitize=address,undefined', str(where / 't.c'),
+                                '-o', str(where / 't')], capture_output=True, text=True)
+        assert built.returncode == 0, built.stderr
+        return subprocess.run([str(where / 't')], capture_output=True, text=True).stdout.strip() == 'PASS'
+    finally:
+        shutil.rmtree(where, ignore_errors=True)
+
+
+assert bink2_ok(header_fn), 'the [BINK2] header reading fails its test'
+for name, (old, new) in BINK2_MUTANTS.items():
+    assert header_fn.count(old) == 1, old
+    assert not bink2_ok(header_fn.replace(old, new)), f'mutant survived: {name}'
+    print(f'mutant fails as it should: {name}')
+print('the [BINK2] header reading passes, its mutants fail')
+
 work = Path(tempfile.mkdtemp(prefix='bink-player-'))
 try:
     tree(work / 'real', {})

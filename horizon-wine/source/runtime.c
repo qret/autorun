@@ -3814,6 +3814,8 @@ static int runtime_fork_dll_index( const char *path )
  * beside the launcher's settings, written when it differs, and the fork's
  * DLL takes the game's file's place and the pictures off its render thread
  * (dlls/binkw32/main.c, source/bink_unix.c). */
+extern int horizon_bink2_probe;
+
 static void runtime_bink_prepare( const char *target, USHORT machine )
 {
     static const char folder[] = WINE_USER_DIR "/AppData/Local/Autorun";
@@ -3829,18 +3831,20 @@ static void runtime_bink_prepare( const char *target, USHORT machine )
     FILE *file;
 
     if (!slash) return;
-    if (machine == IMAGE_FILE_MACHINE_I386) arch = &bink_setup_archs[0];
-    else if (machine == IMAGE_FILE_MACHINE_AMD64) arch = &bink_setup_archs[1];
-    else return;
-    length = snprintf( rad, sizeof(rad), "%.*s%s", (int)(slash + 1 - target), target, arch->dll );
-    if (length <= 0 || (size_t)length >= sizeof(rad) || stat( rad, &st ) || !S_ISREG( st.st_mode )) return;
-    snprintf( copy_path, sizeof(copy_path), "%s/%s", folder, arch->rad );
     length = snprintf( marker, sizeof(marker), "%.*sno-bink-player.txt", (int)(slash + 1 - target), target );
     if (length > 0 && (size_t)length < sizeof(marker) && !access( marker, F_OK ))
     {
         runtime_bink_player = 0;
         runtime_bink_player_from = "no-bink-player.txt";
     }
+    /* the [BINK2] lines of each .bk2 the game opens (file.c, horizon_note_bink2) */
+    horizon_bink2_probe = runtime_bink_player;
+    if (machine == IMAGE_FILE_MACHINE_I386) arch = &bink_setup_archs[0];
+    else if (machine == IMAGE_FILE_MACHINE_AMD64) arch = &bink_setup_archs[1];
+    else return;
+    length = snprintf( rad, sizeof(rad), "%.*s%s", (int)(slash + 1 - target), target, arch->dll );
+    if (length <= 0 || (size_t)length >= sizeof(rad) || stat( rad, &st ) || !S_ISREG( st.st_mode )) return;
+    snprintf( copy_path, sizeof(copy_path), "%s/%s", folder, arch->rad );
     memset( &pe, 0, sizeof(pe) );
     if (runtime_bink_player && st.st_size > 0 && st.st_size <= BINK_SETUP_MAX_SIZE &&
         (data = malloc( st.st_size )) && (file = fopen( rad, "rb" )))
