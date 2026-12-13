@@ -52,6 +52,7 @@ void wine_nx_runtime_trace( const char *msg );
 #include "games/deus_ex_hr.h"
 #include "games/mewgenics.h"
 #include "games/gog_script.h"
+#include "games/unreal.h"
 #include "launcher_pe.h"
 #include "horizon_registry_fill.h"
 #include "horizon_exit_notes.h"
@@ -386,6 +387,10 @@ static void runtime_alternate_clean(void)
  * hang looked like until now. */
 static void log_line( const char *fmt, ... ) __attribute__((format(printf,1,2)));
 
+/* The program whose settings apply: the one chosen, which is not the one run
+ * when an Unreal game's bootstrapper is replaced by the game (games/unreal.h). */
+static char runtime_settings_target[512];
+
 static void runtime_cmem_memory_path_for( const char *target )
 {
     static const char suffix[] = ".wine-nx.txt";
@@ -393,6 +398,7 @@ static void runtime_cmem_memory_path_for( const char *target )
     size_t length;
 
     runtime_cmem_memory_path[0] = 0;
+    if (runtime_settings_target[0]) target = runtime_settings_target;
     if (target[1] == ':' || !launcher_program_settings_path( RUNTIME_DIR, target, path, sizeof(path) - 8 )) return;
     length = strlen( path );
     if (length < sizeof(suffix) - 1 || strcmp( path + length - (sizeof(suffix) - 1), suffix )) return;
@@ -2663,6 +2669,7 @@ static size_t runtime_fex_environment( const char *target, char *buffer, size_t 
         if (length < 0 || (size_t)length + 1 > size - used) return 0;
         used += length + 1;
     }
+    if (runtime_settings_target[0]) target = runtime_settings_target;
     if (target[1] != ':' &&
         launcher_program_settings_path( RUNTIME_DIR, target, path, sizeof(path) ) &&
         !launcher_kv_load( &kv, path ))
@@ -4548,6 +4555,44 @@ static void runtime_unity_quality( const char *target, struct horizon_registry_f
     log_line( "[UNITY] HKCU\\Software\\%s (app.info): a quality level it asks for and has not saved is set to 0, "
               "the first, as a rule the lowest; one chosen in the game is kept; registry-fill=0 turns it off",
               fill->unity_shown );
+}
+
+/* Unreal's bootstrapper (games/unreal.h) chosen to start: the game beside it
+ * starts in its place, as the bootstrapper's own launch of it would be
+ * refused. Its settings stay the bootstrapper's, which the player set. With
+ * unreal-shipping=0 in them the bootstrapper runs as chosen. */
+static int runtime_unreal_bootstrapper( char *target, size_t size, int enabled )
+{
+    char shipping[512], product[96] = "", original[96] = "";
+    struct launcher_pe pe;
+    unsigned char *data = NULL;
+    uint32_t data_size = 0;
+
+    if (!unreal_shipping_beside( target, shipping, sizeof(shipping) ) || access( shipping, F_OK )) return 0;
+    if (launcher_pe_open( &pe, target ))
+    {
+        if (launcher_pe_load_resource( &pe, LAUNCHER_RT_VERSION, -1, &data, &data_size ))
+        {
+            const char *product_key[] = { "ProductName", NULL }, *original_key[] = { "OriginalFilename", NULL };
+
+            launcher_version_string( data, data_size, product_key, product, sizeof(product) );
+            launcher_version_string( data, data_size, original_key, original, sizeof(original) );
+            free( data );
+        }
+        launcher_pe_close( &pe );
+    }
+    if (!unreal_bootstrapper_named( product, original )) return 0;
+    if (!enabled)
+    {
+        log_line( "[UNREAL] %s is Unreal's bootstrapper; it runs as chosen (unreal-shipping=0 in the game's "
+                  "settings), and the game it starts as a second process will be refused", path_basename( target ) );
+        return 0;
+    }
+    log_line( "[UNREAL] %s is Unreal's bootstrapper, which checks the Windows components and starts the game as a "
+              "second process, which Horizon cannot have: %s starts in its place (unreal-shipping=0 in the game's "
+              "settings keeps the bootstrapper)", path_basename( target ), path_basename( shipping ) );
+    snprintf( target, size, "%s", shipping );
+    return 1;
 }
 
 /* What the registry server needs to fill in the keys of a game copied without
@@ -7086,6 +7131,7 @@ int main( int argc, char **argv )
         struct launcher_settings settings;
         struct launcher_kv kv;
         char settings_path[520];
+        const char *settings_target = runtime_settings_target;
 
         runtime_d3d = LAUNCHER_D3D_DXVK;
         runtime_dxvk_source = DXVK_SOURCE_OFFICIAL;
@@ -7127,8 +7173,21 @@ int main( int argc, char **argv )
         runtime_vkd3d_version[0] = 0;
         runtime_dxvk_version[0] = 0;
         wine_nx_lazy_file_views = 0;
-        if (target[1] != ':' &&
-            launcher_program_settings_path( RUNTIME_DIR, target, settings_path, sizeof(settings_path) ) &&
+        /* The settings are those of the program chosen, an Unreal game's
+         * bootstrapper too, which the game beside it replaces here. */
+        snprintf( runtime_settings_target, sizeof(runtime_settings_target), "%s", target );
+        if (target[1] != ':')
+        {
+            char keep[8];
+            int enabled = 1;
+
+            if (launcher_program_settings_path( RUNTIME_DIR, settings_target, settings_path, sizeof(settings_path) ) &&
+                launcher_kv_load( &kv, settings_path ) && launcher_kv_get( &kv, "unreal-shipping", keep, sizeof(keep) ))
+                enabled = strcmp( keep, "0" ) && strcasecmp( keep, "off" );
+            runtime_unreal_bootstrapper( target, sizeof(target), enabled );
+        }
+        if (settings_target[1] != ':' &&
+            launcher_program_settings_path( RUNTIME_DIR, settings_target, settings_path, sizeof(settings_path) ) &&
             launcher_kv_load( &kv, settings_path ))
         {
             launcher_settings_read( &kv, &settings );
