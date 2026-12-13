@@ -12,7 +12,8 @@ import tempfile
 
 horizon_wine = Path(__file__).resolve().parents[1]
 source = (horizon_wine / 'source/fex_exceptions.c').read_text().replace(
-    '__asm__( "mrs %0, tpidrro_el0" : "=r"(tls) );', 'tls = (uintptr_t)pthread_self();')
+    '__asm__( "mrs %0, tpidrro_el0" : "=r"(tls) );', 'tls = (uintptr_t)pthread_self();').replace(
+    '#include "fex_window_tally.h"\n', (horizon_wine / 'source/fex_window_tally.h').read_text())
 cmake = (horizon_wine / 'CMakeLists.txt').read_text()
 tests = r'''
 #include <assert.h>

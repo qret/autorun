@@ -494,6 +494,7 @@ def error(t, name):
         if 'horizon_check_exception_dump( ctx );' not in before:
             return 'the handler resumes a dump unchecked: ' + before.strip()
     source = t['slots'].replace('__asm__( "mrs %0, tpidrro_el0" : "=r"(tls) );', 'tls = (uintptr_t)pthread_self();')
+    source = source.replace('#include "fex_window_tally.h"\n', (horizon_wine / 'source/fex_window_tally.h').read_text())
     program = source + fixture.replace('HORIZON', horizon_part(t['horizon'])).replace('ENTRY', entry)
     with tempfile.TemporaryDirectory(prefix='autorun-dump-guard-', dir=os.environ.get('TMPDIR')) as directory:
         unit = Path(directory) / 'guard.c'
@@ -542,10 +543,10 @@ mutants = {
                                       '    horizon_count_fault_slot( ctx );\n'),
     'the guard not set again': ('slots', '    fex_dump_guard_fill( slot->dump );\n    return 1;\n', '    return 1;\n'),
     'a nested entry sets the outer guard again': (
-        'slots', '    if (wine_nx_fex_exception_dump_intact( dump )) return 0;\n'
+        'slots', '    if (fex_exception_dump_intact( dump )) return 0;\n'
                  '    if (slot_key < 0 || !(slot = get_slot()) || dump != slot->dump) return 0;\n',
         '    (void)dump;\n'
-        '    if (slot_key < 0 || !(slot = get_slot()) || wine_nx_fex_exception_dump_intact( slot->dump )) return 0;\n'),
+        '    if (slot_key < 0 || !(slot = get_slot()) || fex_exception_dump_intact( slot->dump )) return 0;\n'),
     'the lost guard not said': ('horizon', '              "gone back; guard set again (%u)", (const void *)dump, count );\n'
                                 '    wine_nx_runtime_trace( buf );\n',
                                 '              "gone back; guard set again (%u)", (const void *)dump, count );\n'),
