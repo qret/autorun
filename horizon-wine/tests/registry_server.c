@@ -258,6 +258,19 @@ static void test_fill(void)
     assert(horizon_fill_value_kind("ergc") == HORIZON_FILL_SECRET);
     assert(horizon_fill_value_kind("Volume") == HORIZON_FILL_NONE);
     assert(horizon_fill_value_kind("PathOfExile") == HORIZON_FILL_NONE);
+    /* A string's Hungarian prefix: Fallout 4's sBasePath, and others'. */
+    assert(horizon_fill_value_kind("sBasePath") == HORIZON_FILL_FOLDER);
+    assert(horizon_fill_value_kind("szInstallDir") == HORIZON_FILL_FOLDER);
+    assert(horizon_fill_value_kind("strGamePath") == HORIZON_FILL_FOLDER);
+    assert(horizon_fill_value_kind("sExePath") == HORIZON_FILL_EXE);
+    assert(horizon_fill_value_kind("sLanguage") == HORIZON_FILL_LANGUAGE);
+    assert(horizon_fill_value_kind("sSerial") == HORIZON_FILL_SECRET);
+    assert(horizon_fill_value_kind("sbasepath") == HORIZON_FILL_NONE);
+    assert(horizon_fill_value_kind("steamPath") == HORIZON_FILL_NONE);
+    assert(horizon_fill_value_kind("SBasePath") == HORIZON_FILL_NONE);
+    assert(horizon_fill_value_kind("sVolume") == HORIZON_FILL_NONE);
+    assert(horizon_fill_value_kind("s") == HORIZON_FILL_NONE);
+    assert(horizon_fill_value_kind("xBasePath") == HORIZON_FILL_NONE);
     assert(horizon_fill_program_folder("System", 6) && horizon_fill_program_folder("Binaries", 8) &&
            !horizon_fill_program_folder("Mafia", 5));
     horizon_fill_language("ru-RU", normal, sizeof(normal));
