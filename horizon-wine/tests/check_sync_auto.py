@@ -41,20 +41,31 @@ def source_checks(runtime, launcher, ntdll):
     # the sync taken from them before the [SYNC] line.
     default = runtime.index('        runtime_sync_auto = 1;\n')
     assert runtime.index('        runtime_settings_path[0] = 0;\n') < default
-    assert runtime.index('        runtime_sync_auto_mark = runtime_sync_auto_written = runtime_sync_auto_unity = 0;\n') > default
+    assert runtime.index('        runtime_sync_auto_mark = runtime_sync_auto_written = runtime_sync_auto_unity = '
+                         'runtime_sync_auto_unreal = 0;\n') > default
     read = runtime.index('launcher_settings_read( &kv, &settings );', default)
     sync = runtime.index('            horizon_fast_sync_enabled = launcher_sync_horizon( &settings );\n', read)
     assert runtime.index('            runtime_sync_auto = settings.sync == LAUNCHER_SYNC_AUTO;\n', read) < \
         runtime.index('[SYNC] %s%s', sync)
     assert runtime.index('            runtime_sync_auto_mark = settings.sync_auto_horizon;\n', read) < \
         runtime.index('[SYNC] %s%s', sync)
-    assert 'memcpy( runtime_settings_path, settings_path, sizeof(runtime_settings_path) );' in runtime[read:sync + 1200]
+    assert 'memcpy( runtime_settings_path, settings_path, sizeof(runtime_settings_path) );' in runtime[read:sync + 1800]
     # A Unity player that no run decided for starts with Horizon, said in the log.
     unity = runtime.index('            if (runtime_sync_auto && !settings.sync_auto_set)\n', read)
     assert sync < unity < runtime.index('game_profile_unity_player( target, unity_data, sizeof(unity_data) )', unity) < \
         runtime.index('horizon_fast_sync_enabled = runtime_sync_auto_mark = runtime_sync_auto_unity = 1;', unity) < \
         runtime.index('[SYNC] %s%s', read)
     assert 'if (runtime_sync_auto_unity)\n        log_line( "[SYNC] Auto: a Unity player' in runtime
+    # An Unreal game too (games/unreal.h, tests/check_unreal.py), after the
+    # bootstrapper is replaced by the game, said in a line of its own.
+    unreal = runtime.index('                else if (runtime_unreal_game( target ))\n', unity)
+    assert runtime.index('runtime_unreal_bootstrapper( target, sizeof(target), enabled );') < unity
+    assert unreal < runtime.index('horizon_fast_sync_enabled = runtime_sync_auto_mark = runtime_sync_auto_unreal = 1;', unreal) < \
+        runtime.index('            }\n', unreal) < runtime.index('[SYNC] %s%s', read)
+    assert 'if (runtime_sync_auto_unreal)\n        log_line( "[SYNC] Auto: an Unreal game' in runtime
+    probe = block(runtime, 'static int runtime_unreal_game( const char *target )')
+    assert 'const char *keys[] = { "ProductVersion", NULL };' in probe
+    assert probe.rstrip().endswith('return unreal_engine_game( target, version );\n}')
     # The check: only for Auto, once, only when the mark changes, kept in the
     # file, said in the log.
     check = block(runtime, 'static void runtime_sync_auto_check( void )')
@@ -144,6 +155,14 @@ runtime_mutants = {
                                               'runtime_sync_auto_unity = 1;'),
     'every Unity run on Horizon': ('if (runtime_sync_auto && !settings.sync_auto_set)\n',
                                    'if (runtime_sync_auto)\n'),
+    'an Unreal game not started on Horizon': ('horizon_fast_sync_enabled = runtime_sync_auto_mark = runtime_sync_auto_unreal = 1;',
+                                              'runtime_sync_auto_unreal = 1;'),
+    'an Unreal game\'s mark kept from the last run': ('runtime_sync_auto_unity = runtime_sync_auto_unreal = 0;\n',
+                                                     'runtime_sync_auto_unity = 0;\n'),
+    'the Unreal start not said': ('if (runtime_sync_auto_unreal)\n        log_line( "[SYNC] Auto: an Unreal game',
+                                  'if (0)\n        log_line( "[SYNC] Auto: an Unreal game'),
+    'the Unreal version not read': ('const char *keys[] = { "ProductVersion", NULL };',
+                                    'const char *keys[] = { "ProductName", NULL };'),
     'the Unity start not said': ('if (runtime_sync_auto_unity)\n        log_line( "[SYNC] Auto: a Unity player',
                                  'if (0)\n        log_line( "[SYNC] Auto: a Unity player'),
 }

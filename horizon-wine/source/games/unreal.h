@@ -50,4 +50,19 @@ static inline int unreal_bootstrapper_named( const char *product_name, const cha
            (original_filename && !strncasecmp( original_filename, "BootstrapPackagedGame", 21 ));
 }
 
+/* An Unreal Engine 4 or 5 game: its version resource says ++UE4+ or ++UE5+
+ * in ProductVersion (++UE4+Release-4.27-CL-0), or its program is the
+ * <Name>-Win64-Shipping.exe every packaged game has. The runtime starts such
+ * a game in Auto with Horizon until a run decides (runtime.c): Queen's
+ * Domain's first run under Standard reached the 96 threads and lost its
+ * sound, and Horizon took it to a level three runs out of three. */
+static inline int unreal_engine_game( const char *path, const char *product_version )
+{
+    size_t len = path ? strlen( path ) : 0, suffix = sizeof(UNREAL_SHIPPING_SUFFIX) - 1;
+
+    if (product_version && (strstr( product_version, "++UE4+" ) || strstr( product_version, "++UE5+" ))) return 1;
+    return len > suffix && path[len - suffix - 1] != '/' && path[len - suffix - 1] != '\\' &&
+           !strcasecmp( path + len - suffix, UNREAL_SHIPPING_SUFFIX );
+}
+
 #endif

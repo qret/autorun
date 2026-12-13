@@ -80,6 +80,14 @@ mutants = {
     'a cut path taken': ('    return n > 0 && (size_t)n < size;', '    return n > 0;'),
     'only the slash': ("    if (back && (!slash || back > slash))", "    if (0)"),
     'any program a bootstrapper': ('(product_name && !strncasecmp( product_name, "BootstrapPackagedGame", 21 ))', '1'),
+    'UE5 not known': ('|| strstr( product_version, "++UE5+" )', ''),
+    'the version not read': ('if (product_version && (strstr( product_version, "++UE4+" ) || strstr( product_version, "++UE5+" ))) return 1;',
+                             'if (0) return 1;'),
+    'any version an Unreal one': ('(strstr( product_version, "++UE4+" ) || strstr( product_version, "++UE5+" ))',
+                                  '*product_version'),
+    'the Shipping name not looked at': ("!strcasecmp( path + len - suffix, UNREAL_SHIPPING_SUFFIX );", "0;"),
+    'the Shipping name without a game name': ("len > suffix && path[len - suffix - 1] != '/' && path[len - suffix - 1] != '\\\\' &&",
+                                             "len >= suffix &&"),
     'the original name not read': ('(original_filename && !strncasecmp( original_filename, "BootstrapPackagedGame", 21 ))', '0'),
 }
 for name, (old, new) in mutants.items():

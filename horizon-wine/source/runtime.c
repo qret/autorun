@@ -495,6 +495,7 @@ static int runtime_memuse_seen;
  * reaches the limit and then hangs or is closed still leaves the mark. */
 static char runtime_settings_path[520];
 static int runtime_sync_auto, runtime_sync_auto_mark, runtime_sync_auto_written, runtime_sync_auto_unity;
+static int runtime_sync_auto_unreal;
 
 static void runtime_sync_auto_check( void )
 {
@@ -4595,6 +4596,29 @@ static int runtime_unreal_bootstrapper( char *target, size_t size, int enabled )
     return 1;
 }
 
+/* Whether target is an Unreal Engine 4 or 5 game (games/unreal.h). */
+static int runtime_unreal_game( const char *target )
+{
+    char version[96] = "";
+    struct launcher_pe pe;
+    unsigned char *data = NULL;
+    uint32_t data_size = 0;
+
+    if (unreal_engine_game( target, NULL )) return 1;
+    if (launcher_pe_open( &pe, target ))
+    {
+        if (launcher_pe_load_resource( &pe, LAUNCHER_RT_VERSION, -1, &data, &data_size ))
+        {
+            const char *keys[] = { "ProductVersion", NULL };
+
+            launcher_version_string( data, data_size, keys, version, sizeof(version) );
+            free( data );
+        }
+        launcher_pe_close( &pe );
+    }
+    return unreal_engine_game( target, version );
+}
+
 /* What the registry server needs to fill in the keys of a game copied without
  * its installer (horizon_registry_fill.h), before the game asks: its names,
  * from the version resource of its program, the program's own and its
@@ -7162,7 +7186,7 @@ int main( int argc, char **argv )
         horizon_fast_sync_enabled = 0;
         runtime_settings_path[0] = 0;
         runtime_sync_auto = 1;
-        runtime_sync_auto_mark = runtime_sync_auto_written = runtime_sync_auto_unity = 0;
+        runtime_sync_auto_mark = runtime_sync_auto_written = runtime_sync_auto_unity = runtime_sync_auto_unreal = 0;
 #ifdef WINE_NX_MESA_SWITCH
         wine_nx_graphics_configure( 0, 1 );
         wine_nx_upscaling_configure( 0, 0.4f );
@@ -7199,12 +7223,16 @@ int main( int argc, char **argv )
              * run under Standard, DXVK was refused a thread and threw, and
              * the game closed while loading. As the mark, it
              * holds while the pool serves every worker; a refused one
-             * writes Standard, and from then the mark decides. */
+             * writes Standard, and from then the mark decides. An Unreal
+             * game the same: Queen's Domain's first run under Standard
+             * reached the 96 threads and lost its sound. */
             if (runtime_sync_auto && !settings.sync_auto_set)
             {
                 char unity_data[1024];
                 if (game_profile_unity_player( target, unity_data, sizeof(unity_data) ))
                     horizon_fast_sync_enabled = runtime_sync_auto_mark = runtime_sync_auto_unity = 1;
+                else if (runtime_unreal_game( target ))
+                    horizon_fast_sync_enabled = runtime_sync_auto_mark = runtime_sync_auto_unreal = 1;
             }
             memcpy( runtime_settings_path, settings_path, sizeof(runtime_settings_path) );
             wine_nx_lazy_file_views = settings.lazy_file_views;
@@ -7560,6 +7588,8 @@ int main( int argc, char **argv )
               horizon_fast_sync_enabled ? "Horizon queued waits" : "Standard" );
     if (runtime_sync_auto_unity)
         log_line( "[SYNC] Auto: a Unity player's first run, so Horizon from the start (Standard runs out of threads)" );
+    if (runtime_sync_auto_unreal)
+        log_line( "[SYNC] Auto: an Unreal game's first run, so Horizon from the start (Standard runs out of threads)" );
     wine_nx_thread_configure_cores( runtime_four_cores );
     wine_nx_thread_configure_spread( runtime_thread_spread );
     wine_nx_thread_configure_shared( runtime_shared_cores_all && runtime_shared_cores );

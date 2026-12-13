@@ -33,6 +33,19 @@ int main( void )
     assert( !unreal_bootstrapper_named( "", "" ) );
     assert( !unreal_bootstrapper_named( NULL, NULL ) );
     puts( "the bootstrapper known by its version resource, a game's own launcher not" );
+
+    /* An Unreal game, by its version or by its program's name. */
+    assert( unreal_engine_game( "sdmc:/g/QueensDomain.exe", "++UE4+Release-4.27-CL-0" ) );
+    assert( unreal_engine_game( "sdmc:/g/Game.exe", "++UE5+Release-5.3-CL-27405482" ) );
+    assert( unreal_engine_game( "sdmc:/g/QueensDomain/Binaries/Win64/QueensDomain-Win64-Shipping.exe", NULL ) );
+    assert( unreal_engine_game( "C:\\g\\Game-WIN64-SHIPPING.EXE", "1.0.0.0" ) );
+    assert( unreal_engine_game( "Game-Win64-Shipping.exe", "" ) );
+    assert( !unreal_engine_game( "sdmc:/g/Game.exe", "1.0.0.0" ) );
+    assert( !unreal_engine_game( "sdmc:/g/Game.exe", "++UE3+" ) );
+    assert( !unreal_engine_game( "sdmc:/g/-Win64-Shipping.exe", NULL ) );
+    assert( !unreal_engine_game( "sdmc:/g/Game-Win64-Shipping.exe.bak", NULL ) );
+    assert( !unreal_engine_game( NULL, NULL ) );
+    puts( "an Unreal game known by ++UE4+ or ++UE5+ in its version, or by <Name>-Win64-Shipping.exe" );
     puts( "Unreal bootstrapper passed" );
     return 0;
 }
