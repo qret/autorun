@@ -185,11 +185,29 @@ static void mods_add( const char *name )
     snprintf( mods[mods_count++], sizeof(mods[0]), "%s", name );
 }
 
+/* /gone, a directory that is not there until made (and empty then); opening
+ * it fails with gone_error, ENOENT unless a test says otherwise (0: the card
+ * says nothing). */
+static unsigned int gone_stats, gone_opens;
+static int gone_made, gone_error = ENOENT;
+
+static int gone_path( const char *path, int dir )
+{
+    if (!strncmp( path, "sdmc:", 5 )) path += 5;
+    return dir ? !strcmp( path, "/gone" ) : !strncmp( path, "/gone/", 6 );
+}
+
 static int card_stat( struct _reent *r, const char *path, struct stat *st )
 {
     const char *name = mods_name( path );
     unsigned int i;
 
+    if (gone_path( path, 0 ))
+    {
+        gone_stats++;
+        r->_errno = ENOENT;
+        return -1;
+    }
     if (!name) return card_fstat( r, NULL, st );
     mods_stats++;
     for (i = 0; i < mods_count; i++)
@@ -205,6 +223,7 @@ static int card_mkdir( struct _reent *r, const char *path, int mode )
     (void)r;
     (void)mode;
     if (name) mods_add( name );
+    if (gone_path( path, 1 )) gone_made = 1;
     return 0;
 }
 
@@ -225,6 +244,17 @@ static DIR_ITER *card_diropen( struct _reent *r, DIR_ITER *iter, const char *pat
 {
     struct mods_dir *dir = iter->dirStruct;
 
+    if (gone_path( path, 1 ))
+    {
+        gone_opens++;
+        if (gone_made)
+        {
+            dir->next = dir->end = 0;
+            return iter;
+        }
+        if (gone_error) r->_errno = gone_error;
+        return NULL;
+    }
     if (strcmp( path, "sdmc:/mods" ) && strcmp( path, "/mods" ))
     {
         r->_errno = ENOENT;
@@ -387,6 +417,10 @@ static void reset(void)
     sd_stat_forget_all( &sd_stat_cache );
     mods_count = mods_stats = mods_lists = mods_reads = mods_fail_at = 0;
     wine_nx_sd_dir_lists = wine_nx_sd_dir_list_hits = 0;
+    gone_stats = gone_opens = gone_made = 0;
+    gone_error = ENOENT;
+    sd_stat_cache.absent_lists = sd_stat_cache.evicted = 0;
+    sd_dir_absent_kept = 1;
     during_list = NULL;
     assert( !sd_cache_pool.used && !sd_cache_pool.held && !sd_write_buffers && !sd_cache_shared_files );
     assert( !sd_cache_pool.flying );
@@ -1460,6 +1494,71 @@ static void test_dir_read_fails(void)
     assert( mods_missing( "w" ) && mods_stats == 4 && !wine_nx_sd_dir_list_hits );
 }
 
+static int gone_missing( const char *name )
+{
+    char path[64];
+    struct stat st;
+
+    snprintf( path, sizeof(path), "sdmc:/gone/%s", name );
+    if (!sd_cache_stat( &test_reent, path, &st )) return 0;
+    assert( test_reent._errno == ENOENT );
+    return 1;
+}
+
+static void gone_missing_many( const char *prefix, unsigned int count )
+{
+    char name[32];
+    unsigned int i;
+
+    for (i = 0; i < count; i++)
+    {
+        snprintf( name, sizeof(name), "%s%u", prefix, i );
+        assert( gone_missing( name ) );
+    }
+}
+
+/* A directory that is not there: three names missed, one listing that finds
+ * no directory, and from then every name in it is "not there" without a
+ * request. Making it asks the card again. Only ENOENT says it is not there: a
+ * listing refused otherwise, or by a card that said nothing, is tried again.
+ * sd-dir-absent false: as before, listed again every three names. */
+static void test_dir_absent(void)
+{
+    char report[512];
+
+    assert( gone_missing( "a" ) && gone_missing( "b" ) && gone_missing( "c" ) );
+    assert( gone_stats == 3 && gone_opens == 1 && sd_stat_cache.absent_lists == 1 );
+    gone_missing_many( "item", 50 );
+    assert( gone_stats == 3 && gone_opens == 1 && wine_nx_sd_dir_list_hits == 50 );
+    wine_nx_sd_dir_report( report, sizeof(report) );
+    assert( strstr( report, " list_absent=1 list_evicted=0" ) );
+    printf( "53 names in a directory not there: %u stats, %u listing\n", gone_stats, gone_opens );
+    /* Made: the card is asked, and three misses list it, empty now (an empty
+     * listing is not kept, as before). */
+    assert( !sd_cache_mkdir( &test_reent, "sdmc:/gone", 0777 ) );
+    assert( gone_missing( "d" ) && gone_stats == 4 );
+    assert( gone_missing( "e" ) && gone_missing( "f" ) && gone_opens == 2 && gone_stats == 6 );
+    assert( gone_missing( "g" ) && gone_stats == 7 && sd_stat_cache.absent_lists == 1 );
+
+    /* Refused by another error, or without one: not kept. */
+    gone_made = 0;
+    sd_stat_forget_all( &sd_stat_cache );
+    gone_error = EIO;
+    gone_missing_many( "eio", 6 );
+    assert( gone_opens == 4 && gone_stats == 13 && sd_stat_cache.absent_lists == 1 );
+    sd_stat_forget_all( &sd_stat_cache );
+    gone_error = 0;
+    gone_missing_many( "quiet", 6 );
+    assert( gone_opens == 6 && gone_stats == 19 && sd_stat_cache.absent_lists == 1 );
+
+    /* Off. */
+    sd_stat_forget_all( &sd_stat_cache );
+    gone_error = ENOENT;
+    sd_dir_absent_kept = 0;
+    gone_missing_many( "off", 6 );
+    assert( gone_opens == 8 && gone_stats == 25 && sd_stat_cache.absent_lists == 1 );
+}
+
 int main( int argc, char **argv )
 {
     static const struct { const char *name; void (*run)(void); } tests[] = {
@@ -1476,7 +1575,7 @@ int main( int argc, char **argv )
         { "flying-counted", test_flying_counted }, { "parallel", test_parallel }, { "stress", test_stress },
         { "dir-listing", test_dir_listing }, { "dir-names-made", test_dir_names_made },
         { "dir-made-during-listing", test_dir_made_during_listing }, { "dir-too-big", test_dir_too_big },
-        { "dir-read-fails", test_dir_read_fails },
+        { "dir-read-fails", test_dir_read_fails }, { "dir-absent", test_dir_absent },
         { "ahead-in-order", test_ahead_in_order }, { "ahead-wait", test_ahead_wait },
         { "ahead-close", test_ahead_close }, { "ahead-write", test_ahead_write },
         { "ahead-random", test_ahead_random }, { "ahead-off", test_ahead_off },
@@ -1486,7 +1585,7 @@ int main( int argc, char **argv )
 
     devoptab_list[0] = &card;
     test_main = pthread_self();
-    assert( wine_nx_sd_cache_install() == 2 && sd_ahead_mode == 1 );
+    assert( wine_nx_sd_cache_install() == 2 && sd_ahead_mode == 1 && sd_dir_absent_kept == 1 );
     for (i = 0; i < sizeof(tests) / sizeof(tests[0]); i++)
     {
         if (argc > 1 && strcmp( argv[1], tests[i].name )) continue;

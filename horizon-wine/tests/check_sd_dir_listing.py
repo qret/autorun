@@ -18,7 +18,8 @@ root = Path(__file__).resolve().parents[2]
 wine = root / 'horizon-wine'
 cc = os.environ.get('CC') or shutil.which('clang') or 'cc'
 flags = ['-std=gnu11', '-Wall', '-Wextra', '-Werror', '-fsanitize=address,undefined', '-fno-omit-frame-pointer']
-DEVICE_TESTS = ('dir-listing', 'dir-names-made', 'dir-made-during-listing', 'dir-too-big', 'dir-read-fails')
+DEVICE_TESTS = ('dir-listing', 'dir-names-made', 'dir-made-during-listing', 'dir-too-big', 'dir-read-fails',
+                'dir-absent')
 SOURCES = ('sd_stat_cache.h', 'sd_cache.c', 'sd_read_cache.h', 'sd_write_buffer.h', 'config_json.h')
 
 
@@ -62,7 +63,8 @@ mutants = {
                                                           '    sd_stat_changed( path );\n')},
     'a rename keeps the listings': {'sd_stat_cache.h': ('    for (i = 0; i < SD_DIR_SLOTS; i++) sd_dir_free( &cache->dirs[i] );\n}\n\n/* The hash',
                                                        '}\n\n/* The hash')},
-    'an overtaken listing kept': {'sd_stat_cache.h': ('if (!entry || !token || entry->listing != token)', 'if (!entry)')},
+    'an overtaken listing kept': {'sd_stat_cache.h': ('if (!entry || !token || entry->listing != token)\n    {\n        free( names );',
+                                                     'if (!entry)\n    {\n        free( names );')},
     'names compared with their case': {'sd_stat_cache.h': ("    while ((c = *name++))\n    {\n        if (c >= 'A' && c <= 'Z') c += 'a' - 'A';\n",
                                                           "    while ((c = *name++))\n    {\n")},
     'other letters answered from the listing': {'sd_stat_cache.h': ('    for (p = name; *p; p++) if ((unsigned char)*p >= 0x80) return 0;\n',
@@ -71,6 +73,22 @@ mutants = {
     'a long directory listed again and again': {'sd_stat_cache.h': ('    if (too_many) entry->refused = 1;\n', '')},
     'listed at the first miss': {'sd_stat_cache.h': ('#define SD_DIR_LIST_AFTER  3', '#define SD_DIR_LIST_AFTER  1')},
     'a failed listing kept as empty': {'sd_cache.c': ('    if (!done)\n    {\n        free( names );\n        names = NULL;\n    }\n', '')},
+    # A directory not there (sd_dir_listed_absent).
+    'not there not kept': {'sd_stat_cache.h': ('    entry->absent = 1;\n', '')},
+    'not there listed again': {'sd_stat_cache.h': ('if (entry->names || entry->absent || entry->listing || entry->refused) return 0;',
+                                                   'if (entry->names || entry->listing || entry->refused) return 0;')},
+    'not there kept after it was made': {'sd_stat_cache.h': ('    if ((entry = sd_dir_find( cache, path ))) sd_dir_free( entry );\n', '')},
+    'an overtaken listing kept as not there': {'sd_stat_cache.h': (
+        '    struct sd_dir_entry *entry = sd_dir_find( cache, dir );\n\n    if (!entry || !token || entry->listing != token) return;\n',
+        '    struct sd_dir_entry *entry = sd_dir_find( cache, dir );\n\n    if (!entry) return;\n')},
+    'listings not there not counted': {'sd_stat_cache.h': ('    cache->absent_lists++;\n', '')},
+    'listings dropped not counted': {'sd_stat_cache.h': ('        if (entry->names || entry->absent) cache->evicted++;\n', '')},
+    'any refusal kept as not there': {'sd_cache.c': ('else absent = sd_dir_absent_kept && r->_errno == ENOENT;',
+                                                     'else absent = sd_dir_absent_kept;')},
+    "the stat's ENOENT taken for the directory's": {'sd_cache.c': ("        r->_errno = 0;  /* the stat's ENOENT is not the directory's */\n", '')},
+    'sd-dir-absent ignored': {'sd_cache.c': ('else absent = sd_dir_absent_kept && r->_errno == ENOENT;',
+                                             'else absent = r->_errno == ENOENT;')},
+    'counters not in [FILES]': {'sd_cache.c': (' list_hits=%u list_absent=%u list_evicted=%u",', ' list_hits=%u absent=%u evicted=%u",')},
 }
 
 work = Path(tempfile.mkdtemp(prefix='sd-dir-listing-'))

@@ -117,6 +117,7 @@ static unsigned int sd_stat_generation;           /* moves on every change, unde
 #define SD_CACHE_SETTINGS "sdmc:/switch/wine/config/settings.json"  /* runtime.c, CONFIG_FILE */
 #endif
 static int sd_ahead_mode = 1;            /* sd-readahead, read by wine_nx_sd_cache_install */
+static int sd_dir_absent_kept = 1;       /* sd-dir-absent, read by wine_nx_sd_cache_install */
 static unsigned int sd_ahead_depth = 2;  /* runs kept fetched past the last read of a file */
 static int sd_ahead_running;             /* atomic: 0 not started, 2 starting, 1 running, -1 failed */
 static pthread_cond_t sd_ahead_work = PTHREAD_COND_INITIALIZER;   /* a file was queued */
@@ -1071,7 +1072,7 @@ static void sd_cache_count_stat( const char *path )
 static void sd_cache_list_dir( struct _reent *r, const char *dir, unsigned int token )
 {
     unsigned int *names = NULL, *grown, count = 0, size = 0;
-    int saved = r->_errno, done = 0, too_many = 0;
+    int saved = r->_errno, done = 0, too_many = 0, absent = 0;
     u64 start = armGetSystemTick();
     char name[1024];
     struct stat st;
@@ -1083,6 +1084,7 @@ static void sd_cache_list_dir( struct _reent *r, const char *dir, unsigned int t
     if (wine_nx_native_ballast_keep) wine_nx_native_ballast_keep( 1 );
     if ((iter.dirStruct = malloc( sd_cache_base->dirStateSize )))
     {
+        r->_errno = 0;  /* the stat's ENOENT is not the directory's */
         if (sd_cache_base->diropen_r( r, &iter, dir ))
         {
             for (;;)
@@ -1110,6 +1112,8 @@ static void sd_cache_list_dir( struct _reent *r, const char *dir, unsigned int t
             }
             sd_cache_base->dirclose_r( r, &iter );
         }
+        /* No such directory: every name in it is not there (sd_stat_cache.h). */
+        else absent = sd_dir_absent_kept && r->_errno == ENOENT;
         free( iter.dirStruct );
     }
     if (wine_nx_native_ballast_keep) wine_nx_native_ballast_keep( 0 );
@@ -1121,7 +1125,8 @@ static void sd_cache_list_dir( struct _reent *r, const char *dir, unsigned int t
     __atomic_add_fetch( &wine_nx_sd_dir_lists, 1, __ATOMIC_RELAXED );
     __atomic_add_fetch( &wine_nx_sd_dir_list_ns, armTicksToNs( armGetSystemTick() - start ), __ATOMIC_RELAXED );
     pthread_mutex_lock( &sd_cache_mutex );
-    sd_dir_listed( &sd_stat_cache, dir, token, names, count, too_many );
+    if (absent) sd_dir_listed_absent( &sd_stat_cache, dir, token );
+    else sd_dir_listed( &sd_stat_cache, dir, token, names, count, too_many );
     pthread_mutex_unlock( &sd_cache_mutex );
     r->_errno = saved;
 }
@@ -1192,10 +1197,14 @@ void wine_nx_sd_dir_report( char *buffer, size_t size )
     unsigned long long bytes, used, wait_ns;
     size_t len;
 
-    snprintf( buffer, size, " lists=%u list_ms=%llu list_hits=%u",
+    /* list_absent: listings that found no directory, kept as such;
+     * list_evicted: listings dropped to list another directory. */
+    snprintf( buffer, size, " lists=%u list_ms=%llu list_hits=%u list_absent=%u list_evicted=%u",
               __atomic_load_n( &wine_nx_sd_dir_lists, __ATOMIC_RELAXED ),
               __atomic_load_n( &wine_nx_sd_dir_list_ns, __ATOMIC_RELAXED ) / 1000000,
-              __atomic_load_n( &wine_nx_sd_dir_list_hits, __ATOMIC_RELAXED ) );
+              __atomic_load_n( &wine_nx_sd_dir_list_hits, __ATOMIC_RELAXED ),
+              __atomic_load_n( &sd_stat_cache.absent_lists, __ATOMIC_RELAXED ),
+              __atomic_load_n( &sd_stat_cache.evicted, __ATOMIC_RELAXED ) );
     len = strlen( buffer );
     if (sd_ahead_mode <= 0 || !sd_cache_positional || __atomic_load_n( &sd_ahead_running, __ATOMIC_RELAXED ) < 0)
     {
@@ -1336,6 +1345,18 @@ static int sd_ahead_setting(void)
     return on;
 }
 
+/* sd-dir-absent in config/settings.json: a directory not there is kept as such,
+ * unless false (sd_stat_cache.h, sd_dir_listed_absent). */
+static int sd_dir_absent_setting(void)
+{
+    struct wine_nx_config *config = malloc( sizeof(*config) );
+    int on = 1;
+
+    if (config && wine_nx_config_load( config, SD_CACHE_SETTINGS )) on = wine_nx_config_bool( config, "sd-dir-absent", 1 );
+    free( config );
+    return on;
+}
+
 /* Replace the sdmc device in place: its index is the default device, which
  * paths without a device name rely on. Returns 0 when there is no sdmc. */
 int wine_nx_sd_cache_install(void)
@@ -1344,6 +1365,7 @@ int wine_nx_sd_cache_install(void)
 
     if (device < 0 || !devoptab_list[device] || sd_cache_base) return 0;
     sd_ahead_mode = sd_ahead_setting();
+    sd_dir_absent_kept = sd_dir_absent_setting();
     sd_cache_base = devoptab_list[device];
     sd_cache_index = device;
     sd_cache_positional = sd_cache_base->name && !strcmp( sd_cache_base->name, "sdmc" ) && sd_cache_base->seek_r;
