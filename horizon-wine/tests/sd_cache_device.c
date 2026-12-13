@@ -1158,6 +1158,8 @@ static void test_ahead_close(void)
     ahead_read( 3, AHEAD_PIECE );
     ahead_idle();
     ahead_read( 3, 2 * AHEAD_PIECE );
+    /* The thread may still be keeping what it brought; the pool is read after it. */
+    ahead_idle();
     assert( sd_cache_pool.used <= SD_CACHE_LINES * (SD_CACHE_RUN / SD_CACHE_CHUNK) );
 }
 
