@@ -905,6 +905,10 @@ static int runtime_xmm_guard;
  * It was drawn so: what Mewgenics shows now is not settled. */
 static int runtime_screen_fit;
 static const char *runtime_screen_fit_from = "default";
+/* async-key-poll=0 in the game's settings: GetAsyncKeyState asks the server
+ * for events on every call, as Wine does, instead of at most every 8 ms on a
+ * thread (win32u input.c, horizon-wine/source/async_key_poll.h). */
+static int runtime_async_key_poll;
 /* game-fix=0 in the game's settings, or game-fix-off.txt in its folder: a
  * known game's image is left as its file has it (dlls/ntdll/unix/
  * horizon_game_fix.h, virtual.c: Mewgenics' growth factor counted in
@@ -7084,6 +7088,7 @@ int main( int argc, char **argv )
         runtime_xmm_guard = 2;
         runtime_screen_fit = 0;
         runtime_screen_fit_from = "default";
+        runtime_async_key_poll = 1;
         runtime_game_fix = 1;
         runtime_nvk_cached = 1;
         runtime_locale_setting[0] = 0;
@@ -7150,6 +7155,12 @@ int main( int argc, char **argv )
                     runtime_screen_fit = !strcmp( fit, "1" ) || !strcasecmp( fit, "on" );
                     runtime_screen_fit_from = "screen-fit in the game's settings";
                 }
+            }
+            {
+                char poll[8];
+
+                if (launcher_kv_get( &kv, "async-key-poll", poll, sizeof(poll) ))
+                    runtime_async_key_poll = strcmp( poll, "0" ) && strcasecmp( poll, "off" );
             }
             {
                 char guard[8];
@@ -7425,6 +7436,10 @@ int main( int argc, char **argv )
         setenv( "WINE_NX_SCREEN_FIT", runtime_screen_fit ? "1" : "0", 1 );
         log_line( "[NXINPUT] screen-fit: %s (%s)", runtime_screen_fit ? "on" : "off", runtime_screen_fit_from );
     }
+    /* Read by win32u (input.c, nx_async_key_poll_due). */
+    setenv( "WINE_NX_ASYNC_KEY_POLL", runtime_async_key_poll ? "1" : "0", 1 );
+    log_line( "[NXINPUT] GetAsyncKeyState asks for events: %s",
+              runtime_async_key_poll ? "every 8 ms a thread (async-key-poll=0: every call)" : "every call (async-key-poll=0)" );
     /* Before Wine starts: the console's language, unless the game's settings
      * name a locale. */
     {
