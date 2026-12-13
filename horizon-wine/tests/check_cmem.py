@@ -227,6 +227,12 @@ mutants = {
                                     '    double raw = policy->raw_share;'),
     # the count of chunks held goes wrong
     'held chunks miscounted': ('    if (chunk->state == CM_KEEP && chunk->raw) store->raw_chunks--;\n    rb_remove(', '    rb_remove('),
+    # no room anywhere, and segments half empty stay so
+    'no move in place': ('            cm_shift_segment( store, best );\n            break;', '            break;'),
+    'move in place with memcpy': ('if (chunk->offset != at) memmove(', 'if (chunk->offset != at) memcpy('),
+    'move in place leaves the offset': ('        chunk->offset = at;\n        at += cm_slot', '        at += cm_slot'),
+    'moved segment never opened': ('        store->open = (int)index;\n    }\n    return gained;', '    }\n    return gained;'),
+    'move in place with the switch off': ('if (store->no_shift || !seg->base', 'if (!seg->base'),
     # the old expiry walked from the first record to the cursor every round
     'expiry from the first record': ('    struct cm_chunk *start = cm_first_from( store, *cursor );\n'
                                      '    struct rb_entry *entry = start ? &start->entry : NULL;\n',
@@ -335,6 +341,21 @@ def wiring_error_of(t):
     if 'freed += cmem_compact_locked( 0, cmem_policy.u >= CM_RUSH_U || cmem_policy.assist );' not in function(h, 'static BOOL cmem_round(') or \
             'size_t max_live = short_of_memory ? CM_COMPACT_LIVE_SHORT : CM_SEGMENT / 2;' not in function(h, 'static size_t cmem_compact_locked('):
         return 'compaction not stepped up short of memory'
+    # a segment moved down in place goes on to the next one;
+    # the switch reaches the store; the pace counts segments, not the bytes in them
+    compact = function(h, 'static size_t cmem_compact_locked(')
+    if 'if (released) freed += CM_SEGMENT;\n        else if (cmem->st.shifts == shifts) break;' not in compact:
+        return 'compaction stops after a move in place'
+    if 'cmem->no_shift = wine_nx_cmem_no_shift;' not in function(h, 'int horizon_cmem_configure(') or \
+            '"%.*sno-cmem-shift.txt"' not in rt or \
+            'wine_nx_cmem_no_shift = length > 0 && (size_t)length < sizeof(marker) && !access( marker, F_OK );' not in rt or \
+            rt.index('"%.*sno-cmem-shift.txt"') > rt.index('horizon_cmem_configure( runtime_compress_memory'):
+        return 'no-cmem-shift.txt ignored'
+    if 'cm_pace( &cmem_policy, cmem_profile.free, heap, cmem_saved_locked(), &feedback, now );' not in \
+            function(h, 'static BOOL cmem_sample_locked(') or \
+            'return cmem->out_bytes > cmem->segment_bytes ? cmem->out_bytes - cmem->segment_bytes : 0;' not in \
+            function(h, 'static unsigned long long cmem_saved_locked('):
+        return 'the pace counts compressed bytes, not segments'
     # Before the game starts nothing runs: one word tested, first.
     if not first_statement(function(h, 'static void cmem_mark(')).startswith(
             'if (!__atomic_load_n( &cmem_on, __ATOMIC_RELAXED ) || !size) return;'):
@@ -623,6 +644,14 @@ wiring_mutants = {
                                '            cmem_put_back_locked( mapping, (char *)job->addr, CM_CHUNK, TRUE );' + chr(10), ''),
     'written behind against the copy': ('horizon', 'changed = fp_xxh64( job->source, CM_CHUNK ) != packed->check;',
                                         'changed = 0 * fp_xxh64( job->source, CM_CHUNK ) != packed->check;'),
+    #
+    'stop after a move in place': ('horizon', '        else if (cmem->st.shifts == shifts) break;\n', '        else break;\n'),
+    'shift switch not read': ('runtime', 'wine_nx_cmem_no_shift = length > 0 &&', 'wine_nx_cmem_no_shift = 0 && length > 0 &&'),
+    'shift switch not passed': ('horizon', '        cmem->no_shift = wine_nx_cmem_no_shift;\n', ''),
+    'saved as bytes in segments': ('horizon', 'cm_pace( &cmem_policy, cmem_profile.free, heap, cmem_saved_locked(),',
+                                   'cm_pace( &cmem_policy, cmem_profile.free, heap, cmem->out_bytes - cmem->stored_bytes,'),
+    'saved below zero': ('horizon', 'return cmem->out_bytes > cmem->segment_bytes ? cmem->out_bytes - cmem->segment_bytes : 0;',
+                         'return cmem->out_bytes - cmem->segment_bytes;'),
     #
     'no compaction in the reclaim path': ('horizon', '    freed = cmem_compact_locked( size, TRUE );\n', '    freed = 0;\n'),
     'compaction in the round never short': ('horizon', 'freed += cmem_compact_locked( 0, cmem_policy.u >= CM_RUSH_U || cmem_policy.assist );',
@@ -1090,6 +1119,7 @@ typedef struct { int unused; } Thread, Mutex, CondVar;
 static struct horizon_page_pool backing_pages;
 static pthread_mutex_t mapping_mutex = PTHREAD_MUTEX_INITIALIZER;
 static int horizon_file_pages_armed;
+static int wine_nx_cmem_no_shift;
 static u64 ticks;
 static u64 armGetSystemTick( void ) { return ticks += 1000; }
 static u64 armTicksToNs( u64 t ) { return t * 52; }

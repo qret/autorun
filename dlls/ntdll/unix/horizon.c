@@ -21476,6 +21476,7 @@ static void write_fd_at( int fd, const void *buffer, size_t size, off_t offset )
 #define FILE_PAGES_BATCH       ((size_t)16 * 1048576)
 
 int wine_nx_file_pages_verify;          /* debugging: compare with the file byte for byte as well */
+int wine_nx_cmem_no_shift;              /* no-cmem-shift.txt: segments never moved down in place */
 unsigned long long horizon_file_pages_freed_bytes;  /* given up now, of every kind; read without a lock */
 static unsigned long long page_out_bytes[PAGE_OUT_KINDS];  /* given up now, by kind */
 /* Set once, when a game starts with file pages on (horizon_file_pages_configure).
@@ -24837,13 +24838,25 @@ static size_t cmem_compact_locked( size_t want, BOOL short_of_memory )
 
     for (i = 0; i < segments && (!want || freed < want); i++)
     {
+        unsigned long long shifts = cmem->st.shifts;
         int released;
 
         cm_compact_below( cmem, max_live, &released );
-        if (!released) break;
-        freed += CM_SEGMENT;
+        /* A segment moved down in place frees nothing yet, but takes what the
+         * next one holds: go on. */
+        if (released) freed += CM_SEGMENT;
+        else if (cmem->st.shifts == shifts) break;
     }
     return freed;
+}
+
+/* What compression saves now, as memory: what is out less the segments that
+ * hold it. The bytes in them alone left out the room compaction had not
+ * given back, and the pace took segments half empty for memory saved (raw
+ * */
+static unsigned long long cmem_saved_locked(void)
+{
+    return cmem->out_bytes > cmem->segment_bytes ? cmem->out_bytes - cmem->segment_bytes : 0;
 }
 
 static size_t cmem_reclaim_locked( size_t size, BOOL may_probe )
@@ -24917,7 +24930,7 @@ static BOOL cmem_sample_locked( size_t heap, uint64_t now )
     feedback.probed = cmem->st.probed;
     feedback.stall_ns = armTicksToNs( __atomic_load_n( &cmem_profile.restore_ticks, __ATOMIC_RELAXED ) +
                                       __atomic_load_n( &cmem_profile.direct_ticks, __ATOMIC_RELAXED ) );
-    background = cm_pace( &cmem_policy, cmem_profile.free, heap, cmem->out_bytes - cmem->stored_bytes, &feedback, now );
+    background = cm_pace( &cmem_policy, cmem_profile.free, heap, cmem_saved_locked(), &feedback, now );
     /* What did not compress is tried again soon under pressure (cm_pace). */
     cmem->hold_ns = cmem_policy.hold_ns;
     cmem->rush = cmem_policy.rush;
@@ -25325,6 +25338,7 @@ int horizon_cmem_configure( int on, char *line, size_t size )
     {
         pthread_mutex_lock( &mapping_mutex );
         cm_store_init( cmem, &cmem_segment_ops, NULL );
+        cmem->no_shift = wine_nx_cmem_no_shift;
         cm_pace_init( &cmem_policy, file_pages_now(), cmem_learned_t_hi_ns );
         cmem_policy.learned = cmem_learned_need > CMEM_LEARN_MAX ? CMEM_LEARN_MAX : cmem_learned_need;
         cmem_refill_locked();
@@ -25364,7 +25378,7 @@ int horizon_cmem_configure( int on, char *line, size_t size )
         __atomic_store_n( &horizon_file_pages_armed, 1, __ATOMIC_RELEASE );
         snprintf( line, size, "[INIT] compressed memory (compress-memory): on=1 algo=zstd-1 chunk=64K "
                   "bench_comp_mbs=%llu bench_decomp_mbs=%llu bench_ratio=%llu.%llu contexts_kb=%llu reserve_mb=%u "
-                  "spare_mb=%u low_mb=%u direct_mb=%u t_hi_s=%llu learned_need_mb=%llu helper_core=%d fast_level=%s: only as memory is about to "
+                  "spare_mb=%u low_mb=%u direct_mb=%u t_hi_s=%llu learned_need_mb=%llu helper_core=%d fast_level=%s shift=%d: only as memory is about to "
                   "run short, memory the game has not touched for a while is compressed, as fast as it grows, and "
                   "unpacked when touched; nothing is written to the card",
                   cmem_profile.bench_comp_mbs, cmem_profile.bench_decomp_mbs, cmem_profile.bench_ratio10 / 10,
@@ -25372,7 +25386,7 @@ int horizon_cmem_configure( int on, char *line, size_t size )
                   (unsigned int)((cmem_reserve_count * CM_CHUNK) >> 20), cmem->spare ? 2 : 0,
                   (unsigned int)(CM_LOW_MIN >> 20), (unsigned int)(CM_DIRECT_BELOW >> 20),
                   (unsigned long long)(cmem_policy.t_hi_ns / CM_SECOND_NS), cmem_learned_need >> 20,
-                  cmem_helper_core, cmem_fast_ok ? "-3" : "off" );
+                  cmem_helper_core, cmem_fast_ok ? "-3" : "off", !cmem->no_shift );
     }
     else snprintf( line, size, "[INIT] compressed memory (compress-memory): off%s%s", why ? ": " : "", why ? why : "" );
     return on;

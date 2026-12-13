@@ -484,6 +484,111 @@ static void test_compact_short(void)
             half >> 10, after >> 10, rounds );
 }
 
+/* Chunk c filled with r random bytes in every KB, the rest a pattern: r = 16
+ * packs to ~1 KB, r = 600 to ~40 KB. */
+static void fill_random( unsigned int c, unsigned int r )
+{
+    size_t i;
+    unsigned char *at = guest + (size_t)c * CM_CHUNK;
+
+    for (i = 0; i < CM_CHUNK; i++) at[i] = (unsigned char)(i % 1024 < r ? rnd() : (i / 512) ^ c);
+    memcpy( shadow + (size_t)c * CM_CHUNK, at, CM_CHUNK );
+}
+
+static unsigned int segments_held(void)
+{
+    unsigned int i, n = 0;
+
+    for (i = 0; i < store.segment_count; i++) n += !!store.segments[i].base;
+    return n;
+}
+
+/* Compaction short of memory until it does nothing more, a segment let go
+ * taken back by the pool at once: how many went. */
+static unsigned int compact_dry( int shift )
+{
+    unsigned int freed = 0, rounds = 0;
+    int released;
+
+    store.no_shift = !shift;
+    for (;;)
+    {
+        unsigned long long shifts = store.st.shifts;
+
+        cm_compact_below( &store, CM_COMPACT_LIVE_SHORT, &released );
+        if (store.spare)
+        {
+            seg_free( NULL, store.spare );
+            store.spare = NULL;
+            store.segment_bytes -= CM_SEGMENT;
+            freed++;
+        }
+        if ((!released && store.st.shifts == shifts) || ++rounds == 256) break;
+    }
+    assert( rounds < 256 );
+    store.no_shift = 0;
+    return freed;
+}
+
+/* With no spare, no arena for a segment and the open one full, compaction had
+ * nowhere to copy to, and segments half empty stayed so while the probes
+ * found no room: a segment is moved down in place
+ * instead, and takes what the next one holds. */
+static void test_shift(void)
+{
+    unsigned int c, held, plain, freed;
+    uint32_t gap, gained;
+
+    /* One segment: a small chunk at its start back with the program, the big
+     * one after it moved down over it -- overlapping where it was. */
+    reset();
+    for (c = 32; c < 42; c++)
+    {
+        fill_random( c, c == 32 ? 16 : 600 );
+        assert( probe( c ) );
+    }
+    now += CM_PROBE_AGE_NS;
+    while (pack_one( CM_PROBE_AGE_NS, 0 )) {}
+    assert( cm_find( &store, chunk_addr( 32 ) )->state == CM_STORED );
+    gap = cm_slot( cm_find( &store, chunk_addr( 32 ) )->length );
+    assert( gap < cm_find( &store, chunk_addr( 33 ) )->length );
+    for (c = 0; c < CM_CHUNK_PAGES; c++) fault( 32 * CM_CHUNK_PAGES + c );
+    gained = cm_shift_segment( &store, cm_find( &store, chunk_addr( 33 ) )->segment );
+    assert( gained == gap && cm_find( &store, chunk_addr( 33 ) )->offset == 0 );
+    assert( store.st.shifts == 1 );
+    check_all();
+
+    /* Segments three fifths live, nothing to copy into: no arena for a new
+     * segment, and a segment let go is taken by the pool at once. */
+    reset();
+    for (c = 0; c < CHUNKS; c++)
+    {
+        fill_random( c, 600 );
+        assert( probe( c ) );
+    }
+    now += CM_PROBE_AGE_NS;
+    while (pack_one( CM_PROBE_AGE_NS, 0 )) {}
+    assert( segments_held() >= 3 );
+    for (c = 0; c < CHUNKS; c++)
+    {
+        unsigned int p;
+
+        if (c % 5 >= 2) continue;
+        for (p = 0; p < CM_CHUNK_PAGES; p++) fault( c * CM_CHUNK_PAGES + p );
+    }
+    fail_segments = 1;
+    held = segments_held();
+    /* Without the move: what the open one takes, then nothing. */
+    plain = compact_dry( 0 );
+    assert( !store.st.shifts && !plain );
+    /* With it: segments go. */
+    freed = compact_dry( 1 );
+    assert( store.st.shifts && freed );
+    check_all();
+    printf( "shift: of %u segments three fifths live, none given back without moving down in place, %u with it "
+            "(%llu moves, %llu KB moved)\n", held, freed, store.st.shifts, store.st.shifted_bytes >> 10 );
+}
+
 /* Chunks a rush packed at the fast level are packed again from their own
  * bytes when the helper is idle: smaller, still right after an
  * unpack, and a chunk unpacked or moved in between is left as it is. */
@@ -1523,6 +1628,7 @@ int main( int argc, char **argv )
     test_repack();
     test_thrash();
     test_expire();
+    test_shift();
     test_pace();
     test_sample();
     test_hold();
