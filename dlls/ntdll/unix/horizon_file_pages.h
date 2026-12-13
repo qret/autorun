@@ -63,6 +63,13 @@
 #define FP_THRASH_BYTES         (UINT64_C(8) << 20)
 #define FP_THRASH_SECONDS       3
 #define FP_THRASH_PAUSE_NS      (UINT64_C(30) * 1000000000)
+/* An extent a whole pass gave nothing to try -- its clean pages only in runs
+ * too short, or nothing of it fit to go -- is not looked at again for this
+ * long, unless it grows or pages of it come back. Every refused allocation
+ * hashed the same short runs again under mapping_mutex: Replaced spent
+ * 15.7 s so after memory ran out, ~7.6 MB of hashing a call for nothing
+ * */
+#define FP_IDLE_NS              (UINT64_C(10) * 1000000000)
 #define FP_DIRTY                0    /* a page that no longer matches its file */
 
 enum fp_fill_result { FP_FILL_OK = 0, FP_FILL_NORECORD = 1, FP_FILL_IO = 2, FP_FILL_MISMATCH = 3 };
@@ -92,6 +99,7 @@ struct fp_extent
     struct fp_source *source;
     uint64_t offset;
     uint64_t read_ns, refault_ns, hot_until_ns;
+    uint64_t idle_until_ns;     /* a pass gave nothing to try: left alone until then (FP_IDLE_NS) */
     uint64_t tail_hash;         /* of the bytes in the last, partial, page */
     unsigned char appendable;   /* the next read may carry on from its end */
     unsigned int pages, capacity, freed;
@@ -679,6 +687,7 @@ static inline int fp_note_commit( struct fp_store *store, struct fp_note *note, 
         ext->size += note->size;
         ext->tail_hash = note->tail_hash;
         ext->read_ns = now;
+        ext->idle_until_ns = 0;   /* longer runs may be there now */
         list_remove( &ext->fifo );
         list_add_tail( &store->fifo, &ext->fifo );
         store->st.coalesced++;
@@ -749,6 +758,7 @@ static inline size_t fp_set_freed( struct fp_store *store, uintptr_t addr, size_
             ext->freed--;
             ext->source->freed_pages--;
             store->freed_pages--;
+            ext->idle_until_ns = 0;   /* a page back may join a run again */
         }
         changed++;
     }
@@ -884,11 +894,13 @@ static inline size_t fp_reclaim( struct fp_store *store, size_t target, uint64_t
     {
         uintptr_t first = fp_extent_page_addr( ext ), end = first + (uintptr_t)ext->pages * FP_PAGE;
         uintptr_t cursor = first;
-        unsigned int dirty = 0, i;
+        unsigned int dirty = 0, tried = 0, i;
 
         if (freed >= target || ops->expired( ctx )) break;
         if (now - ext->read_ns < FP_MIN_AGE_NS) break;  /* the rest are younger */
-        if (ext->hot_until_ns > now || ext->pages < FP_SMALL_RUN_PAGES || ext->source->written) continue;
+        if (ext->hot_until_ns > now || ext->idle_until_ns > now || ext->pages < FP_SMALL_RUN_PAGES ||
+            ext->source->written)
+            continue;
         if (ops->usable && !ops->usable( ctx, ext->source )) continue;
         while (cursor < end && freed < target && !ops->expired( ctx ))
         {
@@ -926,13 +938,17 @@ static inline size_t fp_reclaim( struct fp_store *store, size_t target, uint64_t
                     continue;
                 }
                 if (run && !whole && run >= FP_RUN_PAGES)
-                    freed += fp_try_free( store, ext, i - run, run, ops, ctx );
+                    freed += fp_try_free( store, ext, i - run, run, ops, ctx ), tried++;
                 else if (run && whole && run == hi - lo && run >= FP_SMALL_RUN_PAGES)
-                    freed += fp_try_free( store, ext, lo, run, ops, ctx );
+                    freed += fp_try_free( store, ext, lo, run, ops, ctx ), tried++;
                 run = 0;
                 if (whole && i < hi) break;  /* all or nothing, and this one is out */
             }
         }
+        /* Looked at to its end with nothing to try: the same pages would be
+         * hashed again for nothing at the next refusal (FP_IDLE_NS). A try
+         * that failed -- lent to the kernel, raced -- may do better soon. */
+        if (cursor >= end && !tried) ext->idle_until_ns = now + FP_IDLE_NS;
         for (i = 0; i < ext->pages; i++) if (ext->hashes[i] == FP_DIRTY) dirty++;
         /* Nothing left that could go: the record is only a cost now. */
         if (dirty == ext->pages && !ext->freed) fp_extent_free( store, ext );

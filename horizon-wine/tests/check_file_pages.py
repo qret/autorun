@@ -41,6 +41,13 @@ print(result.stdout, end='')
 assert result.returncode == 0, result.stdout + result.stderr
 
 mutants = {
+    # the same short runs hashed again at every refused allocation
+    'an extent with nothing to try hashed at every refusal': ('ext->idle_until_ns > now || ', ''),
+    'an idle extent for good': ('ext->idle_until_ns = now + FP_IDLE_NS;', 'ext->idle_until_ns = ~(uint64_t)0;'),
+    'idle whatever was tried': ('if (cursor >= end && !tried) ext->idle_until_ns', 'if (cursor >= end) ext->idle_until_ns'),
+    'idle after a pass cut short': ('if (cursor >= end && !tried) ext->idle_until_ns', 'if (!tried) ext->idle_until_ns'),
+    'idle kept after the extent grew': ('        ext->idle_until_ns = 0;   /* longer runs may be there now */\n', ''),
+    'idle kept when a page comes back': ('            ext->idle_until_ns = 0;   /* a page back may join a run again */\n', ''),
     # joined although the file does not carry on there
     'reads joined without the file offset': ('          ext->offset + ext->size == note->offset &&\n', ''),
     # a write between the in-place check and the unmap is lost
@@ -197,6 +204,35 @@ assert 'if (pthread_mutex_trylock( &mapping_mutex ))' in native_reclaim
 assert 'file_pages_reclaim_locked( min( size - trimmed + FILE_PAGES_CHUNK, FILE_PAGES_BATCH ), TRUE );' in native_reclaim
 reclaim = function(horizon, 'static size_t file_pages_reclaim_locked(')
 assert 'if (pthread_mutex_trylock( &file_pages_mutex )) return 0;' in reclaim
+
+
+# A reclaim that found nothing is not asked again for 100 ms,
+# under pressure and in the allocation's own loop alike.
+def empty_pause_error(horizon):
+    if ('return file_pages_profile.last_empty_tick && armTicksToNs( now - file_pages_profile.last_empty_tick ) '
+            '< 100000000;') not in function(horizon, 'static BOOL file_pages_empty_lately('):
+        return 'no 100 ms pause after an empty reclaim'
+    if 'else file_pages_profile.last_empty_tick = armGetSystemTick();' not in \
+            function(horizon, 'static size_t file_pages_reclaim_locked('):
+        return 'an empty reclaim is not remembered'
+    if 'if (file_pages_empty_lately( now )) return;' not in function(horizon, 'static void file_pages_pressure_locked('):
+        return 'pressure asks again at once'
+    if ('(!file_pages_empty_lately( armGetSystemTick() ) && file_pages_reclaim_locked( size, FALSE ))'
+            not in function(horizon, 'static struct horizon_backing *create_backing_locked(')):
+        return 'every refused allocation hashes again'
+    return None
+
+
+assert empty_pause_error(horizon) is None, empty_pause_error(horizon)
+for name, old, new in (
+        ('pause in the allocation loop', '(!file_pages_empty_lately( armGetSystemTick() ) && file_pages_reclaim_locked',
+         '(file_pages_reclaim_locked'),
+        ('pause under pressure', 'if (file_pages_empty_lately( now )) return;', ''),
+        ('empty reclaim forgotten', 'else file_pages_profile.last_empty_tick = armGetSystemTick();', ''),
+        ('pause of no time', '< 100000000;\n}', '< 0;\n}')):
+    assert horizon.count(old) == 1, name
+    assert empty_pause_error(horizon.replace(old, new)) is not None, f'mutant survived: {name}'
+    print(f'mutant fails as it should: {name}')
 
 # What may go: private, readable, not code, not a view or a section.
 piece = function(horizon, 'static int file_pages_piece(')

@@ -22573,13 +22573,16 @@ static struct horizon_backing *create_backing_locked( size_t size, int prot, int
          * allocation left to take it. Compression
          * comes after them, a few rounds at most: it costs processor time
          * where they cost none. A range coming back may have the last of
-         * compression's reserve, and compresses nothing itself. */
+         * compression's reserve, and compresses nothing itself. File pages
+         * that found nothing are asked again only after 100 ms, as under
+         * pressure (file_pages_empty_lately). */
         file_pages_pressure_locked( size );
         cmem_pressure_locked( size );
         if (wine_nx_native_ballast_keep) wine_nx_native_ballast_keep( 1 );
         backing->heap_addr = horizon_pages_alloc_any( &backing_pages, size );
-        while (!backing->heap_addr && (file_pages_reclaim_locked( size, FALSE ) ||
-                                       (tries++ < CMEM_SYNC_TRIES && cmem_reclaim_locked( size, TRUE ))))
+        while (!backing->heap_addr &&
+               ((!file_pages_empty_lately( armGetSystemTick() ) && file_pages_reclaim_locked( size, FALSE )) ||
+                (tries++ < CMEM_SYNC_TRIES && cmem_reclaim_locked( size, TRUE ))))
             backing->heap_addr = horizon_pages_alloc_any( &backing_pages, size );
         if (wine_nx_native_ballast_keep) wine_nx_native_ballast_keep( 0 );
         if (!backing->heap_addr) backing->heap_addr = horizon_pages_alloc_any( &backing_pages, size );
@@ -23520,6 +23523,15 @@ static size_t file_pages_reclaim_locked( size_t size, BOOL try_store )
     return freed;
 }
 
+/* A reclaim found nothing less than 100 ms ago: another would hash the same
+ * pages for nothing. Every refused allocation of Replaced asked again,
+ * 15.7 s of hashing under mapping_mutex after memory ran out
+ * (c)); fp_reclaim leaves extents with nothing to try alone besides. */
+static BOOL file_pages_empty_lately( u64 now )
+{
+    return file_pages_profile.last_empty_tick && armTicksToNs( now - file_pages_profile.last_empty_tick ) < 100000000;
+}
+
 /* Before a backing is made (create_backing_locked): when the heap and the
  * pool hold less than the request and 128 MB, give pages up, up to 16 MB. A
  * reclaim that found nothing is not tried again for 100 ms, nor the heap
@@ -23536,8 +23548,7 @@ static void file_pages_pressure_locked( size_t size )
     available = wine_nx_native_heap_free_estimate( &lower_bound ) + file_pages_pool_free();
     if (available >= target) return;
     now = armGetSystemTick();
-    if (file_pages_profile.last_empty_tick && armTicksToNs( now - file_pages_profile.last_empty_tick ) < 100000000)
-        return;
+    if (file_pages_empty_lately( now )) return;
     if (armTicksToNs( now - file_pages_profile.last_exact_tick ) >= 50000000)
     {
         file_pages_profile.last_exact_tick = now;
