@@ -26,7 +26,6 @@ def table_size(name):
 
 checks = [
     ('wine_nx_ws2_32_wow64_unix_funcs', 'dlls/ws2_32/ws2_32_private.h', 'ws_unix_funcs', 'ws_unix_funcs_count'),
-    ('wine_nx_crypt32_wow64_unix_funcs', 'dlls/crypt32/crypt32_private.h', 'unix_funcs', 'unix_funcs_count'),
 ]
 for table, header, enum, last in checks:
     count = enum_count(header, enum, last)
@@ -45,6 +44,18 @@ assert 'C_ASSERT(ARRAY_SIZE(wine_nx_audio_wow64_unix_funcs) == funcs_count);' in
     'the audio table must cover mmdevapi enum'
 assert 'const unsigned int wine_nx_audio_wow64_unix_count = ARRAY_SIZE(wine_nx_audio_wow64_unix_funcs);' in audio, \
     'the audio call count must be the size of its table'
+# crypt32's real WoW64 table is linked in (crypt32_roots.c), bound to its enum.
+crypt32 = (root / 'horizon-wine/source/crypt32_roots.c').read_text()
+assert 'C_ASSERT(ARRAY_SIZE(wine_nx_crypt32_wow64_unix_funcs) == unix_funcs_count);' in crypt32 and \
+    'const unsigned int wine_nx_crypt32_wow64_unix_count = ARRAY_SIZE(wine_nx_crypt32_wow64_unix_funcs);' in crypt32, \
+    'the crypt32 call count must be the size of its table, which covers the DLL enum'
+# The fork's binkw32.dll (dlls/binkw32/unixlib.h): one table for its calls,
+# the size of the enum, as its count.
+bink = (root / 'horizon-wine/source/bink_unix.c').read_text()
+assert 'C_ASSERT( sizeof(wine_nx_bink_unix_funcs) / sizeof(wine_nx_bink_unix_funcs[0]) == bink_call_count );' in bink
+assert 'const unsigned int wine_nx_bink_unix_count = sizeof(wine_nx_bink_unix_funcs) / ' \
+       'sizeof(wine_nx_bink_unix_funcs[0]);' in bink
+assert enum_count('dlls/binkw32/unixlib.h', 'bink_call', 'bink_call_count') == 5
 xinput = (root / 'horizon-wine/source/xinput_unix.c').read_text()
 for table in ('wine_nx_xinput_unix_funcs', 'wine_nx_xinput_wow64_unix_funcs'):
     assert f'C_ASSERT( ARRAY_SIZE({table}) == nx_xinput_funcs_count );' in xinput, \
@@ -66,6 +77,14 @@ virtual = (root / 'dlls/ntdll/unix/virtual.c').read_text()
 loader = (root / 'dlls/ntdll/unix/loader.c').read_text()
 libs = virtual[virtual.index('static const struct\n{\n    const char             *name;'):]
 libs = libs[:libs.index('};') + 2]
+# Tables the gate is not tested with here (dnsapi, secur32, the media ones,
+# WMA, Vulkan): one refusing entry each, so that the table compiles.
+defined = '''ws2_32_wow64 opengl32_wow64 audio_wow64 crypt32_wow64 xinput_wow64 bink'''.split()
+extra = ''.join(f'static NTSTATUS {n}_stub( void *args ) {{ return -1; }}\n'
+                f'const unixlib_entry_t wine_nx_{n}_unix_funcs[1] = {{ {n}_stub }};\n'
+                for n in sorted(set(re.findall(r'\bwine_nx_(\w+)_unix_funcs\b', libs)) - set(defined)))
+extra += ''.join(f'const unsigned int wine_nx_{n}_unix_count = 1;\n'
+                 for n in sorted(set(re.findall(r'\bwine_nx_(\w+)_unix_count\b', libs)) - set(defined)))
 fixture = r'''
 #include <stdio.h>
 #include <stdlib.h>
@@ -87,6 +106,7 @@ static NTSTATUS gl_call( void *args ) { last = 3; return 0; }
 static NTSTATUS audio_call( void *args ) { last = 4; return 0; }
 static NTSTATUS crypt_call( void *args ) { last = 5; return 0; }
 static NTSTATUS xinput_call( void *args ) { last = 6; return 0; }
+static NTSTATUS bink_call( void *args ) { last = 7; return 0; }
 static const unixlib_entry_t unix_call_wow64_funcs[] = { ntdll_call, ntdll_call };
 const unixlib_entry_t wine_nx_ws2_32_wow64_unix_funcs[5] = { ws2_call, ws2_call, ws2_call, ws2_call, ws2_call };
 const unixlib_entry_t wine_nx_opengl32_wow64_unix_funcs[3] = { gl_call, gl_call, gl_call };
@@ -98,6 +118,8 @@ const unsigned int wine_nx_opengl32_wow64_unix_count = 3;
 const unsigned int wine_nx_audio_wow64_unix_count = 2;
 const unsigned int wine_nx_crypt32_wow64_unix_count = 2;
 const unsigned int wine_nx_xinput_wow64_unix_count = 2;
+const unixlib_entry_t wine_nx_bink_unix_funcs[4] = { bink_call, bink_call, bink_call, bink_call };
+const unsigned int wine_nx_bink_unix_count = 4;
 /* opengl32's calls are timed as they are dispatched (wine_nx_gl_profile). */
 struct wine_nx_gl_profile_entry { unsigned long long time; unsigned int calls; };
 struct wine_nx_gl_profile_entry wine_nx_gl_profile_entries[8];
@@ -105,7 +127,7 @@ unsigned long long wine_nx_gl_call_time;
 unsigned int wine_nx_gl_calls;
 static unsigned long long ticks;
 static unsigned long long horizon_interrupt_time( void ) { return ++ticks; }
-''' + libs + '\n' + function(virtual, 'NTSTATUS wine_nx_call_static_wow64_unix') + '\n' + \
+''' + extra + libs + '\n' + function(virtual, 'NTSTATUS wine_nx_call_static_wow64_unix') + '\n' + \
     function(loader, 'NTSTATUS wine_nx_call_ntdll_wow64') + r'''
 #define H(t) ((unixlib_handle_t)(UINT_PTR)(t))
 int main(void)
@@ -127,6 +149,10 @@ int main(void)
     CHECK( wine_nx_call_ntdll_wow64( H(wine_nx_crypt32_wow64_unix_funcs), 2, 0 ) == STATUS_INVALID_PARAMETER );
     CHECK( wine_nx_call_ntdll_wow64( H(wine_nx_xinput_wow64_unix_funcs), 1, 0 ) == 0 && last == 6 );
     CHECK( wine_nx_call_ntdll_wow64( H(wine_nx_xinput_wow64_unix_funcs), 2, 0 ) == STATUS_INVALID_PARAMETER );
+    /* the 32-bit binkw32.dll reaches its four calls and no fifth */
+    CHECK( wine_nx_call_ntdll_wow64( H(wine_nx_bink_unix_funcs), 3, 0 ) == 0 && last == 7 );
+    last = 0;
+    CHECK( wine_nx_call_ntdll_wow64( H(wine_nx_bink_unix_funcs), 4, 0 ) == STATUS_INVALID_PARAMETER && !last );
     last = 0;  /* the refused calls below must reach no table at all */
     CHECK( wine_nx_call_ntdll_wow64( H(wine_nx_opengl32_wow64_unix_funcs), 3, 0 ) == STATUS_INVALID_PARAMETER );
     CHECK( wine_nx_call_ntdll_wow64( H(wine_nx_ws2_32_wow64_unix_funcs), 5, 0 ) == STATUS_INVALID_PARAMETER );
@@ -142,7 +168,6 @@ with tempfile.TemporaryDirectory() as tmp:
     subprocess.run(['cc', '-std=gnu11', '-Wall', '-Werror', '-Wno-unused-parameter', '-fsanitize=address,undefined',
                     str(source), '-o', str(binary)], check=True)
     subprocess.run([str(binary)], check=True)
-print('PASS: the ws2_32 (%d) and crypt32 (%d) stub tables match their DLL enums, audio and XInput '
+print('PASS: the ws2_32 (%d) stub table matches its DLL enum, crypt32, audio, XInput and binkw32 '
       'count their native and WoW64 tables; the x86 unix call gate reaches ntdll and every static table '
-      'within its size, times opengl32 calls and refuses other handles'
-      % (table_size(checks[0][0]), table_size(checks[1][0])))
+      'within its size, times opengl32 calls and refuses other handles' % table_size(checks[0][0]))

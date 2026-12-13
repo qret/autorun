@@ -41,6 +41,12 @@ out="$horizon_wine/build-fork-dlls"
 # there (Shaun White Snowboarding, autorunhq/autorun issue #95). Only syswow64's:
 # no 64-bit game has been seen to ask, and every 64-bit game keeps the DLL
 # repository's kernelbase.dll. The source is the DLL repository's otherwise.
+# binkw32.dll (i386) and binkw64.dll (ARM64X), the fork's own, are the Bink
+# player: RAD's DLL keeps the file, the sound and the clock, FFmpeg in the
+# runtime decodes the pictures ahead on a core of their own
+# (dlls/binkw32/main.c). The DLL repository has neither; the runtime loads
+# them in place of a game's own whose exports and version they cover
+# (runtime.c, runtime_bink_prepare).
 modules="system32:dlls/wow64/aarch64-windows/wow64.dll:fex
 system32:dlls/combase/aarch64-windows/combase.dll:
 system32:dlls/ntdll/aarch64-windows/ntdll.dll:
@@ -48,7 +54,9 @@ system32:dlls/user32/aarch64-windows/user32.dll:
 syswow64:dlls/user32/i386-windows/user32.dll:
 syswow64:dlls/dinput8/i386-windows/dinput8.dll:
 syswow64:dlls/dinput/i386-windows/dinput.dll:
-syswow64:dlls/kernelbase/i386-windows/kernelbase.dll:"
+syswow64:dlls/kernelbase/i386-windows/kernelbase.dll:
+syswow64:dlls/binkw32/i386-windows/binkw32.dll:
+system32:dlls/binkw64/aarch64-windows/binkw64.dll:"
 
 if [ -n "${WINE_NX_LLVM_MINGW:-}" ]; then
     export PATH="$WINE_NX_LLVM_MINGW/bin:$PATH"

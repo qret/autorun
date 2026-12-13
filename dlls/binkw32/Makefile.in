@@ -1,0 +1,4 @@
+MODULE    = binkw32.dll
+
+SOURCES = \
+	main.c

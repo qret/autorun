@@ -2395,6 +2395,60 @@ struct horizon_fork_dlls horizon_fork_dlls;
 /* Which of them an open was given, one bit each (runtime.c reads it). */
 unsigned int horizon_fork_dlls_opened;
 
+/* Bink 2 movies the games open, for the fork's Bink 2 plans
+ * the first 44 bytes of each .bk2 once, read on a
+ * descriptor of our own so the game's reads and its file position are not
+ * touched, and nothing said if they cannot be read. Off with the Bink player
+ * (bink-player=0 or no-bink-player.txt; runtime.c, runtime_bink_prepare). */
+int horizon_bink2_probe;
+static unsigned int horizon_bink2_seen[64];
+static unsigned int horizon_bink2_seen_count;
+
+/* A Bink 2 header as FFmpeg's demuxer reads it (libavformat/bink.c): the
+ * signature KB2 and its revision, frames at 8, width at 20, height at 24, the
+ * frame rate at 28 and 32, the video flags at 36 (alpha 0x100000), audio
+ * tracks at 40. 0 for anything else. */
+static int horizon_bink2_header( const unsigned char *h, size_t size, char *out, size_t out_size )
+{
+#define U32( at ) (h[at] | h[(at) + 1] << 8 | h[(at) + 2] << 16 | (unsigned int)h[(at) + 3] << 24)
+    char revision;
+
+    if (size < 44 || h[0] != 'K' || h[1] != 'B' || h[2] != '2') return 0;
+    revision = h[3] >= 0x20 && h[3] < 0x7f ? (char)h[3] : '?';
+    snprintf( out, out_size, "sig=KB2%c %ux%u frames=%u fps=%u/%u flags=%#x tracks=%u", revision, U32( 20 ),
+              U32( 24 ), U32( 8 ), U32( 28 ), U32( 32 ), U32( 36 ), U32( 40 ) );
+    return 1;
+#undef U32
+}
+
+static void horizon_note_bink2( const char *unix_name )
+{
+    extern void wine_nx_runtime_trace( const char *msg ) __attribute__((weak));
+    size_t len = unix_name ? strlen( unix_name ) : 0;
+    const char *base;
+    unsigned char header[44];
+    char line[400], fields[200];
+    unsigned int hash = 2166136261u, i, count;
+    int fd;
+
+    if (!horizon_bink2_probe || len < 5 || !&wine_nx_runtime_trace) return;
+    if (unix_name[len - 4] != '.' || (unix_name[len - 3] | 0x20) != 'b' || (unix_name[len - 2] | 0x20) != 'k' ||
+        unix_name[len - 1] != '2') return;
+    for (i = 0; i < len; i++) hash = (hash ^ (unsigned char)unix_name[i]) * 16777619u;
+    count = __atomic_load_n( &horizon_bink2_seen_count, __ATOMIC_RELAXED );
+    for (i = 0; i < count && i < ARRAY_SIZE(horizon_bink2_seen); i++)
+        if (horizon_bink2_seen[i] == hash) return;
+    i = __atomic_fetch_add( &horizon_bink2_seen_count, 1, __ATOMIC_RELAXED );
+    if (i < ARRAY_SIZE(horizon_bink2_seen)) horizon_bink2_seen[i] = hash;
+    if ((fd = open( unix_name, O_RDONLY )) < 0) return;
+    i = pread( fd, header, sizeof(header), 0 ) == sizeof(header);
+    close( fd );
+    if (!i || !horizon_bink2_header( header, sizeof(header), fields, sizeof(fields) )) return;
+    base = strrchr( unix_name, '/' );
+    snprintf( line, sizeof(line), "[BINK2] file %s %s", base ? base + 1 : unix_name, fields );
+    wine_nx_runtime_trace( line );
+}
+
 /* An open that reads C:\windows\system32\<name> or syswow64\<name> for a
  * module of the list gets the fork's file in its place. */
 static void horizon_fork_dll_redirect( char **unix_name, ACCESS_MASK access, ULONG disposition, ULONG options )
@@ -5567,6 +5621,9 @@ NTSTATUS WINAPI NtCreateFile( HANDLE *handle, ACCESS_MASK access, OBJECT_ATTRIBU
  done:
 #ifdef __SWITCH__
     horizon_note_dll_open( attr->ObjectName, status );
+#endif
+#ifdef __SWITCH__
+    if (!status) horizon_note_bink2( unix_name );
 #endif
     free( unix_name );
     free( nt_name.Buffer );

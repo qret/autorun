@@ -126,6 +126,10 @@ job 'TMPDIR="$build" python3 "$root/horizon-wine/tests/check_core_place.py"'
 # Where a thread runs ([THREADS] @ideal[seen]), the kernel's count by core.
 job 'TMPDIR="$build" python3 "$root/horizon-wine/tests/check_thread_cores.py"'
 job 'TMPDIR="$build" python3 "$root/horizon-wine/tests/check_shader_affinity.py"'
+# The Bink player for DmC (dlls/binkw32, bink_player.h, bink_unix.c): the frame queue, binkw32.dll's
+# part, the runtime's choice, under ASan, UBSan and TSan, and their mutants. The frames themselves
+# against ffmpeg: check_bink_corpus.py, with the game's movies.
+job 'TMPDIR="$build" python3 "$root/horizon-wine/tests/check_bink_player.py"'
 # [SYNC] lock, the lock boost and the processor number (horizon_sync_lock.h).
 job '"${CC:-clang}" $flags -pthread "$root/horizon-wine/tests/sync_lock.c" -o "$build/sync_lock" && "$build/sync_lock"'
 alone 'TMPDIR="$build" python3 "$root/horizon-wine/tests/check_sync_lock.py"'

@@ -76,6 +76,9 @@ if own_fex.exists():
 # release, so there only our versions must not be its too. Our patched DXVK
 # logs its version as v<release>-autorun (git describe of the patch commit)
 # and reads the options the patches add.
+# The fork's own Windows modules no DLL repository module stands behind
+# (build-fork-dlls.sh).
+FORK_ONLY_DLLS = {"syswow64/binkw32.dll", "system32/binkw64.dll"}
 OWN_DXVK = {
     "sarek": dict(folders=(("drive_c/dxvk-sarek", 0x14c), ("drive_c/dxvk-sarek64", 0x8664)),
                   license="DXVK-Sarek-zlib.txt", shared=False, patched=False, options=()),
@@ -139,7 +142,15 @@ if fork_dlls.is_dir():
         assert name != "ntdll.dll" or path == "system32/ntdll.dll", \
             "the runtime maps the 32-bit ntdll.dll by its path; fork-dlls cannot replace it"
         assert (fork_dlls / path).stat().st_size == int(size), f"fork-dlls/{path} is not {size} bytes"
-        assert (dlls / "drive_c/windows" / path).is_file(), f"fork-dlls/{path} replaces no module of the DLL repository"
+        # The fork's own modules the DLL repository has none of (the Bink
+        # player, dlls/binkw32): the loader takes them from fork-dlls only
+        # when the repository has no module of that name (loader.c,
+        # find_builtin_dll), so it must have none.
+        if path in FORK_ONLY_DLLS:
+            assert not (dlls / "drive_c/windows" / path).exists(), \
+                f"fork-dlls/{path} is the fork's own, and the DLL repository has one of that name"
+        else:
+            assert (dlls / "drive_c/windows" / path).is_file(), f"fork-dlls/{path} replaces no module of the DLL repository"
         listed.add(path)
     present = {p.relative_to(fork_dlls).as_posix() for p in fork_dlls.rglob("*") if p.is_file()} - {"fork-dlls.txt"}
     assert present == listed, f"fork-dlls holds {sorted(present - listed)} unlisted, lacks {sorted(listed - present)}"
