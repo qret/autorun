@@ -28,6 +28,8 @@
 #ifndef WINE_HORIZON_SYNC_LOCK_H
 #define WINE_HORIZON_SYNC_LOCK_H
 
+#include <stddef.h>
+
 #define NX_LOCK_BOOST_FROM 59  /* libnx's pthreads and the runtime's Wine threads */
 #define NX_LOCK_BOOST_TO   58
 
@@ -116,13 +118,26 @@ struct nx_sync_wake_stats
     unsigned long long queued, shared, broadcasts, broadcast_woken, targeted, targeted_woken;
 };
 
+/* A place in horizon.c that took or let go the server's object lock: the
+ * function and line of the call (func NULL: not known). */
+struct nx_sync_lock_site
+{
+    const char *func;
+    unsigned int line;
+};
+
 /* The server's object lock (horizon.c): how often it was taken, how often that
  * meant waiting, for how long in all and at most, and how long it was held, in
- * system ticks. Written by the holder, under the lock, and read by the report
- * without it: single stores and loads, no read-modify-write needed. */
+ * system ticks; and where the longest hold took the lock and let it go
+ * ([SYNC] lock held_max_at=, held_max_end=): a hold of 42 ms came back in RE2
+ * with nothing to say whose. Written by the
+ * holder, under the lock, and read by the report without it: single stores
+ * and loads, no read-modify-write needed. The report may now and then pair a
+ * longest hold with the place of another, which a diagnosis can bear. */
 struct nx_sync_lock_stats
 {
     unsigned long long taken, waited, wait_ticks, wait_max, held_ticks, held_max;
+    struct nx_sync_lock_site held_max_taken, held_max_ended;
 };
 
 static inline void nx_sync_lock_add( unsigned long long *counter, unsigned long long value )
@@ -145,10 +160,29 @@ static inline void nx_sync_lock_taken( struct nx_sync_lock_stats *stats, int wai
     nx_sync_lock_peak( &stats->wait_max, ticks );
 }
 
-static inline void nx_sync_lock_held( struct nx_sync_lock_stats *stats, unsigned long long ticks )
+static inline void nx_sync_lock_site_store( struct nx_sync_lock_site *to, const struct nx_sync_lock_site *from )
+{
+    __atomic_store_n( &to->func, from ? from->func : NULL, __ATOMIC_RELAXED );
+    __atomic_store_n( &to->line, from ? from->line : 0, __ATOMIC_RELAXED );
+}
+
+/* A hold of ticks ended; taken and ended: where it began and ended, or NULL. */
+static inline void nx_sync_lock_held_at( struct nx_sync_lock_stats *stats, unsigned long long ticks,
+                                         const struct nx_sync_lock_site *taken,
+                                         const struct nx_sync_lock_site *ended )
 {
     nx_sync_lock_add( &stats->held_ticks, ticks );
+    if (ticks > __atomic_load_n( &stats->held_max, __ATOMIC_RELAXED ))
+    {
+        nx_sync_lock_site_store( &stats->held_max_taken, taken );
+        nx_sync_lock_site_store( &stats->held_max_ended, ended );
+    }
     nx_sync_lock_peak( &stats->held_max, ticks );
+}
+
+static inline void nx_sync_lock_held( struct nx_sync_lock_stats *stats, unsigned long long ticks )
+{
+    nx_sync_lock_held_at( stats, ticks, NULL, NULL );
 }
 
 /* For a report: the counts since *last, which then holds the counts now, and
@@ -168,6 +202,10 @@ static inline void nx_sync_lock_since( struct nx_sync_lock_stats *stats, struct 
     delta->held_ticks = now.held_ticks - last->held_ticks;
     delta->wait_max = __atomic_exchange_n( &stats->wait_max, 0, __ATOMIC_RELAXED );
     delta->held_max = __atomic_exchange_n( &stats->held_max, 0, __ATOMIC_RELAXED );
+    delta->held_max_taken.func = __atomic_exchange_n( &stats->held_max_taken.func, NULL, __ATOMIC_RELAXED );
+    delta->held_max_taken.line = __atomic_exchange_n( &stats->held_max_taken.line, 0, __ATOMIC_RELAXED );
+    delta->held_max_ended.func = __atomic_exchange_n( &stats->held_max_ended.func, NULL, __ATOMIC_RELAXED );
+    delta->held_max_ended.line = __atomic_exchange_n( &stats->held_max_ended.line, 0, __ATOMIC_RELAXED );
     *last = now;
 }
 
