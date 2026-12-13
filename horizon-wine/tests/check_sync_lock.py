@@ -331,7 +331,9 @@ static void (*during)(void);
 static char last_line[200];
 static Handle resolve(Handle h) { return h == CUR_THREAD_HANDLE ? me : h; }
 static volatile int yield_after_read;
+static unsigned long long get_calls, set_calls;
 static Result svcGetThreadPriority(s32 *p, Handle h) {
+    __atomic_add_fetch(&get_calls, 1, __ATOMIC_SEQ_CST);
     if (fail_get) return 1;
     *p = __atomic_load_n(&prio[resolve(h)], __ATOMIC_SEQ_CST);
     /* The waiter between reading its priority and setting it: the balancer's chance. */
@@ -339,6 +341,7 @@ static Result svcGetThreadPriority(s32 *p, Handle h) {
     return 0;
 }
 static Result svcSetThreadPriority(Handle h, u32 p) {
+    __atomic_add_fetch(&set_calls, 1, __ATOMIC_SEQ_CST);
     if (fail_set) return 1;
     __atomic_store_n(&prio[resolve(h)], (s32)p, __ATOMIC_SEQ_CST); return 0;
 }
@@ -467,6 +470,21 @@ int main(void) {
     assert(prio[2] == 63 && masks[2] == 8 && registry[1].helper);
     registry[1].boost = NX_LOCK_BOOST_IDLE;
     assert(restore_thread_locked(&registry[1], 1, 2) && prio[2] == 59);
+    /* A server thread (57) is never boosted, so it does not ask its priority
+     * on its waits; the wait is still counted. A Wine thread at 59 still is. */
+    {
+        struct nx_prof_thread *was = self_thread;
+        unsigned long long gets = get_calls, sets = set_calls, before = waits(), up = boosted();
+        registry[3] = (struct nx_prof_thread){ .handle = 4, .tid = 0, .kind = 's' };
+        me = 4; prio[4] = 57; self_thread = &registry[3]; lock_wait_reads = 1;
+        for (int i = 0; i < 100; i++) { lock_wait(); cond_wait(); }
+        assert(get_calls == gets && set_calls == sets && seen_priority == 57 && prio[4] == 57);
+        assert(waits() == before + 200 && boosted() == up && registry[3].boost == NX_LOCK_BOOST_IDLE);
+        me = 1; self_thread = was; lock_wait_reads = 1;
+        lock_wait();
+        assert(get_calls == gets + 1 && seen_priority == 58 && prio[1] == 59 && boosted() == up + 1);
+        lock_wait_reads = 0;
+    }
     /* The compositor's own priority stays its own. */
     registry[2] = (struct nx_prof_thread){ .handle = 3, .kind = 'c' };
     prio[3] = 57;
@@ -558,6 +576,9 @@ for name, (old, new) in {
     'balancer ignores the word': ('    if (!nx_lock_boost_claim( &thread->boost, NX_LOCK_BOOST_SETTING )) return -1;\n', ''),
     'restore ignores the word': ('    if (helper && !nx_lock_boost_claim( &thread->boost, NX_LOCK_BOOST_SETTING )) return 0;\n', ''),
     'lent priority kept': ("    if (thread->kind == 'w') thread->app_priority = nx_lock_boost_base( thread->app_priority );\n", ''),
+    'server thread asks its priority': ("    if (thread && thread->kind == 's') return 0;\n", ''),
+    'Wine thread taken for a server one': ("    if (thread && thread->kind == 's') return 0;\n",
+                                           "    if (thread && thread->kind != 'c') return 0;\n"),
     '58 used where not allowed': ('!(priorities & (1ull << NX_LOCK_BOOST_TO))', '!(priorities & 1)'),
     'waits by priority before the game': ('    if (!__atomic_load_n( &lock_waits_by_priority, __ATOMIC_RELAXED )) return;\n', ''),
     'priority never read again': ('if (!(lock_wait_reads++ % NX_LOCK_WAIT_PRIORITY_EVERY))', 'if (!lock_wait_reads++)'),

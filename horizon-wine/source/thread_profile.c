@@ -227,6 +227,10 @@ static inline __attribute__((always_inline)) int lock_boost_begin( void )
     s32 priority;
 
     lock_wait_counted();
+    /* A server thread runs at 57 and could at most be lent a higher one: it is
+     * never at 59, so reading its priority on each wait only cost a system
+     * call -- 25,000 a second in RE2's menu. */
+    if (thread && thread->kind == 's') return 0;
     if (!enabled) return 0;
     if (thread && !nx_lock_boost_claim( &thread->boost, NX_LOCK_BOOST_WAITING )) return 0;
     if (R_FAILED( svcGetThreadPriority( &priority, CUR_THREAD_HANDLE ) ) ||
