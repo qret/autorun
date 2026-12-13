@@ -4,7 +4,19 @@
 #include <stdint.h>
 
 typedef uint64_t u64;
+#ifdef SD_TEST_REAL_CLOCK
+/* For the lock's hold times (check_sd_cache_lock.py): ticks of a nanosecond. */
+#include <time.h>
+static inline u64 armGetSystemTick(void)
+{
+    struct timespec ts;
+
+    clock_gettime( CLOCK_MONOTONIC, &ts );
+    return (u64)ts.tv_sec * 1000000000u + (u64)ts.tv_nsec;
+}
+#else
 static inline u64 armGetSystemTick(void) { return 1; }
+#endif
 static inline u64 armTicksToNs( u64 ticks ) { return ticks; }
 static inline void svcSleepThread( long long ns ) { (void)ns; }
 

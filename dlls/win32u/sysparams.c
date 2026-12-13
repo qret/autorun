@@ -4636,6 +4636,25 @@ LONG WINAPI NtUserChangeDisplaySettings( UNICODE_STRING *devname, DEVMODEW *devm
     return ret;
 }
 
+#ifdef __SWITCH__
+#include <string.h>
+#include "../../horizon-wine/source/display_modes.h"
+
+/* allow-1080p=1 in the game's settings, or allow-1080p.txt in its folder: the
+ * runtime sets WINE_NX_ALLOW_1080P=1 and every mode is listed. */
+static int nx_allow_large_modes( void )
+{
+    static int allow = -1;
+
+    if (allow < 0)
+    {
+        const char *value = getenv( "WINE_NX_ALLOW_1080P" );
+        allow = value && *value && strcmp( value, "0" );
+    }
+    return allow;
+}
+#endif
+
 static BOOL source_enum_display_settings( const struct source *source, UINT index, DEVMODEW *devmode, UINT flags )
 {
     DEVMODEW current_mode = {.dmSize = sizeof(DEVMODEW)};
@@ -4656,6 +4675,12 @@ static BOOL source_enum_display_settings( const struct source *source, UINT inde
         if (!(flags & EDS_RAWMODE) && (source_mode->dmFields & DM_DISPLAYFLAGS) &&
             (source_mode->dmDisplayFlags & WINE_DM_UNSUPPORTED))
             continue;
+#ifdef __SWITCH__
+        /* Not listed above 720p, still accepted when set
+         * (horizon-wine/source/display_modes.h). */
+        if (!display_mode_listed( source_mode->dmPelsWidth, source_mode->dmPelsHeight, nx_allow_large_modes() ))
+            continue;
+#endif
         if (!i--)
         {
             memcpy( &devmode->dmFields, &source_mode->dmFields, offsetof(DEVMODEW, dmICMMethod) - FIELD_OFFSET(DEVMODEW, dmFields) );

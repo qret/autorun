@@ -127,6 +127,11 @@ for name, (old, new) in {
     'waits not counted': ('    nx_sync_lock_add( &stats->waited, 1 );\n', ''),
     'wait time not counted': ('    nx_sync_lock_add( &stats->wait_ticks, ticks );\n', ''),
     'longest hold missed': ('    nx_sync_lock_peak( &stats->held_max, ticks );\n', ''),
+    'place of every hold kept': ('    if (ticks > __atomic_load_n( &stats->held_max, __ATOMIC_RELAXED ))\n', '    if (1)\n'),
+    'place where it ended not kept': ('        nx_sync_lock_site_store( &stats->held_max_ended, ended );\n', '        (void)ended;\n'),
+    'place never starts over': (
+        'delta->held_max_taken.func = __atomic_exchange_n( &stats->held_max_taken.func, NULL, __ATOMIC_RELAXED );',
+        'delta->held_max_taken.func = __atomic_load_n( &stats->held_max_taken.func, __ATOMIC_RELAXED );'),
     'longest wait never starts over': ('__atomic_exchange_n( &stats->wait_max, 0, __ATOMIC_RELAXED )',
                                        '__atomic_load_n( &stats->wait_max, __ATOMIC_RELAXED )'),
     'reports from the start': ('    *last = now;\n', ''),
@@ -134,8 +139,10 @@ for name, (old, new) in {
     must_fail('header, ' + name, lambda: headers(re.sub(r'\W+', '-', name), mutate(lock_h, name, old, new)))
 
 # 2. [SYNC] lock: horizon.c's counting with its macros, on pthreads.
+COUNTING_END = ('#define condvarWaitTimeout( cond, mutex, timeout ) \\\n'
+                '    horizon_server_cond_wait_counted( cond, mutex, timeout, __func__, __LINE__ )\n')
 counting = between(horizon, 'struct nx_sync_lock_stats wine_nx_sync_lock_stats;',
-                   '#define condvarWaitTimeout( cond, mutex, timeout ) horizon_server_cond_wait_counted( cond, mutex, timeout )\n')
+                   COUNTING_END)
 # The macros come after the lock and before anyone takes it; both sleeps on
 # it give the lock's own Mutex, which the wrapper recognises.
 assert (horizon.index('static pthread_mutex_t horizon_server_objects_mutex = PTHREAD_MUTEX_INITIALIZER;') <
@@ -175,6 +182,22 @@ lock_tests = r'''
 #define ROUNDS 20000
 static struct nx_sync_lock_stats seen;
 static volatile int stop;
+static unsigned int woke_line;
+static void long_hold(void) {
+    pthread_mutex_lock(&horizon_server_objects_mutex);
+    usleep(20000);
+    pthread_mutex_unlock(&horizon_server_objects_mutex);
+}
+static void short_hold(void) {
+    pthread_mutex_lock(&horizon_server_objects_mutex);
+    pthread_mutex_unlock(&horizon_server_objects_mutex);
+}
+static void sleep_then_hold(void) {
+    pthread_mutex_lock(&horizon_server_objects_mutex);
+    woke_line = __LINE__; condvarWaitTimeout(&cond, &horizon_server_objects_mutex, 1000000);
+    usleep(20000);
+    pthread_mutex_unlock(&horizon_server_objects_mutex);
+}
 static void *holder(void *arg) {
     (void)arg;
     pthread_mutex_lock(&horizon_server_objects_mutex);
@@ -236,6 +259,26 @@ int main(int argc, char **argv) {
     usleep(20000);
     pthread_mutex_unlock(&horizon_server_objects_mutex);
     assert(s->taken == 103 && s->held_ticks == held);
+    /* [SYNC] lock held_max_at=: the longest hold's own function, where it
+     * took the lock and where it let it go; after waking in a condition
+     * variable the hold begins at the wait. */
+    {
+        struct nx_sync_lock_stats last = {0}, delta;
+        nx_sync_lock_since(s, &last, &delta);
+        long_hold();
+        short_hold();
+        nx_sync_lock_since(s, &last, &delta);
+        assert(delta.held_max >= 15000 && delta.held_max_taken.func && !strcmp(delta.held_max_taken.func, "long_hold"));
+        assert(delta.held_max_ended.func && !strcmp(delta.held_max_ended.func, "long_hold"));
+        assert(delta.held_max_ended.line == delta.held_max_taken.line + 2);
+        assert(!s->held_max_taken.func && !s->held_max_ended.func);
+        sleep_then_hold();
+        short_hold();
+        nx_sync_lock_since(s, &last, &delta);
+        assert(delta.held_max >= 15000 && !strcmp(delta.held_max_taken.func, "sleep_then_hold"));
+        assert(delta.held_max_taken.line == woke_line && delta.held_max_ended.line == woke_line + 2);
+        held = s->held_ticks;
+    }
     if (argc > 1) {  /* Under ThreadSanitizer: eight threads and a reader taking deltas. */
         unsigned long long before = s->taken, waited = s->waited;
         seen.taken = seen.waited = 0;
@@ -257,7 +300,7 @@ int main(int argc, char **argv) {
 
 def lock_run(name, text, sanitizer=asan, args=()):
     part = between(text, 'struct nx_sync_lock_stats wine_nx_sync_lock_stats;',
-                   '#define condvarWaitTimeout( cond, mutex, timeout ) horizon_server_cond_wait_counted( cond, mutex, timeout )\n')
+                   COUNTING_END)
     part = part.replace('&horizon_server_objects_mutex.normal', '&horizon_server_objects_mutex')
     return compile_run('lock-' + name, {'horizon_sync_lock.h': lock_h, 'test.c': lock_fixture + part + lock_tests},
                        sanitizer, args)
@@ -277,16 +320,22 @@ for name, (old, new) in {
         waited = 1;
     }''', '''    if ((ret = (pthread_mutex_lock)( mutex ))) return ret;'''),
     'any mutex counted': ('    if (mutex != &horizon_server_objects_mutex) return (pthread_mutex_lock)( mutex );\n', ''),
-    'hold not counted': ('''        nx_sync_lock_held( &wine_nx_sync_lock_stats, armGetSystemTick() - horizon_server_lock_since );
-        horizon_server_lock_since = 0;''', '''        horizon_server_lock_since = 0;'''),
+    'hold not counted': ('''        nx_sync_lock_held_at( &wine_nx_sync_lock_stats, armGetSystemTick() - horizon_server_lock_since,
+                              &horizon_server_lock_site, &ended );
+        horizon_server_lock_since = 0;''', '''        (void)ended;
+        horizon_server_lock_since = 0;'''),
+    'place where taken not kept': ('    horizon_server_lock_site.func = func;\n', '    (void)func;\n'),
+    'place where woken not kept': ('    horizon_server_lock_site = here;\n', ''),
+    'place where let go not given': ('        struct nx_sync_lock_site ended = { func, line };\n',
+                                     '        struct nx_sync_lock_site ended = { func, 0 * line };\n'),
     'hold start kept after release': ('''        horizon_server_lock_since = 0;
     }
     return (pthread_mutex_unlock)( mutex );''', '''    }
     return (pthread_mutex_unlock)( mutex );'''),
     'sleep counted as hold': ('''    rc = (condvarWaitTimeout)( cond, mutex, timeout );
     horizon_server_lock_since = armGetSystemTick();''', '''    rc = (condvarWaitTimeout)( cond, mutex, timeout );'''),
-    'lock not counted': ('#define pthread_mutex_lock( mutex ) horizon_server_lock_counted( mutex )\n', ''),
-    'unlock not counted': ('#define pthread_mutex_unlock( mutex ) horizon_server_unlock_counted( mutex )\n', ''),
+    'lock not counted': ('#define pthread_mutex_lock( mutex ) horizon_server_lock_counted( mutex, __func__, __LINE__ )\n', ''),
+    'unlock not counted': ('#define pthread_mutex_unlock( mutex ) horizon_server_unlock_counted( mutex, __func__, __LINE__ )\n', ''),
 }.items():
     must_fail('[SYNC] lock, ' + name, lambda: lock_run(re.sub(r'\W+', '-', name), mutate(counting, name, old, new)))
 
@@ -331,7 +380,9 @@ static void (*during)(void);
 static char last_line[200];
 static Handle resolve(Handle h) { return h == CUR_THREAD_HANDLE ? me : h; }
 static volatile int yield_after_read;
+static unsigned long long get_calls, set_calls;
 static Result svcGetThreadPriority(s32 *p, Handle h) {
+    __atomic_add_fetch(&get_calls, 1, __ATOMIC_SEQ_CST);
     if (fail_get) return 1;
     *p = __atomic_load_n(&prio[resolve(h)], __ATOMIC_SEQ_CST);
     /* The waiter between reading its priority and setting it: the balancer's chance. */
@@ -339,6 +390,7 @@ static Result svcGetThreadPriority(s32 *p, Handle h) {
     return 0;
 }
 static Result svcSetThreadPriority(Handle h, u32 p) {
+    __atomic_add_fetch(&set_calls, 1, __ATOMIC_SEQ_CST);
     if (fail_set) return 1;
     __atomic_store_n(&prio[resolve(h)], (s32)p, __ATOMIC_SEQ_CST); return 0;
 }
@@ -467,6 +519,21 @@ int main(void) {
     assert(prio[2] == 63 && masks[2] == 8 && registry[1].helper);
     registry[1].boost = NX_LOCK_BOOST_IDLE;
     assert(restore_thread_locked(&registry[1], 1, 2) && prio[2] == 59);
+    /* A server thread (57) is never boosted, so it does not ask its priority
+     * on its waits; the wait is still counted. A Wine thread at 59 still is. */
+    {
+        struct nx_prof_thread *was = self_thread;
+        unsigned long long gets = get_calls, sets = set_calls, before = waits(), up = boosted();
+        registry[3] = (struct nx_prof_thread){ .handle = 4, .tid = 0, .kind = 's' };
+        me = 4; prio[4] = 57; self_thread = &registry[3]; lock_wait_reads = 1;
+        for (int i = 0; i < 100; i++) { lock_wait(); cond_wait(); }
+        assert(get_calls == gets && set_calls == sets && seen_priority == 57 && prio[4] == 57);
+        assert(waits() == before + 200 && boosted() == up && registry[3].boost == NX_LOCK_BOOST_IDLE);
+        me = 1; self_thread = was; lock_wait_reads = 1;
+        lock_wait();
+        assert(get_calls == gets + 1 && seen_priority == 58 && prio[1] == 59 && boosted() == up + 1);
+        lock_wait_reads = 0;
+    }
     /* The compositor's own priority stays its own. */
     registry[2] = (struct nx_prof_thread){ .handle = 3, .kind = 'c' };
     prio[3] = 57;
@@ -558,6 +625,9 @@ for name, (old, new) in {
     'balancer ignores the word': ('    if (!nx_lock_boost_claim( &thread->boost, NX_LOCK_BOOST_SETTING )) return -1;\n', ''),
     'restore ignores the word': ('    if (helper && !nx_lock_boost_claim( &thread->boost, NX_LOCK_BOOST_SETTING )) return 0;\n', ''),
     'lent priority kept': ("    if (thread->kind == 'w') thread->app_priority = nx_lock_boost_base( thread->app_priority );\n", ''),
+    'server thread asks its priority': ("    if (thread && thread->kind == 's') return 0;\n", ''),
+    'Wine thread taken for a server one': ("    if (thread && thread->kind == 's') return 0;\n",
+                                           "    if (thread && thread->kind != 'c') return 0;\n"),
     '58 used where not allowed': ('!(priorities & (1ull << NX_LOCK_BOOST_TO))', '!(priorities & 1)'),
     'waits by priority before the game': ('    if (!__atomic_load_n( &lock_waits_by_priority, __ATOMIC_RELAXED )) return;\n', ''),
     'priority never read again': ('if (!(lock_wait_reads++ % NX_LOCK_WAIT_PRIORITY_EVERY))', 'if (!lock_wait_reads++)'),
@@ -588,6 +658,9 @@ def wiring(cmake, swap_native, file_pages_native, profile, profile_h, runtime, l
     # [SYNC] lock with every report, profiler or not.
     report = function(profile, 'wine_nx_thread_report')
     assert re.search(r'\n    sync_report\( interval \);\n    if \(profiling\) server_report\(\);', report)
+    sync = function(profile, 'sync_report')
+    assert (' held_max_at=%s:%u held_max_end=%s:%u", lock.held_max_taken.func,' in sync and
+            '    if (lock.held_max && lock.held_max_taken.func)\n' in sync)
     # The first call, which prints nothing, starts the counts.
     assert report.index('        sync_report( 0 );') < report.index('    /* tid, w (Wine) or s (server connection)')
     # The setting: on by default, read, handed over after the cores are set up.
@@ -624,6 +697,8 @@ wiring_mutants = {
                                      'key = nx_prof_svc_key( svc, ctx->lr - runtime_base );'),
     'line only with the profiler': ('profile', '    sync_report( interval );\n    if (profiling) server_report();',
                                     '    if (profiling) sync_report( interval );\n    if (profiling) server_report();'),
+    'place not printed': ('profile', ' held_max_at=%s:%u held_max_end=%s:%u", lock.held_max_taken.func,',
+                          ' held_max_end=%s:%u", lock.held_max_taken.func,'),
     'counts from the start': ('profile', '        sync_report( 0 );  /* the first call starts the counts */\n', ''),
     'off by default': ('runtime', '        runtime_lock_boost = 1;\n', '        runtime_lock_boost = 0;\n'),
     'the setting not taken': ('runtime', '            runtime_lock_boost = settings.lock_boost;\n', ''),

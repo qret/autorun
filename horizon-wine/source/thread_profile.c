@@ -227,6 +227,10 @@ static inline __attribute__((always_inline)) int lock_boost_begin( void )
     s32 priority;
 
     lock_wait_counted();
+    /* A server thread runs at 57 and could at most be lent a higher one: it is
+     * never at 59, so reading its priority on each wait only cost a system
+     * call -- 25,000 a second in RE2's menu. */
+    if (thread && thread->kind == 's') return 0;
     if (!enabled) return 0;
     if (thread && !nx_lock_boost_claim( &thread->boost, NX_LOCK_BOOST_WAITING )) return 0;
     if (R_FAILED( svcGetThreadPriority( &priority, CUR_THREAD_HANDLE ) ) ||
@@ -1921,6 +1925,7 @@ static void sync_report( u64 interval )
     unsigned long long cpu = &wine_nx_processor_number_calls
                              ? __atomic_load_n( &wine_nx_processor_number_calls, __ATOMIC_RELAXED ) : 0;
     char line[NX_PROF_LINE + 24];
+    int len;
 
     if (&wine_nx_sync_lock_stats) nx_sync_lock_since( &wine_nx_sync_lock_stats, &last, &lock );
     waits -= last_waits;
@@ -1934,14 +1939,20 @@ static void sync_report( u64 interval )
         wake_report( 0 );
         return;
     }
-    appendf( line, 0, "[SYNC] lock %llus: taken=%llu waited=%llu wait_ms=%llu wait_max_us=%llu held_ms=%llu "
-             "held_max_us=%llu libnx_waits=%llu boosted=%llu boost=%s cpu_number=%llu",
-             (unsigned long long)armTicksToNs( interval ) / 1000000000ull, lock.taken, lock.waited,
-             (unsigned long long)armTicksToNs( lock.wait_ticks ) / 1000000,
-             (unsigned long long)armTicksToNs( lock.wait_max ) / 1000,
-             (unsigned long long)armTicksToNs( lock.held_ticks ) / 1000000,
-             (unsigned long long)armTicksToNs( lock.held_max ) / 1000, waits, boosted,
-             __atomic_load_n( &lock_boost_enabled, __ATOMIC_RELAXED ) ? "on" : "off", cpu );
+    len = appendf( line, 0, "[SYNC] lock %llus: taken=%llu waited=%llu wait_ms=%llu wait_max_us=%llu held_ms=%llu "
+                   "held_max_us=%llu libnx_waits=%llu boosted=%llu boost=%s cpu_number=%llu",
+                   (unsigned long long)armTicksToNs( interval ) / 1000000000ull, lock.taken, lock.waited,
+                   (unsigned long long)armTicksToNs( lock.wait_ticks ) / 1000000,
+                   (unsigned long long)armTicksToNs( lock.wait_max ) / 1000,
+                   (unsigned long long)armTicksToNs( lock.held_ticks ) / 1000000,
+                   (unsigned long long)armTicksToNs( lock.held_max ) / 1000, waits, boosted,
+                   __atomic_load_n( &lock_boost_enabled, __ATOMIC_RELAXED ) ? "on" : "off", cpu );
+    /* Where the longest hold took the lock and let it go (horizon.c's
+     * function:line): who held up the others. */
+    if (lock.held_max && lock.held_max_taken.func)
+        appendf( line, len, " held_max_at=%s:%u held_max_end=%s:%u", lock.held_max_taken.func,
+                 lock.held_max_taken.line, lock.held_max_ended.func ? lock.held_max_ended.func : "-",
+                 lock.held_max_ended.line );
     wine_nx_runtime_trace( line );
     wake_report( interval );
 }

@@ -81,6 +81,31 @@ int main( void )
             !delta.held_max );
     assert( stats.taken == 4 && stats.wait_ticks == 44 );
 
+    /* Where the longest hold was: only a longer hold moves it, a report takes
+     * it and starts over, a hold of unknown place says none. */
+    {
+        static const struct nx_sync_lock_site a = { "a", 10 }, a_end = { "a", 20 }, b = { "b", 30 },
+                                              b_end = { "c", 40 };
+
+        nx_sync_lock_since( &stats, &last, &delta );
+        nx_sync_lock_held_at( &stats, 5, &a, &a_end );
+        nx_sync_lock_held_at( &stats, 9, &b, &b_end );
+        nx_sync_lock_held_at( &stats, 3, &a, &a_end );
+        nx_sync_lock_held_at( &stats, 9, &a, &a_end );
+        assert( stats.held_max == 9 && stats.held_max_taken.func == b.func && stats.held_max_taken.line == 30 );
+        nx_sync_lock_since( &stats, &last, &delta );
+        assert( delta.held_max == 9 && delta.held_max_taken.func == b.func && delta.held_max_taken.line == 30 &&
+                delta.held_max_ended.func == b_end.func && delta.held_max_ended.line == 40 );
+        assert( !stats.held_max_taken.func && !stats.held_max_taken.line && !stats.held_max_ended.func &&
+                !stats.held_max_ended.line );
+        nx_sync_lock_held_at( &stats, 2, &a, &a_end );
+        nx_sync_lock_held( &stats, 4 );
+        nx_sync_lock_since( &stats, &last, &delta );
+        assert( delta.held_max == 4 && !delta.held_max_taken.func && !delta.held_max_ended.func );
+        nx_sync_lock_since( &stats, &last, &delta );
+        assert( !delta.held_max && !delta.held_max_taken.func );
+    }
+
     puts( "sync_lock: lock boost rules, the priority word and lock counters passed" );
     return 0;
 }

@@ -44,7 +44,13 @@
  * directory (created, made a directory, renamed) forgets the listing
  * (sd_dir_forget, sd_stat_forget_all), and a listing that took place while a
  * name was made is not kept. Directories of more than SD_DIR_NAMES_MAX names are
- * not listed: at most 16 KB a directory, 256 KB in all. */
+ * not listed: at most 16 KB a directory, 256 KB in all.
+ *
+ * A directory the card says is not there at all (its listing failed with
+ * ENOENT) is kept as such, every name in it "not there": before, its listing
+ * failed and was tried again every SD_DIR_LIST_AFTER names, three requests
+ * each time. Making the directory itself, or a
+ * name in its parent, forgets it, as a rename or a removal forgets all. */
 #define SD_DIR_SLOTS       16
 #define SD_DIR_LIST_AFTER  3
 #define SD_DIR_NAMES_MAX   4096
@@ -68,6 +74,7 @@ struct sd_dir_entry
     unsigned int count;
     unsigned int listing;    /* the listing under way, 0 for none */
     int refused;             /* too many names to keep */
+    int absent;              /* the directory itself is not there */
     unsigned int used;
 };
 
@@ -79,6 +86,8 @@ struct sd_stat_cache
     struct sd_dir_entry dirs[SD_DIR_SLOTS];
     unsigned int listings;   /* the last listing token given out */
     unsigned int dir_hits;   /* "not there" from a listing */
+    unsigned int absent_lists;  /* listings that found the directory not there */
+    unsigned int evicted;       /* listings dropped for another directory's place */
 };
 
 /* The hash of a path as sd_cache_same_path compares it: without the device,
@@ -266,9 +275,9 @@ static inline int sd_dir_absent( struct sd_stat_cache *cache, const char *path )
     if (!(name = sd_dir_split( path, dir ))) return 0;
     for (p = name; *p; p++) if ((unsigned char)*p >= 0x80) return 0;
     if (p[-1] == '.' || p[-1] == ' ') return 0;
-    if (!(entry = sd_dir_find( cache, dir )) || !entry->names) return 0;
+    if (!(entry = sd_dir_find( cache, dir )) || (!entry->names && !entry->absent)) return 0;
     hash = sd_dir_name_hash( name );
-    for (low = 0, high = entry->count; low < high;)
+    for (low = 0, high = entry->absent ? 0 : entry->count; low < high;)
     {
         unsigned int mid = low + (high - low) / 2;
 
@@ -302,12 +311,13 @@ static inline unsigned int sd_dir_missed( struct sd_stat_cache *cache, const cha
         }
         if (!oldest || !(copy = strdup( dir ))) return 0;
         entry = oldest;
+        if (entry->names || entry->absent) cache->evicted++;
         sd_dir_free( entry );
         entry->dir = copy;
         entry->hash = sd_stat_hash( dir );
     }
     entry->used = ++cache->clock;
-    if (entry->names || entry->listing || entry->refused) return 0;
+    if (entry->names || entry->absent || entry->listing || entry->refused) return 0;
     if (++entry->misses < SD_DIR_LIST_AFTER) return 0;
     if (!++cache->listings) ++cache->listings;
     entry->listing = cache->listings;
@@ -343,7 +353,21 @@ static inline void sd_dir_listed( struct sd_stat_cache *cache, const char *dir, 
     entry->count = count;
 }
 
-/* A name was made at path: its directory's listing, or one under way, is out of date. */
+/* The listing with this token found no directory: the card said ENOENT. Not
+ * kept if a name was made in it or its parent meanwhile. */
+static inline void sd_dir_listed_absent( struct sd_stat_cache *cache, const char *dir, unsigned int token )
+{
+    struct sd_dir_entry *entry = sd_dir_find( cache, dir );
+
+    if (!entry || !token || entry->listing != token) return;
+    entry->listing = 0;
+    entry->misses = 0;
+    entry->absent = 1;
+    cache->absent_lists++;
+}
+
+/* A name was made at path: its directory's listing, or one under way, is out
+ * of date, and so is what is kept of path itself as a directory not there. */
 static inline void sd_dir_forget( struct sd_stat_cache *cache, const char *path )
 {
     char dir[SD_DIR_PATH_MAX];
@@ -359,6 +383,7 @@ static inline void sd_dir_forget( struct sd_stat_cache *cache, const char *path 
         return;
     }
     if ((entry = sd_dir_find( cache, dir ))) sd_dir_free( entry );
+    if ((entry = sd_dir_find( cache, path ))) sd_dir_free( entry );
 }
 
 #endif

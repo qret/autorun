@@ -4,6 +4,8 @@
 #include <stdlib.h>
 #include <string.h>
 #include <time.h>
+#include <sched.h>
+#include <unistd.h>
 
 static int fail_calloc, fail_strdup;
 
@@ -185,11 +187,29 @@ static void mods_add( const char *name )
     snprintf( mods[mods_count++], sizeof(mods[0]), "%s", name );
 }
 
+/* /gone, a directory that is not there until made (and empty then); opening
+ * it fails with gone_error, ENOENT unless a test says otherwise (0: the card
+ * says nothing). */
+static unsigned int gone_stats, gone_opens;
+static int gone_made, gone_error = ENOENT;
+
+static int gone_path( const char *path, int dir )
+{
+    if (!strncmp( path, "sdmc:", 5 )) path += 5;
+    return dir ? !strcmp( path, "/gone" ) : !strncmp( path, "/gone/", 6 );
+}
+
 static int card_stat( struct _reent *r, const char *path, struct stat *st )
 {
     const char *name = mods_name( path );
     unsigned int i;
 
+    if (gone_path( path, 0 ))
+    {
+        gone_stats++;
+        r->_errno = ENOENT;
+        return -1;
+    }
     if (!name) return card_fstat( r, NULL, st );
     mods_stats++;
     for (i = 0; i < mods_count; i++)
@@ -205,6 +225,7 @@ static int card_mkdir( struct _reent *r, const char *path, int mode )
     (void)r;
     (void)mode;
     if (name) mods_add( name );
+    if (gone_path( path, 1 )) gone_made = 1;
     return 0;
 }
 
@@ -225,6 +246,17 @@ static DIR_ITER *card_diropen( struct _reent *r, DIR_ITER *iter, const char *pat
 {
     struct mods_dir *dir = iter->dirStruct;
 
+    if (gone_path( path, 1 ))
+    {
+        gone_opens++;
+        if (gone_made)
+        {
+            dir->next = dir->end = 0;
+            return iter;
+        }
+        if (gone_error) r->_errno = gone_error;
+        return NULL;
+    }
     if (strcmp( path, "sdmc:/mods" ) && strcmp( path, "/mods" ))
     {
         r->_errno = ENOENT;
@@ -387,6 +419,10 @@ static void reset(void)
     sd_stat_forget_all( &sd_stat_cache );
     mods_count = mods_stats = mods_lists = mods_reads = mods_fail_at = 0;
     wine_nx_sd_dir_lists = wine_nx_sd_dir_list_hits = 0;
+    gone_stats = gone_opens = gone_made = 0;
+    gone_error = ENOENT;
+    sd_stat_cache.absent_lists = sd_stat_cache.evicted = 0;
+    sd_dir_absent_kept = 1;
     during_list = NULL;
     assert( !sd_cache_pool.used && !sd_cache_pool.held && !sd_write_buffers && !sd_cache_shared_files );
     assert( !sd_cache_pool.flying );
@@ -1122,6 +1158,8 @@ static void test_ahead_close(void)
     ahead_read( 3, AHEAD_PIECE );
     ahead_idle();
     ahead_read( 3, 2 * AHEAD_PIECE );
+    /* The thread may still be keeping what it brought; the pool is read after it. */
+    ahead_idle();
     assert( sd_cache_pool.used <= SD_CACHE_LINES * (SD_CACHE_RUN / SD_CACHE_CHUNK) );
 }
 
@@ -1460,6 +1498,160 @@ static void test_dir_read_fails(void)
     assert( mods_missing( "w" ) && mods_stats == 4 && !wine_nx_sd_dir_list_hits );
 }
 
+static int gone_missing( const char *name )
+{
+    char path[64];
+    struct stat st;
+
+    snprintf( path, sizeof(path), "sdmc:/gone/%s", name );
+    if (!sd_cache_stat( &test_reent, path, &st )) return 0;
+    assert( test_reent._errno == ENOENT );
+    return 1;
+}
+
+static void gone_missing_many( const char *prefix, unsigned int count )
+{
+    char name[32];
+    unsigned int i;
+
+    for (i = 0; i < count; i++)
+    {
+        snprintf( name, sizeof(name), "%s%u", prefix, i );
+        assert( gone_missing( name ) );
+    }
+}
+
+/* A directory that is not there: three names missed, one listing that finds
+ * no directory, and from then every name in it is "not there" without a
+ * request. Making it asks the card again. Only ENOENT says it is not there: a
+ * listing refused otherwise, or by a card that said nothing, is tried again.
+ * sd-dir-absent false: as before, listed again every three names. */
+static void test_dir_absent(void)
+{
+    char report[512];
+
+    assert( gone_missing( "a" ) && gone_missing( "b" ) && gone_missing( "c" ) );
+    assert( gone_stats == 3 && gone_opens == 1 && sd_stat_cache.absent_lists == 1 );
+    gone_missing_many( "item", 50 );
+    assert( gone_stats == 3 && gone_opens == 1 && wine_nx_sd_dir_list_hits == 50 );
+    wine_nx_sd_dir_report( report, sizeof(report) );
+    assert( strstr( report, " list_absent=1 list_evicted=0" ) );
+    printf( "53 names in a directory not there: %u stats, %u listing\n", gone_stats, gone_opens );
+    /* Made: the card is asked, and three misses list it, empty now (an empty
+     * listing is not kept, as before). */
+    assert( !sd_cache_mkdir( &test_reent, "sdmc:/gone", 0777 ) );
+    assert( gone_missing( "d" ) && gone_stats == 4 );
+    assert( gone_missing( "e" ) && gone_missing( "f" ) && gone_opens == 2 && gone_stats == 6 );
+    assert( gone_missing( "g" ) && gone_stats == 7 && sd_stat_cache.absent_lists == 1 );
+
+    /* Refused by another error, or without one: not kept. */
+    gone_made = 0;
+    sd_stat_forget_all( &sd_stat_cache );
+    gone_error = EIO;
+    gone_missing_many( "eio", 6 );
+    assert( gone_opens == 4 && gone_stats == 13 && sd_stat_cache.absent_lists == 1 );
+    sd_stat_forget_all( &sd_stat_cache );
+    gone_error = 0;
+    gone_missing_many( "quiet", 6 );
+    assert( gone_opens == 6 && gone_stats == 19 && sd_stat_cache.absent_lists == 1 );
+
+    /* Off. */
+    sd_stat_forget_all( &sd_stat_cache );
+    gone_error = ENOENT;
+    sd_dir_absent_kept = 0;
+    gone_missing_many( "off", 6 );
+    assert( gone_opens == 8 && gone_stats == 25 && sd_stat_cache.absent_lists == 1 );
+}
+
+/* Every take of the cache's lock is counted (sd_lock_counted): a stat that
+ * waits while another thread holds it is a wait; with the real clock
+ * (SD_TEST_REAL_CLOCK, check_sd_cache_lock.py) the hold is timed and named,
+ * from a lock and from a trylock, and a sleep in a condition variable is no
+ * hold. */
+static int lock_holding;
+#ifdef SD_TEST_REAL_CLOCK
+static pthread_cond_t lock_cond = PTHREAD_COND_INITIALIZER;
+#endif
+
+static void lock_hold_long(void)
+{
+    pthread_mutex_lock( &sd_cache_mutex );
+    __atomic_store_n( &lock_holding, 1, __ATOMIC_SEQ_CST );
+    usleep( 30000 );
+    pthread_mutex_unlock( &sd_cache_mutex );
+}
+
+static void *lock_holder( void *arg )
+{
+    (void)arg;
+    lock_hold_long();
+    return NULL;
+}
+
+#ifdef SD_TEST_REAL_CLOCK
+static void lock_try_hold(void)
+{
+    assert( !pthread_mutex_trylock( &sd_cache_mutex ) );
+    usleep( 20000 );
+    pthread_mutex_unlock( &sd_cache_mutex );
+}
+
+static void *lock_sleeper( void *arg )
+{
+    (void)arg;
+    pthread_mutex_lock( &sd_cache_mutex );
+    __atomic_store_n( &lock_holding, 1, __ATOMIC_SEQ_CST );
+    while (__atomic_load_n( &lock_holding, __ATOMIC_SEQ_CST ) == 1) pthread_cond_wait( &lock_cond, &sd_cache_mutex );
+    pthread_mutex_unlock( &sd_cache_mutex );
+    __atomic_store_n( &lock_holding, 3, __ATOMIC_SEQ_CST );
+    return NULL;
+}
+#endif
+
+static void test_lock_counted(void)
+{
+    char report[512];
+    unsigned int waits = wine_nx_sd_lock_waits;
+    unsigned long long held = wine_nx_sd_lock_held_ns;
+    pthread_t thread;
+    struct stat st;
+
+    __atomic_store_n( &lock_holding, 0, __ATOMIC_SEQ_CST );
+    assert( !pthread_create( &thread, NULL, lock_holder, NULL ) );
+    while (!__atomic_load_n( &lock_holding, __ATOMIC_SEQ_CST )) sched_yield();
+    sd_cache_stat( &test_reent, "sdmc:/mods/held.gon", &st );
+    assert( !pthread_join( thread, NULL ) );
+    assert( wine_nx_sd_lock_waits == waits + 1 );
+    wine_nx_sd_cache_report( report, sizeof(report) );
+    assert( strstr( report, " sd_held_ms=" ) && strstr( report, " sd_held_max_us=" ) );
+#ifdef SD_TEST_REAL_CLOCK
+    assert( wine_nx_sd_lock_wait_ns >= 10000000 && wine_nx_sd_lock_held_ns - held >= 25000000 );
+    assert( strstr( report, " sd_held_at=lock_hold_long:" ) );
+    /* The report starts the longest over: a trylock's shorter hold is the longest next. */
+    lock_try_hold();
+    wine_nx_sd_cache_report( report, sizeof(report) );
+    assert( strstr( report, " sd_held_at=lock_try_hold:" ) );
+    /* 50 ms asleep in a condition variable: no hold of that length. */
+    held = wine_nx_sd_lock_held_ns;
+    __atomic_store_n( &lock_holding, 0, __ATOMIC_SEQ_CST );
+    assert( !pthread_create( &thread, NULL, lock_sleeper, NULL ) );
+    while (!__atomic_load_n( &lock_holding, __ATOMIC_SEQ_CST )) sched_yield();
+    /* Nobody takes the lock meanwhile: woken without it. */
+    usleep( 50000 );
+    __atomic_store_n( &lock_holding, 2, __ATOMIC_SEQ_CST );
+    while (__atomic_load_n( &lock_holding, __ATOMIC_SEQ_CST ) != 3)
+    {
+        pthread_cond_signal( &lock_cond );
+        usleep( 1000 );
+    }
+    assert( !pthread_join( thread, NULL ) );
+    assert( wine_nx_sd_lock_held_ns - held < 25000000 );
+    printf( "the lock: a wait of %llu ms seen, its holder named\n", wine_nx_sd_lock_wait_ns / 1000000 );
+#else
+    (void)held;
+#endif
+}
+
 int main( int argc, char **argv )
 {
     static const struct { const char *name; void (*run)(void); } tests[] = {
@@ -1476,7 +1668,8 @@ int main( int argc, char **argv )
         { "flying-counted", test_flying_counted }, { "parallel", test_parallel }, { "stress", test_stress },
         { "dir-listing", test_dir_listing }, { "dir-names-made", test_dir_names_made },
         { "dir-made-during-listing", test_dir_made_during_listing }, { "dir-too-big", test_dir_too_big },
-        { "dir-read-fails", test_dir_read_fails },
+        { "dir-read-fails", test_dir_read_fails }, { "dir-absent", test_dir_absent },
+        { "lock-counted", test_lock_counted },
         { "ahead-in-order", test_ahead_in_order }, { "ahead-wait", test_ahead_wait },
         { "ahead-close", test_ahead_close }, { "ahead-write", test_ahead_write },
         { "ahead-random", test_ahead_random }, { "ahead-off", test_ahead_off },
@@ -1486,7 +1679,7 @@ int main( int argc, char **argv )
 
     devoptab_list[0] = &card;
     test_main = pthread_self();
-    assert( wine_nx_sd_cache_install() == 2 && sd_ahead_mode == 1 );
+    assert( wine_nx_sd_cache_install() == 2 && sd_ahead_mode == 1 && sd_dir_absent_kept == 1 );
     for (i = 0; i < sizeof(tests) / sizeof(tests[0]); i++)
     {
         if (argc > 1 && strcmp( argv[1], tests[i].name )) continue;

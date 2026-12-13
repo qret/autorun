@@ -41,6 +41,7 @@ WINE_DEFAULT_DEBUG_CHANNEL(win);
 
 #ifdef __SWITCH__
 #include <stdio.h>
+#include <string.h>
 
 extern void wine_nx_runtime_trace( const char *msg ) __attribute__((weak));
 
@@ -57,6 +58,24 @@ void nx_window_trace( const char *format, ... )
     vsnprintf( buffer, sizeof(buffer), format, args );
     va_end( args );
     wine_nx_runtime_trace( buffer );
+}
+
+#include "../../horizon-wine/source/async_key_poll.h"
+
+/* GetAsyncKeyState looks for events at most every ASYNC_KEY_POLL_MS on each
+ * thread, unless the game's settings say async-key-poll=0 (the runtime sets
+ * WINE_NX_ASYNC_KEY_POLL=0): then on every call, as Wine does. */
+static BOOL nx_async_key_poll_due( void )
+{
+    static int throttled = -1;
+    static __thread struct async_key_poll look;
+
+    if (throttled < 0)
+    {
+        const char *value = getenv( "WINE_NX_ASYNC_KEY_POLL" );
+        throttled = !value || strcmp( value, "0" );
+    }
+    return !throttled || async_key_poll_due( &look, NtGetTickCount() );
 }
 #endif
 WINE_DECLARE_DEBUG_CHANNEL(keyboard);
@@ -926,7 +945,14 @@ SHORT WINAPI NtUserGetAsyncKeyState( INT key )
 
     if (key < 0 || key >= 256) return 0;
 
+#ifdef __SWITCH__
+    /* Every look for events is a request to the Horizon server; the key below
+     * is read from shared memory on every call all the same
+     * (horizon-wine/source/async_key_poll.h). */
+    if (nx_async_key_poll_due()) check_for_events( QS_ALLINPUT );
+#else
     check_for_events( QS_ALLINPUT );
+#endif
 
     while ((status = get_shared_desktop( &lock, &desktop_shm )) == STATUS_PENDING)
         state = desktop_shm->keystate[key];

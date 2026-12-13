@@ -3698,8 +3698,11 @@ static unsigned int horizon_server_sleepers;  /* guarded by horizon_server_objec
 struct nx_sync_lock_stats wine_nx_sync_lock_stats;
 /* When the holder took it, or 0 when it was not counted; under the lock. */
 static unsigned long long horizon_server_lock_since;
+/* Where the holder took it, or woke with it from a condition variable: the
+ * caller's function and line, which the macros below pass. */
+static struct nx_sync_lock_site horizon_server_lock_site;
 
-static inline int horizon_server_lock_counted( pthread_mutex_t *mutex )
+static inline int horizon_server_lock_counted( pthread_mutex_t *mutex, const char *func, unsigned int line )
 {
     unsigned long long start = 0;
     int waited = 0, ret;
@@ -3712,36 +3715,46 @@ static inline int horizon_server_lock_counted( pthread_mutex_t *mutex )
         waited = 1;
     }
     horizon_server_lock_since = armGetSystemTick();
+    horizon_server_lock_site.func = func;
+    horizon_server_lock_site.line = line;
     nx_sync_lock_taken( &wine_nx_sync_lock_stats, waited, waited ? horizon_server_lock_since - start : 0 );
     return 0;
 }
 
-static inline int horizon_server_unlock_counted( pthread_mutex_t *mutex )
+static inline int horizon_server_unlock_counted( pthread_mutex_t *mutex, const char *func, unsigned int line )
 {
     if (mutex == &horizon_server_objects_mutex && horizon_server_lock_since)
     {
-        nx_sync_lock_held( &wine_nx_sync_lock_stats, armGetSystemTick() - horizon_server_lock_since );
+        struct nx_sync_lock_site ended = { func, line };
+
+        nx_sync_lock_held_at( &wine_nx_sync_lock_stats, armGetSystemTick() - horizon_server_lock_since,
+                              &horizon_server_lock_site, &ended );
         horizon_server_lock_since = 0;
     }
     return (pthread_mutex_unlock)( mutex );
 }
 
 /* A sleep lets the lock go: the hold ends there, and starts again on waking. */
-static inline Result horizon_server_cond_wait_counted( CondVar *cond, Mutex *mutex, u64 timeout )
+static inline Result horizon_server_cond_wait_counted( CondVar *cond, Mutex *mutex, u64 timeout, const char *func,
+                                                       unsigned int line )
 {
+    struct nx_sync_lock_site here = { func, line };
     Result rc;
 
     if (mutex != &horizon_server_objects_mutex.normal) return (condvarWaitTimeout)( cond, mutex, timeout );
     if (horizon_server_lock_since)
-        nx_sync_lock_held( &wine_nx_sync_lock_stats, armGetSystemTick() - horizon_server_lock_since );
+        nx_sync_lock_held_at( &wine_nx_sync_lock_stats, armGetSystemTick() - horizon_server_lock_since,
+                              &horizon_server_lock_site, &here );
     rc = (condvarWaitTimeout)( cond, mutex, timeout );
     horizon_server_lock_since = armGetSystemTick();
+    horizon_server_lock_site = here;
     return rc;
 }
 
-#define pthread_mutex_lock( mutex ) horizon_server_lock_counted( mutex )
-#define pthread_mutex_unlock( mutex ) horizon_server_unlock_counted( mutex )
-#define condvarWaitTimeout( cond, mutex, timeout ) horizon_server_cond_wait_counted( cond, mutex, timeout )
+#define pthread_mutex_lock( mutex ) horizon_server_lock_counted( mutex, __func__, __LINE__ )
+#define pthread_mutex_unlock( mutex ) horizon_server_unlock_counted( mutex, __func__, __LINE__ )
+#define condvarWaitTimeout( cond, mutex, timeout ) \
+    horizon_server_cond_wait_counted( cond, mutex, timeout, __func__, __LINE__ )
 
 static struct horizon_sync_waiter *horizon_sync_waiters;
 static void horizon_sync_notify_object_locked( struct horizon_server_object *object, int satisfy );

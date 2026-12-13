@@ -238,8 +238,57 @@ static void test_dir_slots(void)
     sd_stat_forget_all( &cache );
 }
 
+/* A directory the card said is not there: every plain name in it is not there
+ * and it is not listed again, until it or a name in it is made. A listing
+ * overtaken by a name made is not kept as not there; one dropped for another
+ * directory's place is counted. */
+static void test_dir_not_there(void)
+{
+    static struct sd_stat_cache cache;
+    char dir[SD_DIR_PATH_MAX], path[64];
+    unsigned int token, second, i, j;
+
+    for (i = 1; i < SD_DIR_LIST_AFTER; i++) assert( !sd_dir_missed( &cache, "/g/mods/a", dir ) );
+    assert( (token = sd_dir_missed( &cache, "/g/mods/b", dir )) && !strcmp( dir, "/g/mods" ) );
+    sd_dir_listed_absent( &cache, dir, token );
+    assert( cache.absent_lists == 1 );
+    assert( sd_dir_absent( &cache, "/g/mods/anything" ) && sd_dir_absent( &cache, "sdmc:/G/MODS/x.patch" ) );
+    assert( !sd_dir_absent( &cache, "/g/mods/zzz." ) && !sd_dir_absent( &cache, "/g/mods/sub/x" ) );
+    for (i = 0; i < 10 * SD_DIR_LIST_AFTER; i++) assert( !sd_dir_missed( &cache, "/g/mods/c", dir ) );
+    /* A name made beside it, in /g: kept. The directory itself made: gone. */
+    sd_dir_forget( &cache, "/g/other" );
+    assert( sd_dir_absent( &cache, "/g/mods/anything" ) );
+    sd_dir_forget( &cache, "sdmc:/G/Mods" );
+    assert( !sd_dir_absent( &cache, "/g/mods/anything" ) );
+    /* Made while it was listed: the first listing, which did not find it,
+     * comes back after the second, which did. */
+    for (i = 1; i < SD_DIR_LIST_AFTER; i++) sd_dir_missed( &cache, "/g/mods/a", dir );
+    assert( (token = sd_dir_missed( &cache, "/g/mods/b", dir )) );
+    sd_dir_forget( &cache, "/g/mods/late" );
+    for (i = 1; i < SD_DIR_LIST_AFTER; i++) sd_dir_missed( &cache, "/g/mods/a", dir );
+    assert( (second = sd_dir_missed( &cache, "/g/mods/b", dir )) && second != token );
+    sd_dir_listed( &cache, "/g/mods", second, hashes_of( (const char *const[]){ "late" }, 1 ), 1, 0 );
+    sd_dir_listed_absent( &cache, "/g/mods", token );
+    assert( !sd_dir_absent( &cache, "/g/mods/late" ) && sd_dir_absent( &cache, "/g/mods/x" ) );
+    assert( cache.absent_lists == 1 );
+    sd_dir_forget( &cache, "/g/mods/again" );
+    /* Dropped for other directories: counted once, as it held something. */
+    for (i = 1; i < SD_DIR_LIST_AFTER; i++) sd_dir_missed( &cache, "/g/mods/a", dir );
+    assert( (token = sd_dir_missed( &cache, "/g/mods/b", dir )) );
+    sd_dir_listed_absent( &cache, "/g/mods", token );
+    assert( cache.absent_lists == 2 && !cache.evicted );
+    for (i = 0; i < SD_DIR_SLOTS; i++)
+    {
+        snprintf( path, sizeof(path), "/dir%u/x", i );
+        for (j = 0; j < SD_DIR_LIST_AFTER - 1; j++) sd_dir_missed( &cache, path, dir );
+    }
+    assert( cache.evicted == 1 && !sd_dir_absent( &cache, "/g/mods/anything" ) );
+    sd_stat_forget_all( &cache );
+}
+
 int main(void)
 {
+    test_dir_not_there();
     test_dir_listing();
     test_dir_listing_overtaken();
     test_dir_slots();
