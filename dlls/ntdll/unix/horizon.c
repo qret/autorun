@@ -21565,8 +21565,10 @@ static void page_out_defer_mark( const void *addr, size_t size, unsigned char fl
         page_out_marks[i].addr = addr;
         page_out_marks[i].size = size;
         page_out_marks[i].flag = flag;
-        __atomic_store_n( &page_out_marks[i].state, 2, __ATOMIC_RELEASE );
+        /* Counted before it can be applied: a drain in between took the
+         * count below zero for a moment. */
         __atomic_add_fetch( &page_out_marks_pending, 1, __ATOMIC_RELEASE );
+        __atomic_store_n( &page_out_marks[i].state, 2, __ATOMIC_RELEASE );
         __atomic_add_fetch( &page_out_marks_deferred, 1, __ATOMIC_RELAXED );
         return;
     }
@@ -24522,6 +24524,7 @@ static void cmem_raw_verify_locked( uintptr_t addr )
 static size_t cmem_probe_locked( size_t budget, uint64_t min_age, uint64_t now, u64 deadline )
 {
     u64 young = armNsToTicks( min_age ), tick = armGetSystemTick();
+    uintptr_t origin = cmem_cursor;
     size_t probed = 0;
     BOOL wrapped = FALSE;
 
@@ -24533,10 +24536,14 @@ static size_t cmem_probe_locked( size_t budget, uint64_t min_age, uint64_t now, 
     cmem_profile.skip_raw = cmem_profile.skip_hot = cmem_profile.skip_reg_raw = cmem_profile.skip_reg_hot = 0;
     while (probed < budget && armGetSystemTick() < deadline)
     {
-        struct horizon_mapping *mapping = find_overlap_mapping( (void *)cmem_cursor, ~(uintptr_t)0 - cmem_cursor );
+        struct horizon_mapping *mapping;
         uintptr_t map_start, map_end, at, run, limit;
         BOOL raw = FALSE;
 
+        /* Once round: past where it began, it would look at the same chunks
+         * again and count each of them twice. */
+        if (wrapped && cmem_cursor >= origin) break;
+        mapping = find_overlap_mapping( (void *)cmem_cursor, ~(uintptr_t)0 - cmem_cursor );
         if (!mapping)
         {
             if (wrapped || !cmem_cursor) break;
@@ -24546,6 +24553,8 @@ static size_t cmem_probe_locked( size_t budget, uint64_t min_age, uint64_t now, 
         }
         map_start = (uintptr_t)mapping->addr;
         map_end = map_start + mapping->size;
+        if (wrapped && map_start >= origin) break;
+        if (wrapped && map_end > origin) map_end = origin;
         if (!cmem_usable( mapping ) || (mapping->backing->born && tick - mapping->backing->born < young))
         {
             if (cmem_usable( mapping )) cmem_profile.young_bytes += mapping->size;
@@ -25743,8 +25752,11 @@ int horizon_cmem_memory( unsigned long long *need_mb, unsigned int *saved_pct )
         if (need < more) need = more;
     }
     *need_mb = need >> 20;
-    /* Per byte tried, as cm_learned_t_hi counts: what did not compress saved nothing. */
-    *saved_pct = (unsigned int)(cmem_policy.s_est * (1 - cmem_policy.raw_share) * 100 + 0.5);
+    /* Per byte tried, as cm_learned_t_hi counts: what did not compress saved
+     * nothing -- as the pace counts it (cm_saved_share), the raw share at
+     * CM_RAW_SHARE_MAX at most: a run of mostly raw data told the next one
+     * compression saves next to nothing. */
+    *saved_pct = (unsigned int)(cm_saved_share( &cmem_policy ) * 100 + 0.5);
     pthread_mutex_unlock( &mapping_mutex );
     return *need_mb > 0;
 }

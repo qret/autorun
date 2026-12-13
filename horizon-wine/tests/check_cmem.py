@@ -559,8 +559,18 @@ def wiring_error_of(t):
     if 'cm_pace_packed( &cmem_policy, 0, 1 );' not in end or \
             'packed->kind == CM_PACK_DATA ? CM_CHUNK - packed->length : CM_CHUNK, 0 );' not in end:
         return 'what did not compress counted as saving nothing'
-    if 'cmem_policy.s_est * (1 - cmem_policy.raw_share)' not in function(h, 'int horizon_cmem_memory('):
+    if '*saved_pct = (unsigned int)(cm_saved_share( &cmem_policy ) * 100 + 0.5);' not in function(h, 'int horizon_cmem_memory('):
         return 'the next run learns what compressing saves, not what trying does'
+    # a mark counted before it can be applied
+    defer = function(h, 'static void page_out_defer_mark(')
+    if defer.index('__atomic_add_fetch( &page_out_marks_pending, 1, __ATOMIC_RELEASE );') > \
+            defer.index('__atomic_store_n( &page_out_marks[i].state, 2, __ATOMIC_RELEASE );'):
+        return 'a mark applied before it is counted'
+    # a probe goes once round, not past where it began
+    if 'if (wrapped && cmem_cursor >= origin) break;' not in function(h, 'static size_t cmem_probe_locked(') or \
+            'if (wrapped && map_end > origin) map_end = origin;' not in function(h, 'static size_t cmem_probe_locked(') or \
+            'uintptr_t origin = cmem_cursor;' not in function(h, 'static size_t cmem_probe_locked('):
+        return 'a probe goes round twice'
     if 'cmem_reclaim_locked( min( size - trimmed + FILE_PAGES_CHUNK, FILE_PAGES_BATCH ), FALSE )' not in \
             function(h, 'size_t horizon_file_pages_native_reclaim('):
         return 'the runtime\'s heap probes while refused'
@@ -733,8 +743,17 @@ wiring_mutants = {
                                   'cmem_policy.background &&\n            cm_can_accept'),
     'paused as noted': ('horizon', '        paused = cmem_paused( now );', '        paused = cm_paused( cmem, now );'),
     'raw counted as saving nothing': ('horizon', 'cm_pace_packed( &cmem_policy, 0, 1 );', 'cm_pace_packed( &cmem_policy, 0, 0 );'),
-    'the next run learns s_est alone': ('horizon', 'cmem_policy.s_est * (1 - cmem_policy.raw_share) * 100',
-                                        'cmem_policy.s_est * 100'),
+    'the next run learns s_est alone': ('horizon', '*saved_pct = (unsigned int)(cm_saved_share( &cmem_policy ) * 100 + 0.5);',
+                                        '*saved_pct = (unsigned int)(cmem_policy.s_est * 100 + 0.5);'),
+    'the next run learns the whole raw share': ('horizon', '*saved_pct = (unsigned int)(cm_saved_share( &cmem_policy ) * 100 + 0.5);',
+                                                '*saved_pct = (unsigned int)(cmem_policy.s_est * (1 - cmem_policy.raw_share) * 100 + 0.5);'),
+    #
+    'mark applied before it is counted': ('horizon', '        __atomic_add_fetch( &page_out_marks_pending, 1, __ATOMIC_RELEASE );\n'
+                                          '        __atomic_store_n( &page_out_marks[i].state, 2, __ATOMIC_RELEASE );\n',
+                                          '        __atomic_store_n( &page_out_marks[i].state, 2, __ATOMIC_RELEASE );\n'
+                                          '        __atomic_add_fetch( &page_out_marks_pending, 1, __ATOMIC_RELEASE );\n'),
+    #
+    'probe goes round twice': ('horizon', '        if (wrapped && cmem_cursor >= origin) break;\n', ''),
     #
     'probe read fault takes mapping_mutex again': ('horizon', '    if (horizon_locked_read_fault( ctx )) horizon_resume_exception( ctx );\n', ''),
     'every fault waits as a probe read': ('horizon', '    if (!horizon_program_read_locked) return FALSE;\n', ''),
@@ -1652,6 +1671,130 @@ probe_check_mutants = {
 }
 for name, result in each(probe_check_mutants.items(), lambda name, change: run_host('probe-check-' + name.replace(' ', '-'), 
         mutate(probe_check_host, name, change))):
+    assert result.returncode != 0, f'mutant survived: {name}\n{result.stdout}{result.stderr}'
+    print(f'mutant fails as it should: {name}')
+
+# The probe itself, the real cmem_probe_locked over mappings of ordinary
+# memory: once round from where it began, never past it.
+def define(name):
+    line = horizon[horizon.index('#define ' + name + ' '):]
+    return line[:line.index('\n') + 1]
+
+
+probe_slice = horizon[horizon.index('/* The end of the 2 MB window at addr'):
+                      horizon.index('/* Maps a probed range back as it was')]
+probe_host = r'''
+#include <assert.h>
+#include <setjmp.h>
+#include <signal.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/mman.h>
+typedef uint64_t u64;
+typedef int BOOL;
+#define TRUE 1
+#define FALSE 0
+#define max( a, b ) ((a) > (b) ? (a) : (b))
+#include "horizon_cmem.h"
+''' + define('CMEM_DIRECT') + define('CMEM_PROBE_RUN') + define('CMEM_WINDOW') + r'''
+struct horizon_backing { void *heap_addr; u64 born; };
+struct horizon_mapping { void *addr; size_t size; size_t source_offset; struct horizon_backing *backing; };
+#define MAPS 3
+#define MAP_CHUNKS 16
+static unsigned char *guest;
+static struct horizon_backing backing;
+static struct horizon_mapping maps[MAPS];
+static struct cm_store *cmem;
+static struct cm_policy cmem_policy;
+static uintptr_t cmem_cursor;
+static unsigned char *cmem_direct_out;
+static struct { unsigned long long young_bytes, skip_raw, skip_hot, skip_reg_raw, skip_reg_hot, busy; } cmem_profile;
+static int page_out_marks_lost;
+static size_t taken;
+static unsigned int taken_runs;
+__thread int horizon_program_read_locked;
+static void page_out_drain_marks_locked( void ) {}
+static u64 armNsToTicks( u64 ns ) { return ns; }
+static u64 armGetSystemTick( void ) { return 1; }
+static BOOL cmem_usable( const struct horizon_mapping *mapping ) { (void)mapping; return TRUE; }
+static struct horizon_mapping *find_overlap_mapping( void *addr, size_t size )
+{
+    unsigned int i;
+    (void)size;
+    for (i = 0; i < MAPS; i++)
+        if ((uintptr_t)maps[i].addr + maps[i].size > (uintptr_t)addr) return &maps[i];
+    return NULL;
+}
+static size_t cmem_take_out_locked( struct horizon_mapping *mapping, char *start, size_t size, uint64_t now )
+{
+    uintptr_t at;
+    (void)mapping;
+    for (at = (uintptr_t)start; at < (uintptr_t)start + size; at += CM_CHUNK) cm_probe_note( cmem, at, now );
+    taken += size;
+    taken_runs++;
+    return size;
+}
+static size_t wine_nx_cmem_compress( int which, void *dst, size_t capacity, const void *src, size_t size )
+{
+    (void)which; (void)dst; (void)capacity; (void)src; (void)size;
+    return 0;
+}
+''' + probe_slice + r'''
+static void *seg_alloc( void *ctx ) { (void)ctx; return NULL; }
+static void seg_free( void *ctx, void *s ) { (void)ctx; (void)s; }
+static const struct cm_segment_ops ops = { seg_alloc, seg_free };
+static uintptr_t chunk( unsigned int map, unsigned int c ) { return (uintptr_t)maps[map].addr + (uintptr_t)c * CM_CHUNK; }
+
+int main( void )
+{
+    unsigned int m, c;
+    uint64_t now = 1000 * CM_SECOND_NS;
+
+    guest = mmap( NULL, (MAPS * 2 + 1) * MAP_CHUNKS * CM_CHUNK + CMEM_WINDOW, PROT_READ | PROT_WRITE,
+                  MAP_PRIVATE | MAP_ANONYMOUS, -1, 0 );
+    assert( guest != MAP_FAILED );
+    guest = (unsigned char *)(((uintptr_t)guest + CMEM_WINDOW - 1) & ~(CMEM_WINDOW - 1));
+    backing.heap_addr = guest;
+    for (m = 0; m < MAPS; m++)
+    {
+        /* 1 MB each with 1 MB between: three windows of 2 MB. */
+        maps[m].addr = guest + (size_t)m * 2 * MAP_CHUNKS * CM_CHUNK;
+        maps[m].size = MAP_CHUNKS * CM_CHUNK;
+        maps[m].source_offset = (uintptr_t)maps[m].addr - (uintptr_t)guest;
+        maps[m].backing = &backing;
+    }
+    cmem = calloc( 1, sizeof(*cmem) );
+    cmem_direct_out = malloc( CM_STORED_MAX );
+    cm_store_init( cmem, &ops, NULL );
+
+    /* Every chunk touched lately: nothing taken, and each passed over once,
+     * from the middle of the second mapping round to it again. */
+    for (m = 0; m < MAPS; m++)
+        for (c = 0; c < MAP_CHUNKS; c++) cm_keep( cmem, cm_record( cmem, chunk( m, c ) ), now + CM_HOT_NS );
+    cmem_cursor = chunk( 1, 8 );
+    assert( !cmem_probe_locked( SIZE_MAX, 0, now, ~(u64)0 ) );
+    assert( cmem_profile.skip_hot == MAPS * MAP_CHUNKS );
+    assert( cmem_cursor == chunk( 1, 8 ) );
+    /* The next probe goes on from there, and takes what is cold again. */
+    now += CM_HOT_NS;
+    assert( cmem_probe_locked( SIZE_MAX, 0, now, ~(u64)0 ) == MAPS * MAP_CHUNKS * CM_CHUNK );
+    assert( taken == MAPS * MAP_CHUNKS * CM_CHUNK && !cmem_profile.skip_hot );
+    puts( "probe: once round from where it began, each chunk looked at once" );
+    return 0;
+}
+'''
+result = run_host('probe', probe_host)
+print(result.stdout, end='')
+assert result.returncode == 0, result.stdout + result.stderr
+probe_mutants = {
+    'round past where it began': ('        if (wrapped && map_end > origin) map_end = origin;\n', ''),
+    'the mapping it began in skipped': ('        if (wrapped && map_start >= origin) break;\n        if (wrapped && map_end > origin) map_end = origin;\n',
+                                        '        if (wrapped && map_start >= origin) break;\n        if (wrapped && map_end > origin) break;\n'),
+}
+for name, result in each(probe_mutants.items(), lambda name, change: run_host('probe-' + name.replace(' ', '-'),
+        mutate(probe_host, name, change))):
     assert result.returncode != 0, f'mutant survived: {name}\n{result.stdout}{result.stderr}'
     print(f'mutant fails as it should: {name}')
 
