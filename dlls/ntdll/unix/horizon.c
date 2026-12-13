@@ -21781,6 +21781,7 @@ static size_t file_pages_reclaim_locked( size_t size, BOOL try_store );
 static void file_pages_forget_locked( void *addr, size_t size );
 static int file_pages_resident_locked( const void *addr, size_t size );
 static BOOL file_pages_refault_locked( struct horizon_mapping *mapping, unsigned long long address );
+static BOOL file_pages_empty_lately( u64 now );
 static struct horizon_mapping *split_backing_mapping_metadata( struct horizon_mapping *mapping,
                                                                char *start, size_t size );
 
