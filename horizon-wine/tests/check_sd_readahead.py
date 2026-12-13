@@ -14,7 +14,9 @@ together keep every byte right (ahead-stress). The fills and races the cache
 had before are run again with it (large-in-order ... stress), and a mutant is
 the source with one safeguard taken out, built and run like the real one.
 Built with AddressSanitizer, and the races once more with ThreadSanitizer when
-the compiler has it."""
+the compiler has it. The first refusals of a read at an offset are said in
+the log with the card's answer, a few a run (pread), with mutants too; so are
+appends held for a file open once (append-held)."""
 from pathlib import Path
 import os
 import shutil
@@ -28,7 +30,7 @@ flags = ['-std=gnu11', '-Wall', '-Wextra', '-Werror', '-fno-omit-frame-pointer',
          '-Wno-deprecated-declarations', '-Wno-sign-compare']
 AHEAD_TESTS = ('ahead-in-order', 'ahead-wait', 'ahead-close', 'ahead-write', 'ahead-reader-out', 'ahead-random',
                'ahead-off', 'ahead-stress')
-OLD_TESTS = ('large-in-order', 'end-in-order', 'pread', 'fill-unlocked', 'write-during-fill', 'close-during-fill',
+OLD_TESTS = ('append-held', 'large-in-order', 'end-in-order', 'pread', 'fill-unlocked', 'write-during-fill', 'close-during-fill',
              'same-chunk-twice', 'pool-bound', 'flying-counted', 'parallel', 'stress')
 SOURCES = ('sd_stat_cache.h', 'sd_cache.c', 'sd_read_cache.h', 'sd_write_buffer.h', 'config_json.h')
 
@@ -109,6 +111,24 @@ mutants = {
     'the thread asks again what a reader has out': {'sd_read_cache.h': [(
         '        if (file->fill_to && at >= file->fill_at && at < file->fill_to)\n',
         '        if (0)\n')]},
+    'refused reads at an offset not said': {'sd_cache.c': [(
+        '    if (n > SD_READ_AT_NOTES) return;', '    if (n) return;')]},
+    'every refused read said': {'sd_cache.c': [(
+        '    if (n > SD_READ_AT_NOTES) return;', '    if (!n) return;')]},
+    'the card\'s answer not said': {'sd_cache.c': [(
+        'who, (unsigned int)rc, size, offset, buf,', 'who, 0u, size, offset, buf,')]},
+    'appends not held': {'sd_cache.c': [(
+        'if (sd_write_hold && !file->shared && (!file->append || sd_write_append))',
+        'if (sd_write_hold && !file->shared && !file->append)')]},
+    'sd-write-append false ignored': {'sd_cache.c': [(
+        'if (sd_write_hold && !file->shared && (!file->append || sd_write_append))',
+        'if (sd_write_hold && !file->shared)')]},
+    'an append held at the position': {'sd_cache.c': [(
+        'at = file->append && wb && wb->len ? wb->start + (long long)wb->len : sd_write_position( wb, card );',
+        'at = sd_write_position( wb, card );')]},
+    'an append started at the position': {'sd_cache.c': [(
+        'file->append ? sd_cache_card_size( r, fd ) : sd_cache_base->seek_r( r, fd, 0, SEEK_CUR );',
+        'sd_cache_base->seek_r( r, fd, 0, SEEK_CUR );')]},
     'the pool\'s limit ignored by the thread': {'sd_read_cache.h': [(
         '        while (pool->used + pool->flying + need > pool->max && (old = sd_cache_oldest( pool )))',
         '        while (pool->used + need > pool->max && (old = sd_cache_oldest( pool )))')]},

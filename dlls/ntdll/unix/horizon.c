@@ -562,6 +562,7 @@ struct horizon_fd_queue
 #define HORIZON_REQ_GET_PROCESS_DEBUG_INFO 10
 #define HORIZON_REQ_GET_PROCESS_IMAGE_NAME 11
 #define HORIZON_REQ_GET_PROCESS_VM_COUNTERS 12
+#define HORIZON_REQ_PROCESS_IN_JOB 287
 #define HORIZON_REQ_GET_THREAD_INFO 14
 #define HORIZON_REQ_GET_THREAD_TIMES 15
 #define HORIZON_REQ_SET_THREAD_INFO 16
@@ -3641,6 +3642,8 @@ struct horizon_server_object
     int sock_family;                /* what the program asked for: WS AF_INET, or AF_INET6 on IPv4 */
     int sock_type, sock_protocol;
     int sock_v6only;                /* IPV6_V6ONLY: an IPv6 socket does not reach ::ffff:a.b.c.d */
+    int sock_reuseaddr;             /* SO_REUSEADDR as set, which SO_EXCLUSIVEADDRUSE refuses */
+    int sock_exclusive;             /* SO_EXCLUSIVEADDRUSE: kept only, one process binds here */
     unsigned int sock_event_handle; /* event signaled by the poller (WSAEventSelect) */
     int sock_event_mask;            /* AFD_POLL_* bits the app asked for */
     int sock_pending_events;        /* accumulated AFD_POLL_* bits not yet fetched */
@@ -8319,6 +8322,29 @@ static int horizon_server_handle_get_process_vm_counters( struct horizon_server_
         reply.pagefile_usage = counters.PagefileUsage;
         reply.peak_pagefile_usage = counters.PeakPagefileUsage;
     }
+    return horizon_server_write_reply( connection->reply_fd, &reply, sizeof(reply), NULL, 0 );
+}
+
+/* IsProcessInJob counts STATUS_PROCESS_NOT_IN_JOB and STATUS_PROCESS_IN_JOB as
+ * answers and anything else as a failure, and Chromium (NW.js, Electron:
+ * Welcome to Elderfield) stops the program when that call fails; this request
+ * used to get STATUS_NOT_IMPLEMENTED. There are no job objects here, so the
+ * answer is wineserver's for a process outside every job, after the same
+ * checks: the process handle first, then a job handle, which can name no job. */
+static int horizon_server_handle_process_in_job( struct horizon_server_connection *connection,
+                                                 const unsigned char *message )
+{
+    const struct horizon_process_in_job_request *request = (const void *)message;
+    struct horizon_server_reply_header reply = { 0, 0 };
+
+    if (!(reply.error = horizon_server_check_process_handle( request->process )) && request->job)
+    {
+        pthread_mutex_lock( &horizon_server_objects_mutex );
+        reply.error = horizon_server_find_handle_locked( request->job ) ? HORIZON_STATUS_OBJECT_TYPE_MISMATCH
+                                                                       : HORIZON_STATUS_INVALID_HANDLE;
+        pthread_mutex_unlock( &horizon_server_objects_mutex );
+    }
+    if (!reply.error) reply.error = HORIZON_STATUS_PROCESS_NOT_IN_JOB;
     return horizon_server_write_reply( connection->reply_fd, &reply, sizeof(reply), NULL, 0 );
 }
 
@@ -14206,6 +14232,8 @@ done:
 #define HORIZON_IOCTL_AFD_WINE_GET_INFO          0x00120368 /* NETWORK/218/BUFFERED */
 #define HORIZON_IOCTL_AFD_WINE_GET_IPV6_V6ONLY   0x0012045c /* NETWORK/279/BUFFERED */
 #define HORIZON_IOCTL_AFD_WINE_SET_IPV6_V6ONLY   0x00120460 /* NETWORK/280/BUFFERED */
+#define HORIZON_IOCTL_AFD_WINE_GET_SO_EXCLUSIVEADDRUSE 0x001204a4 /* NETWORK/297/BUFFERED */
+#define HORIZON_IOCTL_AFD_WINE_SET_SO_EXCLUSIVEADDRUSE 0x001204a8 /* NETWORK/298/BUFFERED */
 
 #define HORIZON_AFD_POLL_READ        0x0001
 #define HORIZON_AFD_POLL_OOB         0x0002
@@ -15275,6 +15303,7 @@ static unsigned int horizon_sock_ioctl_create( unsigned int handle, const unsign
         object->sock_nonblocking = 0;
         object->sock_rcvtimeo = object->sock_sndtimeo = 0;
         object->sock_bound = 0;
+        object->sock_reuseaddr = object->sock_exclusive = 0;
         object->sock_family = params[0];
         object->sock_type = params[1];
         object->sock_protocol = params[2];
@@ -15522,6 +15551,58 @@ static unsigned int horizon_sock_ioctl_timeout( unsigned int code, unsigned int 
     return status;
 }
 
+/* SO_EXCLUSIVEADDRUSE, as server/sock.c keeps it: a flag on the socket, which
+ * SO_REUSEADDR set first refuses, and which refuses SO_REUSEADDR after it.
+ * Only this process binds on the Switch, so nothing more is needed of it. The
+ * Steam emulator of a copy of PUKEY GODDESS SHOT TRICK (UE4) set it on its LAN
+ * socket and gave up on WSAEOPNOTSUPP ("SO_EXCLUSIVEADDRUSE failed WSA=10045"). */
+static int horizon_sock_exclusive( unsigned int handle )
+{
+    struct horizon_server_object *object;
+    int exclusive = 0;
+
+    pthread_mutex_lock( &horizon_server_objects_mutex );
+    if (!horizon_server_find_sock_locked( handle, &object )) exclusive = object->sock_exclusive;
+    pthread_mutex_unlock( &horizon_server_objects_mutex );
+    return exclusive;
+}
+
+static void horizon_sock_set_reuseaddr( unsigned int handle, int value )
+{
+    struct horizon_server_object *object;
+
+    pthread_mutex_lock( &horizon_server_objects_mutex );
+    if (!horizon_server_find_sock_locked( handle, &object )) object->sock_reuseaddr = !!value;
+    pthread_mutex_unlock( &horizon_server_objects_mutex );
+}
+
+static unsigned int horizon_sock_ioctl_exclusive( unsigned int code, unsigned int handle,
+                                                  const unsigned char *in, unsigned int in_size,
+                                                  unsigned char *out, unsigned int out_max, unsigned int *out_size )
+{
+    struct horizon_server_object *object;
+    unsigned int status;
+    int value;
+
+    pthread_mutex_lock( &horizon_server_objects_mutex );
+    if ((status = horizon_server_find_sock_locked( handle, &object ))) goto done;
+    if (code == HORIZON_IOCTL_AFD_WINE_GET_SO_EXCLUSIVEADDRUSE)
+    {
+        if (out_max < sizeof(value)) { status = HORIZON_STATUS_BUFFER_TOO_SMALL; goto done; }
+        value = object->sock_exclusive;
+        memcpy( out, &value, sizeof(value) );
+        *out_size = sizeof(value);
+        goto done;
+    }
+    if (in_size < sizeof(value)) { status = HORIZON_STATUS_BUFFER_TOO_SMALL; goto done; }
+    memcpy( &value, in, sizeof(value) );
+    if (value && object->sock_reuseaddr) status = HORIZON_STATUS_INVALID_PARAMETER;
+    else object->sock_exclusive = !!value;
+done:
+    pthread_mutex_unlock( &horizon_server_objects_mutex );
+    return status;
+}
+
 /* The socket options set before a bind. Each carries its value alone, except
  * SO_LINGER, whose Windows LINGER is two 16-bit fields where BSD has two ints. */
 static unsigned int horizon_sock_ioctl_setsockopt( unsigned int code, unsigned int handle,
@@ -15566,11 +15647,14 @@ static unsigned int horizon_sock_ioctl_setsockopt( unsigned int code, unsigned i
         memcpy( &value, data, sizeof(value) );
     }
 
+    if (code == HORIZON_IOCTL_AFD_WINE_SET_SO_REUSEADDR && value &&
+        horizon_sock_exclusive( handle )) return HORIZON_STATUS_INVALID_PARAMETER;
     if ((status = horizon_server_get_sock_fd( handle, &fd, NULL ))) return status;
     if (setsockopt( fd, level, option, optval, optlen ) == -1)
         status = horizon_sock_errno_status( errno );
     else
         status = HORIZON_STATUS_SUCCESS;
+    if (!status && code == HORIZON_IOCTL_AFD_WINE_SET_SO_REUSEADDR) horizon_sock_set_reuseaddr( handle, value );
     horizon_trace( "[server] setsockopt handle=%08x fd=%d level=%d option=%d value=%d -> status=%08x\n",
                    handle, fd, level, option, value, status );
     return status;
@@ -16184,6 +16268,11 @@ static int horizon_server_handle_ioctl( struct horizon_server_connection *connec
     case HORIZON_IOCTL_AFD_WINE_SET_SO_REUSEADDR:
     case HORIZON_IOCTL_AFD_WINE_SET_TCP_NODELAY:
         status = horizon_sock_ioctl_setsockopt( request->code, handle, data, data_size );
+        break;
+
+    case HORIZON_IOCTL_AFD_WINE_GET_SO_EXCLUSIVEADDRUSE:
+    case HORIZON_IOCTL_AFD_WINE_SET_SO_EXCLUSIVEADDRUSE:
+        status = horizon_sock_ioctl_exclusive( request->code, handle, data, data_size, out, out_max, &out_size );
         break;
 
     case HORIZON_IOCTL_AFD_WINE_SET_SO_RCVTIMEO:
@@ -19224,6 +19313,9 @@ static int horizon_server_serve_one( struct horizon_server_connection *connectio
             break;
         case HORIZON_REQ_GET_PROCESS_VM_COUNTERS:
             status = horizon_server_handle_get_process_vm_counters( connection, message );
+            break;
+        case HORIZON_REQ_PROCESS_IN_JOB:
+            status = horizon_server_handle_process_in_job( connection, message );
             break;
         case HORIZON_REQ_OPEN_THREAD:
             status = horizon_server_handle_open_thread( connection, message );

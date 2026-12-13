@@ -20,4 +20,6 @@ int threadTlsAlloc( void (*destroy)(void *) );
 void *threadTlsGet( int key );
 void threadTlsSet( int key, void *value );
 static inline void *armGetTls( void ) { static __thread unsigned char tls[0x200]; return tls; }
+/* The counter, for the FPU windows' summary (fex_window_tally.h): it never moves here. */
+static inline uint64_t armGetSystemTick( void ) { return 0; }
 #endif

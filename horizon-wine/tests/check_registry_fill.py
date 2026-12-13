@@ -87,6 +87,11 @@ assert 'Registry fill:' in result.stdout
 
 # (file, [(old, new), ...]): 's' the server, 'f' the fill header.
 mutants = {
+    'no Hungarian prefix': ('f', [('static const char *const hungarian[] = { "str", "sz", "s" };',
+                                   'static const char *const hungarian[] = { "str", "sz", "x" };')]),
+    'any lowercase start a prefix': ('f', [("value[prefix] >= 'A' && value[prefix] <= 'Z'", "value[prefix]")]),
+    'the prefix read without its capital': ('f', [('return horizon_fill_value_kind( value + prefix );',
+                                                   'return horizon_fill_value_kind( value + prefix + 1 );')]),
     'any key the game\'s': ('f', [('    return owner;\n}', '    return 1;\n}')]),
     'the company owns its other games': ('f', [('if (!fill->names[i].product && (components > 1 || *end)) continue;',
                                                 'if (!fill->names[i].product && !components) continue;')]),

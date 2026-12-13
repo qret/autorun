@@ -16,7 +16,8 @@
  * before the cut on its own. The caller drops the window before anything that
  * reads the file or moves its position on the card: a read, a seek from the
  * end, ftruncate, fsync or closing it, and opening, renaming or deleting it.
- * It only holds writes for a file open once and not for appending (sd_cache.c).
+ * It only holds writes for a file open once; for appending, at the file's end
+ * (sd_cache.c, sd_cache_write_file).
  *
  * Pure logic, so tests/sd_write_buffer.c can drive it on the host.
  */

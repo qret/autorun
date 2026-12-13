@@ -7,6 +7,8 @@ HKLM\\Software\\Microsoft\\WindowsRuntime\\ActivatableClassId, with the DllPath
 combase's get_library_for_classid reads; and the keys the runtime's HID
 gamepad writes from the registry's load (wine_nx_registry_create_volatile,
 wine_nx_registry_set): volatile where asked, ordinary parents, not saved.
+Also the Visual C++ runtime keys wine.inf writes at wineboot (VCRuntime),
+which Unreal's BootstrapPackagedGame reads before it starts a game.
 Runs tests/registry_server.c as it is, then makes sure each of a few mutants of
 the server fails it.
 
@@ -50,6 +52,7 @@ print(result.stdout, end='')
 assert result.returncode == 0, result.stderr
 assert 'WinRT classes: ApiInformation in wintypes.dll' in result.stdout
 assert 'HID devices: volatile instance and interface keys' in result.stdout
+assert 'VC++ runtime: x64 and x86 keys' in result.stdout
 
 key = '"[Software\\\\\\\\Microsoft\\\\\\\\WindowsRuntime\\\\\\\\ActivatableClassId\\\\\\\\Windows.Foundation.Metadata.ApiInformation]\\n"\n'
 dll_path = '"\\"DllPath\\"=\\"C:\\\\\\\\windows\\\\\\\\system32\\\\\\\\wintypes.dll\\"\\n"\n'
@@ -74,6 +77,10 @@ mutants = {
     'every key volatile': ('if ((last_volatile && end >= len) ||', 'if ((last_volatile) ||'),
     'volatile parent ignored': ('if ((last_volatile && end >= len) || (key->flags & HORIZON_REG_FLAG_VOLATILE))',
                                 'if ((last_volatile && end >= len))'),
+    'no VC++ runtime for x64': ('            WINE_NX_VC_RUNTIME("Software\\\\\\\\Microsoft\\\\\\\\VisualStudio\\\\\\\\14.0\\\\\\\\VC\\\\\\\\Runtimes\\\\\\\\x64")\n', ''),
+    'no VC++ runtime under Wow6432Node': ('            WINE_NX_VC_RUNTIME("Software\\\\\\\\Wow6432Node', '            WINE_NX_VC_RUNTIME("Software\\\\\\\\Wow6432Nod'),
+    'VC++ runtime 14.0': ('"\\"Minor\\"=dword:0000002a\\n"', '"\\"Minor\\"=dword:00000000\\n"'),
+    'VC++ Bld a string': ('"\\"Bld\\"=dword:00008681\\n"', '"\\"Bld\\"=\\"34433\\"\\n"'),
     'any hive': ('if (hive < 0 || hive > 1 || !(key = horizon_registry_hives[hive])) return NULL;',
                  'if (!(key = horizon_registry_hives[hive & 1])) return NULL;'),
 }

@@ -302,6 +302,21 @@ static inline int horizon_fill_value_kind( const char *value )
     for (i = 0; i < sizeof(exe) / sizeof(exe[0]); i++) if (!strcmp( name, exe[i] )) return HORIZON_FILL_EXE;
     for (i = 0; i < sizeof(version) / sizeof(version[0]); i++) if (!strcmp( name, version[i] )) return HORIZON_FILL_VERSION;
     for (i = 0; i < sizeof(language) / sizeof(language[0]); i++) if (!strcmp( name, language[i] )) return HORIZON_FILL_LANGUAGE;
+    /* A string's Hungarian prefix, as the value is written, before a capital:
+     * Bethesda's sBasePath (Fallout 3, New Vegas, 4, Oblivion, Skyrim), and
+     * szInstallDir and strGamePath of others. Read once more without it; a
+     * name that only starts so, as "steamPath" or "Setup", is not. */
+    {
+        static const char *const hungarian[] = { "str", "sz", "s" };
+
+        for (i = 0; i < sizeof(hungarian) / sizeof(hungarian[0]); i++)
+        {
+            size_t prefix = strlen( hungarian[i] );
+
+            if (!strncmp( value, hungarian[i], prefix ) && value[prefix] >= 'A' && value[prefix] <= 'Z')
+                return horizon_fill_value_kind( value + prefix );
+        }
+    }
     return HORIZON_FILL_NONE;
 }
 

@@ -1,6 +1,7 @@
 /*
  * What the Horizon server answers about its process: get_process_info,
- * get_process_debug_info, get_process_image_name, get_process_vm_counters.
+ * get_process_debug_info, get_process_image_name, get_process_vm_counters,
+ * process_in_job.
  *
  * wineserver keeps an object for every process. On the Switch there is one
  * process and the server runs inside it, so it answers from what the process
@@ -67,6 +68,18 @@ struct horizon_get_process_image_name_reply
     struct horizon_server_reply_header header;
     unsigned int len;
     char __pad_12[4];
+};
+
+/* process_in_job: no job objects exist on the Switch (create_job is not
+ * answered), so the process is in none, and a job handle names no job. */
+#define HORIZON_STATUS_PROCESS_NOT_IN_JOB 0x00000123u
+
+struct horizon_process_in_job_request
+{
+    struct horizon_server_request_header header;
+    unsigned int job;
+    unsigned int process;
+    char __pad_20[4];
 };
 
 struct horizon_get_process_vm_counters_reply

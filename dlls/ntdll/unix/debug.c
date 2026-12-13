@@ -40,6 +40,9 @@
 #include "winternl.h"
 #include "unix_private.h"
 #include "wine/debug.h"
+#ifdef __SWITCH__
+#include "horizon_exit_notes.h"
+#endif
 
 WINE_DECLARE_DEBUG_CHANNEL(pid);
 WINE_DECLARE_DEBUG_CHANNEL(timestamp);
@@ -269,6 +272,16 @@ const char * __cdecl __wine_dbg_strdup( const char *str )
 }
 
 #ifdef __SWITCH__
+/* Wine's d3d12.dll asked DXVK's dxgi.dll for Wine's own adapter, which it
+ * cannot give (horizon_exit_notes.h); the runtime reads it when the program
+ * ends. */
+static int wine_nx_d3d12_refused;
+
+int wine_nx_d3d12_wine_adapter_refused( void )
+{
+    return __atomic_load_n( &wine_nx_d3d12_refused, __ATOMIC_RELAXED );
+}
+
 /* Nothing reads stderr on the Switch; debug output goes to the runtime log. */
 static int wine_nx_dbg_write( const char *str, unsigned int str_len )
 {
@@ -281,6 +294,19 @@ static int wine_nx_dbg_write( const char *str, unsigned int str_len )
     while (len && (buf[len - 1] == '\n' || buf[len - 1] == '\r')) len--;
     buf[len] = 0;
     wine_nx_runtime_trace( buf );
+    {
+        /* file.c: the first import the loader could not find, named in the
+         * note the launcher shows (horizon_exit_notes.h). */
+        extern void horizon_note_dll_missing( const char *dll, const char *by );
+        char dll[64], by[96];
+
+        if (horizon_exit_import_missing( buf, dll, sizeof(dll), by, sizeof(by) ))
+            horizon_note_dll_missing( dll, by );
+        else if (horizon_exit_wine_adapter_refused( buf ) &&
+                 !__atomic_exchange_n( &wine_nx_d3d12_refused, 1, __ATOMIC_RELAXED ))
+            wine_nx_runtime_trace( "[D3D12] Wine's d3d12.dll found DXVK's dxgi.dll, which has no Wine adapter: "
+                                   "Direct3D 12 cannot start under Direct3D DXVK; DXVK + VKD3D gives it" );
+    }
     return str_len;
 }
 #endif

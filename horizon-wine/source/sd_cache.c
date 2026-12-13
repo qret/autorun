@@ -70,6 +70,25 @@ unsigned int wine_nx_sd_read_at_failed;
 static unsigned int sd_card_inflight;
 
 extern void wine_nx_runtime_trace( const char *msg );
+
+/* The first reads at an offset the FS service refused, with what it said:
+ * Fallout 4 had 416 of 4925 and the count alone says nothing of why (a buffer
+ * the service cannot map, a read past the end, the card). A few lines a run;
+ * the count goes on in [PROGRESS] (sd_at_failed). Nothing is held here: the
+ * line may wait for the log's lock, which a write to the card may hold. */
+#define SD_READ_AT_NOTES 4
+
+static void sd_read_at_refused( const char *who, Result rc, long long offset, size_t size, const void *buf )
+{
+    unsigned int n = __atomic_add_fetch( &wine_nx_sd_read_at_failed, 1, __ATOMIC_RELAXED );
+    char message[200];
+
+    if (n > SD_READ_AT_NOTES) return;
+    snprintf( message, sizeof(message), "[FS] a read at an offset was refused (%s): rc=0x%x size=%zu offset=%lld "
+              "buf=%p%s", who, (unsigned int)rc, size, offset, buf,
+              n == SD_READ_AT_NOTES ? "; no more of these this run, sd_at_failed counts them" : "" );
+    wine_nx_runtime_trace( message );
+}
 /* native_heap.c: a failed allocation of the cache costs only time, and must not
  * take the heap's reserve. */
 extern void wine_nx_native_ballast_keep( int keep ) __attribute__((weak));
@@ -191,6 +210,10 @@ static struct sd_cache_pool sd_cache_pool = { .max = SD_CACHE_POOL_MIN, .cap = S
 static int sd_cache_off;
 static struct sd_write_buffer *sd_write_buffers;  /* under sd_cache_mutex */
 static int sd_write_hold;  /* every way of seeing a file sends held writes first */
+/* Appends are held too (sd-write-append in settings.json, on unless false).
+ * A log a game writes a line at a time through fopen( "a" ) went to the card
+ * a request a line, which is what Fallout 4's own logs did. */
+static int sd_write_append = 1;
 static unsigned int sd_cache_shared_files;        /* open files marked shared, under sd_cache_mutex */
 static struct sd_stat_cache sd_stat_cache;        /* under sd_cache_mutex */
 static unsigned int sd_stat_generation;           /* moves on every change, under sd_cache_mutex */
@@ -358,7 +381,7 @@ static long long sd_cache_card_read_at( struct _reent *r, void *fd, long long of
 
         sd_card_end( start, R_SUCCEEDED( rc ) ? (long long)out : -1, size );
         if (R_SUCCEEDED( rc )) return (long long)out;
-        __atomic_add_fetch( &wine_nx_sd_read_at_failed, 1, __ATOMIC_RELAXED );
+        sd_read_at_refused( "a reader's, retried by a seek", rc, offset, size, buf );
     }
     pthread_mutex_lock( &sd_cache_seek_mutex );
     if ((saved = sd_cache_base->seek_r( r, fd, 0, SEEK_CUR )) == -1 ||
@@ -800,7 +823,7 @@ static long long sd_ahead_read( void *key, long long offset, char *buf, size_t s
 
     sd_card_end( start, R_SUCCEEDED( rc ) ? (long long)out : -1, size );
     if (R_SUCCEEDED( rc )) return (long long)out;
-    __atomic_add_fetch( &wine_nx_sd_read_at_failed, 1, __ATOMIC_RELAXED );
+    sd_read_at_refused( "reading ahead, not retried", rc, offset, size, buf );
     return -1;
 }
 
@@ -1036,6 +1059,15 @@ ssize_t wine_nx_sd_cache_pread( int fd, void *buffer, size_t size, long long off
     return (ssize_t)total;
 }
 
+/* The file's size on the card, or -1. */
+static off_t sd_cache_card_size( struct _reent *r, void *fd )
+{
+    struct stat st;
+
+    if (sd_cache_base->fstat_r( r, fd, &st ) == -1) return -1;
+    return st.st_size;
+}
+
 /* A write makes what the cache holds for that path out of date. Every write on
  * the card comes through here, so caching a file a program opened for writing
  * is safe: it reads its own bytes back from the card. */
@@ -1056,13 +1088,16 @@ static ssize_t sd_cache_write_file( struct _reent *r, void *fd, const char *ptr,
         /* Open once, only this open can hold chunks of the path. */
         if (file->shared) sd_cache_written( sd_cache_files, &sd_cache_pool, file->path );
         else sd_cache_drop( file, &sd_cache_pool );
-        if (sd_write_hold && !file->append && !file->shared)
+        if (sd_write_hold && !file->shared && (!file->append || sd_write_append))
         {
-            off_t card = wb && wb->len ? 0 : sd_cache_base->seek_r( r, fd, 0, SEEK_CUR );
+            /* Appending, libnx writes at the file's end whatever the position:
+             * the end of what is held, which only ever grows the file, or the
+             * size on the card. The position the program then sees is there. */
+            off_t card = wb && wb->len ? 0 : file->append ? sd_cache_card_size( r, fd ) : sd_cache_base->seek_r( r, fd, 0, SEEK_CUR );
 
             if (card != -1)
             {
-                at = sd_write_position( wb, card );
+                at = file->append && wb && wb->len ? wb->start + (long long)wb->len : sd_write_position( wb, card );
                 if (wb && wb->len && (len >= SD_WRITE_DIRECT || at < wb->start || at > wb->start + (long long)wb->len ||
                                       at - wb->start + (long long)len > SD_WRITE_BUFFER_SIZE))
                     wine_nx_sd_flush_jump++;
@@ -1461,13 +1496,17 @@ int wine_nx_sd_cache_key_path( void *key, char *path, size_t size, int *writable
 }
 
 /* sd-readahead in config/settings.json, read through libnx's own device before
- * the cache is installed: on unless false. */
+ * the cache is installed: on unless false; sd-write-append beside it. */
 static int sd_ahead_setting(void)
 {
     struct wine_nx_config *config = malloc( sizeof(*config) );
     int on = 1;
 
-    if (config && wine_nx_config_load( config, SD_CACHE_SETTINGS )) on = wine_nx_config_bool( config, "sd-readahead", 1 );
+    if (config && wine_nx_config_load( config, SD_CACHE_SETTINGS ))
+    {
+        on = wine_nx_config_bool( config, "sd-readahead", 1 );
+        sd_write_append = wine_nx_config_bool( config, "sd-write-append", 1 );
+    }
     free( config );
     return on;
 }

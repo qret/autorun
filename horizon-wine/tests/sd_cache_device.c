@@ -67,7 +67,15 @@ static unsigned int inside, want_inside, waited_out;
 static __handle handles[8];
 
 int FindDevice( const char *name ) { return strcmp( name, "sdmc:" ) ? -1 : 0; }
-void wine_nx_runtime_trace( const char *msg ) { (void)msg; }
+/* The log's lines, the last 64; how many said a read at an offset was refused. */
+static char traced[64][256];
+static unsigned int traced_count, traced_refusals;
+void wine_nx_runtime_trace( const char *msg )
+{
+    if (!strncmp( msg, "[FS] a read at an offset was refused", 36 ))
+        __atomic_add_fetch( &traced_refusals, 1, __ATOMIC_RELAXED );
+    snprintf( traced[__atomic_fetch_add( &traced_count, 1, __ATOMIC_RELAXED ) % 64], sizeof(traced[0]), "%s", msg );
+}
 
 static int card_open( struct _reent *r, void *fd, const char *path, int flags, int mode )
 {
@@ -590,6 +598,61 @@ static void test_append(void)
     assert( !sd_cache_stat( &test_reent, "sdmc:/cache.bin", &st ) && st.st_size == 1025 );
 }
 
+/* Appending to a file open once (a+, a log a line at a time): held, at the
+ * file's end whatever the position, and on the card before a read of the same
+ * open, a seek from the end, a second open of the path and the close. */
+static void test_append_held(void)
+{
+    unsigned int writes = wine_nx_sd_writes;
+    struct stat st;
+    char byte;
+
+    data_size = 1024;
+    assert( !sd_cache_open( &test_reent, &writer, "sdmc:/game.log", O_RDWR | O_APPEND, 0 ) );
+    assert( sd_cache_write_file( &test_reent, &writer, "AB", 2 ) == 2 );
+    assert( sd_cache_write_file( &test_reent, &writer, "C", 1 ) == 1 );
+    assert( wine_nx_sd_writes == writes && data_size == 1024 );
+    assert( !sd_cache_fstat( &test_reent, &writer, &st ) && st.st_size == 1027 );
+    /* A read of the same open sees them. */
+    assert( sd_cache_seek( &test_reent, &writer, 1024, SEEK_SET ) == 1024 );
+    assert( sd_cache_read_file( &test_reent, &writer, &byte, 1 ) == 1 && byte == 'A' );
+    assert( data_size == 1027 && !memcmp( data + 1024, "ABC", 3 ) );
+    /* At the end, not at the position the read left. */
+    writes = wine_nx_sd_writes;
+    assert( sd_cache_write_file( &test_reent, &writer, "D", 1 ) == 1 && wine_nx_sd_writes == writes );
+    assert( data[1025] == 'B' && data_size == 1027 );
+    /* From the end: the card's size, with what was held on it. */
+    assert( sd_cache_seek( &test_reent, &writer, 0, SEEK_END ) == 1028 && data[1027] == 'D' );
+    /* A seek back while bytes are held: the next append still goes at the end. */
+    assert( sd_cache_write_file( &test_reent, &writer, "E", 1 ) == 1 );
+    assert( !sd_cache_seek( &test_reent, &writer, 0, SEEK_SET ) );
+    assert( sd_cache_write_file( &test_reent, &writer, "F", 1 ) == 1 );
+    assert( sd_cache_seek( &test_reent, &writer, 0, SEEK_CUR ) == 1030 );
+    assert( data_size == 1028 && data[0] != 'E' && data[0] != 'F' );
+    /* A second open of the path finds them on the card. */
+    assert( !sd_cache_open( &test_reent, &reader, "sdmc:/GAME.LOG", O_RDONLY, 0 ) );
+    assert( data_size == 1030 && !memcmp( data + 1028, "EF", 2 ) );
+    assert( sd_cache_seek( &test_reent, &reader, 1029, SEEK_SET ) == 1029 );
+    assert( sd_cache_read_file( &test_reent, &reader, &byte, 1 ) == 1 && byte == 'F' );
+    /* Open twice now, appends go straight to the card. */
+    writes = wine_nx_sd_writes;
+    assert( sd_cache_write_file( &test_reent, &writer, "G", 1 ) == 1 );
+    assert( wine_nx_sd_writes == writes + 1 && data_size == 1031 && data[1030] == 'G' );
+    assert( !sd_cache_close( &test_reent, &reader ) );
+    assert( !sd_cache_close( &test_reent, &writer ) );
+    /* Open once again: held, and on the card at the close. */
+    assert( !sd_cache_open( &test_reent, &writer, "sdmc:/game.log", O_WRONLY | O_APPEND, 0 ) );
+    assert( sd_cache_write_file( &test_reent, &writer, "HI", 2 ) == 2 && data_size == 1031 );
+    assert( !sd_cache_close( &test_reent, &writer ) );
+    assert( data_size == 1033 && !memcmp( data + 1031, "HI", 2 ) );
+    /* sd-write-append false: straight to the card, as before. */
+    sd_write_append = 0;
+    assert( !sd_cache_open( &test_reent, &writer, "sdmc:/game.log", O_WRONLY | O_APPEND, 0 ) );
+    assert( sd_cache_write_file( &test_reent, &writer, "J", 1 ) == 1 && data_size == 1034 && data[1033] == 'J' );
+    assert( !sd_cache_close( &test_reent, &writer ) );
+    sd_write_append = 1;
+}
+
 static void test_tiny_reads(void)
 {
     const size_t sizes[] = { 1, 4, 16 };
@@ -695,7 +758,7 @@ static void test_pread(void)
 {
     static char big[300 * 1024];
     char buf[3000];
-    unsigned int before;
+    unsigned int before, lines, i;
 
     assert( !sd_cache_open( &test_reent, &reader, "sdmc:/cache.bin", O_RDONLY, 0 ) );
     assert( !sd_cache_open( &test_reent, &writer, "sdmc:/log.txt", O_WRONLY | O_CREAT, 0 ) );
@@ -713,11 +776,28 @@ static void test_pread(void)
 
     fail_read_at = 1;
     before = wine_nx_sd_read_at_failed;
+    lines = traced_refusals;
     assert( wine_nx_sd_cache_pread( 3, buf, 100, 3 * SD_CACHE_CHUNK + 5 ) == 100 );
+    /* Said, with what the card answered, while there are lines left. */
+    if (before < 4)
+    {
+        char want[160];
+
+        snprintf( want, sizeof(want), "[FS] a read at an offset was refused (a reader's, retried by a seek): "
+                  "rc=0x2ee202 size=%u offset=%u buf=", (unsigned int)SD_CACHE_CHUNK, 3 * SD_CACHE_CHUNK );
+        assert( traced_refusals == lines + 1 );
+        assert( !strncmp( traced[(traced_count - 1) % 64], want, strlen( want ) ) );
+    }
     assert( !memcmp( buf, data + 3 * SD_CACHE_CHUNK + 5, 100 ) && reader.pos == 77 );
     assert( wine_nx_sd_cache_pread( 3, big, sizeof(big), 9 * SD_CACHE_CHUNK ) == (ssize_t)sizeof(big) );
     assert( !memcmp( big, data + 9 * SD_CACHE_CHUNK, sizeof(big) ) && reader.pos == 77 );
     assert( wine_nx_sd_read_at_failed == before + 2 );
+    /* A few lines a run, however many refusals; counted all the same. */
+    for (i = 0; i < 6; i++)
+        assert( wine_nx_sd_cache_pread( 3, big, sizeof(big), (i + 12) * SD_CACHE_CHUNK ) == (ssize_t)sizeof(big) );
+    assert( wine_nx_sd_read_at_failed == before + 8 );
+    assert( traced_refusals - lines == (before >= 4 ? 0 : 4 - before) );
+    if (before < 4) assert( strstr( traced[(traced_count - 1) % 64], "; no more of these this run" ) );
     fail_read_at = 0;
 
     /* Not open for reading: the card's refusal, and no cache for it. */
@@ -1658,7 +1738,7 @@ int main( int argc, char **argv )
         { "open-writer", test_open_writer }, { "open-failure", test_open_failure },
         { "tracking-failure", test_tracking_failure }, { "truncate", test_truncate },
         { "held-write", test_held_write }, { "shared-write", test_shared_write },
-        { "append", test_append }, { "tiny-reads", test_tiny_reads },
+        { "append", test_append }, { "append-held", test_append_held }, { "tiny-reads", test_tiny_reads },
         { "read-other-file", test_read_other_file }, { "held-during-open", test_held_during_open },
         { "large-in-order", test_large_in_order }, { "end-in-order", test_end_in_order },
         { "pread", test_pread }, { "refused-pread-parallel", test_refused_pread_parallel },

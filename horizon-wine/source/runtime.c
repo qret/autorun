@@ -52,8 +52,10 @@ void wine_nx_runtime_trace( const char *msg );
 #include "games/deus_ex_hr.h"
 #include "games/mewgenics.h"
 #include "games/gog_script.h"
+#include "games/unreal.h"
 #include "launcher_pe.h"
 #include "horizon_registry_fill.h"
+#include "horizon_exit_notes.h"
 #include "games/ff7remake.h"
 #include "fex_options.h"
 #include "../fex/unixlib.h"
@@ -399,6 +401,10 @@ static void runtime_alternate_clean(void)
  * hang looked like until now. */
 static void log_line( const char *fmt, ... ) __attribute__((format(printf,1,2)));
 
+/* The program whose settings apply: the one chosen, which is not the one run
+ * when an Unreal game's bootstrapper is replaced by the game (games/unreal.h). */
+static char runtime_settings_target[512];
+
 static void runtime_cmem_memory_path_for( const char *target )
 {
     static const char suffix[] = ".wine-nx.txt";
@@ -406,6 +412,7 @@ static void runtime_cmem_memory_path_for( const char *target )
     size_t length;
 
     runtime_cmem_memory_path[0] = 0;
+    if (runtime_settings_target[0]) target = runtime_settings_target;
     if (target[1] == ':' || !launcher_program_settings_path( RUNTIME_DIR, target, path, sizeof(path) - 8 )) return;
     length = strlen( path );
     if (length < sizeof(suffix) - 1 || strcmp( path + length - (sizeof(suffix) - 1), suffix )) return;
@@ -502,6 +509,7 @@ static int runtime_memuse_seen;
  * reaches the limit and then hangs or is closed still leaves the mark. */
 static char runtime_settings_path[520];
 static int runtime_sync_auto, runtime_sync_auto_mark, runtime_sync_auto_written, runtime_sync_auto_unity;
+static int runtime_sync_auto_unreal;
 
 static void runtime_sync_auto_check( void )
 {
@@ -2961,6 +2969,7 @@ static size_t runtime_fex_environment( const char *target, char *buffer, size_t 
         if (length < 0 || (size_t)length + 1 > size - used) return 0;
         used += length + 1;
     }
+    if (runtime_settings_target[0]) target = runtime_settings_target;
     if (target[1] != ':' &&
         launcher_program_settings_path( RUNTIME_DIR, target, path, sizeof(path) ) &&
         !launcher_kv_load( &kv, path ))
@@ -4848,6 +4857,67 @@ static void runtime_unity_quality( const char *target, struct horizon_registry_f
               fill->unity_shown );
 }
 
+/* Unreal's bootstrapper (games/unreal.h) chosen to start: the game beside it
+ * starts in its place, as the bootstrapper's own launch of it would be
+ * refused. Its settings stay the bootstrapper's, which the player set. With
+ * unreal-shipping=0 in them the bootstrapper runs as chosen. */
+static int runtime_unreal_bootstrapper( char *target, size_t size, int enabled )
+{
+    char shipping[512], product[96] = "", original[96] = "";
+    struct launcher_pe pe;
+    unsigned char *data = NULL;
+    uint32_t data_size = 0;
+
+    if (!unreal_shipping_beside( target, shipping, sizeof(shipping) ) || access( shipping, F_OK )) return 0;
+    if (launcher_pe_open( &pe, target ))
+    {
+        if (launcher_pe_load_resource( &pe, LAUNCHER_RT_VERSION, -1, &data, &data_size ))
+        {
+            const char *product_key[] = { "ProductName", NULL }, *original_key[] = { "OriginalFilename", NULL };
+
+            launcher_version_string( data, data_size, product_key, product, sizeof(product) );
+            launcher_version_string( data, data_size, original_key, original, sizeof(original) );
+            free( data );
+        }
+        launcher_pe_close( &pe );
+    }
+    if (!unreal_bootstrapper_named( product, original )) return 0;
+    if (!enabled)
+    {
+        log_line( "[UNREAL] %s is Unreal's bootstrapper; it runs as chosen (unreal-shipping=0 in the game's "
+                  "settings), and the game it starts as a second process will be refused", path_basename( target ) );
+        return 0;
+    }
+    log_line( "[UNREAL] %s is Unreal's bootstrapper, which checks the Windows components and starts the game as a "
+              "second process, which Horizon cannot have: %s starts in its place (unreal-shipping=0 in the game's "
+              "settings keeps the bootstrapper)", path_basename( target ), path_basename( shipping ) );
+    snprintf( target, size, "%s", shipping );
+    return 1;
+}
+
+/* Whether target is an Unreal Engine 4 or 5 game (games/unreal.h). */
+static int runtime_unreal_game( const char *target )
+{
+    char version[96] = "";
+    struct launcher_pe pe;
+    unsigned char *data = NULL;
+    uint32_t data_size = 0;
+
+    if (unreal_engine_game( target, NULL )) return 1;
+    if (launcher_pe_open( &pe, target ))
+    {
+        if (launcher_pe_load_resource( &pe, LAUNCHER_RT_VERSION, -1, &data, &data_size ))
+        {
+            const char *keys[] = { "ProductVersion", NULL };
+
+            launcher_version_string( data, data_size, keys, version, sizeof(version) );
+            free( data );
+        }
+        launcher_pe_close( &pe );
+    }
+    return unreal_engine_game( target, version );
+}
+
 /* What the registry server needs to fill in the keys of a game copied without
  * its installer (horizon_registry_fill.h), before the game asks: its names,
  * from the version resource of its program, the program's own and its
@@ -5748,9 +5818,34 @@ void wine_nx_request_quit( const char *why )
 
 /* Wine calls this where it used to park after the program it ran terminated.
  * It cannot return to main from there, so the kernel ends the process. */
+extern unsigned int wine_nx_program_exit_code;
+extern int wine_nx_dll_missing( char *dll, size_t dll_size, char *by, size_t by_size );
+extern int wine_nx_d3d12_wine_adapter_refused( void );
+
+/* A program that ended by itself for a reason the player can mend leaves the
+ * launcher a note that says so (horizon_exit_notes.h): DmC without its
+ * steam_api.dll went back to the launcher with nothing said, and the log
+ * named the DLLs looked for last, not the one missing; RE2 under Direct3D
+ * DXVK said only "D3D12CreateDeviceFailed. Please restart your computer". */
+static void runtime_exit_note( void )
+{
+    char note[sizeof(launch_note)], dll[64], by[96];
+    unsigned int code = wine_nx_program_exit_code;
+
+    if (code == ~0u) return;
+    if (!wine_nx_dll_missing( dll, sizeof(dll), by, sizeof(by) )) dll[0] = by[0] = 0;
+    if (!horizon_exit_note( note, sizeof(note), runtime_program[0] ? path_basename( runtime_program ) : "The game",
+                            code, dll, by, wine_nx_d3d12_wine_adapter_refused(),
+                            runtime_d3d == LAUNCHER_D3D_DXVK ))
+        return;
+    log_line( "[EXIT] the launcher will say: %s", note );
+    if (!write_line( LAUNCH_NOTE, note )) log_line( "[FAIL] could not leave a note for the launcher" );
+}
+
 void wine_nx_leave_process( const char *why )
 {
     log_line( "[EXIT] %s; returning to the launcher", why );
+    runtime_exit_note();
     /* The same road as the chord: the threads stop, this one parks with them if
      * it is not the one that started the program, and that one takes over. */
     wine_nx_request_quit( why );
@@ -7359,6 +7454,7 @@ int main( int argc, char **argv )
         struct launcher_settings settings;
         struct launcher_kv kv;
         char settings_path[520];
+        const char *settings_target = runtime_settings_target;
 
         runtime_d3d = LAUNCHER_D3D_DXVK;
         runtime_dxvk_source = DXVK_SOURCE_OFFICIAL;
@@ -7392,7 +7488,7 @@ int main( int argc, char **argv )
         horizon_fast_sync_enabled = 0;
         runtime_settings_path[0] = 0;
         runtime_sync_auto = 1;
-        runtime_sync_auto_mark = runtime_sync_auto_written = runtime_sync_auto_unity = 0;
+        runtime_sync_auto_mark = runtime_sync_auto_written = runtime_sync_auto_unity = runtime_sync_auto_unreal = 0;
 #ifdef WINE_NX_MESA_SWITCH
         wine_nx_graphics_configure( 0, 1 );
         wine_nx_upscaling_configure( 0, 0.4f );
@@ -7403,8 +7499,21 @@ int main( int argc, char **argv )
         runtime_vkd3d_version[0] = 0;
         runtime_dxvk_version[0] = 0;
         wine_nx_lazy_file_views = 0;
-        if (target[1] != ':' &&
-            launcher_program_settings_path( RUNTIME_DIR, target, settings_path, sizeof(settings_path) ) &&
+        /* The settings are those of the program chosen, an Unreal game's
+         * bootstrapper too, which the game beside it replaces here. */
+        snprintf( runtime_settings_target, sizeof(runtime_settings_target), "%s", target );
+        if (target[1] != ':')
+        {
+            char keep[8];
+            int enabled = 1;
+
+            if (launcher_program_settings_path( RUNTIME_DIR, settings_target, settings_path, sizeof(settings_path) ) &&
+                launcher_kv_load( &kv, settings_path ) && launcher_kv_get( &kv, "unreal-shipping", keep, sizeof(keep) ))
+                enabled = strcmp( keep, "0" ) && strcasecmp( keep, "off" );
+            runtime_unreal_bootstrapper( target, sizeof(target), enabled );
+        }
+        if (settings_target[1] != ':' &&
+            launcher_program_settings_path( RUNTIME_DIR, settings_target, settings_path, sizeof(settings_path) ) &&
             launcher_kv_load( &kv, settings_path ))
         {
             launcher_settings_read( &kv, &settings );
@@ -7416,12 +7525,16 @@ int main( int argc, char **argv )
              * run under Standard, DXVK was refused a thread and threw, and
              * the game closed while loading. As the mark, it
              * holds while the pool serves every worker; a refused one
-             * writes Standard, and from then the mark decides. */
+             * writes Standard, and from then the mark decides. An Unreal
+             * game the same: Queen's Domain's first run under Standard
+             * reached the 96 threads and lost its sound. */
             if (runtime_sync_auto && !settings.sync_auto_set)
             {
                 char unity_data[1024];
                 if (game_profile_unity_player( target, unity_data, sizeof(unity_data) ))
                     horizon_fast_sync_enabled = runtime_sync_auto_mark = runtime_sync_auto_unity = 1;
+                else if (runtime_unreal_game( target ))
+                    horizon_fast_sync_enabled = runtime_sync_auto_mark = runtime_sync_auto_unreal = 1;
             }
             memcpy( runtime_settings_path, settings_path, sizeof(runtime_settings_path) );
             wine_nx_lazy_file_views = settings.lazy_file_views;
@@ -7826,6 +7939,8 @@ int main( int argc, char **argv )
               horizon_fast_sync_enabled ? "Horizon queued waits" : "Standard" );
     if (runtime_sync_auto_unity)
         log_line( "[SYNC] Auto: a Unity player's first run, so Horizon from the start (Standard runs out of threads)" );
+    if (runtime_sync_auto_unreal)
+        log_line( "[SYNC] Auto: an Unreal game's first run, so Horizon from the start (Standard runs out of threads)" );
     wine_nx_thread_configure_cores( runtime_four_cores );
     wine_nx_thread_configure_spread( runtime_thread_spread );
     wine_nx_thread_configure_shared( runtime_shared_cores_all && runtime_shared_cores );

@@ -1,11 +1,12 @@
 #!/usr/bin/env python3
 """The Horizon server answers get_process_info, get_process_debug_info,
 get_process_image_name and get_process_vm_counters for its process, as
-wineserver does: they were "unimplemented Horizon server request"s, so
+wineserver does, and process_in_job for a process outside every job: they were "unimplemented Horizon server request"s, so
 NtQueryInformationProcess on an opened handle of the process was
 STATUS_NOT_IMPLEMENTED for its image name, debug port, priority, session,
 times and memory, and Ultimate ASI Loader in Stranglehold read through the
-NULL it got.
+NULL it got. IsProcessInJob failed on the same NOT_IMPLEMENTED, and Chromium
+(NW.js: Welcome to Elderfield) stops on that failure.
 
 The wire layouts are compiled on the host against the offsets
 server/request_handlers.h asserts for wineserver's, and the request numbers
@@ -41,6 +42,7 @@ ours = {
     'get_process_image_name_reply': 'horizon_get_process_image_name_reply',
     'get_process_vm_counters_request': 'horizon_get_process_info_request',
     'get_process_vm_counters_reply': 'horizon_get_process_vm_counters_reply',
+    'process_in_job_request': 'horizon_process_in_job_request',
 }
 
 
@@ -228,7 +230,31 @@ int main(void)
     params.ImagePathName.Length = 0;
     name = ask_name( &c, 0x10, 0, 0, 128 );
     assert( name->header.error == HORIZON_STATUS_INVALID_HANDLE && !written_data );
-    puts( "Process queries: info, debug port, image name and memory of this process, others refused, passed" );
+    /* process_in_job: in no job, after wineserver's handle checks. */
+    {
+        struct horizon_process_in_job_request job = { { 287, 0, 0 }, 0, HORIZON_CURRENT_PROCESS_HANDLE, { 0 } };
+        const struct horizon_server_reply_header *answer = (const void *)written;
+
+        horizon_server_handle_process_in_job( &c, (const unsigned char *)&job );
+        assert( answer->error == HORIZON_STATUS_PROCESS_NOT_IN_JOB && answer->reply_size == 0 );
+        job.process = 0x10;
+        horizon_server_handle_process_in_job( &c, (const unsigned char *)&job );
+        assert( answer->error == HORIZON_STATUS_PROCESS_NOT_IN_JOB );
+        job.process = 0x1c;
+        horizon_server_handle_process_in_job( &c, (const unsigned char *)&job );
+        assert( answer->error == HORIZON_STATUS_OBJECT_TYPE_MISMATCH );
+        job.process = 0x40;
+        horizon_server_handle_process_in_job( &c, (const unsigned char *)&job );
+        assert( answer->error == HORIZON_STATUS_INVALID_HANDLE );
+        job.process = HORIZON_CURRENT_PROCESS_HANDLE;
+        job.job = 0x14;
+        horizon_server_handle_process_in_job( &c, (const unsigned char *)&job );
+        assert( answer->error == HORIZON_STATUS_OBJECT_TYPE_MISMATCH );
+        job.job = 0x44;
+        horizon_server_handle_process_in_job( &c, (const unsigned char *)&job );
+        assert( answer->error == HORIZON_STATUS_INVALID_HANDLE );
+    }
+    puts( "Process queries: info, debug port, image name, memory and job of this process, others refused, passed" );
     return 0;
 }
 '''
@@ -237,7 +263,8 @@ starts = ['static unsigned int horizon_server_check_process_handle(',
           'static int horizon_server_handle_get_process_info(',
           'static int horizon_server_handle_get_process_debug_info(',
           'static int horizon_server_handle_get_process_image_name(',
-          'static int horizon_server_handle_get_process_vm_counters(']
+          'static int horizon_server_handle_get_process_vm_counters(',
+          'static int horizon_server_handle_process_in_job(']
 
 
 def run(name, horizon_text, header_text):
@@ -264,7 +291,7 @@ def request_number(name):
 def wired(text):
     """The request numbers are wineserver's, and each goes to its handler."""
     for request in ('get_process_info', 'get_process_debug_info', 'get_process_image_name',
-                    'get_process_vm_counters'):
+                    'get_process_vm_counters', 'process_in_job'):
         define = 'HORIZON_REQ_' + request.upper()
         number = re.search(r'#define %s (\d+)\n' % define, text)
         if not number or int(number.group(1)) != request_number(request):
@@ -313,6 +340,11 @@ mutants = {
     'a debugger reported': ('horizon', '        reply.header.error = HORIZON_STATUS_PORT_NOT_SET;\n', ''),
     'the drive path keeps its prefix': ('header', "    if (win32 && body_len > 2 && body[1] == ':') prefix_len = 0;\n", ''),
     'no peaks kept': ('header', '    if (program > peaks->working_set) peaks->working_set = program;\n', ''),
+    'a process in a job': ('horizon', 'if (!reply.error) reply.error = HORIZON_STATUS_PROCESS_NOT_IN_JOB;',
+                           'if (!reply.error) reply.error = 0x124;'),
+    'in-job asked of any handle': ('horizon', 'if (!(reply.error = horizon_server_check_process_handle( request->process )) && request->job)',
+                                   'if (!(reply.error = 0) && request->job)'),
+    'a job handle taken for a job': ('horizon', '? HORIZON_STATUS_OBJECT_TYPE_MISMATCH\n', '? 0\n'),
     'a reply field moved': ('header', '    unsigned int session_id;\n    int exit_code;',
                             '    int exit_code;\n    unsigned int session_id;'),
 }
@@ -326,6 +358,8 @@ for name, (where, old, new) in mutants.items():
 for name, (old, new) in {
     'image name request numbered as the next': ('#define HORIZON_REQ_GET_PROCESS_IMAGE_NAME 11\n',
                                                 '#define HORIZON_REQ_GET_PROCESS_IMAGE_NAME 12\n'),
+    'in-job not dispatched': ('            status = horizon_server_handle_process_in_job( connection, message );\n', ''),
+    'in-job numbered as wineserver\'s next': ('#define HORIZON_REQ_PROCESS_IN_JOB 287\n', '#define HORIZON_REQ_PROCESS_IN_JOB 288\n'),
     'vm counters not dispatched': ('            status = horizon_server_handle_get_process_vm_counters( connection, message );\n',
                                    '            status = horizon_server_handle_get_process_info( connection, message );\n'),
 }.items():

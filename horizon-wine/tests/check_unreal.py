@@ -1,0 +1,118 @@
+#!/usr/bin/env python3
+"""Unreal Engine games (source/games/unreal.h; runtime.c).
+
+The bootstrapper <Name>.exe only checks the Windows components and starts
+<Name>/Binaries/Win64/<Name>-Win64-Shipping.exe as a second process, which
+Horizon refuses (Queen's Domain). Chosen to start, it is replaced by that
+game when the game is there and the bootstrapper's version resource names
+it BootstrapPackagedGame; unreal-shipping=0 in its settings keeps it, and its
+settings stay the ones that apply (runtime_settings_target).
+
+Runs tests/unreal.c on the header as it is and on mutants of it, and reads
+the runtime's part from the source, with mutants of it too.
+
+The scratch folders are left in a new temporary directory, named at the end."""
+from pathlib import Path
+import os
+import shutil
+import subprocess
+import tempfile
+
+root = Path(__file__).resolve().parents[2]
+hw = root / 'horizon-wine'
+header = (hw / 'source/games/unreal.h').read_text()
+test = (hw / 'tests/unreal.c').read_text()
+runtime = (hw / 'source/runtime.c').read_text()
+cc = os.environ.get('CC') or shutil.which('clang') or 'cc'
+work = Path(tempfile.mkdtemp(prefix='unreal-'))
+
+
+def run(name, text):
+    tree = work / name
+    (tree / 'source/games').mkdir(parents=True)
+    (tree / 'tests').mkdir()
+    (tree / 'source/games/unreal.h').write_text(text)
+    (tree / 'tests/unreal.c').write_text(test)
+    built = subprocess.run([cc, '-std=gnu11', '-Wall', '-Wextra', '-Werror', '-fsanitize=address,undefined', '-g',
+                            str(tree / 'tests/unreal.c'), '-o', str(tree / 'unreal')], capture_output=True, text=True)
+    if built.returncode:
+        return built
+    return subprocess.run([str(tree / 'unreal')], capture_output=True, text=True, timeout=60)
+
+
+def block(text, signature):
+    begin = text.index(signature)
+    return text[begin:text.index('\n}\n', begin) + 3]
+
+
+def runtime_checks(text):
+    swap = block(text, 'static int runtime_unreal_bootstrapper( char *target, size_t size, int enabled )')
+    # The game must be there, and the bootstrapper named so, before anything changes.
+    there = swap.index('if (!unreal_shipping_beside( target, shipping, sizeof(shipping) ) || access( shipping, F_OK )) return 0;')
+    named = swap.index('if (!unreal_bootstrapper_named( product, original )) return 0;')
+    kept = swap.index('    if (!enabled)\n    {\n        log_line( "[UNREAL]')
+    assert there < named < kept < swap.index('snprintf( target, size, "%s", shipping );')
+    assert '[UNREAL] %s is Unreal\'s bootstrapper, which checks' in swap and 'unreal-shipping=0' in swap
+    # Before the settings are read, which are the chosen program's.
+    start = text.index('        snprintf( runtime_settings_target, sizeof(runtime_settings_target), "%s", target );\n')
+    call = text.index('            runtime_unreal_bootstrapper( target, sizeof(target), enabled );\n', start)
+    assert text.index('launcher_kv_get( &kv, "unreal-shipping", keep, sizeof(keep) )', start) < call
+    assert 'enabled = strcmp( keep, "0" ) && strcasecmp( keep, "off" );' in text[start:call]
+    settings = text.index('        if (settings_target[1] != \':\' &&\n'
+                          '            launcher_program_settings_path( RUNTIME_DIR, settings_target, settings_path, '
+                          'sizeof(settings_path) ) &&\n            launcher_kv_load( &kv, settings_path ))', call)
+    assert settings < text.index('            launcher_settings_read( &kv, &settings );', settings)
+    # FEX's options and the memory notes go by the same settings.
+    for signature in ('static size_t runtime_fex_environment( const char *target, char *buffer, size_t size )',
+                      'static void runtime_cmem_memory_path_for( const char *target )'):
+        assert '    if (runtime_settings_target[0]) target = runtime_settings_target;\n' in block(text, signature), signature
+
+
+result = run('original', header)
+print(result.stdout, end='')
+assert result.returncode == 0, result.stdout + result.stderr
+runtime_checks(runtime)
+print('the runtime starts the game in the bootstrapper\'s place, with the bootstrapper\'s settings')
+
+mutants = {
+    'the folder left out': ('"%.*s%.*s%cBinaries', '"%.*s%cBinaries'),
+    'any extension': ('|| strcasecmp( dot, ".exe" ) ||', '||'),
+    'a cut path taken': ('    return n > 0 && (size_t)n < size;', '    return n > 0;'),
+    'only the slash': ("    if (back && (!slash || back > slash))", "    if (0)"),
+    'any program a bootstrapper': ('(product_name && !strncasecmp( product_name, "BootstrapPackagedGame", 21 ))', '1'),
+    'UE5 not known': ('|| strstr( product_version, "++UE5+" )', ''),
+    'the version not read': ('if (product_version && (strstr( product_version, "++UE4+" ) || strstr( product_version, "++UE5+" ))) return 1;',
+                             'if (0) return 1;'),
+    'any version an Unreal one': ('(strstr( product_version, "++UE4+" ) || strstr( product_version, "++UE5+" ))',
+                                  '*product_version'),
+    'the Shipping name not looked at': ("!strcasecmp( path + len - suffix, UNREAL_SHIPPING_SUFFIX );", "0;"),
+    'the Shipping name without a game name': ("len > suffix && path[len - suffix - 1] != '/' && path[len - suffix - 1] != '\\\\' &&",
+                                             "len >= suffix &&"),
+    'the original name not read': ('(original_filename && !strncasecmp( original_filename, "BootstrapPackagedGame", 21 ))', '0'),
+}
+for name, (old, new) in mutants.items():
+    assert header.count(old) == 1, name
+    result = run(name.replace(' ', '-'), header.replace(old, new))
+    assert result.returncode != 0, f'mutant survived: {name}'
+    print(f'mutant fails as it should: {name}')
+runtime_mutants = {
+    'no game looked for': ('|| access( shipping, F_OK )) return 0;', ') return 0;'),
+    'any program replaced': ('    if (!unreal_bootstrapper_named( product, original )) return 0;\n', ''),
+    'no switch': ('    if (!enabled)\n    {\n        log_line( "[UNREAL]', '    if (0)\n    {\n        log_line( "[UNREAL]'),
+    'the switch not read': ('enabled = strcmp( keep, "0" ) && strcasecmp( keep, "off" );', 'enabled = 1;'),
+    'the game\'s own settings': ('            launcher_program_settings_path( RUNTIME_DIR, settings_target, settings_path, sizeof(settings_path) ) &&\n'
+                                 '            launcher_kv_load( &kv, settings_path ))',
+                                 '            launcher_program_settings_path( RUNTIME_DIR, target, settings_path, sizeof(settings_path) ) &&\n'
+                                 '            launcher_kv_load( &kv, settings_path ))'),
+    'FEX by the game\'s settings': ('    if (runtime_settings_target[0]) target = runtime_settings_target;\n    if (target[1] != \':\' &&\n',
+                                   '    if (target[1] != \':\' &&\n'),
+}
+for name, (old, new) in runtime_mutants.items():
+    assert runtime.count(old) == 1, name
+    try:
+        runtime_checks(runtime.replace(old, new))
+    except (AssertionError, ValueError):
+        print(f'mutant fails as it should: runtime, {name}')
+        continue
+    raise AssertionError(f'mutant survived: runtime, {name}')
+print(f'Unreal check passed; scratch in {work}')
