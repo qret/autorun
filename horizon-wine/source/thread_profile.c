@@ -111,6 +111,9 @@ struct nx_prof_thread
 
 /* horizon.c: a moved Wine thread's server connection thread follows it. */
 extern void horizon_follow_thread_cores( void *teb, unsigned int mask ) __attribute__((weak));
+/* horizon.c: affinity-all-cores-free; and how many such requests came, for [PHYSX]. */
+extern int wine_nx_affinity_all_cores_free __attribute__((weak));
+static unsigned int affinity_all_cores;
 static __thread int affinity_fixed;
 int wine_nx_balance_enabled = 1;
 static int four_cores_enabled;
@@ -479,16 +482,28 @@ void wine_nx_thread_set_name( unsigned int tid, const char *name )
 void wine_nx_thread_set_affinity( unsigned int tid, unsigned int mask )
 {
     unsigned int i;
+    u64 allowed;
+    int all, whole;
 
     mask &= 7;
     if (!mask) return;
+    /* Every core the process has is no request (horizon.c,
+     * wine_nx_affinity_all_cores_free): the thread is the placement's and
+     * the balancer's again, which give it cores at their next round, where
+     * before this it stayed on all of them at ideal core 0 for good. One the
+     * program pinned to fewer before -- a main thread timed on core 0 --
+     * is freed too, as Windows would let it run anywhere now. */
+    all = R_SUCCEEDED( svcGetInfo( &allowed, InfoType_CoreMask, CUR_PROCESS_HANDLE, 0 ) ) && mask == (allowed & 7);
+    whole = all && &wine_nx_affinity_all_cores_free && wine_nx_affinity_all_cores_free;
     pthread_mutex_lock( &registry_mutex );
     for (i = 0; i < NX_PROF_MAX_THREADS; i++)
     {
         struct nx_prof_thread *thread = &registry[i];
 
         if (!thread->handle || thread->kind != 'w' || thread->tid != tid) continue;
-        if (restore_thread_locked( thread, __builtin_ctz( mask ), mask ))
+        if (all) __atomic_fetch_add( &affinity_all_cores, 1, __ATOMIC_RELAXED );
+        if (whole) thread->fixed = 0;
+        else if (restore_thread_locked( thread, __builtin_ctz( mask ), mask ))
             thread->fixed = 1;
         break;
     }
@@ -1977,6 +1992,55 @@ static void core_ticks_told( Handle handle )
     wine_nx_runtime_trace( line );
 }
 
+/* [PHYSX] after [THREADS]: how much of the cores PhysX and APEX threads take,
+ * the question "is it the physics" asked of every game that loads them. Said
+ * when their number changes and while they take 1% of a core or more. A
+ * thread's module is looked up once by entry point (naming takes Wine's
+ * virtual_mutex: outside the registry's lock, on the flusher alone). */
+#define NX_PHYSX_CACHE 32
+
+static void physx_report( const struct nx_prof_row *rows, unsigned int count )
+{
+    static struct { uint64_t start; const char *generation; char name[32]; } cache[NX_PHYSX_CACHE];
+    static unsigned int cached, said;
+    struct nx_prof_physx physx;
+    char line[NX_PROF_LINE], name[48];
+    unsigned int i, c;
+    void *base;
+
+    memset( &physx, 0, sizeof(physx) );
+    for (i = 0; i < count; i++)
+    {
+        const char *generation = NULL;
+
+        if (rows[i].kind != 'w' || !rows[i].start) continue;
+        for (c = 0; c < cached; c++)
+            if (cache[c].start == rows[i].start) break;
+        if (c == cached)
+        {
+            name[0] = 0;
+            if (image_at( rows[i].start, &base, name, sizeof(name) ) && name[0])
+                generation = nx_prof_physx_module( name );
+            if (cached == NX_PHYSX_CACHE)
+            {
+                if (generation) nx_prof_physx_add( &physx, name, generation, rows[i].tid, rows[i].permille );
+                continue;
+            }
+            cache[c].start = rows[i].start;
+            cache[c].generation = generation;
+            snprintf( cache[c].name, sizeof(cache[c].name), "%s", generation ? name : "" );
+            cached++;
+        }
+        if (cache[c].generation)
+            nx_prof_physx_add( &physx, cache[c].name, cache[c].generation, rows[i].tid, rows[i].permille );
+    }
+    if (!physx.threads || (physx.threads == said && physx.permille < 10)) return;
+    said = physx.threads;
+    nx_prof_physx_line( line, sizeof(line), &physx, __atomic_load_n( &affinity_all_cores, __ATOMIC_RELAXED ),
+                        &wine_nx_affinity_all_cores_free && wine_nx_affinity_all_cores_free );
+    wine_nx_runtime_trace( line );
+}
+
 void wine_nx_thread_report( void )
 {
     static u64 last;
@@ -2048,6 +2112,7 @@ void wine_nx_thread_report( void )
                        shown ? seen : "", shown ? "]" : "", rows[i].permille / 10, rows[i].permille % 10 );
     }
     wine_nx_runtime_trace( line );
+    physx_report( rows, count );
     if (!core_ticks_said && count && rows[0].kind == 'w' && rows[0].permille >= 100)
     {
         core_ticks_said = 1;

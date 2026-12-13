@@ -526,6 +526,7 @@ static unsigned int (*wine_nx_thread_shared_cores)(void) = shared_cores;
 static int fixed;
 static void affinity_fixed(void) { fixed++; }
 static void (*wine_nx_thread_affinity_fixed)(void) = affinity_fixed;
+static int wine_nx_affinity_all_cores_free = 1;
 '''
 pin_main = r'''
 int main(void)
@@ -568,6 +569,17 @@ int main(void)
     active = 0;
     horizon_pin_current_thread(1);
     assert(thread_mask == 1 && active == 0 && fixed == 1);
+    /* All of 0-2 asked for (PhysX 2.x's threads, a main thread put back
+     * after timing on core 0) is no request: the next shared core, then the
+     * shared ones, not fixed (affinity-all-cores-free). */
+    active = 0;
+    horizon_pin_current_thread(7);
+    assert(thread_mask == 6 && (active == 1 || active == 2) && fixed == 1 && pipe.client_cores == 6);
+    /* Off: pinned at core 0 on all three and fixed, as before. */
+    wine_nx_affinity_all_cores_free = 0;
+    active = 0;
+    horizon_pin_current_thread(7);
+    assert(thread_mask == 7 && active == 0 && fixed == 2);
     puts("pin");
     return 0;
 }
@@ -594,6 +606,9 @@ pin_mutants = {
     'the shared cores ignored': ('        if (shared)\n        {\n            /* Shared cores',
                                  '        if (0)\n        {\n            /* Shared cores'),
     'all of 0-2 while shared': ('            mask = shared;\n', '            mask = system_mask;\n'),
+    'all cores pinned': ('    if (mask == system_mask && wine_nx_affinity_all_cores_free) requested_mask = mask = 0;\n', ''),
+    'all cores freed, still fixed': ('requested_mask = mask = 0;\n', 'mask = 0;\n'),
+    'the switch ignored': ('mask == system_mask && wine_nx_affinity_all_cores_free)', 'mask == system_mask)'),
 }
 for name, (old, new) in pin_mutants.items():
     assert pin_part(re.sub(r'\W+', '-', name), mutate(horizon, old, new, name)) != 0, f'mutant survived: pin, {name}'

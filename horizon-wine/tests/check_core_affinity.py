@@ -88,6 +88,9 @@ static pthread_mutex_t registry_mutex = PTHREAD_MUTEX_INITIALIZER;
 static int four_cores_enabled;
 int wine_nx_balance_enabled = 1;
 static __thread int affinity_fixed;
+/* affinity-all-cores-free (horizon.c), weak as thread_profile.c has it. */
+int wine_nx_affinity_all_cores_free __attribute__((weak)) = 1;
+static unsigned int affinity_all_cores;
 /* Thread spreading runs in tests/check_core_spread.py. */
 static int spread_enabled = 1;
 static int main_registered;
@@ -158,6 +161,25 @@ int main(void) {
     wine_nx_thread_set_affinity(4, 4);
     assert(!registry[0].helper && registry[0].fixed && current_mask == 4 && current_priority == 59);
     assert(followed == 4);
+    /* All the process's cores (7 of 15) asked for (PhysX 2.x's threads, a
+     * main thread put back after timing on core 0): no pin, and this one,
+     * pinned to core 2 a moment ago, is the placement's again. */
+    previous = calls;
+    wine_nx_thread_set_affinity(4, 7);
+    assert(!registry[0].fixed && calls == previous && current_mask == 4 && affinity_all_cores == 1);
+    /* Some of them is the program's choice still. */
+    wine_nx_thread_set_affinity(4, 6);
+    assert(registry[0].fixed && current_mask == 6 && current_core == 1 && affinity_all_cores == 1);
+    /* Off: pinned there at core 0, as before, and counted. */
+    wine_nx_affinity_all_cores_free = 0;
+    wine_nx_thread_set_affinity(4, 7);
+    assert(registry[0].fixed && current_mask == 7 && current_core == 0 && affinity_all_cores == 2);
+    wine_nx_affinity_all_cores_free = 1;
+    registry[0].fixed = 0;
+    wine_nx_thread_set_affinity(4, 7);
+    assert(!registry[0].fixed && current_mask == 7 && affinity_all_cores == 3);
+    wine_nx_thread_set_affinity(4, 4);
+    assert(registry[0].fixed && current_mask == 4 && followed == 4);
     previous = calls;
     wine_nx_thread_set_name(4, "dxvk-cs");
     wine_nx_thread_set_name(999, "dxvk-cs");
@@ -198,6 +220,9 @@ int main(void) {
     assert(calls == previous && current_mask == 4);
     registry[0].fixed = 0;
     allowed_cores = 5;
+    /* With cores 0 and 2 only, those two are all of them. */
+    wine_nx_thread_set_affinity(5, 5);
+    assert(!registry[0].fixed && current_mask == 4 && affinity_all_cores == 4);
     wine_nx_thread_set_name(5, "dxvk-shader-h");
     assert(current_mask == 5 && registry[0].migratable && current_priority == 59);
     assert(!svcSetThreadCoreMask(10, 2, 4));
@@ -209,13 +234,15 @@ int main(void) {
     puts("Core affinity: graphics offload, shader migration, balancing, rollback and explicit affinity passed");
 }
 '''
-functions = "".join(definition(name) for name in (
-    "__wrap_svcSetThreadCoreMask",
-    "wine_nx_four_cores_available", "wine_nx_thread_configure_cores", "offload_claimed_locked",
-    "offload_thread_locked", "restore_claimed_locked", "restore_thread_locked", "migrate_shader_locked",
-    "wine_nx_thread_set_name", "wine_nx_thread_set_affinity",
-    "wine_nx_thread_register", "wine_nx_thread_affinity_fixed", "wine_nx_thread_balance"))
-with tempfile.TemporaryDirectory(prefix="wine-nx-cores-") as tmp:
+def run(source_text, tmp, extra=()):
+    global source
+    source = source_text
+    functions = "".join(definition(name) for name in (
+        "__wrap_svcSetThreadCoreMask",
+        "wine_nx_four_cores_available", "wine_nx_thread_configure_cores", "offload_claimed_locked",
+        "offload_thread_locked", "restore_claimed_locked", "restore_thread_locked", "migrate_shader_locked",
+        "wine_nx_thread_set_name", "wine_nx_thread_set_affinity",
+        "wine_nx_thread_register", "wine_nx_thread_affinity_fixed", "wine_nx_thread_balance"))
     c, exe = Path(tmp) / "test.c", Path(tmp) / "test"
     # The structure's shader affinity (5a75cfb6) is an enum the test must carry too.
     affinity = re.search(r"^enum nx_shader_affinity\s*\{.*?^\};\n", source, re.M | re.S)
@@ -225,7 +252,28 @@ with tempfile.TemporaryDirectory(prefix="wine-nx-cores-") as tmp:
     # And notes its native stack for [MEMUSE] (check_memuse.py).
     stop += "static size_t nx_thread_own_stack(void) { return 1 << 20; }\n"
     c.write_text(fixture + affinity.group(0) + definition("nx_prof_thread", True) + stop + globals_ + functions + test)
-    subprocess.run(["clang", "-Wall", "-Wextra", "-Werror", "-pthread", "-fsanitize=address,undefined",
+    subprocess.run(["clang", "-Wall", "-Wextra", "-Werror", "-pthread", "-fsanitize=address,undefined", *extra,
                     "-I" + str(root / "horizon-wine/source"), "-I" + str(root / "dlls/ntdll/unix"), str(c),
                     "-o", str(exe)], check=True)
-    subprocess.run([str(exe)], check=True, timeout=15)
+    return subprocess.run([str(exe)], timeout=15, capture_output=True, text=True).returncode
+
+
+original = source
+with tempfile.TemporaryDirectory(prefix="wine-nx-cores-") as tmp:
+    assert run(original, tmp) == 0, "core affinity test fails"
+print("Core affinity: graphics offload, shader migration, balancing, rollback and explicit affinity passed")
+# affinity-all-cores-free: each mutant must fail.
+mutants = {
+    "all cores pinned as before": ("        if (whole) thread->fixed = 0;\n        else if",
+                                   "        if (0) thread->fixed = 0;\n        else if"),
+    "any overlap taken for all": ("mask == (allowed & 7);", "(mask & allowed) != 0;"),
+    "the switch ignored": ("all && &wine_nx_affinity_all_cores_free && wine_nx_affinity_all_cores_free;", "all;"),
+    "not counted": ("        if (all) __atomic_fetch_add( &affinity_all_cores, 1, __ATOMIC_RELAXED );\n", ""),
+}
+for name, (old, new) in mutants.items():
+    assert original.count(old) == 1, name
+    with tempfile.TemporaryDirectory(prefix="wine-nx-cores-") as tmp:
+        # A mutant may leave a variable unused: a warning, not the failure it must show.
+        assert run(original.replace(old, new), tmp, ("-Wno-unused-but-set-variable",)) != 0, \
+            f"mutant survived: {name}"
+    print(f"mutant fails as it should: {name}")

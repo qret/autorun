@@ -959,6 +959,8 @@ extern int wine_nx_nouveau_skip_clean __attribute__((weak));
 /* ntdll's NtDelayExecution (dlls/ntdll/unix/sync.c): a timed sleep without the
  * yield before it, as from Wine 11.23; settings.json sleep-without-yield. */
 extern int wine_nx_sleep_without_yield __attribute__((weak));
+/* dlls/ntdll/unix/horizon.c: a thread given every core is the core placement's. */
+extern int wine_nx_affinity_all_cores_free __attribute__((weak));
 
 /* Whether the display driver registers its GPU, source and monitor with
  * win32u's device manager, which programs enumerate and wined3d insists on.
@@ -6870,6 +6872,13 @@ int main( int argc, char **argv )
         wine_nx_sleep_without_yield = wine_nx_config_bool( &runtime_config, "sleep-without-yield", 1 );
         log_line( "[INIT] a timed sleep %s (sleep-without-yield)",
                   wine_nx_sleep_without_yield ? "sleeps at once, on the monotonic clock" : "yields first, as before" );
+    }
+    if (&wine_nx_affinity_all_cores_free)
+    {
+        wine_nx_affinity_all_cores_free = wine_nx_config_bool( &runtime_config, "affinity-all-cores-free", 1 );
+        log_line( "[INIT] a thread the program gives all cores %s (affinity-all-cores-free)",
+                  wine_nx_affinity_all_cores_free ? "stays the core placement's"
+                                                  : "is pinned there at core 0, as before" );
     }
     runtime_fork_dlls = config_bool( "fork-dlls", 1, "no-fork-dlls.txt", 1 );
     log_line( "[INIT] the fork's own Windows modules and FEX (fork-dlls): %s", runtime_fork_dlls ? "on" : "off" );

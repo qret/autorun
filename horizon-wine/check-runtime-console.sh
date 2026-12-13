@@ -110,6 +110,8 @@ job '"${CC:-clang}" $flags -D__WINESRC__ -DWINE_UNIX_LIB -D_WIN64 -I"$root/horiz
 job '"${CC:-clang}" $flags "$root/horizon-wine/tests/input_profile.c" "$root/horizon-wine/source/input_profile.c" -lm -o "$build/input_profile" && "$build/input_profile"'
 job '"${CC:-clang}" $flags "$root/horizon-wine/tests/thread_profile.c" -o "$build/thread_profile" && "$build/thread_profile"'
 job 'python3 "$root/horizon-wine/tests/check_core_affinity.py"'
+# [PHYSX]: PhysX and APEX threads by module, and affinity-all-cores-free, with mutants.
+job 'TMPDIR="$build" python3 "$root/horizon-wine/tests/check_physx_threads.py"'
 job '"${CC:-clang}" $flags -I"$root/horizon-wine/source" "$root/horizon-wine/tests/core_spread.c" -o "$build/core_spread" && "$build/core_spread"'
 job 'TMPDIR="$build" python3 "$root/horizon-wine/tests/check_core_spread.py"'
 # Shared cores, placement v2 (core_place.h): the guard, own cores, the runtime's part, the new

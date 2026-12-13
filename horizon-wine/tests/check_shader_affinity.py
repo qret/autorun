@@ -29,6 +29,10 @@ typedef int32_t s32;
 #define CUR_PROCESS_HANDLE 99
 #define InfoType_CoreMask 1
 #define R_FAILED(rc) ((rc) != 0)
+#define R_SUCCEEDED(rc) ((rc) == 0)
+/* affinity-all-cores-free (horizon.c): tests/check_core_affinity.py runs it. */
+int wine_nx_affinity_all_cores_free __attribute__((weak)) = 1;
+static unsigned int affinity_all_cores;
 '''
 fixture += section('enum nx_shader_affinity', '/* horizon.c:')
 fixture += r'''
