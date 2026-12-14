@@ -428,11 +428,9 @@ retry:
         __malloc_unlock( reent );
         given = file_pages_give( size );
         __malloc_lock( reent );
-        if (given)
-        {
-            floor = (uintptr_t)__real__sbrk_r( reent, 0 );
-            result = backing_alloc( &heap, floor, alignment, size );
-        }
+        /* newlib's break may have moved meanwhile. */
+        floor = (uintptr_t)__real__sbrk_r( reent, 0 );
+        if (given) result = backing_alloc( &heap, floor, alignment, size );
     }
     if (!result && heap.blocks && ballast_give_locked( size )) result = backing_alloc( &heap, floor, alignment, size );
     if (result)
