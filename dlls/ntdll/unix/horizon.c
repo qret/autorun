@@ -10150,6 +10150,18 @@ static void horizon_server_window_screen_rects_locked( const struct horizon_user
 
 static int horizon_server_point_in_rect( const struct horizon_rectangle *rect, int x, int y );
 
+/* settings.json mouse-windows-wine (runtime.c). The desktop window has no
+ * rectangle here: nothing sets it, where explorer sets it under Wine, so
+ * WindowFromPoint, which asks for the desktop's children at a point, got none
+ * and answered NULL; the desktop is now searched whatever its rectangle, and a
+ * window that is both layered and transparent is passed over, as Wine's
+ * is_point_in_window does (Carafe 0210). A mouse event goes to the thread of the
+ * child window under the point when that is not the top-level window's thread,
+ * as Wine's window_thread_from_point: win32u drops a message for a window of
+ * another thread, so a game drawing in a child window of its own thread got no
+ * clicks or touches (Carafe 0211). Off: as before. */
+int wine_nx_mouse_windows_wine = 1;
+
 static void horizon_server_collect_windows_from_point_locked( struct horizon_user_window *window,
                                                               int x, int y, unsigned int *handles,
                                                               unsigned int max_handles,
@@ -10157,12 +10169,20 @@ static void horizon_server_collect_windows_from_point_locked( struct horizon_use
 {
     struct horizon_rectangle window_rect, client_rect;
     struct horizon_user_window *child;
+    int root = !window->parent && wine_nx_mouse_windows_wine;
 
-    horizon_server_window_screen_rects_locked( window, &window_rect, &client_rect );
-    if (!horizon_server_point_in_rect( &window_rect, x, y )) return;
+    if (!root)
+    {
+        if (wine_nx_mouse_windows_wine &&
+            (window->ex_style & (HORIZON_WS_EX_LAYERED | HORIZON_WS_EX_TRANSPARENT)) ==
+            (HORIZON_WS_EX_LAYERED | HORIZON_WS_EX_TRANSPARENT))
+            return;
+        horizon_server_window_screen_rects_locked( window, &window_rect, &client_rect );
+        if (!horizon_server_point_in_rect( &window_rect, x, y )) return;
+    }
 
-    if (!(window->style & (HORIZON_WS_MINIMIZE | HORIZON_WS_DISABLED)) &&
-        horizon_server_point_in_rect( &client_rect, x, y ))
+    if (root || (!(window->style & (HORIZON_WS_MINIMIZE | HORIZON_WS_DISABLED)) &&
+                 horizon_server_point_in_rect( &client_rect, x, y )))
     {
         for (child = horizon_windows; child; child = child->next)
         {
@@ -10282,6 +10302,72 @@ static struct horizon_user_window *horizon_server_shallow_window_from_point_lock
 }
 
 void wine_nx_runtime_trace( const char *msg );  /* weak, defined below */
+
+/* server/window.c child_window_from_point: the deepest visible child of parent
+ * under the point (in the windows' coordinates), parent if none. */
+static struct horizon_user_window *horizon_server_child_window_from_point_locked(
+    struct horizon_user_window *parent, int x, int y )
+{
+    struct horizon_rectangle rect, client;
+    struct horizon_user_window *child;
+
+    horizon_server_window_screen_rects_locked( parent, &rect, &client );
+    if ((parent->style & (HORIZON_WS_MINIMIZE | HORIZON_WS_DISABLED)) ||
+        !horizon_server_point_in_rect( &client, x, y ))
+        return parent;
+    for (child = horizon_windows; child; child = child->next)
+    {
+        struct horizon_rectangle child_rect, child_client;
+
+        if (child->parent != parent->handle || !(child->style & HORIZON_WS_VISIBLE)) continue;
+        if ((child->ex_style & (HORIZON_WS_EX_LAYERED | HORIZON_WS_EX_TRANSPARENT)) ==
+            (HORIZON_WS_EX_LAYERED | HORIZON_WS_EX_TRANSPARENT)) continue;
+        horizon_server_window_screen_rects_locked( child, &child_rect, &child_client );
+        if (!horizon_server_point_in_rect( &child_rect, x, y )) continue;
+        return horizon_server_child_window_from_point_locked( child, x, y );
+    }
+    return parent;
+}
+
+/* The window a mouse event at raw x,y goes to, given the top-level one: that
+ * window, or, when the child under the point is another thread's, the highest
+ * of its ancestors that thread owns (Carafe 0211; Wine queues to the child's
+ * thread, window_thread_from_point). */
+static struct horizon_user_window *horizon_server_mouse_target_from_point_locked(
+    struct horizon_user_window *scope, int x, int y )
+{
+    static int reported;
+    struct horizon_user_window *deep, *window, *parent;
+
+    if (!scope || !wine_nx_mouse_windows_wine) return scope;
+    horizon_server_map_point_raw_to_virt_locked( &x, &y );
+    deep = horizon_server_child_window_from_point_locked( scope, x, y );
+    if (deep->tid == scope->tid) return scope;
+    for (window = deep; window->parent && (parent = horizon_server_find_window_locked( window->parent )) &&
+                        parent->tid == deep->tid; window = parent) ;
+    if (window != scope && !reported)
+    {
+        char line[160];
+
+        reported = 1;
+        snprintf( line, sizeof(line), "[INPUT] the mouse goes to window %08x of thread %04x, a child of %08x "
+                  "(thread %04x) under the point (mouse-windows-wine)", window->handle, window->tid,
+                  scope->handle, scope->tid );
+        wine_nx_runtime_trace( line );
+    }
+    return window;
+}
+
+/* server/queue.c update_key_state for a mouse button: down 0xc0 on the desktop
+ * (GetAsyncKeyState's "pressed since the last call", 0x40, which a touch shorter
+ * than the game's poll needs) and 0x80 for the thread, the toggle in 0x01; up
+ * clears 0x80 alone. Both were once set to 0x80 or 0 (Carafe 0212). */
+static void horizon_server_mouse_button_state( unsigned char *thread_state, unsigned char *desktop_state,
+                                               unsigned char vk, int down )
+{
+    if (thread_state) horizon_keyboard_set( thread_state, vk, down ? 0x80 : 0 );
+    horizon_keyboard_set( desktop_state, vk, down ? 0xc0 : 0 );
+}
 
 /* The runtime log names the window under the mouse whenever that changes: a
  * program that gets no hover or clicks usually has another window there. */
@@ -10686,8 +10772,12 @@ static int horizon_server_handle_send_hardware_message( struct horizon_server_co
         desktop->cursor.last_change = time;
 
         if (input && input->capture) target = horizon_server_find_window_locked( input->capture );
-        if (!target && request->win) target = horizon_server_find_window_locked( request->win );
-        if (!target) target = horizon_server_shallow_window_from_point_locked( x, y );
+        if (!target)
+        {
+            if (request->win) target = horizon_server_find_window_locked( request->win );
+            if (!target) target = horizon_server_shallow_window_from_point_locked( x, y );
+            target = horizon_server_mouse_target_from_point_locked( target, x, y );
+        }
         if (target) target_handle = target->handle;
         horizon_server_log_mouse_target_locked( target, x, y, input ? input->capture : 0 );
         if (target) input = horizon_server_input_shared_locked( target->tid );
@@ -10711,8 +10801,8 @@ static int horizon_server_handle_send_hardware_message( struct horizon_server_co
             if (!(flags & event->flag)) continue;
             if (event->down) horizon_mouse_buttons |= event->mk;
             else horizon_mouse_buttons &= ~event->mk;
-            if (input) input->keystate[event->vk] = event->down ? 0x80 : 0;
-            desktop->keystate[event->vk] = event->down ? 0x80 : 0;
+            horizon_server_mouse_button_state( input ? input->keystate : NULL, desktop->keystate,
+                                               event->vk, event->down );
             if (!legacy) continue;
             if ((status = horizon_server_queue_mouse_locked( target, event->msg,
                                                              horizon_mouse_buttons, x, y, time,

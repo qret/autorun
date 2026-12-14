@@ -77,6 +77,8 @@ job 'TMPDIR="$build" python3 "$root/horizon-wine/tests/check_hid_gamepad.py"'
 job 'TMPDIR="$build" python3 "$root/horizon-wine/tests/check_dll_store_features.py"'
 job 'TMPDIR="$build" python3 "$root/horizon-wine/tests/check_screen_map.py"'
 job 'TMPDIR="$build" python3 "$root/horizon-wine/tests/check_async_key_poll.py"'
+# WindowFromPoint under the desktop, the mouse to a child window's thread, the buttons' 0x40 (Carafe 0210-0212), with mutants.
+job 'TMPDIR="$build" python3 "$root/horizon-wine/tests/check_mouse_windows.py"'
 job 'TMPDIR="$build" python3 "$root/horizon-wine/tests/check_display_modes_720p.py"'
 job 'TMPDIR="$build" python3 "$root/horizon-wine/tests/check_startup_show.py"'
 # WM_SHOWWINDOW for the main window maximized for the screen (Carafe 0208), with mutants.

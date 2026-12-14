@@ -1434,6 +1434,8 @@ extern int wine_nx_file_unix_name __attribute__((weak));
 extern int wine_nx_object_id_from_path __attribute__((weak));
 /* dlls/ntdll/unix/file.c: card names in a listing as UTF-8, matched by Wine's rules (dir-names-wine). */
 extern int wine_nx_dir_names_wine __attribute__((weak));
+/* dlls/ntdll/unix/horizon.c: WindowFromPoint under the desktop, the mouse to a child window's thread (mouse-windows-wine). */
+extern int wine_nx_mouse_windows_wine __attribute__((weak));
 /* dlls/ntdll/unix/signal_arm64.c: a fault in a unix call returns its status (unix-call-faults-return). */
 extern int wine_nx_unix_call_faults_return __attribute__((weak));
 
@@ -8245,6 +8247,14 @@ int main( int argc, char **argv )
     log_line( "[INIT] the main window maximized for the screen %s (show-message-on-maximize)",
               wine_nx_maximized_show_message ? "gets WM_SHOWWINDOW, as for the show it asked"
                                              : "gets no WM_SHOWWINDOW, as before" );
+    if (&wine_nx_mouse_windows_wine)
+    {
+        wine_nx_mouse_windows_wine = wine_nx_config_bool( &runtime_config, "mouse-windows-wine", 1 );
+        log_line( "[INIT] the window under the mouse %s (mouse-windows-wine)",
+                  wine_nx_mouse_windows_wine ? "is found from the desktop down, and a child window of another "
+                                               "thread gets the mouse, as Wine"
+                                             : "is the top-level one, WindowFromPoint finds none, as before" );
+    }
     if (&wine_nx_dir_names_wine)
     {
         wine_nx_dir_names_wine = wine_nx_config_bool( &runtime_config, "dir-names-wine", 1 );
