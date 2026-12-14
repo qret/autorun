@@ -2478,6 +2478,156 @@ static void horizon_fork_dll_redirect( char **unix_name, ACCESS_MASK access, ULO
 #endif
 
 #ifdef __SWITCH__
+/* A file's NT name. wineserver keeps the one a file was opened with and gives
+ * it to get_object_name; the Horizon server keeps none and answered
+ * STATUS_NOT_IMPLEMENTED, which GetFinalPathNameByHandleW passed on as
+ * ERROR_INVALID_FUNCTION. MSVC's std::filesystem::canonical stands on that
+ * call: the Steam emulator of PUKEY GODDESS SHOT TRICK (USNA) stopped at "user
+ * data filesystem error, code=1" before its first file. The name is made from
+ * the unix name the server does keep, through the drives of
+ * nt_to_unix_file_name_no_root the other way. file-object-names=false in
+ * settings.json (runtime.c) leaves it to the server, as before. */
+int wine_nx_file_object_names = 1;
+
+/* Where path goes on below root, or NULL, matched as horizon_cdrom_path_on
+ * does: the card does not tell case apart, and a name may carry a doubled
+ * slash. */
+static const char *horizon_path_below( const char *root, const char *path )
+{
+    size_t i = 0, j = 0;
+
+    while (root[i])
+    {
+        char a = root[i], b = path[j];
+
+        if (a >= 'A' && a <= 'Z') a += 'a' - 'A';
+        if (b >= 'A' && b <= 'Z') b += 'a' - 'A';
+        if (a != b) return NULL;
+        i++;
+        j++;
+        if (a == '/') while (path[j] == '/') j++;
+    }
+    return !path[j] || path[j] == '/' ? path + j : NULL;
+}
+
+/* The drive letter of a unix name and where its path on that drive starts:
+ * the disc's folder is D:, drive_c C:, USB volume umsN: the Nth letter from
+ * D: (ums0: has none with a disc), the rest of the card Z:. 0 elsewhere. */
+static char horizon_unix_drive( const char *unix_name, const char **rest )
+{
+    const char *cdrom = horizon_cdrom_root();
+
+    if (cdrom && (*rest = horizon_path_below( cdrom, unix_name ))) return HORIZON_CDROM_LETTER;
+    if ((*rest = horizon_path_below( WINE_NX_RUNTIME_DRIVE_C, unix_name ))) return 'C';
+    if (!strncmp( unix_name, "ums", 3 ) && unix_name[3] >= '0' && unix_name[3] <= '4' && unix_name[4] == ':' &&
+        (!unix_name[5] || unix_name[5] == '/') && (unix_name[3] != '0' || !cdrom))
+    {
+        *rest = unix_name + 5;
+        return 'D' + unix_name[3] - '0';
+    }
+    if (!strncmp( unix_name, "sdmc:", 5 ) && (!unix_name[5] || unix_name[5] == '/'))
+    {
+        *rest = unix_name + 5;
+        return 'Z';
+    }
+    *rest = unix_name;
+    return 0;
+}
+
+/* \??\C:\dir\name, one backslash between components and none at the end but
+ * the root's; \??\unix\<unix name> off the drives, which opens again. *len is
+ * its size in bytes, *path where the name on its volume starts (\dir\name),
+ * what FileNameInformation gives. */
+static WCHAR *horizon_nt_file_name( const char *unix_name, ULONG *len, ULONG *path )
+{
+    static const WCHAR unix_rootW[] = {'\\','?','?','\\','u','n','i','x','\\'};
+    const char *rest;
+    char letter = horizon_unix_drive( unix_name, &rest );
+    size_t size = strlen( rest );
+    WCHAR *name, *start, *p, *q;
+    DWORD chars;
+
+    if (!(name = malloc( (size + ARRAY_SIZE(unix_rootW) + 1) * sizeof(WCHAR) ))) return NULL;
+    if (letter)
+    {
+        memcpy( name, dos_prefixW, sizeof(dos_prefixW) );
+        name[4] = letter;
+        start = name + ARRAY_SIZE(dos_prefixW);
+    }
+    else
+    {
+        memcpy( name, unix_rootW, sizeof(unix_rootW) );
+        start = name + ARRAY_SIZE(unix_rootW);
+    }
+    chars = ntdll_umbstowcs( rest, size, start, size );
+    for (p = q = start; p < start + chars; p++)
+    {
+        WCHAR c = *p == '/' ? '\\' : *p;
+
+        if (c == '\\' && q[-1] == '\\') continue;
+        *q++ = c;
+    }
+    if (q > start && q[-1] == '\\') q--;
+    *q = 0;
+    *len = (q - name) * sizeof(WCHAR);
+    /* After the drive's colon, or the unix device's ("romfs:"). */
+    for (p = name + 5; p < q && p[-1] != ':'; p++) ;
+    *path = (p[-1] == ':' ? p : start - 1) - name;
+    return name;
+}
+
+/* NtQueryObject(ObjectNameInformation) of a file or directory, as wineserver
+ * and NtQueryObject answer it: FALSE for a handle without a unix name, which
+ * the server is asked about as before. */
+static BOOL horizon_file_object_name( HANDLE handle, OBJECT_NAME_INFORMATION *info, ULONG len,
+                                      ULONG *used_len, unsigned int *status )
+{
+    extern void wine_nx_runtime_trace( const char *msg ) __attribute__((weak));
+    static LONG reported;
+    char *unix_name, line[512];
+    ULONG bytes, path, need;
+    WCHAR *name;
+    int n;
+
+    if (!wine_nx_file_object_names || server_get_unix_name( handle, &unix_name )) return FALSE;
+    if (!(name = horizon_nt_file_name( unix_name, &bytes, &path )))
+    {
+        free( unix_name );
+        *status = STATUS_NO_MEMORY;
+        return TRUE;
+    }
+    need = sizeof(*info) + bytes + sizeof(WCHAR);
+    if (used_len) *used_len = need;
+    if (bytes > 0xfffc) *status = STATUS_NAME_TOO_LONG;
+    else if (len < need) *status = len < sizeof(*info) ? STATUS_INFO_LENGTH_MISMATCH : STATUS_BUFFER_OVERFLOW;
+    else
+    {
+        info->Name.Buffer = (WCHAR *)(info + 1);
+        info->Name.Length = bytes;
+        info->Name.MaximumLength = bytes + sizeof(WCHAR);
+        memcpy( info->Name.Buffer, name, bytes + sizeof(WCHAR) );
+        *status = STATUS_SUCCESS;
+    }
+    /* The first few, for a log that shows which names a program asks for. */
+    if (&wine_nx_runtime_trace && InterlockedIncrement( &reported ) <= 8)
+    {
+        n = snprintf( line, sizeof(line), "[OBJNAME] %s is ", unix_name );
+        if (n > 0 && n < (int)sizeof(line) - 1)
+        {
+            int added = ntdll_wcstoumbs( name, bytes / sizeof(WCHAR), line + n, sizeof(line) - 1 - n, FALSE );
+
+            if (added > 0) n += added;
+            line[n] = 0;
+            wine_nx_runtime_trace( line );
+        }
+    }
+    free( name );
+    free( unix_name );
+    return TRUE;
+}
+#endif
+
+#ifdef __SWITCH__
 /* The disc drive (horizon_cdrom.h), looked at once a process: the player
  * puts the disc's folder on the card before starting the game. */
 static struct
@@ -2609,26 +2759,44 @@ static NTSTATUS server_get_name_info( HANDLE handle, FILE_NAME_INFORMATION *info
 {
 #ifdef __SWITCH__
     char *unix_name, *path;
-    WCHAR *name;
+    WCHAR *name, *start;
     unsigned int i, chars, bytes, capacity;
+    ULONG nt_len, nt_path;
     NTSTATUS status;
 
     if ((status = server_get_unix_name( handle, &unix_name ))) return status;
-    path = strchr( unix_name, ':' );
-    path = path && path[1] == '/' ? path + 2 : unix_name;
-    capacity = strlen( path );
-    if (!(name = malloc( (capacity + 1) * sizeof(*name) )))
+    if (wine_nx_file_object_names)
     {
-        free( unix_name );
-        return STATUS_NO_MEMORY;
+        /* The NT name's path on its volume, as the non-Horizon code below
+         * takes it: \users\Public for C:\users\Public, where before it was
+         * the path on the card without its leading backslash. */
+        if (!(name = horizon_nt_file_name( unix_name, &nt_len, &nt_path )))
+        {
+            free( unix_name );
+            return STATUS_NO_MEMORY;
+        }
+        start = name + nt_path;
+        bytes = nt_len - nt_path * sizeof(*name);
     }
-    chars = ntdll_umbstowcs( path, capacity, name, capacity );
-    for (i = 0; i < chars; i++) if (name[i] == '/') name[i] = '\\';
-    bytes = chars * sizeof(*name);
+    else
+    {
+        path = strchr( unix_name, ':' );
+        path = path && path[1] == '/' ? path + 2 : unix_name;
+        capacity = strlen( path );
+        if (!(name = malloc( (capacity + 1) * sizeof(*name) )))
+        {
+            free( unix_name );
+            return STATUS_NO_MEMORY;
+        }
+        chars = ntdll_umbstowcs( path, capacity, name, capacity );
+        for (i = 0; i < chars; i++) if (name[i] == '/') name[i] = '\\';
+        start = name;
+        bytes = chars * sizeof(*name);
+    }
     info->FileNameLength = bytes;
     status = *name_len < bytes ? STATUS_BUFFER_OVERFLOW : STATUS_SUCCESS;
     if (*name_len > bytes) *name_len = bytes;
-    memcpy( info->FileName, name, *name_len & ~1 );
+    memcpy( info->FileName, start, *name_len & ~1 );
     free( name );
     free( unix_name );
     return status;
@@ -8969,6 +9137,9 @@ NTSTATUS WINAPI NtQueryObject( HANDLE handle, OBJECT_INFORMATION_CLASS info_clas
     {
         OBJECT_NAME_INFORMATION *p = ptr;
 
+#ifdef __SWITCH__
+        if (horizon_file_object_name( handle, p, len, used_len, &status )) break;
+#endif
         SERVER_START_REQ( get_object_name )
         {
             req->handle = wine_server_obj_handle( handle );

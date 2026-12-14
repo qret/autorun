@@ -1273,6 +1273,8 @@ extern int wine_nx_nouveau_skip_clean __attribute__((weak));
 extern int wine_nx_sleep_without_yield __attribute__((weak));
 /* dlls/ntdll/unix/horizon.c: a thread given every core is the core placement's. */
 extern int wine_nx_affinity_all_cores_free __attribute__((weak));
+/* dlls/ntdll/unix/file.c: a file's NT name from its unix name (file-object-names). */
+extern int wine_nx_file_object_names __attribute__((weak));
 
 /* Whether the display driver registers its GPU, source and monitor with
  * win32u's device manager, which programs enumerate and wined3d insists on.
@@ -7536,6 +7538,13 @@ int main( int argc, char **argv )
         log_line( "[INIT] a thread the program gives all cores %s (affinity-all-cores-free)",
                   wine_nx_affinity_all_cores_free ? "stays the core placement's"
                                                   : "is pinned there at core 0, as before" );
+    }
+    if (&wine_nx_file_object_names)
+    {
+        wine_nx_file_object_names = wine_nx_config_bool( &runtime_config, "file-object-names", 1 );
+        log_line( "[INIT] a file's name for GetFinalPathNameByHandle %s (file-object-names)",
+                  wine_nx_file_object_names ? "is made from its unix name, C:\\... or Z:\\..."
+                                            : "is not known, as before" );
     }
     runtime_fork_dlls = config_bool( "fork-dlls", 1, "no-fork-dlls.txt", 1 );
     log_line( "[INIT] the fork's own Windows modules and FEX (fork-dlls): %s", runtime_fork_dlls ? "on" : "off" );

@@ -59,6 +59,8 @@ job '"${CC:-clang}" $flags "$root/horizon-wine/tests/horizon_read_redirect.c" -o
 job '"${CC:-clang}" $flags "$root/horizon-wine/tests/horizon_object_dirs.c" -o "$build/object_dirs" && "$build/object_dirs"'
 job '"${CC:-clang}" $flags "$root/horizon-wine/tests/horizon_cdrom.c" -o "$build/cdrom" && "$build/cdrom"'
 job 'python3 "$root/horizon-wine/tests/check_cdrom.py"'
+# A file's NT name from its unix name, under kernelbase's GetFinalPathNameByHandleW (PUKEY's USNA), with mutants.
+job 'TMPDIR="$build" python3 "$root/horizon-wine/tests/check_file_object_name.py"'
 job 'python3 "$root/horizon-wine/tests/check_list_touch.py"'
 job 'TMPDIR="$build" python3 "$root/horizon-wine/tests/check_sdl_hints.py"'
 job 'TMPDIR="$build" python3 "$root/horizon-wine/tests/check_early_log.py"'
