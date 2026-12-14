@@ -1232,6 +1232,10 @@ static int runtime_fex_errors = 1;
  * (fex/thread-mutex-taken-again.patch) unless no-fex-recursive-lock.txt
  * is in the game's folder: then WINE_NX_FEX_RECURSIVE_LOCK=0. */
 static int runtime_fex_recursive_lock = 1;
+/* A code page FEX keeps trapping for writes that faults 16 times stops being
+ * trapped and its blocks check themselves (fex/hot-code-pages-check-themselves.patch,
+ * unless no-fex-hot-smc.txt is in the game's folder: then WINE_NX_FEX_HOT_SMC=0. */
+static int runtime_fex_hot_smc = 1;
 /* Whether the game's settings choose its translator (cpu=), and its defaults
  * where they choose nothing (games/profiles.h). */
 static int runtime_cpu_chosen;
@@ -3172,6 +3176,14 @@ static size_t runtime_fex_environment( const char *target, char *buffer, size_t 
         if (sizeof(plain_lock) > size - used) return 0;
         memcpy( buffer + used, plain_lock, sizeof(plain_lock) );
         used += sizeof(plain_lock);
+    }
+    if (!runtime_fex_hot_smc)
+    {
+        static const char no_hot[] = "WINE_NX_FEX_HOT_SMC=0";
+
+        if (sizeof(no_hot) > size - used) return 0;
+        memcpy( buffer + used, no_hot, sizeof(no_hot) );
+        used += sizeof(no_hot);
     }
     if (runtime_fex_window && runtime_window_shift)
     {
@@ -9151,6 +9163,15 @@ int main( int argc, char **argv )
                       "on: a memory call that faults on code FEX guards goes on instead of hanging, said as "
                       "[FEXLOG] \"ThreadCreationMutex taken again\"; no-fex-recursive-lock.txt turns it off" :
                       "off (no-fex-recursive-lock.txt): FEX's plain mutex" );
+        /* Hot code pages (fex/hot-code-pages-check-themselves.patch). */
+        length = slash ? snprintf( marker, sizeof(marker), "%.*sno-fex-hot-smc.txt",
+                                   (int)(slash + 1 - target), target ) : -1;
+        runtime_fex_hot_smc = !(length > 0 && (size_t)length < sizeof(marker) && !access( marker, F_OK ));
+        if (runtime_fex)
+            log_line( "[INIT] FEX's hot code pages (fex-hot-smc): %s", runtime_fex_hot_smc ?
+                      "on: with SMC checks on MTrack, a code page written 16 times stays open and its blocks check "
+                      "themselves, said as [FEXLOG] \"code page ... written\"; no-fex-hot-smc.txt turns it off" :
+                      "off (no-fex-hot-smc.txt): every write to translated code faults" );
     }
     /* Only now, for the game: the launcher ran as if it were not built in. */
     {
