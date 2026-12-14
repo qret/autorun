@@ -21,6 +21,13 @@ FEX-2611 also the x64 side: the CHPEv2 area's frame and thread, x28, x23 and
 x29, the block's header, tail and RIP entries -- the last by FEX's own
 vl64pair encoder against the header's decoder.
 
+The sampling profiler puts samples in FEX's code cache down to the game's
+code the same way, for 32-bit WoW64 threads too (nx_prof_guest_x86_jit:
+the frame from the TLS slot, esp and ebp in x8 and x9, x32::SRA, checked
+against FEX's sources; nx_prof_fex_way): read while the thread is paused,
+counted by guest module, and a [PROF] FEX line says how each was found --
+its text is checked on the host from the source's own report_fex.
+
 The scratch folders are left in a new temporary directory, named at the end."""
 from pathlib import Path
 import os
@@ -103,6 +110,33 @@ note = function(driver, 'static void nx_note_dialog( HWND hwnd )')
 assert note.index('"[DIALOG] title=') < note.index('wine_nx_guest_x86_here( NtCurrentTeb(), text, sizeof(text) )') \
     < note.index('"[DIALOG] shown by thread %04x, %s"')
 assert 'extern size_t wine_nx_guest_x86_here( const void *teb, char *buf, size_t size ) __attribute__((weak));' in driver
+
+# The sampler: FEX's code cache read while the thread is paused, the x64
+# reading first, the way counted after it runs again; the report says it.
+sampler = function(profile, 'static void sampler( void *arg )')
+s_paused = sampler.index('svcSetThreadActivity( target->handle, ThreadActivity_Paused )')
+s_runnable = sampler.index('svcSetThreadActivity( target->handle, ThreadActivity_Runnable );')
+s_fex = sampler.index('fex_sample( target->teb, &ctx, &guest, x86_callers, &x86_count )')
+assert s_paused < sampler.index('wine_nx_box64_pc_to_x86( ctx.pc.x, &x86 )') < s_fex < s_runnable
+assert sampler.index('else if (!in_runtime( ctx.pc.x ) &&') < s_fex
+assert s_runnable < sampler.index('if (way >= 0) target->fex[way]++;')
+assert 'way = -1;' in sampler and 'x86 = guest;' in sampler
+sample = function(profile, 'static int fex_sample(')
+for banned in ('image_at', 'name_address', 'pthread_mutex', 'malloc', 'trace'):
+    assert banned not in sample, banned
+assert sample.index('nx_prof_guest_x64( teb, &host, &live_memory, &regs )') < \
+    sample.index('nx_prof_guest_x86_jit( teb, &host, &live_memory, &regs )') < \
+    sample.index('walk_x86_frames( (uint32_t)regs.rsp, (uint32_t)regs.rbp, x86_callers )')
+hostregs = function(profile, 'static void fex_host_regs(')
+for line in ('host->x8 = ctx->cpu_gprs[NX_PROF_X86_ESP_REG].x;', 'host->x9 = ctx->cpu_gprs[NX_PROF_X86_EBP_REG].x;',
+             'host->x28 = ctx->cpu_gprs[NX_PROF_FEX_STATE_REG].x;', 'host->lr = ctx->lr;'):
+    assert line in hostregs, line
+frames = function(profile, 'static unsigned int walk_x86_frames(')
+assert 'uint64_t host = guest_host( esp ), delta = host - esp;' in frames and 'nx_prof_x86_frames_moved(' in frames
+assert 'report_fex( target, line );' in function(profile, 'static void profile_report(')
+# The stall report: in FEX's translated code, the block's instruction.
+assert read.index('if (ctx && w->where == NX_PROF_X86_IN_JIT)') < read.index('nx_prof_guest_x86_jit( teb, &regs, &live_memory, &jit )')
+assert 'if (w->fex_way != NX_PROF_FEX_EXACT) return;' in read
 
 # FEX's side, against its sources when they are there.
 candidates = [Path(os.environ['WINE_NX_FEX_DIR'])] if os.environ.get('WINE_NX_FEX_DIR') else []
@@ -254,6 +288,19 @@ for fex in (path for path in candidates if (path / 'Source/Windows/WOW64/Module.
     fields = re.findall(r'^\s+(?:NonAtomicRefCounter<uint64_t>|uint64_t|uint32_t) (\w+(?:\[16\])?)', state[:state.index('L1Pointer')],
                         re.M)
     assert fields == ['InlineJITBlockHeader', 'DeferredSignalRefCount', 'pf_raw', 'af_raw', 'rip', 'gregs[16]'], fields
+    # A 32-bit guest's esp and ebp in a block (x32::SRA: rax, rcx, rdx, rbx, rsp, rbp)
+    emitter32 = (fex / 'FEXCore/Source/Interface/Core/ArchHelpers/Arm64Emitter.cpp').read_text()
+    x32 = emitter32[emitter32.index('namespace x32 {'):]
+    x32 = re.findall(r'ARMEmitter::Reg::r(\d+)', x32[x32.index('SRA = {'):x32.index('};')])
+    reg32 = lambda name: re.search(r'#define ' + name + r' +(\d+)', header).group(1)
+    assert x32[4] == reg32('NX_PROF_X86_ESP_REG') and x32[5] == reg32('NX_PROF_X86_EBP_REG'), x32
+    assert 'StaticRegisters = x32::SRA;' in emitter32
+    jit32 = (fex / 'FEXCore/Source/Interface/Core/JIT/JIT.cpp').read_text()
+    # every entry point, a call's return target too, writes the block's header
+    entry = jit32[jit32.index('if (BlockIROp->EntryPoint) {'):]
+    entry = entry[:entry.index('EmitEntryPoint(JITCodeHeaderLabel, CheckTF);')]
+    assert 'BindOrRestart(&IsReturnTarget->second);' in entry
+    assert 'str(TMP1, STATE, offsetof(FEXCore::Core::CPUState, InlineJITBlockHeader));' in jit32
     internal = (fex / 'FEXCore/include/FEXCore/Debug/InternalThreadState.h').read_text()
     body = internal[internal.index('InternalThreadState : public FEXCore::Allocator::FEXAllocOperators {'):]
     first = [line.strip() for line in body.splitlines()[1:] if line.strip() and not line.strip().startswith('//')][0]
@@ -309,27 +356,48 @@ mutants = {
     'x64: vl16 unsigned': ('(int8_t)(uint8_t)(data[0] << 2) >> 2', '(uint8_t)(data[0] << 2) >> 2'),
     'x64: vl16 host offset in bytes': ('(int64_t)(int8_t)data[1] * 4', '(int64_t)(int8_t)data[1]'),
     'x64: vl8 without its bias': ('*arm = (uint64_t)((data[0] & 0xf) + 1) << 2;', '*arm = (uint64_t)(data[0] & 0xf) << 2;'),
-    'x64: no back pointer asked': ('    if (mem->read64( frame + NX_PROF_FEX_FRAME_THREAD ) != thread &&\n'
-                                   '        mem->read64( frame + NX_PROF_FEX_FRAME_THREAD_2609 ) != thread)\n'
-                                   '        return NX_PROF_X64_UNKNOWN;\n', ''),
-    'x64: FEX-2609 alone': ('    if (mem->read64( frame + NX_PROF_FEX_FRAME_THREAD ) != thread &&\n',
-                            '    if (0 &&\n'),
+    'FEX: no back pointer asked': ('    return mem->read64( frame + NX_PROF_FEX_FRAME_THREAD ) == thread ||\n'
+                                   '           mem->read64( frame + NX_PROF_FEX_FRAME_THREAD_2609 ) == thread;\n',
+                                   '    return (frame | thread | (uintptr_t)mem) != 0;\n'),
+    'FEX: FEX-2609 alone': ('    return mem->read64( frame + NX_PROF_FEX_FRAME_THREAD ) == thread ||\n',
+                            '    return 0 ||\n'),
     'x64: an unaligned frame taken': ('(frame % 64) || frame - thread', 'frame - thread'),
     'x64: out of translated code taken for in': ('    if (!(mem->read32( area ) & 0xff))\n', '    if (0)\n'),
-    'x64: FEX\'s own code taken for a block': ('    if (host->x28 != frame)\n', '    if (0)\n'),
+    'x64: FEX\'s own code taken for a block': ('    if (host->x28 != frame)\n    {\n        regs->rip = mem->read64(',
+                                              '    if (0)\n    {\n        regs->rip = mem->read64('),
     'x64: lr not tried': ('    if (host->lr - block - 4 < size - 4)\n', '    if (0)\n'),
     'x64: lr taken as the call': ('nx_prof_fex_rip( block, tail, size, host->lr - 4, mem )', 'nx_prof_fex_rip( block, tail, size, host->lr, mem )'),
     'x64: a size short of the tail taken': ('if (size <= offset + NX_PROF_FEX_TAIL_BYTES || ', 'if ('),
-    'x64: rbp kept outside the block': ('        return NX_PROF_X64_CALLED;\n', '        regs->rbp = host->x29;\n        return NX_PROF_X64_CALLED;\n'),
-    'x64: rbx and the xmm outside a block': ('        return NX_PROF_X64_CALLED;\n',
-                                             '        regs->guest = 1;\n        return NX_PROF_X64_CALLED;\n'),
+    'x64: rbp kept outside the block': ('    if (where != NX_PROF_X64_EXACT) return where;\n    regs->rbp = host->x29;\n',
+                                        '    regs->rbp = host->x29;\n    if (where != NX_PROF_X64_EXACT) return where;\n'),
+    'x64: rbx and the xmm outside a block': ('    if (where != NX_PROF_X64_EXACT) return where;\n',
+                                             '    if (where != NX_PROF_X64_EXACT) { regs->guest = 1; return where; }\n'),
     'x64: xmm6 and xmm7 swapped': ('memcpy( regs->xmm6, host->v6,', 'memcpy( regs->xmm6, host->v7,'),
-    'x64: [rbx+0x30] read unaligned': ('        if (!(host->x27 & 7) && host->x27 + NX_PROF_X64_RBX_FIELD',
-                                       '        if (host->x27 + NX_PROF_X64_RBX_FIELD'),
-    'x64: [rbx+0x30] read unmapped': ('&&\n            mem->readable( host->x27 + NX_PROF_X64_RBX_FIELD, 8 ))', ')'),
+    'x64: [rbx+0x30] read unaligned': ('    if (!(host->x27 & 7) && host->x27 + NX_PROF_X64_RBX_FIELD',
+                                       '    if (host->x27 + NX_PROF_X64_RBX_FIELD'),
+    'x64: [rbx+0x30] read unmapped': ('&&\n        mem->readable( host->x27 + NX_PROF_X64_RBX_FIELD, 8 ))', ')'),
     'x64: the field off by 8': ('#define NX_PROF_X64_RBX_FIELD         0x30', '#define NX_PROF_X64_RBX_FIELD         0x38'),
     'x64: the stack scan repeats itself': ('        if (j == n) out[n++] = word;\n    }\n    return n;\n}\n\n/* Two call sites',
                                            '        out[n++] = word;\n    }\n    return n;\n}\n\n/* Two call sites'),
+    'x86 jit: esp from x23': ('regs->rsp = (uint32_t)host->x8;', 'regs->rsp = (uint32_t)host->x23;'),
+    'x86 jit: esp not cut to 32 bits': ('regs->rsp = (uint32_t)host->x8;', 'regs->rsp = host->x8;'),
+    'x86 jit: esp and ebp outside the block': ('    if (where == NX_PROF_X64_EXACT)\n    {\n        regs->rsp',
+                                               '    if (1)\n    {\n        regs->rsp'),
+    'x86 jit: InSimulation not asked': (
+        '    if (!(nx_prof_fex_control( teb, chpe, mem ) & NX_PROF_FEX_IN_JIT)) return NX_PROF_X64_NATIVE;\n', ''),
+    'x86 jit: FEX\'s own code taken for a block': ('    if (host->x28 != frame)\n    {\n        regs->rip = (uint32_t)',
+                                                  '    if (0)\n    {\n        regs->rip = (uint32_t)'),
+    'x86 jit: any machine taken': (' || (mem->read32( cpu ) >> 16) != NX_PROF_MACHINE_I386)\n        return NX_PROF_X64_UNKNOWN;',
+                                   ')\n        return NX_PROF_X64_UNKNOWN;'),
+    'x86 jit: a frame anywhere': ('    if ((frame & 7) || frame <= thread || frame - thread >= NX_PROF_FEX_THREAD_SPAN ||',
+                                  '    if ((frame & 7) ||'),
+    'x86 jit: an unaligned frame taken': ('    if ((frame & 7) || frame <= thread', '    if (frame <= thread'),
+    'way: the last block not tried': ('        if ((*guest = regs->block)) return NX_PROF_FEX_BLOCK;\n', ''),
+    'way: State.rip not tried': ('        if ((*guest = regs->rip)) return NX_PROF_FEX_NEXT;\n', ''),
+    'way: FEX\'s own code put to the game': ('    case NX_PROF_X64_FEX:\n        return NX_PROF_FEX_OWN;',
+                                            '    case NX_PROF_X64_FEX:\n        *guest = regs->rip;\n        return NX_PROF_FEX_EXACT;'),
+    'way: out of translated code put to the game': ('    default:\n        return -1;', '    default:\n        *guest = regs->rip;\n        return NX_PROF_FEX_EXACT;'),
+    'way: FEX\'s own code counted as the game\'s': ('return way >= 0 && way < NX_PROF_FEX_OWN;', 'return way >= 0 && way <= NX_PROF_FEX_OWN;'),
     'the alias window ignored': ('uint32_t next = read( ebp + delta ), ret = read( (uint64_t)ebp + 4 + delta );',
                                  'uint32_t next = read( ebp ), ret = read( (uint64_t)ebp + 4 ) + 0 * delta;'),
 }
@@ -338,4 +406,70 @@ for name, (old, new) in mutants.items():
     result = run(name.replace(' ', '-'), header.replace(old, new))
     assert result.returncode != 0, f'mutant survived: {name}'
     print(f'mutant fails as it should: {name}')
+
+
+# The [PROF] FEX line, from the source's own report_fex on the host.
+report_test = r'''#include <assert.h>
+#include <stdarg.h>
+#include <stdio.h>
+#include <string.h>
+#include "thread_profile.h"
+#define NX_PROF_LINE 1000
+struct nx_prof_target { unsigned int tid; char kind; uint32_t samples; uint32_t fex[NX_PROF_FEX_WAYS]; };
+static char out[2 * NX_PROF_LINE];
+static void wine_nx_runtime_trace( const char *msg ) { snprintf( out, sizeof(out), "%s", msg ); }
+@FUNCTIONS@
+int main(void)
+{
+    struct nx_prof_target t = { 108, 'w', 1000, { 701, 52, 31, 1, 20, 3 } };
+    char line[NX_PROF_LINE + 24];
+
+    report_fex( &t, line );
+    puts( out );
+    assert( !strcmp( out, "[PROF] 108w FEX: game code 78.5% (exact 70.1% called 5.2% block 3.1% next 0.1%)"
+                          " | FEX's own code 2.0% | not found 0.3%" ) );
+    t.fex[NX_PROF_FEX_LOST] = 0;
+    t.fex[NX_PROF_FEX_NEXT] = 0;
+    report_fex( &t, line );
+    assert( !strcmp( out, "[PROF] 108w FEX: game code 78.4% (exact 70.1% called 5.2% block 3.1% next 0.0%)"
+                          " | FEX's own code 2.0%" ) );
+    /* a thread FEX does not run: no line */
+    memset( t.fex, 0, sizeof(t.fex) );
+    out[0] = 0;
+    report_fex( &t, line );
+    assert( !out[0] );
+    return 0;
+}
+'''
+
+
+def run_report(name, source):
+    tree = work / ('report-' + name)
+    tree.mkdir()
+    (tree / 'thread_profile.h').write_text(header)
+    parts = '\n'.join(function(source, head) for head in ('static int appendf(', 'static unsigned int share(',
+                                                          'static void report_fex('))
+    (tree / 'test.c').write_text(report_test.replace('@FUNCTIONS@', parts))
+    built = subprocess.run([cc, '-std=gnu11', '-Wall', '-Wextra', '-Werror', '-Wno-unused-function',
+                            '-fsanitize=address,undefined', f'-I{tree}', str(tree / 'test.c'), '-o', str(tree / 'test')],
+                           capture_output=True, text=True)
+    assert not built.returncode, f'report {name} does not build:\n{built.stderr}'
+    return subprocess.run([str(tree / 'test')], capture_output=True, text=True)
+
+
+result = run_report('original', profile)
+print(result.stdout, end='')
+assert result.returncode == 0, result.stdout + result.stderr
+report_mutants = {
+    'FEX\'s own code counted as game code': ('        if (nx_prof_fex_guest( k )) guest += target->fex[k];\n        else other += target->fex[k];',
+                                           '        guest += target->fex[k];'),
+    'a line for a thread FEX does not run': ('    if (!guest && !other) return;\n', '    if (!guest && !other && 0) return;\n'),
+    'the unknown share left out': ('        if (target->fex[k])\n            len = appendf( line, len, " | %s',
+                                   '        if (0)\n            len = appendf( line, len, " | %s'),
+}
+for name, (old, new) in report_mutants.items():
+    assert profile.count(old) == 1, name
+    result = run_report(name.replace(' ', '-').replace("'", ''), profile.replace(old, new))
+    assert result.returncode != 0, f'mutant survived: {name}'
+    print(f'mutant fails as it should: report, {name}')
 print(f'Guest x86 check passed; scratch in {work}')

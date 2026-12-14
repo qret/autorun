@@ -399,6 +399,7 @@ enum nx_prof_x86_where
     NX_PROF_X86_FEX,       /* at a system call or unix call, from FEX's own state */
     NX_PROF_X86_CPU_AREA,  /* from the CPU area at Box64's last gate */
     NX_PROF_X86_FEX_AREA,  /* from the CPU area, newer than FEX's state: not at a gate */
+    NX_PROF_X86_FEX_JIT,   /* IN_JIT read further from the paused thread's registers (nx_prof_guest_x86_jit) */
 };
 
 struct nx_prof_x86_regs
@@ -548,6 +549,8 @@ static inline unsigned int nx_prof_x86_scan( const uint32_t *words, unsigned int
 #define NX_PROF_X64_RSP_REG           23
 #define NX_PROF_X64_RBP_REG           29
 #define NX_PROF_X64_RBX_REG           27
+#define NX_PROF_X86_ESP_REG           8      /* a 32-bit guest's (x32::SRA) */
+#define NX_PROF_X86_EBP_REG           9
 #define NX_PROF_X64_XMM6_VREG         6      /* xmm<n> is v<n> */
 #define NX_PROF_X64_XMM7_VREG         7
 #define NX_PROF_X64_RBX_FIELD         0x30   /* the double shown at [rbx + this] */
@@ -651,6 +654,7 @@ struct nx_prof_host_regs
     uint64_t pc, lr, sp, x23, x28, x29;
     uint64_t x27;
     uint64_t v6[2], v7[2];   /* low, high */
+    uint64_t x8, x9;         /* a 32-bit guest's esp and ebp in a block (x32::SRA) */
 };
 
 struct nx_prof_x64_regs
@@ -663,12 +667,61 @@ struct nx_prof_x64_regs
     uint64_t xmm6[2], xmm7[2];
 };
 
+/* Whether frame is thread's CpuStateFrame: it points back at it (Thread,
+ * FEX-2611.1's or FEX-2609's). The frame has been found readable that far. */
+static inline int nx_prof_fex_frame_of( uint64_t frame, uint64_t thread, const struct nx_prof_memory *mem )
+{
+    return mem->read64( frame + NX_PROF_FEX_FRAME_THREAD ) == thread ||
+           mem->read64( frame + NX_PROF_FEX_FRAME_THREAD_2609 ) == thread;
+}
+
+/* Where in translated code a thread stands whose x28 is its CpuStateFrame,
+ * the same for both guests: the guest instruction in the block it last
+ * entered, or the one that called out of it, from the block's RIP entries;
+ * else State.rip. entry is the guest address that block starts at, 0 where
+ * the block does not hold together. Every entry point, a call's return
+ * target too, writes its header to the frame first (JIT.cpp,
+ * EmitEntryPoint), so the header is the current block's. */
+static inline enum nx_prof_x64_where nx_prof_fex_where( uint64_t frame, const struct nx_prof_host_regs *host,
+                                                        const struct nx_prof_memory *mem, uint64_t *rip,
+                                                        uint64_t *entry )
+{
+    uint64_t block, tail, size;
+    uint32_t offset;
+
+    *rip = mem->read64( frame + NX_PROF_FEX_RIP );
+    *entry = 0;
+    block = mem->read64( frame + NX_PROF_FEX_INLINE_HEADER );
+    if (!block || (block & 3) || !mem->readable( block, 4 )) return NX_PROF_X64_DISPATCH;
+    offset = mem->read32( block );
+    tail = block + offset;
+    if (offset < 4 || offset >= NX_PROF_FEX_BLOCK_MAX || (tail & 7) || !mem->readable( tail, NX_PROF_FEX_TAIL_BYTES ))
+        return NX_PROF_X64_DISPATCH;
+    size = mem->read64( tail + NX_PROF_FEX_TAIL_SIZE );
+    if (size <= offset + NX_PROF_FEX_TAIL_BYTES || size > NX_PROF_FEX_BLOCK_MAX ||
+        !mem->readable( block, (size + 3) & ~UINT64_C(3) ))
+        return NX_PROF_X64_DISPATCH;
+    *entry = mem->read64( tail + NX_PROF_FEX_TAIL_RIP );
+    if (host->pc - block < size)
+    {
+        *rip = nx_prof_fex_rip( block, tail, size, host->pc, mem );
+        return NX_PROF_X64_EXACT;
+    }
+    /* lr is past the call: the call itself is the instruction before. */
+    if (host->lr - block - 4 < size - 4)
+    {
+        *rip = nx_prof_fex_rip( block, tail, size, host->lr - 4, mem );
+        return NX_PROF_X64_CALLED;
+    }
+    return NX_PROF_X64_DISPATCH;
+}
+
 static inline enum nx_prof_x64_where nx_prof_guest_x64( uint64_t teb, const struct nx_prof_host_regs *host,
                                                         const struct nx_prof_memory *mem,
                                                         struct nx_prof_x64_regs *regs )
 {
-    uint64_t area, frame, thread, block, tail, size;
-    uint32_t offset;
+    enum nx_prof_x64_where where;
+    uint64_t area, frame, thread;
 
     memset( regs, 0, sizeof(*regs) );
     if (!teb || !mem->readable( teb + NX_PROF_TEB_CHPE, 8 )) return NX_PROF_X64_UNKNOWN;
@@ -680,9 +733,7 @@ static inline enum nx_prof_x64_where nx_prof_guest_x64( uint64_t teb, const stru
     if (!frame || !thread || (frame % 64) || frame - thread >= NX_PROF_FEX_THREAD_SPAN ||
         !mem->readable( frame, NX_PROF_FEX_FRAME_THREAD_2609 + 8 ))
         return NX_PROF_X64_UNKNOWN;
-    if (mem->read64( frame + NX_PROF_FEX_FRAME_THREAD ) != thread &&
-        mem->read64( frame + NX_PROF_FEX_FRAME_THREAD_2609 ) != thread)
-        return NX_PROF_X64_UNKNOWN;
+    if (!nx_prof_fex_frame_of( frame, thread, mem )) return NX_PROF_X64_UNKNOWN;
     if (!(mem->read32( area ) & 0xff))
     {
         regs->rsp = host->sp;
@@ -699,43 +750,112 @@ static inline enum nx_prof_x64_where nx_prof_guest_x64( uint64_t teb, const stru
      * block calls too, but only inside the block is x29 sure not the
      * callee's own frame pointer. */
     regs->rsp = host->x23;
-    regs->rip = mem->read64( frame + NX_PROF_FEX_RIP );
-    block = mem->read64( frame + NX_PROF_FEX_INLINE_HEADER );
-    if (!block || (block & 3) || !mem->readable( block, 4 )) return NX_PROF_X64_DISPATCH;
-    offset = mem->read32( block );
-    tail = block + offset;
-    if (offset < 4 || offset >= NX_PROF_FEX_BLOCK_MAX || (tail & 7) || !mem->readable( tail, NX_PROF_FEX_TAIL_BYTES ))
-        return NX_PROF_X64_DISPATCH;
-    size = mem->read64( tail + NX_PROF_FEX_TAIL_SIZE );
-    if (size <= offset + NX_PROF_FEX_TAIL_BYTES || size > NX_PROF_FEX_BLOCK_MAX ||
-        !mem->readable( block, (size + 3) & ~UINT64_C(3) ))
-        return NX_PROF_X64_DISPATCH;
-    regs->block = mem->read64( tail + NX_PROF_FEX_TAIL_RIP );
-    if (host->pc - block < size)
+    where = nx_prof_fex_where( frame, host, mem, &regs->rip, &regs->block );
+    if (where != NX_PROF_X64_EXACT) return where;
+    regs->rbp = host->x29;
+    regs->guest = 1;
+    regs->rbx = host->x27;
+    memcpy( regs->xmm6, host->v6, sizeof(regs->xmm6) );
+    memcpy( regs->xmm7, host->v7, sizeof(regs->xmm7) );
+    /* rbx is whatever the game keeps there: read only what is mapped,
+     * aligned, and not past the top of the address space */
+    if (!(host->x27 & 7) && host->x27 + NX_PROF_X64_RBX_FIELD > host->x27 &&
+        mem->readable( host->x27 + NX_PROF_X64_RBX_FIELD, 8 ))
     {
-        regs->rip = nx_prof_fex_rip( block, tail, size, host->pc, mem );
-        regs->rbp = host->x29;
-        regs->guest = 1;
-        regs->rbx = host->x27;
-        memcpy( regs->xmm6, host->v6, sizeof(regs->xmm6) );
-        memcpy( regs->xmm7, host->v7, sizeof(regs->xmm7) );
-        /* rbx is whatever the game keeps there: read only what is mapped,
-         * aligned, and not past the top of the address space */
-        if (!(host->x27 & 7) && host->x27 + NX_PROF_X64_RBX_FIELD > host->x27 &&
-            mem->readable( host->x27 + NX_PROF_X64_RBX_FIELD, 8 ))
-        {
-            regs->field = mem->read64( host->x27 + NX_PROF_X64_RBX_FIELD );
-            regs->field_read = 1;
-        }
-        return NX_PROF_X64_EXACT;
+        regs->field = mem->read64( host->x27 + NX_PROF_X64_RBX_FIELD );
+        regs->field_read = 1;
     }
-    /* lr is past the call: the call itself is the instruction before. */
-    if (host->lr - block - 4 < size - 4)
+    return NX_PROF_X64_EXACT;
+}
+
+/* The same for a 32-bit WoW64 thread under FEX-2611 (our three builds of
+ * it: libwow64fex-fork.dll, libwow64fex-window.dll): the frame is the one
+ * the TLS slot's InternalThreadState points at, as nx_prof_guest_x86 finds
+ * it, pointing back at its thread as for x64; translated code runs while
+ * InSimulation (FEX-2609: IN_JIT) is set. The block, its tail and RIP
+ * entries and x28 are the x64 ones (the same JIT); esp and ebp are x8 and
+ * x9 (Arm64Emitter.cpp, x32::SRA), caller-saved, so only inside the block.
+ * The rip and entry are 32-bit guest addresses, in the alias window's too:
+ * its pass moves memory accesses, not RIP (fex/alias-window.patch). */
+static inline enum nx_prof_x64_where nx_prof_guest_x86_jit( uint64_t teb, const struct nx_prof_host_regs *host,
+                                                            const struct nx_prof_memory *mem,
+                                                            struct nx_prof_x64_regs *regs )
+{
+    enum nx_prof_x64_where where;
+    uint64_t cpu, thread, frame, chpe = 0;
+
+    memset( regs, 0, sizeof(*regs) );
+    if (!teb || !mem->readable( teb + NX_PROF_TEB_CPU_AREA, 8 ) || !mem->readable( teb + NX_PROF_TEB_FEX_THREAD, 16 ))
+        return NX_PROF_X64_UNKNOWN;
+    cpu = mem->read64( teb + NX_PROF_TEB_CPU_AREA );
+    if (!cpu || (cpu & 3) || !mem->readable( cpu, 4 ) || (mem->read32( cpu ) >> 16) != NX_PROF_MACHINE_I386)
+        return NX_PROF_X64_UNKNOWN;
+    thread = mem->read64( teb + NX_PROF_TEB_FEX_THREAD );
+    if (!thread || (thread & 7) || !mem->readable( thread, 8 )) return NX_PROF_X64_UNKNOWN;
+    frame = mem->read64( thread );
+    if ((frame & 7) || frame <= thread || frame - thread >= NX_PROF_FEX_THREAD_SPAN ||
+        !mem->readable( frame, NX_PROF_FEX_FRAME_THREAD_2609 + 8 ))
+        return NX_PROF_X64_UNKNOWN;
+    if (!nx_prof_fex_frame_of( frame, thread, mem )) return NX_PROF_X64_UNKNOWN;
+    if (mem->readable( teb + NX_PROF_TEB_CHPE, 8 )) chpe = mem->read64( teb + NX_PROF_TEB_CHPE );
+    if (chpe && ((chpe & 7) || !mem->readable( chpe, 4 ))) return NX_PROF_X64_UNKNOWN;
+    if (!(nx_prof_fex_control( teb, chpe, mem ) & NX_PROF_FEX_IN_JIT)) return NX_PROF_X64_NATIVE;
+    if (host->x28 != frame)
     {
-        regs->rip = nx_prof_fex_rip( block, tail, size, host->lr - 4, mem );
-        return NX_PROF_X64_CALLED;
+        regs->rip = (uint32_t)mem->read64( frame + NX_PROF_FEX_RIP );
+        return NX_PROF_X64_FEX;
     }
-    return NX_PROF_X64_DISPATCH;
+    where = nx_prof_fex_where( frame, host, mem, &regs->rip, &regs->block );
+    if (where == NX_PROF_X64_EXACT)
+    {
+        regs->rsp = (uint32_t)host->x8;
+        regs->rbp = (uint32_t)host->x9;
+    }
+    return where;
+}
+
+/* How a sample in FEX's reach was put down to the game's code. */
+enum nx_prof_fex_way
+{
+    NX_PROF_FEX_EXACT,   /* in a translated block: its guest instruction */
+    NX_PROF_FEX_CALLED,  /* in code a block called (FEX's helpers): the guest instruction that called */
+    NX_PROF_FEX_BLOCK,   /* in translated code's reach, out of the block (the dispatcher, deeper
+                          * helpers): the block it last entered, by its first instruction */
+    NX_PROF_FEX_NEXT,    /* ... with no block to read: State.rip, the next block's */
+    NX_PROF_FEX_OWN,     /* in FEX's own code (compiling, looking blocks up): not the game's */
+    NX_PROF_FEX_LOST,    /* in translated code's reach, but FEX's state names no guest address */
+    NX_PROF_FEX_WAYS
+};
+
+/* The way a sample went and, for one put down to the game's code, the guest
+ * address it counts for; -1 for a thread FEX does not run or one out of
+ * translated code (its time is ARM64 code's, counted as before). */
+static inline int nx_prof_fex_way( enum nx_prof_x64_where where, const struct nx_prof_x64_regs *regs,
+                                   uint64_t *guest )
+{
+    switch (where)
+    {
+    case NX_PROF_X64_EXACT:
+        *guest = regs->rip;
+        return NX_PROF_FEX_EXACT;
+    case NX_PROF_X64_CALLED:
+        *guest = regs->rip;
+        return NX_PROF_FEX_CALLED;
+    case NX_PROF_X64_DISPATCH:
+        if ((*guest = regs->block)) return NX_PROF_FEX_BLOCK;
+        if ((*guest = regs->rip)) return NX_PROF_FEX_NEXT;
+        return NX_PROF_FEX_LOST;
+    case NX_PROF_X64_FEX:
+        return NX_PROF_FEX_OWN;
+    default:
+        return -1;
+    }
+}
+
+/* Whether a way puts the sample down to the game's code. */
+static inline int nx_prof_fex_guest( int way )
+{
+    return way >= 0 && way < NX_PROF_FEX_OWN;
 }
 
 /* nx_prof_x86_scan for a 64-bit stack. */

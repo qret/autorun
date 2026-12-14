@@ -17,6 +17,12 @@
  * Runtime addresses are offsets into wine-nx-runtime.elf. Samples count whether
  * the thread was running or blocked.
  *
+ * Under FEX translated code sits in its code cache, which names no module: a
+ * sample there is put down to the guest instruction from FEX's state for the
+ * thread -- the block it last entered and that block's RIP entries
+ * (thread_profile.h, nx_prof_fex_where) -- and counted as x86 by its module;
+ * a [PROF] FEX line says how many were exact and what stayed unnamed.
+ *
  * While a thread is paused the sampler allocates nothing and takes no lock, so
  * the paused thread cannot hold up its own resumption.
  */
@@ -143,6 +149,7 @@ struct nx_prof_target
     uint64_t teb;
     uint32_t samples, missed;
     uint32_t kinds[NX_PROF_KINDS];
+    uint32_t fex[NX_PROF_FEX_WAYS];  /* samples in FEX's reach, by how they were put down (fex_sample) */
     struct nx_prof_table tables[NX_PROF_TABLES];
 };
 
@@ -1082,6 +1089,15 @@ static int readable( uint64_t address, MemoryInfo *info )
     return readable_size( address, 1, info );
 }
 
+/* dlls/ntdll/unix/virtual.c: a fixed-low game's guest addresses below its
+ * alias window's limit are reached at the window's base; any other as it is. */
+extern void *wine_nx_window_address( const void *addr ) __attribute__((weak));
+
+static uint64_t guest_host( uint32_t address )
+{
+    return &wine_nx_window_address ? (uintptr_t)wine_nx_window_address( (const void *)(uintptr_t)address ) : address;
+}
+
 /* Both walks run while the thread is paused: memory reads and system calls. */
 static unsigned int walk_callers( const ThreadContext *ctx, uint64_t *callers )
 {
@@ -1104,14 +1120,58 @@ static unsigned int walk_x86( uint64_t teb, uint32_t *callers )
                                 info.addr, info.addr + info.size, read_word32, callers, NX_PROF_DEPTH );
 }
 
-/* Inside translated code, the x86 frame chain from the guest's EBP and ESP. */
-static unsigned int walk_x86_frames( const ThreadContext *ctx, uint32_t *callers )
+/* Inside translated code, the x86 frame chain from the guest's EBP and ESP,
+ * through a fixed-low game's alias window. */
+static unsigned int walk_x86_frames( uint32_t esp, uint32_t ebp, uint32_t *callers )
 {
-    uint32_t esp = (uint32_t)ctx->cpu_gprs[14].x, ebp = (uint32_t)ctx->cpu_gprs[15].x;
+    uint64_t host = guest_host( esp ), delta = host - esp;
     MemoryInfo info;
 
-    if (!readable( esp, &info )) return 0;
-    return nx_prof_x86_frames( esp, ebp, info.addr, info.addr + info.size, read_word32, callers, NX_PROF_DEPTH );
+    if (!readable( host, &info )) return 0;
+    return nx_prof_x86_frames_moved( esp, ebp, info.addr - delta, info.addr + info.size - delta, delta, read_word32,
+                                     callers, NX_PROF_DEPTH );
+}
+
+static int live_readable( uint64_t address, uint64_t size );
+static const struct nx_prof_memory live_memory;
+
+/* The registers FEX's state is read with (thread_profile.h). */
+static void fex_host_regs( const ThreadContext *ctx, struct nx_prof_host_regs *host )
+{
+    memset( host, 0, sizeof(*host) );
+    host->pc = ctx->pc.x;
+    host->lr = ctx->lr;
+    host->sp = ctx->sp;
+    host->x23 = ctx->cpu_gprs[NX_PROF_X64_RSP_REG].x;
+    host->x28 = ctx->cpu_gprs[NX_PROF_FEX_STATE_REG].x;
+    host->x29 = ctx->fp;
+    host->x27 = ctx->cpu_gprs[NX_PROF_X64_RBX_REG].x;
+    host->x8 = ctx->cpu_gprs[NX_PROF_X86_ESP_REG].x;
+    host->x9 = ctx->cpu_gprs[NX_PROF_X86_EBP_REG].x;
+}
+
+/* A sample in code FEX runs for the game (thread_profile.h, nx_prof_fex_way):
+ * the guest address it counts for, from FEX's state for the thread and the
+ * block it is in, and for a 32-bit game in a block, the x86 frame chain.
+ * Read while the thread is paused: memory and kernel calls only. Returns
+ * the way, or -1 for a thread FEX does not run or one out of translated
+ * code. The x64 reading goes first: its frame must sit in the CHPEv2 area,
+ * which a 32-bit thread's leaves empty. */
+static int fex_sample( uint64_t teb, const ThreadContext *ctx, uint64_t *guest, uint32_t *x86_callers,
+                       unsigned int *x86_count )
+{
+    struct nx_prof_host_regs host;
+    struct nx_prof_x64_regs regs;
+    enum nx_prof_x64_where where;
+
+    fex_host_regs( ctx, &host );
+    if ((where = nx_prof_guest_x64( teb, &host, &live_memory, &regs )) == NX_PROF_X64_UNKNOWN)
+    {
+        where = nx_prof_guest_x86_jit( teb, &host, &live_memory, &regs );
+        if (where == NX_PROF_X64_EXACT)
+            *x86_count = walk_x86_frames( (uint32_t)regs.rsp, (uint32_t)regs.rbp, x86_callers );
+    }
+    return nx_prof_fex_way( where, &regs, guest );
 }
 
 static void record( struct nx_prof_target *target, const ThreadContext *ctx, int translated, uintptr_t x86,
@@ -1174,7 +1234,8 @@ static void sampler( void *arg )
     uint32_t x86_callers[NX_PROF_DEPTH];
     unsigned int i, tries, count, x86_count;
     uintptr_t x86 = 0;
-    int translated;
+    uint64_t guest = 0;
+    int translated, way;
 
     (void)arg;
     for (;;)
@@ -1201,15 +1262,29 @@ static void sampler( void *arg )
                 svcSleepThread( 0 );
             count = x86_count = 0;
             translated = 0;
+            way = -1;
             if (R_SUCCEEDED( rc ))
             {
                 count = walk_callers( &ctx, callers );
                 if (&wine_nx_box64_pc_to_x86) translated = wine_nx_box64_pc_to_x86( ctx.pc.x, &x86 );
-                x86_count = translated ? walk_x86_frames( &ctx, x86_callers ) :
-                                          walk_x86( target->teb, x86_callers );
+                /* Box64 keeps the guest's ESP and EBP in x14 and x15. */
+                if (translated)
+                    x86_count = walk_x86_frames( (uint32_t)ctx.cpu_gprs[14].x, (uint32_t)ctx.cpu_gprs[15].x,
+                                                 x86_callers );
+                else if (!in_runtime( ctx.pc.x ) &&
+                         nx_prof_fex_guest( way = fex_sample( target->teb, &ctx, &guest, x86_callers, &x86_count ) ))
+                {
+                    translated = 1;
+                    x86 = guest;
+                }
+                else x86_count = walk_x86( target->teb, x86_callers );
             }
             svcSetThreadActivity( target->handle, ThreadActivity_Runnable );
-            if (R_SUCCEEDED( rc )) record( target, &ctx, translated, x86, callers, count, x86_callers, x86_count );
+            if (R_SUCCEEDED( rc ))
+            {
+                record( target, &ctx, translated, x86, callers, count, x86_callers, x86_count );
+                if (way >= 0) target->fex[way]++;
+            }
             else target->missed++;
         }
         pthread_mutex_unlock( &profile_mutex );
@@ -1327,7 +1402,8 @@ static void name_site( uint32_t site, int guest, char *buf, size_t size )
 struct nx_guest_where
 {
     enum nx_prof_x86_where where;
-    int translated;                   /* Box64 translated code: eip from its block map */
+    int translated;                   /* Box64 translated code: eip from its block map; FEX's: from its block */
+    int fex_way;                      /* FEX's translated code: how eip was found (nx_prof_fex_way) */
     struct nx_prof_x86_regs regs;
     uint32_t callers[NX_GUEST_CALLERS];
     unsigned int exact;               /* callers[0..exact) from the frame chain */
@@ -1342,15 +1418,6 @@ static int live_readable( uint64_t address, uint64_t size )
 }
 
 static const struct nx_prof_memory live_memory = { live_readable, read_word, read_word32 };
-
-/* dlls/ntdll/unix/virtual.c: a fixed-low game's guest addresses below its
- * alias window's limit are reached at the window's base; any other as it is. */
-extern void *wine_nx_window_address( const void *addr ) __attribute__((weak));
-
-static uint64_t guest_host( uint32_t address )
-{
-    return &wine_nx_window_address ? (uintptr_t)wine_nx_window_address( (const void *)(uintptr_t)address ) : address;
-}
 
 /* ctx: the paused thread's kernel context, or NULL for the calling thread,
  * which is then in a system call. */
@@ -1374,7 +1441,26 @@ static void guest_read( uint64_t teb, const ThreadContext *ctx, struct nx_guest_
         w->regs.ebp = (uint32_t)ctx->cpu_gprs[15].x;
     }
     else w->where = nx_prof_guest_x86( teb, &live_memory, &w->regs );
-    if (w->where != NX_PROF_X86_FEX && w->where != NX_PROF_X86_CPU_AREA && w->where != NX_PROF_X86_FEX_AREA)
+    /* In FEX's translated code: its block's guest instruction, and in the
+     * block itself the guest's esp and ebp (nx_prof_guest_x86_jit). */
+    if (ctx && w->where == NX_PROF_X86_IN_JIT)
+    {
+        struct nx_prof_host_regs regs;
+        struct nx_prof_x64_regs jit;
+        uint64_t guest;
+
+        fex_host_regs( ctx, &regs );
+        w->fex_way = nx_prof_fex_way( nx_prof_guest_x86_jit( teb, &regs, &live_memory, &jit ), &jit, &guest );
+        if (!nx_prof_fex_guest( w->fex_way )) return;
+        w->where = NX_PROF_X86_FEX_JIT;
+        w->translated = 1;
+        w->regs.eip = (uint32_t)guest;
+        if (w->fex_way != NX_PROF_FEX_EXACT) return;
+        w->regs.esp = (uint32_t)jit.rsp;
+        w->regs.ebp = (uint32_t)jit.rbp;
+    }
+    if (w->where != NX_PROF_X86_FEX && w->where != NX_PROF_X86_CPU_AREA && w->where != NX_PROF_X86_FEX_AREA &&
+        w->where != NX_PROF_X86_FEX_JIT)
         return;
     esp = w->regs.esp;
     host = guest_host( esp );
@@ -1420,6 +1506,11 @@ static int guest_format( struct nx_guest_where *w, const uint32_t *stack, char *
         return appendf( line, len, " | x86: running translated code, where FEX keeps no exact address" );
     if (w->where == NX_PROF_X86_UNKNOWN) return len;
     name_address( w->regs.eip, where, sizeof(where) );
+    /* Out of the block FEX's state gives no esp: the instruction alone. */
+    if (w->where == NX_PROF_X86_FEX_JIT && w->fex_way != NX_PROF_FEX_EXACT)
+        return appendf( line, len, " | x86 at %s (translated: %s)", where,
+                        w->fex_way == NX_PROF_FEX_CALLED ? "called from" :
+                        w->fex_way == NX_PROF_FEX_BLOCK ? "in the block from" : "next block" );
     len = appendf( line, len, " | x86 at %s%s esp=%#x ebp=%#x", where,
                    w->translated ? " (translated)" : w->where == NX_PROF_X86_FEX_AREA ? " (suspended)" : "",
                    w->regs.esp, w->regs.ebp );
@@ -1490,7 +1581,7 @@ static void guest_read_x64( uint64_t teb, const ThreadContext *ctx, struct nx_gu
 {
     struct nx_prof_host_regs host = { ctx->pc.x, ctx->lr, ctx->sp, ctx->cpu_gprs[NX_PROF_X64_RSP_REG].x,
                                       ctx->cpu_gprs[NX_PROF_FEX_STATE_REG].x, ctx->fp,
-                                      ctx->cpu_gprs[NX_PROF_X64_RBX_REG].x, { 0, 0 }, { 0, 0 } };
+                                      ctx->cpu_gprs[NX_PROF_X64_RBX_REG].x, { 0, 0 }, { 0, 0 }, 0, 0 };
     MemoryInfo info;
     uint64_t rsp, top;
 
@@ -1852,6 +1943,36 @@ static void report_modules( const struct nx_prof_target *target, char *line )
     wine_nx_runtime_trace( line );
 }
 
+/* How the samples in code FEX runs for the game were put down to it: the
+ * x86 shares above are theirs (the exact ones, those by the calling
+ * instruction, those by the block last entered or the next one), then what
+ * stayed with the pe share: FEX's own code, and translated code whose place
+ * FEX's state did not give. */
+static void report_fex( const struct nx_prof_target *target, char *line )
+{
+    static const char *const names[NX_PROF_FEX_WAYS] = { "exact", "called", "block", "next", "FEX's own code",
+                                                         "not found" };
+    uint32_t guest = 0, other = 0;
+    unsigned int k;
+    int len;
+
+    for (k = 0; k < NX_PROF_FEX_WAYS; k++)
+        if (nx_prof_fex_guest( k )) guest += target->fex[k];
+        else other += target->fex[k];
+    if (!guest && !other) return;
+    len = appendf( line, 0, "[PROF] %u%c FEX: game code %u.%u%% (", target->tid, target->kind,
+                   share( guest, target->samples ) / 10, share( guest, target->samples ) % 10 );
+    for (k = 0; k < NX_PROF_FEX_WAYS && nx_prof_fex_guest( k ); k++)
+        len = appendf( line, len, "%s%s %u.%u%%", k ? " " : "", names[k], share( target->fex[k], target->samples ) / 10,
+                       share( target->fex[k], target->samples ) % 10 );
+    len = appendf( line, len, ")" );
+    for (; k < NX_PROF_FEX_WAYS; k++)
+        if (target->fex[k])
+            len = appendf( line, len, " | %s %u.%u%%", names[k], share( target->fex[k], target->samples ) / 10,
+                           share( target->fex[k], target->samples ) % 10 );
+    wine_nx_runtime_trace( line );
+}
+
 static void profile_report( const struct nx_prof_row *rows, unsigned int count )
 {
     static const char *const table_names[NX_PROF_TABLES] = { "x86", "pe", "native", "svc", "callers", "x86 callers",
@@ -1872,6 +1993,7 @@ static void profile_report( const struct nx_prof_row *rows, unsigned int count )
             len = appendf( line, len, " %s=%u.%u%%", table_names[k], share( target->kinds[k], target->samples ) / 10,
                            share( target->kinds[k], target->samples ) % 10 );
         wine_nx_runtime_trace( line );
+        report_fex( target, line );
         if (target->kinds[NX_PROF_X86]) report_modules( target, line );
         for (k = 0; k < NX_PROF_TABLES; k++)
         {
