@@ -20478,6 +20478,19 @@ struct horizon_kept_fault
 static struct horizon_kept_fault horizon_kept_faults[HORIZON_FAULTS_KEPT];
 static unsigned int horizon_kept_fault_seq;
 
+/* brk #0xcafe: FEX's suspend doorbell, no fault at all. Translated code reads
+ * the doorbell at the start of each block and breaks on it when another
+ * thread asks this one to stop (FEX's JIT.cpp, SuspendMagic); the exception
+ * goes to FEX's ARM64EC side as STATUS_ILLEGAL_INSTRUCTION, which puts the
+ * x86 state right and suspends the thread (Module.cpp, SuspendTrapMagic).
+ * Its FAR means nothing and its ISS is the immediate, so the kept fault's
+ * line said "writing" an address in FEX's code arena, "a probe" -- which
+ * Elderfield's log read as a crash. */
+static BOOL horizon_fault_is_doorbell( unsigned int esr )
+{
+    return (esr >> 26) == 0x3c && (esr & 0xffff) == 0xcafe;
+}
+
 /* A probe of the program's own reservation (above): not written when it comes. */
 static BOOL horizon_fault_is_probe( const struct horizon_kept_fault *fault )
 {
@@ -20640,10 +20653,15 @@ void horizon_report_unhandled_fault( unsigned int tid, unsigned int status )
         /* written over since by another thread's fault: not this one's */
         if (__atomic_load_n( &kept->tid, __ATOMIC_ACQUIRE ) != tid || fault.seq != seqs[i]) continue;
         fault.tid = tid;
-        snprintf( buf, sizeof(buf), "[EXC] tid=%04x kept fault #%u: %s 0x%llx pc=0x%llx esr=0x%x%s%s", tid, fault.seq,
-                  fault.esr & 0x40 ? "writing" : "reading", fault.far, fault.pc, fault.esr,
-                  horizon_fault_is_probe( &fault ) ? "; a probe" : "",
-                  fault.written ? "; its registers were written when it came" : "" );
+        if (horizon_fault_is_doorbell( fault.esr ))
+            snprintf( buf, sizeof(buf), "[EXC] tid=%04x kept fault #%u: FEX suspend doorbell (brk #0xcafe), "
+                      "not a fault: pc=0x%llx esr=0x%x%s", tid, fault.seq, fault.pc, fault.esr,
+                      fault.written ? "; its registers were written when it came" : "" );
+        else
+            snprintf( buf, sizeof(buf), "[EXC] tid=%04x kept fault #%u: %s 0x%llx pc=0x%llx esr=0x%x%s%s", tid,
+                      fault.seq, fault.esr & 0x40 ? "writing" : "reading", fault.far, fault.pc, fault.esr,
+                      horizon_fault_is_probe( &fault ) ? "; a probe" : "",
+                      fault.written ? "; its registers were written when it came" : "" );
         wine_nx_runtime_trace( buf );
         horizon_write_fault( &fault );
     }
@@ -20671,13 +20689,14 @@ static void horizon_trace_program_fault( const ThreadExceptionDump *ctx, const E
     for (i = 0; i < ARRAY_SIZE(q); i++) memcpy( &q[i], &ctx->fpu_gprs[6 + i], sizeof(q[i]) );
     snprintf( buf, sizeof(buf),
               "[EXC] fault %u to the program: tid=%04x code=0x%08x %s 0x%llx pc=0x%llx sp=0x%llx lr=0x%llx fp=0x%llx "
-              "esr=0x%x q6=%llx q7=%llx q8=%llx",
+              "esr=0x%x q6=%llx q7=%llx q8=%llx%s",
               count, (unsigned)HandleToULong( teb->ClientId.UniqueThread ), (unsigned)rec->ExceptionCode,
               rec->NumberParameters < 2 ? "at" :
               rec->ExceptionInformation[0] == EXCEPTION_EXECUTE_FAULT ? "executing" :
               rec->ExceptionInformation[0] == EXCEPTION_WRITE_FAULT ? "writing" : "reading",
               (unsigned long long)ctx->far.x, (unsigned long long)ctx->pc.x, (unsigned long long)ctx->sp.x,
-              (unsigned long long)ctx->lr.x, (unsigned long long)ctx->fp.x, (unsigned)ctx->esr, q[0], q[1], q[2] );
+              (unsigned long long)ctx->lr.x, (unsigned long long)ctx->fp.x, (unsigned)ctx->esr, q[0], q[1], q[2],
+              horizon_fault_is_doorbell( ctx->esr ) ? "; FEX suspend doorbell (brk #0xcafe), not a fault" : "" );
     wine_nx_runtime_trace( buf );
 }
 

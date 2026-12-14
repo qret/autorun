@@ -59,7 +59,8 @@ def pieces(text):
     start = text.index('#define HORIZON_XMMGUARD_KEPT')
     end = text.index('int horizon_xmmguard_report( char *line, size_t size )', start)
     guard = text[start:end] + function(text, 'int horizon_xmmguard_report( char *line, size_t size )')
-    trace = function(text, 'static void horizon_trace_program_fault( const ThreadExceptionDump *ctx')
+    trace = (function(text, 'static BOOL horizon_fault_is_doorbell( unsigned int esr )') + '\n' +
+             function(text, 'static void horizon_trace_program_fault( const ThreadExceptionDump *ctx'))
     return guard, trace
 
 
@@ -496,8 +497,15 @@ int main( void )
         horizon_trace_program_fault( &dump, &rec, &teb );
         assert( strstr( logged, "[EXC] fault 1 to the program: tid=0098 code=0xc0000005 reading 0x0 pc=0x7dc82f9ea8" ) );
         assert( strstr( logged, " esr=0x0 q6=3f8000003f800000 q7=1007 q8=1008\n" ) );
+        /* FEX's suspend doorbell (brk #0xcafe) is said as what it is. */
+        dump.esr = 0xf200cafe;
+        rec.ExceptionCode = 0xc000001d;
+        rec.NumberParameters = 0;
+        horizon_trace_program_fault( &dump, &rec, &teb );
+        assert( strstr( logged, " esr=0xf200cafe q6=3f8000003f800000 q7=1007 q8=1008; FEX suspend doorbell "
+                                "(brk #0xcafe), not a fault\n" ) );
     }
-    printf( "the fault line says q6-q8\n" );
+    printf( "the fault line says q6-q8, and FEX's suspend doorbell\n" );
     return 0;
 }
 '''

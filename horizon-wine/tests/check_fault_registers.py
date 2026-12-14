@@ -104,6 +104,7 @@ static int horizon_page_history( uintptr_t addr, char *line, size_t size ) { ret
 PART
 
 static TEB tebs[0x200];
+static u32 fault_esr = 0x92000006;   /* a data abort, a read */
 static void fault( unsigned int tid, unsigned long long far, unsigned long long sp, unsigned long long pc,
                    unsigned long long rax )
 {
@@ -118,7 +119,7 @@ static void fault( unsigned int tid, unsigned long long far, unsigned long long 
     ctx.pc.x = pc;
     ctx.lr.x = pc + 4;
     ctx.fp.x = 0xc4dff050;
-    ctx.esr = 0x92000006;
+    ctx.esr = fault_esr;
     tebs[tid].ClientId.UniqueThread = (void *)(uintptr_t)tid;
     horizon_trace_fault_registers( &ctx, &tebs[tid] );
 }
@@ -235,8 +236,23 @@ int main( void )
     say( "the last faults this thread was handed: 0 of 0 kept" );
     assert( count( "[EXC]" ) == 1 );
 
+    /* Elderfield: FEX's suspend doorbell, brk #0xcafe in its code arena
+     * (reserved, not committed to the mappings), said as what it is -- not a
+     * write of its FAR, not a probe; another brk is said as before. */
+    fault_esr = 0xf200cafe;
+    fault( 0xc0, 0x7e00005404, 0x7fc0000000, 0x7e00005404, 0 );
+    fault_esr = 0xf2000001;
+    fault( 0xc0, 0x7e00006408, 0x7fc0000000, 0x7e00006408, 0 );
+    fault_esr = 0x92000006;
+    begin();
+    horizon_report_unhandled_fault( 0xc0, 0xc000001d );
+    say( ": FEX suspend doorbell (brk #0xcafe), not a fault: pc=0x7e00005404 esr=0xf200cafe\n" );
+    say_not( "writing 0x7e00005404" );
+    say( ": reading 0x7e00006408 pc=0x7e00006408 esr=0xf2000001; a probe\n" );
+
     puts( "fault registers: probes kept and not written, the fault after them written, the unhandled one written "
-          "at the end with its thread's last faults, a clean end silent, the ring's own passed" );
+          "at the end with its thread's last faults, a clean end silent, the ring's own passed, FEX's doorbell "
+          "said as such" );
     return 0;
 }
 '''
@@ -247,6 +263,9 @@ def build_source(text):
 
 
 mutants = [
+    ('the doorbell said as a write', '        if (horizon_fault_is_doorbell( fault.esr ))\n', '        if (0)\n'),
+    ('any brk taken for the doorbell', 'return (esr >> 26) == 0x3c && (esr & 0xffff) == 0xcafe;',
+     'return (esr >> 26) == 0x3c;'),
     ('probes take the dumps', 'fault.written = !horizon_fault_is_probe( &fault ) &&', 'fault.written = 1 &&'),
     ('a guard page is no probe',
      'return !strcmp( fault->state, "mapped" ) && fault->kernel_type != 0xff && !fault->kernel_perm;', 'return FALSE;'),
