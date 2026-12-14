@@ -16637,10 +16637,13 @@ static int horizon_server_handle_cancel_async( struct horizon_server_connection 
 }
 
 #ifdef __SWITCH__
+/* horizon_trace's file, at file scope so that giving memory up can tell when
+ * its own thread holds it (native_reclaim_refused). */
+static pthread_mutex_t horizon_trace_mutex = PTHREAD_MUTEX_INITIALIZER;
+
 void horizon_trace( const char *fmt, ... )
 {
     extern int wine_nx_runtime_verbose __attribute__((weak));
-    static pthread_mutex_t lock = PTHREAD_MUTEX_INITIALIZER;
     __builtin_va_list args;
     FILE *f;
 
@@ -16673,7 +16676,7 @@ void horizon_trace( const char *fmt, ... )
     }
     /* Each verbose line reopens the separate trace file on the SD card. */
     if (!&wine_nx_runtime_verbose || !wine_nx_runtime_verbose) return;
-    pthread_mutex_lock( &lock );
+    pthread_mutex_lock( &horizon_trace_mutex );
     if ((f = fopen( "sdmc:/switch/wine/logs/horizon-trace.log", "a" )))
     {
         __builtin_va_start( args, fmt );
@@ -16682,7 +16685,7 @@ void horizon_trace( const char *fmt, ... )
         fputc( '\n', f );
         fclose( f );
     }
-    pthread_mutex_unlock( &lock );
+    pthread_mutex_unlock( &horizon_trace_mutex );
 }
 
 /* Address arbitration (4.0.0+) is Horizon's futex: WaitIfEqual compares and
@@ -21623,7 +21626,9 @@ static void write_fd_at( int fd, const void *buffer, size_t size, off_t offset )
  *   virtual_mutex (virtual.c) -> mapping_mutex -> virtmemLock (libnx)
  *                                mapping_mutex -> file_pages_mutex
  *                                mapping_mutex -> the heap's lock (newlib)
+ *                                  virtmemLock -> file_pages_mutex, the heap's lock
  *
+ * The heap's lock is the last of all: nothing waits for another lock under it.
  * - Under virtmemLock nothing waits for mapping_mutex. libnx's threadCreate
  *   maps every new stack with svcMapMemory holding virtmemLock, and that
  *   call's wrapper (file_pages_native.c) reaches cmem_mark and
@@ -21632,9 +21637,14 @@ static void write_fd_at( int fd, const void *buffer, size_t size, off_t offset )
  *   count virtmemLock (wine_nx_virtmem_held), and everything they reach takes
  *   mapping_mutex through mapping_lock_from_wrapper: a mark it cannot have
  *   waits in a ring (page_out_defer_mark) applied before any probe.
- * - The heap's lock reaches mapping_mutex only with trylock
- *   (horizon_file_pages_native_reclaim): its holder may be one an allocation
- *   under mapping_mutex is waiting for.
+ * - An allocation the heap refused gives memory up
+ *   (horizon_file_pages_native_reclaim) with the heap's lock let go, takes
+ *   mapping_mutex only with trylock, and not at all on a thread that holds
+ *   virtmemLock, file_pages_mutex or horizon_trace's lock
+ *   (native_reclaim_refused): the reclaim takes virtmemLock. An earlier build hung RE2 so
+ *   with the heap's lock held (wine_nx_native_memalign): the reclaim waited
+ *   for virtmemLock, its holder for the heap, and every thread that
+ *   allocated after them for the heap too.
  * - file_pages_mutex is never held while virtmemLock or mapping_mutex is
  *   taken, and its holders do not take virtmemLock.
  * - The exception handler takes mapping_mutex: nothing holding it touches
@@ -21664,6 +21674,7 @@ static struct
 {
     unsigned long long note_bytes, note_ticks, reclaim_ticks, max_reclaim_ticks, refault_ticks, max_refault_ticks;
     unsigned long long pressure, native_calls, native_busy, no_path, writable, stack, open_failed, remap_failed;
+    unsigned long long native_refused;  /* allocations whose thread held a lock the reclaim takes */
     unsigned long long block;    /* pieces of a block that goes only whole, not taken */
     unsigned long long adopted;  /* blocks the pool took in to give them up in part */
     unsigned long long trimmed, last_empty_tick, last_exact_tick, restore_failed;
@@ -23736,10 +23747,34 @@ static void file_pages_pressure_locked( size_t size )
     file_pages_reclaim_locked( min( target - available, FILE_PAGES_BATCH ), FALSE );
 }
 
+/* Whether this thread holds m: libnx's Mutex word is its holder's handle,
+ * with WATCH_MUTEX_WAITERS (0x40000000) set once another waits. */
+static BOOL mutex_held_here( pthread_mutex_t *m )
+{
+    unsigned int word = __atomic_load_n( &m->normal, __ATOMIC_RELAXED ) & ~0x40000000u;
+
+    return word && word == threadGetCurHandle();
+}
+
+/* An allocation may give memory up only on a thread that holds no lock the
+ * reclaim waits for, or that a holder of one of those waits for. The reclaim
+ * holds mapping_mutex and takes virtmemLock (a restored chunk's backing goes,
+ * free_backing) and horizon_trace's lock. virtmemLock does not nest, and its
+ * holders -- threadCreate, code mapped -- go through the svcMapMemory wrapper
+ * to file_pages_mutex (horizon_file_pages_exclude). A thread in any of them
+ * that ran short of heap waited for itself or for a thread waiting for it. */
+static BOOL native_reclaim_refused(void)
+{
+    return wine_nx_virtmem_depth || mutex_held_here( &file_pages_mutex ) ||
+           mutex_held_here( &horizon_trace_mutex );
+}
+
 /* The heap of the runtime itself refused an allocation (native_heap.c), before
  * the 192 MB reserve goes: give pages up and hand the arenas they empty back.
- * Only if mapping_mutex is free -- the thread may hold the heap's lock, which
- * the holder of mapping_mutex may be waiting for. Returns what the heap got. */
+ * Called with the heap's lock let go. Only if mapping_mutex is free -- a
+ * fault or a commit may hold it, its thread waiting for this one -- and the
+ * thread holds no lock the reclaim takes (native_reclaim_refused). Returns
+ * what the heap got. */
 size_t horizon_file_pages_native_reclaim( size_t size )
 {
     size_t trimmed;
@@ -23747,6 +23782,11 @@ size_t horizon_file_pages_native_reclaim( size_t size )
 
     if (!pages && !cmem_active()) return 0;
     __atomic_add_fetch( &file_pages_profile.native_calls, 1, __ATOMIC_RELAXED );
+    if (native_reclaim_refused())
+    {
+        __atomic_add_fetch( &file_pages_profile.native_refused, 1, __ATOMIC_RELAXED );
+        return 0;
+    }
     if (pthread_mutex_trylock( &mapping_mutex ))
     {
         __atomic_add_fetch( &file_pages_profile.native_busy, 1, __ATOMIC_RELAXED );
@@ -24240,7 +24280,7 @@ int horizon_file_pages_report( char *line, size_t size )
               "dirty_mb=%llu zero_mb=%llu sampled_mb=%llu dropped_mb=%llu freed_mb=%llu refaults=%llu "
               "refault_mb=%llu refault_ms=%llu max_refault_ms=%llu hash_mb=%llu hash_ms=%llu hash_all_mb=%llu "
               "reclaim_calls=%llu reclaim_ms=%llu max_reclaim_ms=%llu pressure=%llu native=%llu native_busy=%llu "
-              "trim_mb=%llu busy=%llu raced=%llu mismatch=%llu thrash=%llu refused=%llu evicted=%llu "
+              "native_refused=%llu trim_mb=%llu busy=%llu raced=%llu mismatch=%llu thrash=%llu refused=%llu evicted=%llu "
               "no_path=%llu writable=%llu stack=%llu block=%llu adopted=%llu open_failed=%llu "
               "restore_failed=%llu verify_failed=%llu",
               sources, open, recorded >> 20, extents, clean >> 20, dirty >> 20, zero >> 20,
@@ -24254,6 +24294,7 @@ int horizon_file_pages_report( char *line, size_t size )
               __atomic_load_n( &file_pages_profile.pressure, __ATOMIC_RELAXED ),
               __atomic_load_n( &file_pages_profile.native_calls, __ATOMIC_RELAXED ),
               __atomic_load_n( &file_pages_profile.native_busy, __ATOMIC_RELAXED ),
+              __atomic_load_n( &file_pages_profile.native_refused, __ATOMIC_RELAXED ),
               __atomic_load_n( &file_pages_profile.trimmed, __ATOMIC_RELAXED ) >> 20,
               st.busy, st.raced, st.mismatch, st.thrash, st.refused, st.evicted,
               __atomic_load_n( &file_pages_profile.no_path, __ATOMIC_RELAXED ),

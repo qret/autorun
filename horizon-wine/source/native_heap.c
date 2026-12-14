@@ -39,8 +39,10 @@ static size_t spill_size( unsigned int slab );
 /* File pages (dlls/ntdll/unix/horizon.c): memory a game read from its files
  * and left as it was, given up -- the arenas that empties handed back to this
  * heap -- before the reserve goes; then memory it left untouched, compressed
- * into the segment held ahead for it. Only when mapping_mutex is free: the
- * caller may hold this heap's lock, which its holder may be waiting for. */
+ * into the segment held ahead for it. Only when mapping_mutex is free, and
+ * never with this heap's lock held (wine_nx_native_memalign): the reclaim
+ * takes virtmemLock, whose holders allocate. horizon.c refuses it as well
+ * on a thread that holds a lock the reclaim may wait for. */
 extern size_t horizon_file_pages_native_reclaim( size_t size ) __attribute__((weak));
 static int file_pages_give( size_t size )
 {
@@ -412,7 +414,26 @@ retry:
     init_heap();
     floor = (uintptr_t)__real__sbrk_r( reent, 0 );
     result = heap.blocks ? backing_alloc( &heap, floor, alignment, size ) : NULL;
-    if (!result && heap.blocks && file_pages_give( size )) result = backing_alloc( &heap, floor, alignment, size );
+    /* File pages are given up with this heap's lock let go. Giving them up
+     * holds mapping_mutex and takes libnx's virtmemLock (a restored chunk's
+     * backing goes, free_backing); a thread made, or code mapped, holds
+     * virtmemLock and allocates its records from this heap. With the lock
+     * kept here the two waited for each other, and every thread that
+     * allocated after them, the log flusher too (RE2). Once
+     * this lock is no one's while they wait, the heap takes no other lock. */
+    if (!result && heap.blocks && !allocation_depth)
+    {
+        int given;
+
+        __malloc_unlock( reent );
+        given = file_pages_give( size );
+        __malloc_lock( reent );
+        if (given)
+        {
+            floor = (uintptr_t)__real__sbrk_r( reent, 0 );
+            result = backing_alloc( &heap, floor, alignment, size );
+        }
+    }
     if (!result && heap.blocks && ballast_give_locked( size )) result = backing_alloc( &heap, floor, alignment, size );
     if (result)
         __atomic_store_n( &backing_start, heap.base + (size_t)heap.bottom * BACKING_UNIT, __ATOMIC_RELEASE );

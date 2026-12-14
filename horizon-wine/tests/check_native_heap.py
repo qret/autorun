@@ -16,6 +16,7 @@ fixture = r'''
 #include <stdlib.h>
 #include <string.h>
 #include <pthread.h>
+#include <unistd.h>
 #include "heap_snapshot.h"
 struct _reent { int _errno; };
 static _Thread_local struct _reent reent;
@@ -70,6 +71,57 @@ struct mallinfo __real__mallinfo_r(struct _reent *r)
     return (struct mallinfo){.arena = heap_break - (uintptr_t)fake_heap_start, .fordblks = small_free};
 }
 /* IMPLEMENTATION */
+/* horizon.c's reclaim, as far as its locks go: it waits for
+ * libnx's virtmemLock, as when a restored chunk's backing goes
+ * (free_backing). Off but for reclaim_lock_order. */
+static pthread_mutex_t virtmem = PTHREAD_MUTEX_INITIALIZER;
+static pthread_mutex_t steps = PTHREAD_MUTEX_INITIALIZER;
+static pthread_cond_t step = PTHREAD_COND_INITIALIZER;
+static int reclaim_model, reclaim_in, virtmem_had;
+static void step_wait(int *flag)
+{ assert(!pthread_mutex_lock(&steps)); while (!*flag) pthread_cond_wait(&step, &steps); pthread_mutex_unlock(&steps); }
+static void step_set(int *flag)
+{ assert(!pthread_mutex_lock(&steps)); *flag = 1; pthread_cond_broadcast(&step); pthread_mutex_unlock(&steps); }
+size_t horizon_file_pages_native_reclaim(size_t size)
+{
+    (void)size;
+    if (!reclaim_model) return 0;
+    step_set(&reclaim_in);
+    step_wait(&virtmem_had);
+    assert(!pthread_mutex_lock(&virtmem));
+    pthread_mutex_unlock(&virtmem);
+    return 0;
+}
+/* libnx's threadCreate: virtmemLock, then its records from the heap. */
+static void *thread_create(void *argument)
+{
+    (void)argument;
+    assert(!pthread_mutex_lock(&virtmem));
+    step_set(&virtmem_had);
+    step_wait(&reclaim_in);
+    __malloc_lock(_REENT);
+    __malloc_unlock(_REENT);
+    pthread_mutex_unlock(&virtmem);
+    return NULL;
+}
+/* An aligned block refused, its reclaim waiting for virtmemLock while a
+ * thread made holds that and wants the heap: no deadlock, the heap's lock
+ * let go meanwhile (an earlier build hung RE2 so). */
+static void reclaim_lock_order(void)
+{
+    pthread_t thread;
+
+    reclaim_model = 1;
+    alarm(20);
+    assert(!pthread_create(&thread, NULL, thread_create, NULL));
+    wine_nx_native_ballast_keep(1);
+    assert(!__wrap__memalign_r(_REENT, 65536, 2 * sizeof(area)) && !locks);
+    wine_nx_native_ballast_keep(0);
+    assert(!pthread_join(thread, NULL));
+    alarm(0);
+    reclaim_model = 0;
+    puts("native heap: a reclaim waiting for virtmemLock does not hold the heap");
+}
 static void check_available(void)
 {
     struct wine_nx_native_heap_stats stats;
@@ -465,6 +517,7 @@ int main(void)
 #ifdef WINE_NX_SHADER_ALLOC_CACHE
     shader_alloc_cache_tests();
 #endif
+    reclaim_lock_order();
     pthread_mutex_destroy(&mutex);
     puts("native heap: concurrent allocation, resize, free, break and scan-free budget tests passed");
 }
@@ -522,7 +575,30 @@ mutants = {
         'size < usable ? size : usable );\n                __wrap__free_r( reent, pointer );\n            }\n            return result;',
         'size < usable ? size : usable );\n            }\n            return result;'),
     'aligned storage refusal said as newlib\'s': ('        note_refusal( size, 1 );', '        note_refusal( size, 0 );'),
+    # the aligned storage gave file pages up holding the heap
+    'reclaim under the heap\'s lock': ('        __malloc_unlock( reent );\n        given = file_pages_give( size );\n'
+                                       '        __malloc_lock( reent );\n',
+                                       '        given = file_pages_give( size );\n'),
 }
+
+
+def give_under_lock(text):
+    """The first call of file_pages_give made with the heap's lock held, by
+    the order of lock and unlock in each function, or None."""
+    depth = 0
+    for number, line in enumerate(text.split('\n'), 1):
+        if line.startswith('}'):
+            depth = 0
+        depth += line.count('__malloc_lock(') - line.count('__malloc_unlock(')
+        if 'file_pages_give(' in line and not line.startswith('static int file_pages_give(') and depth:
+            return number
+    return None
+
+
+assert give_under_lock(source) is None, f'file pages given up under the heap\'s lock, line {give_under_lock(source)}'
+held = mutants['reclaim under the heap\'s lock']
+assert give_under_lock(source.replace(*held)) is not None, 'static mutant survived: reclaim under the heap\'s lock'
+print('native heap: file pages are never given up under the heap\'s lock (static)')
 for name, (old, new) in mutants.items():
     assert source.count(old) == 1, name
     assert run('mutant', source.replace(old, new)) != 0, f'mutant survived: {name}'
