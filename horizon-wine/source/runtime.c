@@ -1449,6 +1449,11 @@ int wine_nx_display_devices = 1;
  * older card's no-swkbd-auto.txt is moved into it), leaving
  * programs to open it themselves through NtUserShowSoftwareKeyboard. */
 int wine_nx_swkbd_auto_enabled = 1;
+
+/* dlls/win32u/window.c, nx_show_sends_message: the main window maximized for
+ * the screen gets the WM_SHOWWINDOW of the show it asked (Carafe 0208);
+ * show-message-on-maximize: false in config/settings.json sends none, as before. */
+int wine_nx_maximized_show_message = 1;
 struct input_profile wine_nx_input_profile;
 uint64_t wine_nx_input_swallowed;
 
@@ -8236,6 +8241,10 @@ int main( int argc, char **argv )
                   wine_nx_object_id_from_path ? "has an object id made from its path, CopyFile over another file works"
                                               : "has the object id of every other, as before" );
     }
+    wine_nx_maximized_show_message = wine_nx_config_bool( &runtime_config, "show-message-on-maximize", 1 );
+    log_line( "[INIT] the main window maximized for the screen %s (show-message-on-maximize)",
+              wine_nx_maximized_show_message ? "gets WM_SHOWWINDOW, as for the show it asked"
+                                             : "gets no WM_SHOWWINDOW, as before" );
     if (&wine_nx_dir_names_wine)
     {
         wine_nx_dir_names_wine = wine_nx_config_bool( &runtime_config, "dir-names-wine", 1 );

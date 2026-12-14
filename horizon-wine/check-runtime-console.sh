@@ -79,6 +79,8 @@ job 'TMPDIR="$build" python3 "$root/horizon-wine/tests/check_screen_map.py"'
 job 'TMPDIR="$build" python3 "$root/horizon-wine/tests/check_async_key_poll.py"'
 job 'TMPDIR="$build" python3 "$root/horizon-wine/tests/check_display_modes_720p.py"'
 job 'TMPDIR="$build" python3 "$root/horizon-wine/tests/check_startup_show.py"'
+# WM_SHOWWINDOW for the main window maximized for the screen (Carafe 0208), with mutants.
+job 'TMPDIR="$build" python3 "$root/horizon-wine/tests/check_show_message.py"'
 job 'python3 "$root/horizon-wine/tests/check_gpu_cache.py"'
 job 'python3 "$root/horizon-wine/tests/check_forwarder_restart.py"'
 job 'TMPDIR="$build" python3 "$root/horizon-wine/tests/check_generals.py"'
