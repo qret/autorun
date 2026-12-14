@@ -2650,6 +2650,7 @@ static void runtime_report_memory( struct mallinfo *heap_out, unsigned long long
          * Mesa was refused 16 KB with 345 MB of them. */
         size_t fex_mapped = 0, reserve_request = 0, small_free = 0, small_gap = 0, refused_last = 0;
         unsigned int fex_arenas = 0, stack_threads = 0, reserve_kept = 0, spill_slabs = 0, heap_refusals;
+        unsigned int aligned_small_tried, aligned_small_taken;
         unsigned long long fex_code = 0, box64_code = 0, stacks, counted, spill_allocs = 0, pool_free;
 
         __atomic_store_n( &runtime_memuse_free_mb, (unsigned int)(heap_free >> 20), __ATOMIC_RELAXED );
@@ -2676,11 +2677,13 @@ static void runtime_report_memory( struct mallinfo *heap_out, unsigned long long
          * free -- and how often the heap refused an allocation. */
         pool_free = horizon_memory_pool_free_bytes ? horizon_memory_pool_free_bytes() : 0;
         heap_refusals = wine_nx_native_heap_refusals( &refused_last );
+        wine_nx_native_aligned_small_stats( &aligned_small_tried, &aligned_small_taken );
         log_line( "[MEMUSE] used_mb=%llu program_mb=%llu vulkan_mb=%llu sdcache_mb=%llu rest_mb=%llu free_mb=%llu "
                   "largest_free_mb=%zu reserve=%s reserve_given=%u reserve_taken=%u "
                   "fex_code_mb=%llu fex_mapped_mb=%llu fex_arenas=%u box64_code_mb=%llu stacks_mb=%llu "
                   "stack_threads=%u other_mb=%llu reserve_last_kb=%llu reserve_kept=%u spill_slabs=%u spill_allocs=%llu "
                   "small_free_kb=%llu small_gap_kb=%llu pool_free_mb=%llu heap_refusals=%u "
+                  "aligned_in_small=%u/%u "
                   "(rest: FEX and Box64 code, stacks, other: GPU driver, Wine, modules; reserve: 192 MB given "
                   "back when an allocation fails, for FEX code only at 16 MB)", used >> 20, program >> 20, vulkan >> 20,
                   cache >> 20, rest >> 20, heap_free >> 20,
@@ -2689,7 +2692,7 @@ static void runtime_report_memory( struct mallinfo *heap_out, unsigned long long
                   box64_code >> 20, stacks >> 20, stack_threads, rest > counted ? (rest - counted) >> 20 : 0,
                   (unsigned long long)reserve_request >> 10, reserve_kept, spill_slabs, spill_allocs,
                   (unsigned long long)small_free >> 10, (unsigned long long)small_gap >> 10, pool_free >> 20,
-                  heap_refusals );
+                  heap_refusals, aligned_small_taken, aligned_small_tried );
         /* Then the program's memory by what holds it (horizon.c), with all of
          * its Vulkan memory and how much of that is in program_mb already. */
         {
@@ -7925,6 +7928,12 @@ int main( int argc, char **argv )
                   wine_nx_affinity_all_cores_free ? "stays the core placement's"
                                                   : "is pinned there at core 0, as before" );
     }
+    /* native_heap.c: newlib's free room for an aligned block the aligned
+     * storage has none for, before the reserve. */
+    wine_nx_native_aligned_small = wine_nx_config_bool( &runtime_config, "heap-aligned-in-small", 1 );
+    log_line( "[INIT] an aligned block with no room among the aligned blocks %s (heap-aligned-in-small)",
+              wine_nx_native_aligned_small ? "is tried in newlib's free room before the reserve goes"
+                                           : "goes to the reserve, newlib's free room not tried, as before" );
     if (&wine_nx_file_object_names)
     {
         wine_nx_file_object_names = wine_nx_config_bool( &runtime_config, "file-object-names", 1 );

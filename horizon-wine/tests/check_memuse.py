@@ -110,6 +110,8 @@ void wine_nx_native_small_room( size_t *small_free, size_t *gap ) { *small_free 
 __attribute__((weak)) unsigned long long horizon_memory_pool_free_bytes(void) { return 555ull << 20; }
 static unsigned int refusals = 16;
 unsigned int wine_nx_native_heap_refusals( size_t *last ) { *last = 9ull << 20; return refusals; }
+/* Aligned blocks tried in newlib's free room, and taken there. */
+void wine_nx_native_aligned_small_stats( unsigned int *tried, unsigned int *taken ) { *tried = 5; *taken = 3; }
 uint64_t wine_nx_box64_arena_bytes = 16ull << 20;
 /* [FILEPAGE], written after [MEMUSE], is check_file_pages.py's. */
 static int horizon_file_pages_report( char *text, size_t size ) { (void)text; (void)size; return 0; }
@@ -135,7 +137,7 @@ int main(void)
                           "largest_free_mb=0 reserve=free reserve_given=0 reserve_taken=0 fex_code_mb=" ) == line );
     assert( strstr( line, " reserve_taken=0 fex_code_mb=112 fex_mapped_mb=40 fex_arenas=3 box64_code_mb=16 "
                           "stacks_mb=50 stack_threads=50 other_mb=758 reserve_last_kb=4608 reserve_kept=2 spill_slabs=12 spill_allocs=4779 "
-                          "small_free_kb=300 small_gap_kb=3072 pool_free_mb=555 heap_refusals=16 (" ) );
+                          "small_free_kb=300 small_gap_kb=3072 pool_free_mb=555 heap_refusals=16 aligned_in_small=3/5 (" ) );
     assert( strstr( line, "reserve: 192 MB given back when an allocation fails" ) );
     runtime_reserve.held = 192ull << 20;
     runtime_reserve.largest = 300ull << 20;
@@ -151,7 +153,7 @@ int main(void)
     assert( strstr( line, " stacks_mb=900 " ) && strstr( line, " other_mb=0 " ) );
     refusals = 17;
     report();
-    assert( strstr( line, " heap_refusals=17 (" ) );
+    assert( strstr( line, " heap_refusals=17 aligned_in_small=3/5 (" ) );
     puts( line );
     return 0;
 }

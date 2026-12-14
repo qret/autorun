@@ -381,6 +381,21 @@ void *__wrap__sbrk_r( struct _reent *reent, ptrdiff_t increment )
     return result;
 }
 
+/* An aligned block the aligned storage has no room for is tried in newlib's
+ * free room before the reserve goes (wine_nx_native_memalign), unless the
+ * runtime turns it off (heap-aligned-in-small=0 in its configuration). How
+ * often it was tried and how often newlib had the room, for [MEMUSE]. */
+int wine_nx_native_aligned_small = 1;
+static unsigned int aligned_small_tried, aligned_small_taken;
+
+void wine_nx_native_aligned_small_stats( unsigned int *tried, unsigned int *taken )
+{
+    __malloc_lock( _REENT );
+    *tried = aligned_small_tried;
+    *taken = aligned_small_taken;
+    __malloc_unlock( _REENT );
+}
+
 void *wine_nx_native_memalign( struct _reent *reent, size_t alignment, size_t size )
 {
     void *result;
@@ -431,6 +446,27 @@ retry:
          * reclaim gave, before the reserve goes. */
         floor = (uintptr_t)__real__sbrk_r( reent, 0 );
         result = backing_alloc( &heap, floor, alignment, size );
+    }
+    /* Then newlib's free room, before the reserve goes: the aligned blocks
+     * cannot use it, and it can be most of what is free. RE2 on VKD3D
+     * had its GPU driver refused 5 MB with 148 MB free, 133 MB of
+     * it newlib's. A block from there is newlib's to free
+     * (owns_pointer) and counted as its. */
+    if (!result && heap.blocks && !allocation_depth && wine_nx_native_aligned_small)
+    {
+        aligned_small_tried++;
+        allocation_depth++;
+        result = __real__memalign_r( reent, alignment, size );
+        allocation_depth--;
+        if (result)
+        {
+            aligned_small_taken++;
+            __atomic_fetch_add( &small_used, small_allocation_size( reent, result ), __ATOMIC_RELAXED );
+            __malloc_unlock( reent );
+            return result;
+        }
+        /* newlib may have moved its break before it gave up. */
+        floor = (uintptr_t)__real__sbrk_r( reent, 0 );
     }
     if (!result && heap.blocks && ballast_give_locked( size )) result = backing_alloc( &heap, floor, alignment, size );
     if (result)

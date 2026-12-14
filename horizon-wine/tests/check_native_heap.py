@@ -263,6 +263,10 @@ int main(void)
     assert(!pthread_mutexattr_settype(&attributes, PTHREAD_MUTEX_RECURSIVE));
     assert(!pthread_mutex_init(&mutex, &attributes));
     assert(!pthread_mutexattr_destroy(&attributes));
+    /* newlib's room for an aligned block is off in the tests written before
+     * it, whose newlib here is the host's and never runs out; its own test
+     * turns it on. */
+    wine_nx_native_aligned_small = 0;
     for (unsigned int i = 0; i < 128; i++)
         __malloc_av_[2 * i + 2] = __malloc_av_[2 * i + 3] =
             (struct horizon_heap_chunk *)((char *)&__malloc_av_[2 * i + 2] - 2 * sizeof(size_t));
@@ -514,6 +518,47 @@ int main(void)
         __wrap__free_r(_REENT, p);
         assert(!small_used && ballast && !locks);
     }
+    {
+        /* An aligned block the aligned storage has no room for comes from
+         * newlib's free room before the reserve goes (RE2 on VKD3D:
+         * 5 MB refused with 133 MB of newlib's free); it is
+         * newlib's to free and counted as its. With newlib out of room the
+         * reserve goes as before; off, newlib is not asked. */
+        unsigned int tried, taken;
+        unsigned char *p;
+
+        assert(ballast && !small_used);
+        wine_nx_native_aligned_small = 1;
+        p = __wrap__memalign_r(_REENT, 65536, 2 * sizeof(area));
+        assert(p && !owns_pointer(p) && !((uintptr_t)p % 65536) && ballast && !locks);
+        assert(small_used >= 2 * sizeof(area));
+        p[0] = 1;
+        p[2 * sizeof(area) - 1] = 2;
+        wine_nx_native_aligned_small_stats(&tried, &taken);
+        assert(tried == 1 && taken == 1);
+        __wrap__free_r(_REENT, p);
+        assert(!small_used);
+        /* newlib refuses too: the reserve, kept here, then NULL. */
+        wine_nx_native_ballast_keep(1);
+        fail_allocations = 1;
+        assert(!__wrap__memalign_r(_REENT, 65536, 2 * sizeof(area)) && !fail_allocations);
+        wine_nx_native_aligned_small_stats(&tried, &taken);
+        assert(tried == 2 && taken == 1 && wine_nx_native_heap_refused_aligned());
+        /* A block the aligned storage has room for is its own, newlib not asked. */
+        p = __wrap__memalign_r(_REENT, 65536, 65536);
+        assert(p && owns_pointer(p));
+        __wrap__free_r(_REENT, p);
+        wine_nx_native_aligned_small_stats(&tried, &taken);
+        assert(tried == 2);
+        /* Off: newlib not asked. */
+        wine_nx_native_aligned_small = 0;
+        assert(!__wrap__memalign_r(_REENT, 65536, 2 * sizeof(area)));
+        wine_nx_native_aligned_small_stats(&tried, &taken);
+        assert(tried == 2 && taken == 1);
+        wine_nx_native_ballast_keep(0);
+        assert(ballast && !small_used && !locks);
+        puts("native heap: an aligned block with no room among the aligned blocks comes from newlib's free room");
+    }
 #ifdef WINE_NX_SHADER_ALLOC_CACHE
     shader_alloc_cache_tests();
 #endif
@@ -574,6 +619,15 @@ mutants = {
     'realloc keeps the old block': (
         'size < usable ? size : usable );\n                __wrap__free_r( reent, pointer );\n            }\n            return result;',
         'size < usable ? size : usable );\n            }\n            return result;'),
+    # newlib's free room for an aligned block, before the reserve.
+    'newlib never asked for an aligned block': ('        result = __real__memalign_r( reent, alignment, size );\n        allocation_depth--;\n        if (result)\n        {\n            aligned_small_taken++;',
+                                                '        result = NULL;\n        allocation_depth--;\n        if (result)\n        {\n            aligned_small_taken++;'),
+    'an aligned block from newlib not counted': ('            __atomic_fetch_add( &small_used, small_allocation_size( reent, result ), __ATOMIC_RELAXED );\n            __malloc_unlock( reent );\n            return result;',
+                                                 '            __malloc_unlock( reent );\n            return result;'),
+    'the switch not read': ('!allocation_depth && wine_nx_native_aligned_small)', '!allocation_depth)'),
+    'the lock kept on success': ('            aligned_small_taken++;\n            __atomic_fetch_add( &small_used, small_allocation_size( reent, result ), __ATOMIC_RELAXED );\n            __malloc_unlock( reent );\n',
+                                 '            aligned_small_taken++;\n            __atomic_fetch_add( &small_used, small_allocation_size( reent, result ), __ATOMIC_RELAXED );\n'),
+    'tries not counted': ('        aligned_small_tried++;\n', ''),
     'aligned storage refusal said as newlib\'s': ('        note_refusal( size, 1 );', '        note_refusal( size, 0 );'),
     # the aligned storage gave file pages up holding the heap
     'reclaim under the heap\'s lock': ('        __malloc_unlock( reent );\n        file_pages_give( size );\n'
