@@ -61,6 +61,8 @@ job '"${CC:-clang}" $flags "$root/horizon-wine/tests/horizon_cdrom.c" -o "$build
 job 'python3 "$root/horizon-wine/tests/check_cdrom.py"'
 # A file's NT name from its unix name, under kernelbase's GetFinalPathNameByHandleW (PUKEY's USNA), with mutants.
 job 'TMPDIR="$build" python3 "$root/horizon-wine/tests/check_file_object_name.py"'
+# opengl32: a sync of 0 goes to the driver as 0, glDeleteSync(0) is ignored (Wolfenstein TNO), with mutants.
+job 'TMPDIR="$build" python3 "$root/horizon-wine/tests/check_gl_sync_null.py"'
 job 'python3 "$root/horizon-wine/tests/check_list_touch.py"'
 job 'TMPDIR="$build" python3 "$root/horizon-wine/tests/check_sdl_hints.py"'
 job 'TMPDIR="$build" python3 "$root/horizon-wine/tests/check_early_log.py"'

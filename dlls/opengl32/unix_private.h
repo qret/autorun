@@ -58,9 +58,11 @@ static inline const struct opengl_funcs *get_context_funcs( HGLRC client_context
     return client_context ? (struct opengl_funcs *)(UINT_PTR)client->unix_funcs : NULL;
 }
 
+/* get_sync_from_handle lets 0 through: glIsSync(0) is GL_FALSE, and the
+ * others give GL_INVALID_VALUE, for the driver to say. */
 static inline GLsync get_unix_sync( GLsync sync )
 {
-    return (GLsync)(UINT_PTR)sync->unix_handle;
+    return sync ? (GLsync)(UINT_PTR)sync->unix_handle : NULL;
 }
 
 #ifdef _WIN64
