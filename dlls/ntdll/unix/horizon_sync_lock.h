@@ -187,6 +187,15 @@ static inline void nx_sync_lock_held( struct nx_sync_lock_stats *stats, unsigned
 
 /* For a report: the counts since *last, which then holds the counts now, and
  * the longest wait and hold since the last report, which start over. */
+/* The socket poller's questions to the bsd service asked outside the server's
+ * object lock (horizon.c, horizon_sock_poller_thread; [SYNC] lock
+ * sock_poll_ms=, sock_poll_max_us=): rounds with any, their time in all and
+ * the longest, in system ticks. Before, this time was a hold of the lock. */
+struct nx_sock_poll_stats
+{
+    unsigned long long rounds, ticks, max;
+};
+
 static inline void nx_sync_lock_since( struct nx_sync_lock_stats *stats, struct nx_sync_lock_stats *last,
                                        struct nx_sync_lock_stats *delta )
 {

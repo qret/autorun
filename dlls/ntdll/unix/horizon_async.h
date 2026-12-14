@@ -97,12 +97,46 @@ struct horizon_async
     unsigned int out_info;     /* the status block's Information: bytes received */
 };
 
+/* What the socket poller learnt about the next operation of one socket in one
+ * direction outside the server's lock: the bsd service's poll is a request to
+ * another process, and the poller held the lock 54-71 ms making them for DmC,
+ * with the audio pump and every other server request waiting (horizon.c,
+ * horizon_sock_poller_thread). Back under the lock only an operation still
+ * next and seen ready on the same descriptor is polled again; one seen idle
+ * waits for the next look, as it would have had it been polled a moment
+ * earlier. */
+struct horizon_async_probe
+{
+    unsigned int sock, id;     /* the socket, and the operation's id */
+    int direction, fd, events, ready;
+};
+
 struct horizon_async_list
 {
     struct horizon_async *head;
     unsigned int next_id;      /* ids the client sees, never 0 */
     int ready;                 /* how many are ready and not yet handed to a thread */
+    /* The poller's probes while it holds the lock, else none. */
+    const struct horizon_async_probe *probes;
+    unsigned int probe_count;
 };
+
+/* Whether this operation was probed on fd and seen idle: then it is left to
+ * the next look. */
+static inline int horizon_async_probed_idle( const struct horizon_async_list *list, const struct horizon_async *async,
+                                             int fd )
+{
+    unsigned int i;
+
+    for (i = 0; i < list->probe_count; i++)
+    {
+        const struct horizon_async_probe *probe = &list->probes[i];
+
+        if (probe->sock == async->sock && probe->direction == async->direction && probe->id == async->id)
+            return probe->fd == fd && !probe->ready;
+    }
+    return 0;
+}
 
 static inline unsigned int horizon_async_new_id( struct horizon_async_list *list )
 {

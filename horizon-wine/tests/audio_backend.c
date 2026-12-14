@@ -233,6 +233,17 @@ static void test_pcm_channels(void)
     }
 }
 
+/* A look of the pump, and the signal thread setting at once what it asked
+ * (nx_signal_loop runs no thread here: PsCreateSystemThread makes none). */
+static UINT64 pump_step(UINT64 now)
+{
+    UINT64 next = nx_timer_step(now);
+    pthread_mutex_lock(&audio_lock);
+    while (signal_pending) nx_signal_batch_locked();
+    pthread_mutex_unlock(&audio_lock);
+    return next;
+}
+
 /* The pump against a client that refills like SDL's WASAPI backend: woken by
  * its event, it writes one period when at most one period is left, after mixing
  * for min_us..max_us. Returns the gaps audout had (it ran out while the stream
@@ -271,7 +282,7 @@ static unsigned int model_gaps(unsigned int seconds, unsigned int min_us, unsign
         if (sim_now >= next_tick)
         {
             wake_seed = wake_seed * 1103515245 + 12345;
-            next_tick = nx_timer_step(sim_now) + (wake_seed >> 8) % 8 * 100000;
+            next_tick = pump_step(sim_now) + (wake_seed >> 8) % 8 * 100000;
         }
         if (!phase && sim_event) { sim_event = FALSE; phase = 1; act_at = sim_now + 300000; }
         if (phase == 1 && sim_now >= act_at)

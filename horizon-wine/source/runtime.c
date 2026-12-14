@@ -1266,6 +1266,17 @@ static const char *runtime_screen_fit_from = "default";
  * for events on every call, as Wine does, instead of at most every 8 ms on a
  * thread (win32u input.c, horizon-wine/source/async_key_poll.h). */
 static int runtime_async_key_poll;
+/* audio-signal-thread=0 in the game's settings: the audio pump sets the
+ * clients' events itself, waiting for the server's object lock while it does,
+ * as before (audio_unix.c, nx_signal; WINE_NX_AUDIO_SIGNAL_THREAD). On by default:
+ * DmC's sound broke up twice while the socket poller held that lock 54 and
+ * 71 ms. */
+static int runtime_audio_signal_thread = 1;
+/* sock-poll-unlocked=0 in the game's settings: the socket poller asks the
+ * bsd service about every socket under the server's object lock, as before
+ * (dlls/ntdll/unix/horizon.c, horizon_sock_poller_thread;
+ * WINE_NX_SOCK_POLL_UNLOCKED). On by default. */
+static int runtime_sock_poll_unlocked = 1;
 /* allow-1080p=1 in the game's settings, or allow-1080p.txt in its folder:
  * display modes wider than 1280 or larger than 1280x720 are listed to the game
  * (win32u sysparams.c, horizon-wine/source/display_modes.h). Off by default:
@@ -2520,7 +2531,7 @@ static void runtime_report_interpreter(void)
             log_line( "%s", pool_stats );
             if (wine_nx_audio_report)
             {
-                char audio_line[400];
+                char audio_line[512];
                 wine_nx_audio_report( audio_line, sizeof(audio_line) );
                 if (audio_line[0]) log_line( "%s", audio_line );
             }
@@ -8085,6 +8096,8 @@ int main( int argc, char **argv )
         runtime_screen_fit = 0;
         runtime_screen_fit_from = "default";
         runtime_async_key_poll = 1;
+        runtime_audio_signal_thread = 1;
+        runtime_sock_poll_unlocked = 1;
         runtime_allow_1080p = 0;
         runtime_allow_1080p_from = "default";
         runtime_first_run_low = 1;
@@ -8183,6 +8196,14 @@ int main( int argc, char **argv )
 
                 if (launcher_kv_get( &kv, "async-key-poll", poll, sizeof(poll) ))
                     runtime_async_key_poll = strcmp( poll, "0" ) && strcasecmp( poll, "off" );
+            }
+            {
+                char value[8];
+
+                if (launcher_kv_get( &kv, "audio-signal-thread", value, sizeof(value) ))
+                    runtime_audio_signal_thread = strcmp( value, "0" ) && strcasecmp( value, "off" );
+                if (launcher_kv_get( &kv, "sock-poll-unlocked", value, sizeof(value) ))
+                    runtime_sock_poll_unlocked = strcmp( value, "0" ) && strcasecmp( value, "off" );
             }
             {
                 char allow[8];
@@ -8552,6 +8573,15 @@ int main( int argc, char **argv )
     setenv( "WINE_NX_ASYNC_KEY_POLL", runtime_async_key_poll ? "1" : "0", 1 );
     log_line( "[NXINPUT] GetAsyncKeyState asks for events: %s",
               runtime_async_key_poll ? "every 8 ms a thread (async-key-poll=0: every call)" : "every call (async-key-poll=0)" );
+    /* Read by audio_unix.c (nx_signal_thread_wanted) and horizon.c
+     * (horizon_sock_poll_unlocked). */
+    setenv( "WINE_NX_AUDIO_SIGNAL_THREAD", runtime_audio_signal_thread ? "1" : "0", 1 );
+    setenv( "WINE_NX_SOCK_POLL_UNLOCKED", runtime_sock_poll_unlocked ? "1" : "0", 1 );
+    log_line( "[SERVERLOCK] audio events: %s; socket poller: %s",
+              runtime_audio_signal_thread ? "set by their own thread (audio-signal-thread=0: by the pump)"
+                                          : "set by the pump (audio-signal-thread=0)",
+              runtime_sock_poll_unlocked ? "asks the sockets outside the server's lock (sock-poll-unlocked=0: under it)"
+                                         : "asks the sockets under the server's lock (sock-poll-unlocked=0)" );
     /* Before Wine starts: the console's language, unless the game's settings
      * name a locale. */
     {
