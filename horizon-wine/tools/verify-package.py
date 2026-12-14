@@ -68,27 +68,26 @@ if own_fex.exists():
     assert not missing, f"{fex_arm64ec} lacks {sorted(missing)[:8]}"
     assert b"WINE_NX_FEX_WINDOW_SHIFT" not in own_fex.read_bytes(), f"{fex_arm64ec} is the alias window build"
     assert (stage / "licenses/FEX-MIT.txt").is_file(), "FEX's license is not beside its module"
-# Our builds of DXVK Sarek (tools/build-dxvk-sarek.sh) and of DXVK with our
-# patches (tools/build-dxvk.sh): only under versions of their own,
-# <release>-autorun, never as a release the launcher downloads or in the
-# folder's root; the same DLLs for both architectures, each of its own.
-# Sarek's folders are ours alone; DXVK's root is the DLL repository's bundled
-# release, so there only our versions must not be its too. Our patched DXVK
-# logs its version as v<release>-autorun (git describe of the patch commit)
-# and reads the options the patches add.
+# Our builds of DXVK with our patches (tools/build-dxvk.sh): only under
+# versions of their own, <release>-autorun, never as a release the launcher
+# downloads or in the folder's root; the same DLLs for both architectures,
+# each of its own. DXVK's root is the DLL repository's bundled release, so
+# there only our versions must not be its too. Our patched DXVK logs its
+# version as v<release>-autorun (git describe of the patch commit) and reads
+# the options the patches add. DXVK Sarek is not in the package:
+# our builds of it were its releases' DLLs, which the launcher downloads.
 # The fork's own Windows modules no DLL repository module stands behind
 # (build-fork-dlls.sh).
 FORK_ONLY_DLLS = {"syswow64/binkw32.dll", "system32/binkw64.dll"}
+SAREK_FOLDERS = ("drive_c/dxvk-sarek", "drive_c/dxvk-sarek64")
 OWN_DXVK = {
-    "sarek": dict(folders=(("drive_c/dxvk-sarek", 0x14c), ("drive_c/dxvk-sarek64", 0x8664)),
-                  license="DXVK-Sarek-zlib.txt", shared=False, patched=False, options=()),
     "dxvk": dict(folders=(("drive_c/dxvk", 0x14c), ("drive_c/dxvk64", 0x8664)),
                  license="DXVK-zlib.txt", shared=True, patched=True,
                  options=(b"d3d11.downscaleTextures\0", b"d3d11.downscaleLevels\0", b"dxvk.maxChunkSize\0")),
 }
 
 
-def check_own_dxvk(stage, dlls, kind="sarek"):
+def check_own_dxvk(stage, dlls, kind="dxvk"):
     own = OWN_DXVK[kind]
     staged = False
     for folder, machine in own["folders"]:
@@ -121,7 +120,12 @@ def check_own_dxvk(stage, dlls, kind="sarek"):
             assert (version / "release.ini").is_file(), f"{version} has no release.ini"
     if staged:
         assert (stage / "licenses" / own["license"]).is_file(), f"{own['license']}: the license is not in licenses/"
-check_own_dxvk(stage, dlls, "sarek")
+def check_no_sarek(stage):
+    for folder in SAREK_FOLDERS:
+        assert not (stage / folder).exists(), \
+            f"{folder}: DXVK Sarek is not in the package; the launcher downloads its releases"
+    assert not (stage / "licenses/DXVK-Sarek-zlib.txt").exists(), "Sarek's license without Sarek"
+check_no_sarek(stage)
 check_own_dxvk(stage, dlls, "dxvk")
 # The fork's own modules (dlls/ntdll/unix/horizon_fork_dlls.h): in fork-dlls/,
 # each listed with its size in fork-dlls.txt, and nothing there unlisted.

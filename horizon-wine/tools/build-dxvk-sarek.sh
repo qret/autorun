@@ -5,10 +5,12 @@
 # release-container`, the Steam Runtime sniper SDK with mingw-w64 GCC and their
 # .github/crossfiles/steamrt-*.txt), in the SDK image pinned by digest, so the
 # DLLs differ from the release's only by what a build cannot repeat.
-# The package ships them as versions of their own, <version>-autorun, in
-# drive_c/dxvk-sarek{,64}/versions (tools/package-autorun.py): the launcher
-# lists them beside the downloaded releases, which they never replace. This
-# build is the base our own changes to Sarek will go on.
+# The package once shipped them as versions of their own,
+# <version>-autorun, in drive_c/dxvk-sarek{,64}/versions; without a change of
+# ours they were the releases' DLLs, so build.sh no longer builds them and
+# tools/package-autorun.py no longer stages them (games that chose one get
+# the release, dxvk_own_build_stand_in). This build is the base our own
+# changes to Sarek would go on; run it by hand.
 #   sh horizon-wine/tools/build-dxvk-sarek.sh [OUT]
 # OUT (default horizon-wine/toolchains/build-dxvk-sarek) gets
 # <version>-autorun/{x32,x64}/*.dll, the license and build-info.txt; a version

@@ -94,10 +94,9 @@ if [ "$x86" = 1 ]; then
     sh "$hw/build-x86.sh"
 fi
 
-# Our builds of the DXVK Sarek releases, versions of their own beside the ones
-# the launcher downloads (tools/build-dxvk-sarek.sh); a built one is kept.
-step "Building DXVK Sarek"
-sh "$hw/tools/build-dxvk-sarek.sh"
+# DXVK Sarek is not built: our builds were its releases' DLLs, which the
+# launcher downloads, and left the package. The script stays for a
+# build with changes of ours: sh horizon-wine/tools/build-dxvk-sarek.sh.
 # DXVK with our patches, a version of its own a game's profile can pick
 # (tools/build-dxvk.sh); built again only when a patch changes.
 step "Building DXVK with our patches"

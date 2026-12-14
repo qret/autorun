@@ -1,10 +1,11 @@
 #!/usr/bin/env python3
-"""Our DXVK Sarek builds (tools/build-dxvk-sarek.sh) and our patched DXVK
-(tools/build-dxvk.sh) reach the card as versions of their own,
-<release>-autorun, beside the releases the launcher downloads, and
-verify-package.py refuses anything else in those folders: for the patched
-DXVK also a build that logs the release's version or lacks the options of
-the patches."""
+"""Our patched DXVK (tools/build-dxvk.sh) reaches the card as a version of
+its own, <release>-autorun, beside the releases the launcher downloads, and
+verify-package.py refuses anything else in those folders, a build that logs
+the release's version or lacks the options of the patches. Our DXVK Sarek
+builds (tools/build-dxvk-sarek.sh) are its releases' DLLs without a change
+of ours: now build.sh does not build them, package-autorun.py does not
+stage them, and verify-package.py refuses a package with Sarek in it."""
 import ast
 from pathlib import Path
 import re
@@ -29,11 +30,17 @@ def definitions(path, names, namespace):
 
 
 stage_own_dxvk, = definitions(tools / 'package-autorun.py', ['stage_own_dxvk'], {'shutil': shutil})
-check_own_dxvk, _ = definitions(tools / 'verify-package.py', ['check_own_dxvk', 'OWN_DXVK'], {'re': re})
+check_own_dxvk, _, check_no_sarek, _ = definitions(
+    tools / 'verify-package.py', ['check_own_dxvk', 'OWN_DXVK', 'check_no_sarek', 'SAREK_FOLDERS'], {'re': re})
 build_tool = (tools / 'build-dxvk-sarek.sh').read_text()
 assert 'sdk@sha256:' in build_tool, 'the SDK image is not pinned by digest'
 assert re.search(r"^(versions=')?1\.14\.1 [0-9a-f]{40}$", build_tool, re.M), 'Sarek 1.14.1 is not pinned to a commit'
-assert 'tools/build-dxvk-sarek.sh' in (root / 'build.sh').read_text(), 'build.sh does not build DXVK Sarek'
+assert not re.search(r'^\s*sh .*build-dxvk-sarek\.sh', (root / 'build.sh').read_text(), re.M), \
+    'build.sh builds DXVK Sarek, which the package no longer brings'
+package = (tools / 'package-autorun.py').read_text()
+assert "toolchains/build-dxvk-sarek'" not in package and 'DXVK-Sarek-zlib.txt' not in package, \
+    'package-autorun.py stages DXVK Sarek'
+assert 'The archive holds no Windows modules' not in package, 'the old description of the archive is back'
 build_tool = (tools / 'build-dxvk.sh').read_text()
 assert 'sdk@sha256:' in build_tool, 'the SDK image is not pinned by digest'
 assert re.search(r"^(versions=')?3\.1\.1 [0-9a-f]{40}'?$", build_tool, re.M), 'DXVK 3.1.1 is not pinned to a commit'
@@ -66,9 +73,6 @@ def rejects(stage, dlls, kind, why):
 
 
 KINDS = {
-    'sarek': dict(builds='build-dxvk-sarek', version='1.14.1', older='1.13.0', folders=('dxvk-sarek', 'dxvk-sarek64'),
-                  license='DXVK-Sarek-zlib.txt', logged=b'DXVK-Sarek v1.14.1\0', options=b'',
-                  names=('d3d8.dll', 'd3d9.dll', 'd3d10core.dll', 'd3d11.dll', 'dxgi.dll')),
     'dxvk': dict(builds='build-dxvk', version='3.1.1', older='3.1.0', folders=('dxvk', 'dxvk64'),
                  license='DXVK-zlib.txt', logged=b'v3.1.1-autorun\0',
                  options=b'd3d11.downscaleTextures\0d3d11.downscaleLevels\0dxvk.maxChunkSize\0',
@@ -96,8 +100,7 @@ for kind, k in KINDS.items():
             stage = temp / 'stage'
             shutil.rmtree(stage, ignore_errors=True)
             (stage / 'licenses').mkdir(parents=True)
-            assert stage_own_dxvk(builds, stage, stage / 'licenses',
-                                  *(() if kind == 'sarek' else (k['folders'], k['license']))) == [label]
+            assert stage_own_dxvk(builds, stage, stage / 'licenses', k['folders'], k['license']) == [label]
             return stage
 
         stage = staged()
@@ -130,31 +133,49 @@ for kind, k in KINDS.items():
         stage = staged()
         (stage / 'licenses' / k['license']).unlink()
         rejects(stage, dlls, kind, 'the license is not in licenses/')
-        if kind == 'sarek':
+        # The DLL repository's bundled DXVK is in the same folders: only
+        # a version of ours there too is refused.
+        stage = staged()
+        (dlls / 'drive_c/dxvk64').mkdir(parents=True)
+        (dlls / 'drive_c/dxvk64/d3d11.dll').write_bytes(pe(0x8664))
+        check_own_dxvk(stage, dlls, kind)
+        (dlls / 'drive_c/dxvk64/versions' / label).mkdir(parents=True)
+        rejects(stage, dlls, kind, 'the DLL repository has drive_c/dxvk64/versions/')
+        shutil.rmtree(dlls / 'drive_c')
+        # The release's version in the log is the release, not our build.
+        stage = staged()
+        (x64 / 'dxgi.dll').write_bytes(pe(0x8664, b'v3.1.1\0'))
+        rejects(stage, dlls, kind, 'is not of release')
+        # A build without the patches' options.
+        for option in (b'd3d11.downscaleTextures', b'd3d11.downscaleLevels', b'dxvk.maxChunkSize'):
             stage = staged()
-            (dlls / 'drive_c/dxvk-sarek').mkdir(parents=True)
-            rejects(stage, dlls, kind, 'the DLL repository has')
-            shutil.rmtree(dlls / 'drive_c')
-        else:
-            # The DLL repository's bundled DXVK is in the same folders: only
-            # a version of ours there too is refused.
-            stage = staged()
-            (dlls / 'drive_c/dxvk64').mkdir(parents=True)
-            (dlls / 'drive_c/dxvk64/d3d11.dll').write_bytes(pe(0x8664))
-            check_own_dxvk(stage, dlls, kind)
-            (dlls / 'drive_c/dxvk64/versions' / label).mkdir(parents=True)
-            rejects(stage, dlls, kind, 'the DLL repository has drive_c/dxvk64/versions/')
-            shutil.rmtree(dlls / 'drive_c')
-            # The release's version in the log is the release, not our build.
-            stage = staged()
-            (x64 / 'dxgi.dll').write_bytes(pe(0x8664, b'v3.1.1\0'))
-            rejects(stage, dlls, kind, 'is not of release')
-            # A build without the patches' options.
-            for option in (b'd3d11.downscaleTextures', b'd3d11.downscaleLevels', b'dxvk.maxChunkSize'):
-                stage = staged()
-                (x32 / 'd3d11.dll').write_bytes(pe(0x14c, k['logged'] + k['options'].replace(option, b'other')))
-                rejects(stage, dlls, kind, f'does not read {option.decode()}')
-            stage = staged()
-            (x64 / 'd3d11.dll').unlink()
-            rejects(stage, dlls, kind, 'lacks d3d11.dll')
+            (x32 / 'd3d11.dll').write_bytes(pe(0x14c, k['logged'] + k['options'].replace(option, b'other')))
+            rejects(stage, dlls, kind, f'does not read {option.decode()}')
+        stage = staged()
+        (x64 / 'd3d11.dll').unlink()
+        rejects(stage, dlls, kind, 'lacks d3d11.dll')
     print(f'PASS: our {kind} builds are staged as <release>-autorun versions and checked')
+
+
+# DXVK Sarek: a package with any of it, or its licence alone, is refused.
+with tempfile.TemporaryDirectory(prefix='autorun-no-sarek-') as temp:
+    stage = Path(temp)
+    (stage / 'licenses').mkdir()
+    check_no_sarek(stage)
+    for folder in ('drive_c/dxvk-sarek/versions/1.14.1-autorun', 'drive_c/dxvk-sarek64/versions/1.13.0-autorun'):
+        (stage / folder).mkdir(parents=True)
+        try:
+            check_no_sarek(stage)
+        except AssertionError as error:
+            assert 'DXVK Sarek is not in the package' in str(error), error
+        else:
+            raise AssertionError(f'accepted a package with {folder}')
+        shutil.rmtree(stage / 'drive_c')
+    (stage / 'licenses/DXVK-Sarek-zlib.txt').write_text('zlib\n')
+    try:
+        check_no_sarek(stage)
+    except AssertionError as error:
+        assert "Sarek's license without Sarek" in str(error), error
+    else:
+        raise AssertionError('accepted a package with the Sarek licence')
+print('PASS: DXVK Sarek is neither built, staged nor accepted in the package')

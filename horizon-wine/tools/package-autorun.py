@@ -7,8 +7,12 @@ beside it, Autorun's own setup programs and the default settings.
 NNN is the build number in source/runtime.c. The runtime is the AMD64 one
 (build-amd64-components.sh), which runs 32- and 64-bit programs. --x86 ships
 the x86-only runtime instead (build-x86.sh), for trying it: 32-bit programs
-through Box64, without FEX. The archive holds no Windows modules: those are
-the DLL repository's (horizon-dlls), which the package is checked against."""
+through Box64, without FEX. The Windows modules are the DLL repository's
+(horizon-dlls), which the launcher downloads and the package is checked
+against; the archive holds only those built here with the fork's changes:
+its FEX builds, fork-dlls/ (build-fork-dlls.sh) and DXVK with our patches
+(build-dxvk.sh), with their licenses. Releases built again without changes,
+such as DXVK Sarek's, are not in it: the launcher downloads them."""
 from pathlib import Path
 from pathlib import PurePosixPath
 from zipfile import ZipFile, ZIP_DEFLATED
@@ -447,14 +451,16 @@ else:
         shutil.copy2(fork_dlls / 'fork-dlls.txt', stage / 'fork-dlls/fork-dlls.txt')
     else:
         print('fork-dlls not built; games use the DLL repository\'s modules only')
-# Our builds of DXVK Sarek releases (tools/build-dxvk-sarek.sh) and of DXVK
-# with our patches (tools/build-dxvk.sh), each a version of its own,
+# DXVK with our patches (tools/build-dxvk.sh), a version of its own,
 # <release>-autorun, where the launcher installs a downloaded release: it
-# lists them beside the releases and never picks them by itself
+# lists it beside the releases and never picks it by itself
 # (LAUNCHER_DXVK_OWN_SUFFIX, source/launcher_settings.h), though a game's
-# profile may (games/profiles.h). The releases are not in the package; the
-# launcher downloads them as before.
-def stage_own_dxvk(builds, stage, licenses, folders=('dxvk-sarek', 'dxvk-sarek64'), license='DXVK-Sarek-zlib.txt'):
+# profile may (games/profiles.h), and it stands in for Sarek's builds the
+# package once brought (dxvk_own_build_stand_in). The releases are not
+# in the package; the launcher downloads them as before. Our builds of Sarek
+# releases (tools/build-dxvk-sarek.sh) are those releases' DLLs without a
+# change of ours, so they are not in it either.
+def stage_own_dxvk(builds, stage, licenses, folders, license):
     staged = []
     for own in sorted(p for p in builds.glob('*-autorun') if (p / 'build-info.txt').is_file()):
         info = (own / 'build-info.txt').read_text()
@@ -474,11 +480,6 @@ def stage_own_dxvk(builds, stage, licenses, folders=('dxvk-sarek', 'dxvk-sarek64
     return staged
 
 
-own_dxvk = stage_own_dxvk(horizon_wine / 'toolchains/build-dxvk-sarek', stage, licenses)
-for name in own_dxvk:
-    print(f'DXVK Sarek {name} staged')
-if not own_dxvk:
-    print('DXVK Sarek not built; games use the releases the launcher downloads')
 own_dxvk = stage_own_dxvk(horizon_wine / 'toolchains/build-dxvk', stage, licenses, ('dxvk', 'dxvk64'), 'DXVK-zlib.txt')
 for name in own_dxvk:
     print(f'DXVK {name} staged')
