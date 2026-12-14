@@ -22,7 +22,13 @@ by scenario: virtual_mutex (the stall report waits for it), the newlib heap's
 (fopen waits for it), none with the heap refusing (fopen fails), the SD cache's
 (a flush waits for it), mapping_mutex (the IPC wrappers wait for it unless the
 thread says it does its own I/O). A hang ends in alarm(), red. The code of
-An earlier build fails the first four; each mutant below must fail at least one."""
+An earlier build fails the first four; each mutant below must fail at least one.
+
+The crash says memory ran out (the heap's stubs refused 23 and gave the
+reserve back), so the low-memory mark beside the game's settings
+(low_memory.h, runtime_low_memory_check) must be on the card before the
+close too, written by the crash watch straight through the FS service, in
+every scenario."""
 from pathlib import Path
 import os
 import shutil
@@ -33,6 +39,7 @@ root = Path(__file__).resolve().parents[2]
 runtime = (root / 'horizon-wine/source/runtime.c').read_text(encoding='utf-8')
 sd_cache = (root / 'horizon-wine/source/sd_cache.c').read_text()
 rules = root / 'horizon-wine/source/stall_rules.h'
+low_memory = root / 'horizon-wine/source/low_memory.h'
 cc = os.environ.get('CC') or shutil.which('clang') or 'cc'
 work = Path(tempfile.mkdtemp(prefix='crash-close.', dir=os.environ.get('TMPDIR')))
 
@@ -92,6 +99,7 @@ enum { FsWriteOption_None = 0, FsWriteOption_Flush = 1 };
 
 static int scenario;
 static const char *note_path;
+static char mark_path[600];
 static struct timespec crash_time;
 static volatile int crashed_yet, dumps_after_crash;
 
@@ -163,6 +171,7 @@ static int fsdevTranslatePath( const char *path, FsFileSystem **device, char *ou
 }
 static const char *host_path( const char *translated )
 {
+    if (!strcmp( translated, "/Games/Mewgenics/Mewgenics.exe.wine-nx-lowmem.txt" )) return mark_path;
     return strcmp( translated, "/switch/wine/launch-note.txt" ) ? "/dev/null" : note_path;
 }
 static Result fsFsDeleteFile( FsFileSystem *fs, const char *path ) { (void)fs; ipc_wrapper(); return unlink( host_path( path ) ) ? 1 : 0; }
@@ -276,7 +285,7 @@ static char expected_note[sizeof(runtime_crash_note) + 1];
 static int closing_ok( void )
 {
     struct timespec t;
-    char note[600] = "";
+    char note[600] = "", mark[600] = "";
     double seconds;
     FILE *f;
 
@@ -287,6 +296,12 @@ static int closing_ok( void )
         if (!fgets( note, sizeof(note), f )) note[0] = 0;
         fclose( f );
     }
+    if ((f = (fopen)( mark_path, "r" )))
+    {
+        if (!fgets( mark, sizeof(mark), f )) mark[0] = 0;
+        fclose( f );
+    }
+    printf( "low-memory mark: %s", mark[0] ? mark : "(none)\n" );
     printf( "closed %.1f s after the crash; quit asked %d; stall reports after the crash %d; note: %s",
             seconds, wine_nx_quit_requested, dumps_after_crash, note[0] ? note : "(none)\n" );
     fflush( stdout );
@@ -294,6 +309,10 @@ static int closing_ok( void )
     if (seconds > STALL_CRASH_STOP + 6) return 5;
     if (strcmp( note, expected_note )) return 6;
     if (dumps_after_crash) return 7;
+    /* The heap refused 23 and gave its reserve back, and the crash says
+     * memory ran out: the mark is on the card before the close. */
+    if (strcmp( mark, "memory ran out: 0 refusal line(s), 23 heap allocation(s) refused, the 192 MB reserve "
+                      "given back 1 time(s), then a crash\n" )) return 8;
     return 0;
 }
 
@@ -340,6 +359,10 @@ int main( int argc, char **argv )
     scenario = atoi( argv[1] );
     note_path = argv[2];
     unlink( note_path );
+    snprintf( mark_path, sizeof(mark_path), "%s.lowmem", note_path );
+    unlink( mark_path );
+    snprintf( runtime_low_memory_mark, sizeof(runtime_low_memory_mark),
+              "sdmc:/Games/Mewgenics/Mewgenics.exe.wine-nx-lowmem.txt" );
     if (!(log_file = (fopen)( argv[3], "w" ))) return 9;
     signal( SIGALRM, on_alarm );
     alarm( 5 );   /* 250 console seconds: well past STALL_CRASH_GONE */
@@ -363,6 +386,14 @@ def source(text, sd_text):
              f'#include "{rules}"\n',
              line(text, 'static unsigned int log_lines_dropped;'),
              line(text, '#define LAUNCH_NOTE '),
+             f'#include "{low_memory}"\n',
+             line(text, 'static unsigned int runtime_memory_refusals;'),
+             line(text, 'static int runtime_low_memory = 1;'),
+             line(text, 'static char runtime_low_memory_mark[1100];'),
+             line(text, 'static int runtime_low_memory_dxvk_on;'),
+             line(text, 'static int runtime_low_memory_written;'),
+             line(text, 'static unsigned int runtime_low_memory_tries;'),
+             line(text, 'static int runtime_low_memory_crash;'),
              function(text, 'static const char *path_basename( const char *path )'),
              function(text, 'static int log_lock_bounded( void )'),
              function(text, 'static int write_line( const char *path, const char *text )'),
@@ -428,6 +459,11 @@ mutants = {
     'no crash watch of its own': ('    if (R_FAILED( threadCreate( &crash_watch_thread',
                                   '    if (1 || R_FAILED( threadCreate( &crash_watch_thread'),
     'the IPC wrappers let in': ('    wine_nx_file_pages_io = 1;\n', ''),
+    'the low-memory mark written through newlib': (
+        '    if (card_write_direct( runtime_low_memory_mark, text, translated, line, sizeof(line) ))\n',
+        '    if (write_line( runtime_low_memory_mark, text ) + 0 * (translated[0] + line[0]))\n'),
+    'the low-memory mark left to the flusher': ('    case STALL_CRASH_ASK_QUIT:\n        runtime_low_memory_check();\n',
+                                                '    case STALL_CRASH_ASK_QUIT:\n'),
     'the crash watched from the stall watch again': (
         '        if (++slices % 10 == 0) runtime_crash_watch( 1 );\n',
         '        if (++slices % 10 == 0 && 0) runtime_crash_watch( 1 );\n'),
