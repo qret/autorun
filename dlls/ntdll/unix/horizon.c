@@ -718,6 +718,7 @@ struct horizon_fd_queue
 #define HORIZON_REQ_GET_KEY_STATE 191
 #define HORIZON_REQ_SET_KEY_STATE 192
 #define HORIZON_REQ_SET_SECURITY_OBJECT 233
+#define HORIZON_REQ_GET_SECURITY_OBJECT 234
 #define HORIZON_REQ_SET_FOREGROUND_WINDOW 193
 #define HORIZON_REQ_SET_FOCUS_WINDOW 194
 #define HORIZON_REQ_SET_ACTIVE_WINDOW 195
@@ -2834,6 +2835,28 @@ struct horizon_set_security_object_request
 _Static_assert( HORIZON_REQ_SET_SECURITY_OBJECT == REQ_set_security_object &&
                 sizeof(struct horizon_set_security_object_request) == sizeof(struct set_security_object_request),
                 "set_security_object wire layout" );
+#endif
+
+struct horizon_get_security_object_request
+{
+    struct horizon_server_request_header header;
+    unsigned int handle;
+    unsigned int security_info;
+    char pad[4];
+};
+
+struct horizon_get_security_object_reply
+{
+    struct horizon_server_reply_header header;
+    unsigned int sd_len;
+    char pad[4];
+};
+
+#ifndef HORIZON_STANDALONE_SYNTAX
+_Static_assert( HORIZON_REQ_GET_SECURITY_OBJECT == REQ_get_security_object &&
+                sizeof(struct horizon_get_security_object_request) == sizeof(struct get_security_object_request) &&
+                sizeof(struct horizon_get_security_object_reply) == sizeof(struct get_security_object_reply),
+                "get_security_object wire layout" );
 #endif
 
 struct horizon_set_foreground_window_request
@@ -12801,6 +12824,70 @@ static int horizon_server_handle_set_security_object( struct horizon_server_conn
     return horizon_server_write_status( connection->reply_fd, status );
 }
 
+/* NtQuerySecurityObject, under GetSecurityInfo, GetKernelObjectSecurity,
+ * GetFileSecurity and GetUserObjectSecurity, asks this of any handle; it was
+ * an unimplemented request, so every one of them failed with "Invalid
+ * function". Chromium's sandbox (NW.js: Welcome to Elderfield) reads
+ * the DACL of its window station before it makes a desktop of its own, and
+ * stopped there.
+ *
+ * Every object here is one wineserver keeps without a descriptor, and its
+ * answer for such an object is success with sd_len 0; ntdll then makes an
+ * empty self-relative descriptor of it: no owner, no group, no DACL -- which
+ * Windows reads as "everyone may". Window stations, desktops, events and the
+ * rest are made without one (none is given, as wineserver's are for a process
+ * that names none), and set_security_object above keeps nothing. A file is
+ * the one wineserver makes up a descriptor for, of its mode bits; the card has
+ * no owners or modes to make one of, and the empty one says what is true
+ * here: nothing is refused to anyone. Chromium adds its own entries to a DACL
+ * it finds empty.
+ *
+ * The handle's rights are checked as wineserver's get_handle_obj does,
+ * READ_CONTROL (and ACCESS_SYSTEM_SECURITY for the SACL), where this server
+ * records them: a file's, a process's and a thread's. Others keep no rights
+ * to check, and set_security_object takes them as given too. */
+static int horizon_server_handle_get_security_object( struct horizon_server_connection *connection,
+                                                      const unsigned char *message )
+{
+    const struct horizon_get_security_object_request *request = (const void *)message;
+    struct horizon_get_security_object_reply reply;
+    struct horizon_server_handle_entry *entry;
+    unsigned int needed = horizon_security_get_access( request->security_info ), granted;
+    static int said;
+
+    memset( &reply, 0, sizeof(reply) );
+    if (request->handle != HORIZON_CURRENT_PROCESS_HANDLE && request->handle != HORIZON_CURRENT_THREAD_HANDLE)
+    {
+        pthread_mutex_lock( &horizon_server_objects_mutex );
+        if (!(entry = horizon_server_find_handle_locked( request->handle )))
+            reply.header.error = HORIZON_STATUS_INVALID_HANDLE;
+        else
+        {
+            switch (entry->object->type)
+            {
+            case HORIZON_SERVER_OBJECT_FILE: granted = entry->object->file_access; break;
+            case HORIZON_SERVER_OBJECT_PROCESS:
+            case HORIZON_SERVER_OBJECT_THREAD: granted = entry->access; break;
+            default: granted = needed; break;
+            }
+            if ((granted & needed) != needed) reply.header.error = HORIZON_STATUS_ACCESS_DENIED;
+        }
+        pthread_mutex_unlock( &horizon_server_objects_mutex );
+    }
+    /* Once a run: that a game asks at all is what a log needs to say. */
+    if (!__atomic_exchange_n( &said, 1, __ATOMIC_RELAXED ))
+    {
+        char line[256];
+
+        snprintf( line, sizeof(line), "[SECURITY] first get_security_object: handle=%08x info=%x status=%08x; "
+                  "objects have no descriptor here, each is answered with an empty one (no owner, no DACL), "
+                  "as wineserver answers an object without one", request->handle, request->security_info,
+                  reply.header.error );
+        wine_nx_runtime_trace( line );
+    }
+    return horizon_server_write_reply( connection->reply_fd, &reply, sizeof(reply), NULL, 0 );
+}
+
 /* SetEndOfFile: extractors pre-size their output files this way. libnx maps
  * ftruncate to fsFileSetSize, which grows as well as shrinks, so wineserver's
  * write-a-byte-then-truncate growth path is not needed. */
@@ -19787,6 +19874,9 @@ static int horizon_server_serve_one( struct horizon_server_connection *connectio
             break;
         case HORIZON_REQ_SET_SECURITY_OBJECT:
             status = horizon_server_handle_set_security_object( connection, message );
+            break;
+        case HORIZON_REQ_GET_SECURITY_OBJECT:
+            status = horizon_server_handle_get_security_object( connection, message );
             break;
         default:
         {
