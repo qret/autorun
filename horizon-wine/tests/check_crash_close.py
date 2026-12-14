@@ -239,6 +239,7 @@ static void log_line( const char *fmt, ... )
     fflush( stdout );
 }
 static void wine_nx_runtime_trace( const char *msg ) { log_line( "%s", msg ); }
+static void wine_nx_thread_name_self( const char *name ) { (void)name; }   /* thread_profile.c */
 static void (*horizon_server_log_waiters)( void (*)( const char * ) );
 static unsigned int wine_nx_threads_other( void ) { return 49; }
 static unsigned int wine_nx_threads_wake( void ) { return 0; }
