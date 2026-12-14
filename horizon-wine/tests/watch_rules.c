@@ -189,6 +189,27 @@ int main(void)
         printf( "%s (%d)\n", line, len );
         assert( len < (int)sizeof(line) - 1 );
         assert( len > 25 && !strcmp( line + len - 25, " map=h0x12345678/86400s+!" ) );
+        /* All six locks held, as in an RE2 hang: the line
+         * ends in the last of them, within a record. */
+        s.locks[3].name = "heap";
+        s.locks[4].name = "vm";
+        s.locks[5].name = "obj";
+        s.seq = 79;
+        s.t_s = 362;
+        s.frames = 4734;
+        s.noframe_s = 190;
+        s.flusher_ms = 192475;
+        s.flush_wait_s = s.flush_skipped = s.dropped = 0;
+        for (i = 0; i < WATCH_LOCKS; i++)
+        {
+            strcpy( s.locks[i].who, "h0x3681e1" );
+            s.locks[i].held_s = 191;
+            s.locks[i].waiters = 1;
+        }
+        len = watch_format( line, sizeof(line), &s );
+        printf( "%s (%d)\n", line, len );
+        assert( len < (int)sizeof(line) - 1 && strstr( line, " heap=h0x3681e1/191s+! vm=h0x3681e1/191s+! "
+                                                             "obj=h0x3681e1/191s+!" ) );
         /* Too long for any reason: cut, never past the buffer. */
         s.note = big;
         len = watch_format( line, sizeof(line), &s );
@@ -196,6 +217,15 @@ int main(void)
         watch_pad( line, sizeof(line), line );
         assert( is_record( line, sizeof(line) ) );
     }
+
+    /* The lock of newlib's __malloc_lock and libnx's virtmemLock, read from
+     * their code as the binary has it; anything else is not taken for one. */
+    assert( watch_adrp_add_x0( 0x1a2d820, 0xd001bb60, 0x91040000 ) == 0x519b100 );   /* __malloc_recursive_mutex */
+    assert( watch_adrp_add_x0( 0x19b4870, 0xd001bf00, 0x91368000 ) == 0x5196da0 );   /* g_VirtmemMutex */
+    assert( watch_adrp_add_x0( 0x5196da0, 0xf0fe44a0, 0x91084000 ) == 0x1a2d210 );   /* a page back */
+    assert( !watch_adrp_add_x0( 0x1a2d820, 0xd001bb61, 0x91040000 ) );                 /* adrp x1 */
+    assert( !watch_adrp_add_x0( 0x1a2d820, 0xd001bb60, 0x91040020 ) );                 /* add x0, x1 */
+    assert( !watch_adrp_add_x0( 0x1a2d820, 0xa9bf7bfd, 0x910003fd ) );                 /* stp; mov x29, sp */
 
     /* Every phase has a name; one out of range does not read past them. */
     for (i = 0; i < WATCH_PHASES; i++) assert( strcmp( watch_phase_name( (int)i ), "?" ) );

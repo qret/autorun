@@ -388,4 +388,138 @@ for name, (old, new) in {'[STALL] buffered': ('!strncmp( line, "[STALL]", 7 ) ||
     result = run('urgent-' + name.replace(' ', '-').replace('[', '').replace(']', ''), urgent_host.replace(old, new))
     assert result.returncode != 0, f'mutant survived: {name}'
     print(f'mutant fails as it should: {name}')
+
+
+# ---- The heap's reclaim never waits under a lock it takes ----
+# horizon_file_pages_native_reclaim gives memory up for the runtime's own heap.
+# It holds mapping_mutex and takes virtmemLock and horizon_trace's lock; a
+# thread that holds virtmemLock -- not a nesting lock -- or horizon_trace's
+# lock waited for itself, one that holds file_pages_mutex for a thread made
+# under virtmemLock, whose svcMapMemory wrapper takes file_pages_mutex.
+reclaim_host = r"""
+#include <assert.h>
+#include <pthread.h>
+#include <stddef.h>
+#include <stdio.h>
+#include <stdint.h>
+#include <unistd.h>
+typedef int BOOL;
+#define TRUE 1
+#define FALSE 0
+#define min(a, b) ((a) < (b) ? (a) : (b))
+/* libnx's Mutex: its word is the holder's handle. */
+typedef struct { pthread_mutex_t m; unsigned int normal; } nx_mutex;
+static _Thread_local unsigned int self_handle;
+static unsigned int handles;
+static unsigned int threadGetCurHandle( void )
+{
+    if (!self_handle) self_handle = 0x100 + __atomic_add_fetch( &handles, 1, __ATOMIC_RELAXED );
+    return self_handle;
+}
+static int nx_lock( nx_mutex *x ) { int r = pthread_mutex_lock( &x->m ); x->normal = threadGetCurHandle(); return r; }
+static int nx_trylock( nx_mutex *x ) { int r = pthread_mutex_trylock( &x->m ); if (!r) x->normal = threadGetCurHandle(); return r; }
+static int nx_unlock( nx_mutex *x ) { x->normal = 0; return pthread_mutex_unlock( &x->m ); }
+#define pthread_mutex_t nx_mutex
+#define pthread_mutex_lock nx_lock
+#define pthread_mutex_trylock nx_trylock
+#define pthread_mutex_unlock nx_unlock
+#define NX_INIT { PTHREAD_MUTEX_INITIALIZER, 0 }
+static nx_mutex mapping_mutex = NX_INIT, file_pages_mutex = NX_INIT, horizon_trace_mutex = NX_INIT, virtmem = NX_INIT;
+#define FILE_PAGES_CHUNK ((size_t)64 * 1024)
+#define FILE_PAGES_BATCH ((size_t)16 * 1048576)
+static struct { int pages; } file_pages;
+static struct { unsigned long long native_calls, native_busy, native_refused, trimmed; } file_pages_profile;
+static int backing_pages;
+static size_t trim_next;
+static BOOL file_pages_active( void ) { return FALSE; }
+static BOOL cmem_active( void ) { return TRUE; }
+static size_t horizon_pages_trim( int *pool ) { size_t t = trim_next; (void)pool; trim_next = 0; return t; }
+static void file_pages_reclaim_locked( size_t size, BOOL try_store ) { (void)size; (void)try_store; }
+""" + block(horizon, '__thread unsigned int wine_nx_virtmem_depth;', '__thread unsigned int wine_nx_virtmem_depth;') \
+    + function(horizon, 'void wine_nx_virtmem_held(') + r"""
+static void virtmemLock( void ) { nx_lock( &virtmem ); wine_nx_virtmem_held( 1 ); }
+static void virtmemUnlock( void ) { wine_nx_virtmem_held( 0 ); nx_unlock( &virtmem ); }
+/* What compression does here, as far as locks go: a restored chunk's backing
+ * goes (free_backing: virtmemLock, and horizon_trace's lock for an alias). */
+static size_t cmem_reclaim_locked( size_t size, BOOL may_probe )
+{
+    (void)may_probe;
+    virtmemLock();
+    virtmemUnlock();
+    nx_lock( &horizon_trace_mutex );
+    nx_unlock( &horizon_trace_mutex );
+    trim_next = size;
+    return size;
+}
+""" + maybe(horizon, 'static BOOL mutex_held_here(') + maybe(horizon, 'static BOOL native_reclaim_refused(') \
+    + function(horizon, 'size_t horizon_file_pages_native_reclaim(') + r"""
+static int fp_held, virtmem_held;
+static pthread_cond_t step = PTHREAD_COND_INITIALIZER;
+static pthread_mutex_t steps = NX_INIT;
+static void step_wait( int *flag )
+{ nx_lock( &steps ); while (!*flag) pthread_cond_wait( &step, &steps.m ); nx_unlock( &steps ); }
+static void step_set( int *flag )
+{ nx_lock( &steps ); *flag = 1; pthread_cond_broadcast( &step ); nx_unlock( &steps ); }
+/* threadCreate: virtmemLock, then the svcMapMemory wrapper's exclusion. */
+static void *thread_create( void *arg )
+{
+    (void)arg;
+    virtmemLock();
+    step_set( &virtmem_held );
+    step_wait( &fp_held );
+    nx_lock( &file_pages_mutex );
+    nx_unlock( &file_pages_mutex );
+    virtmemUnlock();
+    return NULL;
+}
+int main( void )
+{
+    pthread_t t;
+
+    alarm( 20 );   /* a deadlock ends the test, red */
+    /* Nothing held: memory is given up. */
+    assert( horizon_file_pages_native_reclaim( 1048576 ) == 1048576 + FILE_PAGES_CHUNK );
+    /* Under virtmemLock: refused, not waited for by itself. */
+    virtmemLock();
+    assert( !horizon_file_pages_native_reclaim( 1048576 ) );
+    virtmemUnlock();
+    /* Holding horizon_trace's lock: the same. */
+    nx_lock( &horizon_trace_mutex );
+    assert( !horizon_file_pages_native_reclaim( 1048576 ) );
+    nx_unlock( &horizon_trace_mutex );
+    /* Holding file_pages_mutex, while a thread made holds virtmemLock and
+     * wants it: refused, and the thread goes on. */
+    assert( !pthread_create( &t, NULL, thread_create, NULL ) );
+    nx_lock( &file_pages_mutex );
+    step_wait( &virtmem_held );
+    step_set( &fp_held );
+    assert( !horizon_file_pages_native_reclaim( 1048576 ) );
+    nx_unlock( &file_pages_mutex );
+    assert( !pthread_join( t, NULL ) );
+    assert( file_pages_profile.native_refused == 3 && file_pages_profile.native_calls == 4 );
+    /* mapping_mutex held elsewhere: not waited for. */
+    nx_lock( &mapping_mutex );
+    mapping_mutex.normal = 1;   /* another thread's */
+    assert( !horizon_file_pages_native_reclaim( 1048576 ) && file_pages_profile.native_busy == 1 );
+    nx_unlock( &mapping_mutex );
+    alarm( 0 );
+    puts( "the heap's reclaim: refused under virtmemLock, file_pages_mutex and horizon_trace's lock" );
+    return 0;
+}
+"""
+result = run('native-reclaim', reclaim_host)
+print(result.stdout, end='')
+assert result.returncode == 0, result.stdout + result.stderr
+for name, (old, new) in {
+        'reclaim under virtmemLock': ('    return wine_nx_virtmem_depth || ', '    return '),
+        'reclaim holding file_pages_mutex': ('mutex_held_here( &file_pages_mutex ) ||', '0 ||'),
+        'reclaim holding horizon_trace\'s lock': ('           mutex_held_here( &horizon_trace_mutex );', '           0;'),
+        'no refusal': ('    if (native_reclaim_refused())\n', '    if (0)\n')}.items():
+    assert reclaim_host.count(old) == 1, name
+    result = run('native-reclaim-' + name.replace(' ', '-').replace("'", ''), reclaim_host.replace(old, new))
+    assert result.returncode != 0, f'mutant survived: {name}'
+    print(f'mutant fails as it should: {name}')
+native_reclaim = function(horizon, 'size_t horizon_file_pages_native_reclaim(')
+assert native_reclaim.index('if (native_reclaim_refused())') < native_reclaim.index('pthread_mutex_trylock( &mapping_mutex )')
+assert 'native_refused=%llu' in function(horizon, 'int horizon_file_pages_report(')
 print(f'Lock order check passed; scratch in {work}')

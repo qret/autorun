@@ -277,6 +277,17 @@ void wine_nx_sd_cache_holder( unsigned int *word, unsigned int *noted, unsigned 
     *noted_tick = __atomic_load_n( &sd_cache_noted_tick, __ATOMIC_RELAXED );
 }
 
+/* The address of the cache lock's word, for the watch file's report to name
+ * a thread waiting for it (thread_profile.c, wine_nx_lock_note). */
+const void *wine_nx_sd_cache_lock_word( void )
+{
+#ifdef __SWITCH__
+    return &sd_cache_mutex.normal;
+#else
+    return NULL;
+#endif
+}
+
 /* The read path's lock, counted as every other take of it (sd_lock_counted),
  * which also notes the holder for the watch file (sd_lock_taken). */
 static void sd_cache_lock(void)
@@ -866,9 +877,12 @@ static int sd_ahead_one_locked( struct sd_cache_file *file )
     return line && got > 0;
 }
 
+extern void wine_nx_thread_name_self( const char *name ) __attribute__((weak));
+
 static void *sd_ahead_main( void *arg )
 {
     (void)arg;
+    if (wine_nx_thread_name_self) wine_nx_thread_name_self( "sd-ahead" );
     pthread_mutex_lock( &sd_cache_mutex );
     for (;;)
     {

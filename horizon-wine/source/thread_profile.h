@@ -164,6 +164,13 @@ unsigned int wine_nx_threads_list( unsigned int *handles, unsigned int max );
 int wine_nx_threads_pause_begin( void );
 void wine_nx_threads_pause_end( void );
 int wine_nx_thread_where_brief( unsigned int handle, char *buf, size_t size );
+/* A thread of the runtime's own names itself for the watch file's report
+ * (wine_nx_thread_describe), as it starts; those named, for the report. */
+void wine_nx_thread_name_self( const char *name );
+unsigned int wine_nx_threads_named_list( unsigned int *handles, unsigned int max );
+/* A lock the watch file's report names when a thread waits for it: the
+ * address of its word (pthread_mutex_t's .normal, a libnx Mutex). */
+void wine_nx_lock_note( const void *word, const char *name );
 /* Where the calling thread's x86 code stands, if it is a 32-bit WoW64 thread
  * inside a system call: "x86 at module+offset < callers | stack: ...", or
  * nothing (0) for any other. teb is the thread's own (64-bit) TEB. */

@@ -182,6 +182,7 @@ static int runtime_file_pages = 1;
  * compress-memory=0 in its settings or no-compress-memory.txt in its folder. */
 extern int horizon_cmem_configure( int on, char *line, size_t size );
 extern int wine_nx_cmem_no_shift;
+extern int wine_nx_page_out_no_retry;
 extern int horizon_cmem_report( char *line, size_t size );
 extern int horizon_cmem_crash_line( char *line, size_t size );
 static int runtime_compress_memory = 1;
@@ -592,6 +593,7 @@ static void *log_flusher( void *arg )
     unsigned int ticks = 0;
 
     (void)arg;
+    wine_nx_thread_name_self( "flusher" );
     while (!__atomic_load_n( &log_flusher_quit, __ATOMIC_RELAXED ))
     {
         log_flusher_at( WATCH_PHASE_ASLEEP );
@@ -846,14 +848,48 @@ extern int wine_nx_watch_file_open( const char *path );
 extern int wine_nx_watch_file_write( unsigned int offset, const void *data, unsigned int size );
 extern void wine_nx_watch_file_close( void );
 extern void wine_nx_sd_cache_holder( unsigned int *word, unsigned int *noted, unsigned long long *noted_tick );
+extern const void *wine_nx_sd_cache_lock_word( void );
 extern unsigned int horizon_mapping_mutex_word( void );
+extern unsigned int horizon_server_objects_mutex_word( void );
+extern void horizon_locks_note( void );
+extern void __real_virtmemLock( void );
+
+/* The word of the lock a library's lock function takes, from its first two
+ * instructions (watch_adrp_add_x0): newlib's heap lock and libnx's
+ * virtmemLock are static to their libraries. NULL if the code is not as
+ * read from the binary. */
+static const unsigned int *runtime_lock_word_of( const void *function )
+{
+    const unsigned int *code = function;
+    unsigned long long word = watch_adrp_add_x0( (uintptr_t)code, code[0], code[1] );
+
+    return word & 3 ? NULL : (const unsigned int *)(uintptr_t)word;
+}
+
+/* newlib's heap lock and libnx's virtmemLock, by their words: NULL when the
+ * code that takes them could not be read (runtime_lock_word_of). An earlier build hung
+ * RE2 on the two, and its watch file could not say so. */
+static const unsigned int *runtime_watch_heap_word, *runtime_watch_vm_word;
+
+/* The locks a waiting thread is named by in the watch file's report, as the
+ * file opens. */
+static void runtime_watch_locks_note( void )
+{
+    runtime_watch_heap_word = runtime_lock_word_of( (const void *)(uintptr_t)&__malloc_lock );
+    runtime_watch_vm_word = runtime_lock_word_of( (const void *)(uintptr_t)&__real_virtmemLock );
+    wine_nx_lock_note( &log_mutex.normal, "log" );
+    wine_nx_lock_note( wine_nx_sd_cache_lock_word(), "sd" );
+    wine_nx_lock_note( runtime_watch_heap_word, "heap" );
+    wine_nx_lock_note( runtime_watch_vm_word, "vm" );
+    horizon_locks_note();
+}
 
 static int runtime_watch_on = 1;
 static int runtime_watch_ready;           /* the file is open: the stall watch may write */
 static unsigned int runtime_watch_self;   /* the stall watch's handle */
 static u64 runtime_watch_start;
 static struct watch_state runtime_watch_state;
-static struct watch_held runtime_watch_held[3];
+static struct watch_held runtime_watch_held[WATCH_LOCKS];
 static struct watch_sample runtime_watch_sample;
 static char runtime_watch_record[WATCH_RECORD_SIZE];
 static char runtime_watch_report_text[WATCH_DUMP_SIZE];
@@ -907,6 +943,11 @@ static void runtime_watch_take( unsigned int frames, unsigned int noframe_s )
     wine_nx_sd_cache_holder( &word, &noted, &noted_tick );
     runtime_watch_lock( 1, "sd", word, noted, noted_tick, now );
     runtime_watch_lock( 2, "map", horizon_mapping_mutex_word(), 0, 0, now );
+    if (runtime_watch_heap_word)
+        runtime_watch_lock( 3, "heap", __atomic_load_n( runtime_watch_heap_word, __ATOMIC_RELAXED ), 0, 0, now );
+    if (runtime_watch_vm_word)
+        runtime_watch_lock( 4, "vm", __atomic_load_n( runtime_watch_vm_word, __ATOMIC_RELAXED ), 0, 0, now );
+    runtime_watch_lock( 5, "obj", horizon_server_objects_mutex_word(), 0, 0, now );
 }
 
 /* One record, the next in the ring, from the last look's numbers. */
@@ -923,24 +964,27 @@ static void runtime_watch_put( char kind, const char *note )
     wine_nx_watch_file_write( watch_record_offset( s->seq ), runtime_watch_record, sizeof(runtime_watch_record) );
 }
 
-/* Where every thread stands -- the program's, the flusher and whoever holds
- * the three locks -- in the area after the records: the last report only. */
+/* Where every thread stands -- whoever holds the record's locks and the
+ * flusher first, then the runtime's own threads and the program's -- in the
+ * area after the records: the last report only. A thread waiting for a lock
+ * says which and who has it (wine_nx_thread_where_brief). */
 static void runtime_watch_report( void )
 {
-    static unsigned int handles[160];
-    char *out = runtime_watch_report_text, where[64], who[24];
+    static unsigned int handles[200];
+    char *out = runtime_watch_report_text, where[192], who[24];
     size_t size = sizeof(runtime_watch_report_text) - 1, len;
-    unsigned int n, i, j;
+    unsigned int n = 0, i, j;
 
     runtime_watch_sample.kind = 'R';
     runtime_watch_sample.note = "where the threads stand:";
     len = (size_t)watch_format( out, size, &runtime_watch_sample );
-    n = wine_nx_threads_list( handles, sizeof(handles) / sizeof(handles[0]) - 4 );
-    handles[n++] = __atomic_load_n( &log_flusher_handle, __ATOMIC_RELAXED );
-    for (i = 0; i < 3; i++)
+    for (i = 0; i < WATCH_LOCKS; i++)
     {
         unsigned int word = i == 0 ? __atomic_load_n( &log_mutex.normal, __ATOMIC_RELAXED )
-                          : i == 2 ? horizon_mapping_mutex_word() : 0;
+                          : i == 2 ? horizon_mapping_mutex_word()
+                          : i == 3 ? (runtime_watch_heap_word ? *runtime_watch_heap_word : 0)
+                          : i == 4 ? (runtime_watch_vm_word ? *runtime_watch_vm_word : 0)
+                          : i == 5 ? horizon_server_objects_mutex_word() : 0;
 
         if (i == 1)
         {
@@ -951,6 +995,9 @@ static void runtime_watch_report( void )
         }
         handles[n++] = watch_mutex_owner( word );
     }
+    handles[n++] = __atomic_load_n( &log_flusher_handle, __ATOMIC_RELAXED );
+    n += wine_nx_threads_named_list( handles + n, sizeof(handles) / sizeof(handles[0]) / 4 );
+    n += wine_nx_threads_list( handles + n, sizeof(handles) / sizeof(handles[0]) - n );
     if (!wine_nx_threads_pause_begin())
         len += snprintf( out + len, size - len, "\nthreads not read: pausing not allowed or the sampler busy" );
     else
@@ -1005,6 +1052,7 @@ static void runtime_watch_event( char kind, const char *note )
 static void runtime_watch_begin( void )
 {
     runtime_watch_self = threadGetCurHandle();
+    wine_nx_thread_name_self( "watch" );
 }
 
 /* From open_game_log: the file beside the game's log, log_path ending in .log. */
@@ -1027,6 +1075,7 @@ static void runtime_watch_open( const char *log_path )
         return;
     }
     snprintf( note, sizeof(note), "watch file of %s, build %s", log_path, WINE_NX_RUNTIME_BUILD );
+    runtime_watch_locks_note();
     runtime_watch_start = armGetSystemTick();
     runtime_watch_take( 0, 0 );
     runtime_watch_put( 'S', note );
@@ -6561,6 +6610,7 @@ static void crash_watch( void *arg )
     unsigned int slices = 0;
 
     (void)arg;
+    wine_nx_thread_name_self( "crash-watch" );
     /* Its requests carry nothing of the program's: the IPC wrappers
      * (file_pages_native.c) need not look at them under mapping_mutex. */
     wine_nx_file_pages_io = 1;
@@ -8327,6 +8377,17 @@ int main( int argc, char **argv )
         length = slash ? snprintf( marker, sizeof(marker), "%.*sno-cmem-shift.txt",
                                    (int)(slash + 1 - target), target ) : -1;
         wine_nx_cmem_no_shift = length > 0 && (size_t)length < sizeof(marker) && !access( marker, F_OK );
+    }
+    /* A compressed chunk, or file pages, with no room to come back fail at
+     * once, without more given up and a retry (page_out_backing_again_locked):
+     * no-refill-retry.txt. */
+    {
+        char marker[520];
+        const char *slash = strrchr( target, '/' );
+        int length = slash ? snprintf( marker, sizeof(marker), "%.*sno-refill-retry.txt",
+                                       (int)(slash + 1 - target), target ) : -1;
+
+        wine_nx_page_out_no_retry = length > 0 && (size_t)length < sizeof(marker) && !access( marker, F_OK );
     }
     /* The fork's own ntdll.dll with the heap traps for one 64-bit game:
      * fork-ntdll.txt in its folder (runtime_fork_dlls_prepare). Apart from

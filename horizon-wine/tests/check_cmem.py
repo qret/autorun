@@ -1212,6 +1212,7 @@ static struct horizon_page_pool backing_pages;
 static pthread_mutex_t mapping_mutex = PTHREAD_MUTEX_INITIALIZER;
 static int horizon_file_pages_armed;
 static int wine_nx_cmem_no_shift;
+static int wine_nx_page_out_no_retry;   /* no-refill-retry.txt (check_refill_retry.py) */
 static u64 ticks;
 static u64 armGetSystemTick( void ) { return ticks += 1000; }
 static u64 armTicksToNs( u64 t ) { return t * 52; }

@@ -178,6 +178,7 @@ job 'python3 "$root/horizon-wine/tests/check_lazy_file_views.py"'
 job 'TMPDIR="$build" python3 "$root/horizon-wine/tests/check_file_pages.py"'
 job 'TMPDIR="$build" python3 "$root/horizon-wine/tests/check_cmem.py"'
 job 'TMPDIR="$build" python3 "$root/horizon-wine/tests/check_cmem_locks.py"'
+job 'TMPDIR="$build" python3 "$root/horizon-wine/tests/check_refill_retry.py"'
 job 'TMPDIR="$build" python3 "$root/horizon-wine/tests/check_fex_state_kept.py"'
 job 'TMPDIR="$build" python3 "$root/horizon-wine/tests/check_fex_block_list.py"'
 # FEX's heap bridge (fex_unix.c) and HorizonHeap.h as the shipped FEX-2611 has them

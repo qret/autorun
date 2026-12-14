@@ -42,6 +42,9 @@
  * handle of the thread that has it, with this bit set once another waits:
  * mutexLock in libnx.a, read from its code. 0 is free. */
 #define WATCH_MUTEX_WAITERS  0x40000000u
+/* The locks a record names: log_mutex, the SD cache's, mapping_mutex, the
+ * heap's (newlib), libnx's virtmemLock and the server's objects lock. */
+#define WATCH_LOCKS          6
 
 /* What log_flusher is doing (runtime.c, log_flusher_at), for a flusher that
  * stops: the step it stopped in. */
@@ -212,12 +215,13 @@ struct watch_sample
     unsigned int flusher_ms;       /* since its last pass began */
     int phase;                     /* where it is (enum watch_phase) */
     unsigned int flush_wait_s, flush_skipped, dropped;
-    struct watch_lock_view locks[3];
+    struct watch_lock_view locks[WATCH_LOCKS];
     const char *note;              /* the rest of the line, or NULL */
 };
 
 /* "#000042 t=210 W frames=12345 noframe=0 flusher=180ms/asleep logwait=0
- * skips=0 dropped=0 log=free sd=7w/1s! map=free" and the note. Kinds: S the
+ * skips=0 dropped=0 log=free sd=7w/1s! map=free heap=free vm=free obj=free"
+ * and the note. Kinds: S the
  * watch file opened, W a look, L log_flusher has not had log_mutex for over
  * 5 s, R the threads' report written below, T the watch goes into the [STALL]
  * report of the log, E the end. */
@@ -235,7 +239,7 @@ static inline int watch_format( char *out, size_t size, const struct watch_sampl
     len += snprintf( out + len, size - len, " logwait=%u skips=%u dropped=%u", s->flush_wait_s, s->flush_skipped,
                      s->dropped );
     if ((size_t)len >= size) return (int)size - 1;
-    for (i = 0; i < 3; i++)
+    for (i = 0; i < WATCH_LOCKS; i++)
     {
         const struct watch_lock_view *l = &s->locks[i];
 
@@ -247,6 +251,21 @@ static inline int watch_format( char *out, size_t size, const struct watch_sampl
     }
     if (s->note) len += snprintf( out + len, size - len, " %s", s->note );
     return (size_t)len >= size ? (int)size - 1 : len;
+}
+
+/* The address an "adrp x0, page; add x0, x0, #off" pair at pc loads: how
+ * the heap's lock function in newlib and libnx's virtmemLock name their
+ * lock, which is static to its library, so the watch can read who holds it
+ * (runtime.c, runtime_lock_word_of). 0 if the code is not that pair. */
+static inline unsigned long long watch_adrp_add_x0( unsigned long long pc, unsigned int adrp, unsigned int add )
+{
+    long long page;
+
+    if ((adrp & 0x9f00001fu) != 0x90000000u) return 0;           /* adrp x0 */
+    if ((add & 0xffc003ffu) != 0x91000000u) return 0;            /* add x0, x0, #imm12 */
+    page = (long long)(((adrp >> 5) & 0x7ffffu) << 2 | ((adrp >> 29) & 3u));
+    if (page & (1ll << 20)) page -= 1ll << 21;                    /* 21 bits, signed */
+    return (pc & ~0xfffull) + (unsigned long long)(page * 4096) + ((add >> 10) & 0xfffu);
 }
 
 #endif
