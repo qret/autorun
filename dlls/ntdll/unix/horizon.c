@@ -21667,6 +21667,7 @@ static void write_fd_at( int fd, const void *buffer, size_t size, off_t offset )
 
 int wine_nx_file_pages_verify;          /* debugging: compare with the file byte for byte as well */
 int wine_nx_cmem_no_shift;              /* no-cmem-shift.txt: segments never moved down in place */
+int wine_nx_page_out_no_retry;          /* no-refill-retry.txt: a range with no room to come back fails at once */
 unsigned long long horizon_file_pages_freed_bytes;  /* given up now, of every kind; read without a lock */
 static unsigned long long page_out_bytes[PAGE_OUT_KINDS];  /* given up now, by kind */
 /* Set once, when a game starts with file pages on (horizon_file_pages_configure).
@@ -23871,6 +23872,62 @@ static unsigned long long page_out_step_ticks[PAGE_OUT_STEPS];
 /* This thread's wait for mapping_mutex in its last fault (horizon_commit_lazy_fault). */
 static __thread u64 page_out_fault_wait;
 
+/* A range coming back found no room. create_backing_locked compresses
+ * nothing for it (page_out_refilling) and leaves file pages alone for 100 ms
+ * after a reclaim that found none, so more is given up here -- compressed
+ * chunks taken out already and new ones, file pages at once -- and the
+ * backing asked for again, PAGE_OUT_RETRIES times, PAGE_OUT_RETRY_GIVE each.
+ * Only then does the restore fail, which ends the run for the fault that
+ * wanted it ("restore failed"). Compressing here cannot take this
+ * range, which is given up: only probed ones are (cmem_job_begin). Not on a
+ * thread holding a lock compression waits for (native_reclaim_refused). Off
+ * with no-refill-retry.txt in the game's folder. */
+#define PAGE_OUT_RETRIES     3
+#define PAGE_OUT_RETRY_GIVE  ((size_t)4 * 1048576)
+static unsigned long long page_out_retried, page_out_rescued;
+
+static struct horizon_backing *page_out_backing_again_locked( char *start, size_t size, int prot )
+{
+    struct horizon_backing *backing = NULL;
+    unsigned long long retried, rescued, refusals = horizon_memory_refusals;
+    size_t given = 0;
+    unsigned int round;
+    int refilling;
+    char message[256];
+
+    if (wine_nx_page_out_no_retry) return NULL;
+    retried = __atomic_add_fetch( &page_out_retried, 1, __ATOMIC_RELAXED );
+    for (round = 0; round < PAGE_OUT_RETRIES && !backing; round++)
+    {
+        if (file_pages_active() && file_pages.pages)
+            given += file_pages_reclaim_locked( PAGE_OUT_RETRY_GIVE, FALSE );
+        if (cmem_active() && !native_reclaim_refused())
+        {
+            refilling = page_out_refilling;
+            page_out_refilling = 0;
+            given += cmem_reclaim_locked( PAGE_OUT_RETRY_GIVE, TRUE );
+            page_out_refilling = refilling;
+        }
+        backing = create_backing_locked( size, prot, -1, 0, MAP_PRIVATE );
+    }
+    /* One request, one refusal, as compression learns from them
+     * (horizon_cmem_memory): the first try counted it. All under
+     * mapping_mutex. */
+    __atomic_store_n( &horizon_memory_refusals, refusals, __ATOMIC_RELAXED );
+    rescued = backing ? __atomic_add_fetch( &page_out_rescued, 1, __ATOMIC_RELAXED )
+                      : __atomic_load_n( &page_out_rescued, __ATOMIC_RELAXED );
+    /* Every one of the first 16, then at each power of two. */
+    if (retried <= 16 || !(retried & (retried - 1)))
+    {
+        snprintf( message, sizeof(message), "[CMEM] no room for %p+0x%lx to come back: %zu KB given up, %u tries, %s "
+                  "(%llu of %llu so far came back; no-refill-retry.txt turns this off)", start,
+                  (unsigned long)size, given >> 10, round, backing ? "it came back" : "it did not",
+                  rescued, retried );
+        wine_nx_runtime_trace( message );
+    }
+    return backing;
+}
+
 static int page_out_refill_locked( struct horizon_mapping *mapping, char *start, size_t size,
                                    page_out_fill_fn fill, void *ctx )
 {
@@ -23888,6 +23945,7 @@ static int page_out_refill_locked( struct horizon_mapping *mapping, char *start,
     /* This may give other pages up first; never this range, which is given up. */
     page_out_refilling++;
     backing = create_backing_locked( size, piece->prot, -1, 0, MAP_PRIVATE );
+    if (!backing) backing = page_out_backing_again_locked( start, size, piece->prot );
     page_out_refilling--;
     if (!backing)
     {
@@ -25704,7 +25762,7 @@ int horizon_cmem_configure( int on, char *line, size_t size )
         __atomic_store_n( &horizon_file_pages_armed, 1, __ATOMIC_RELEASE );
         snprintf( line, size, "[INIT] compressed memory (compress-memory): on=1 algo=zstd-1 chunk=64K "
                   "bench_comp_mbs=%llu bench_decomp_mbs=%llu bench_ratio=%llu.%llu contexts_kb=%llu reserve_mb=%u "
-                  "spare_mb=%u low_mb=%u direct_mb=%u t_hi_s=%llu learned_need_mb=%llu helper_core=%d fast_level=%s shift=%d: only as memory is about to "
+                  "spare_mb=%u low_mb=%u direct_mb=%u t_hi_s=%llu learned_need_mb=%llu helper_core=%d fast_level=%s shift=%d refill_retry=%d: only as memory is about to "
                   "run short, memory the game has not touched for a while is compressed, as fast as it grows, and "
                   "unpacked when touched; nothing is written to the card",
                   cmem_profile.bench_comp_mbs, cmem_profile.bench_decomp_mbs, cmem_profile.bench_ratio10 / 10,
@@ -25712,7 +25770,7 @@ int horizon_cmem_configure( int on, char *line, size_t size )
                   (unsigned int)((cmem_reserve_count * CM_CHUNK) >> 20), cmem->spare ? 2 : 0,
                   (unsigned int)(CM_LOW_MIN >> 20), (unsigned int)(CM_DIRECT_BELOW >> 20),
                   (unsigned long long)(cmem_policy.t_hi_ns / CM_SECOND_NS), cmem_learned_need >> 20,
-                  cmem_helper_core, cmem_fast_ok ? "-3" : "off", !cmem->no_shift );
+                  cmem_helper_core, cmem_fast_ok ? "-3" : "off", !cmem->no_shift, !wine_nx_page_out_no_retry );
     }
     else snprintf( line, size, "[INIT] compressed memory (compress-memory): off%s%s", why ? ": " : "", why ? why : "" );
     return on;

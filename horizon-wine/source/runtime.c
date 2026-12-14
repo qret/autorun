@@ -181,6 +181,7 @@ static int runtime_file_pages = 1;
  * compress-memory=0 in its settings or no-compress-memory.txt in its folder. */
 extern int horizon_cmem_configure( int on, char *line, size_t size );
 extern int wine_nx_cmem_no_shift;
+extern int wine_nx_page_out_no_retry;
 extern int horizon_cmem_report( char *line, size_t size );
 extern int horizon_cmem_crash_line( char *line, size_t size );
 static int runtime_compress_memory = 1;
@@ -8090,6 +8091,17 @@ int main( int argc, char **argv )
         length = slash ? snprintf( marker, sizeof(marker), "%.*sno-cmem-shift.txt",
                                    (int)(slash + 1 - target), target ) : -1;
         wine_nx_cmem_no_shift = length > 0 && (size_t)length < sizeof(marker) && !access( marker, F_OK );
+    }
+    /* A compressed chunk, or file pages, with no room to come back fail at
+     * once, without more given up and a retry (page_out_backing_again_locked):
+     * no-refill-retry.txt. */
+    {
+        char marker[520];
+        const char *slash = strrchr( target, '/' );
+        int length = slash ? snprintf( marker, sizeof(marker), "%.*sno-refill-retry.txt",
+                                       (int)(slash + 1 - target), target ) : -1;
+
+        wine_nx_page_out_no_retry = length > 0 && (size_t)length < sizeof(marker) && !access( marker, F_OK );
     }
     /* The fork's own ntdll.dll with the heap traps for one 64-bit game:
      * fork-ntdll.txt in its folder (runtime_fork_dlls_prepare). Apart from
