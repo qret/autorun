@@ -2082,6 +2082,15 @@ BOOL wine_nx_image_at( const void *addr, void **base, char *name, size_t size )
     return ret;
 }
 
+/* server.c's mask call, which this file had none of: on Horizon nothing
+ * is blocked (server.c, wine_pthread_sigmask). */
+#ifdef __SWITCH__
+#define wine_pthread_sigmask( how, set, old ) \
+    ((old) ? (void)memset( (old), 0, sizeof(*(old)) ) : (void)0, (void)(set), 0)
+#else
+#define wine_pthread_sigmask pthread_sigmask
+#endif
+
 /* As wine_nx_image_at, for the reports of where threads stand
  * (thread_profile.c, name_address): virtual_mutex only if it is free, -1
  * when it is not, and the caller writes the bare address. The stall watch
