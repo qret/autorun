@@ -3704,6 +3704,14 @@ static struct horizon_reg horizon_registry;
 
 static LONG horizon_server_next_handle = 0x100;
 static pthread_mutex_t horizon_server_objects_mutex = PTHREAD_MUTEX_INITIALIZER;
+
+/* The server's objects lock, for the watch file's record (runtime.c): its
+ * word, the holder's handle. */
+unsigned int horizon_server_objects_mutex_word( void )
+{
+    return __atomic_load_n( &horizon_server_objects_mutex.normal, __ATOMIC_RELAXED );
+}
+
 /* Pending selects and thread start gates sleep here, releasing the object lock;
  * each change that can signal an object wakes them. */
 static pthread_cond_t horizon_server_objects_cond = PTHREAD_COND_INITIALIZER;
@@ -14770,6 +14778,7 @@ static void *horizon_sock_poller_thread( void *param )
     int busy = 1, since_scan = 0;
 
     (void)param;
+    if (wine_nx_thread_name_self) wine_nx_thread_name_self( "sock-poller" );
     for (;;)
     {
         {
@@ -23769,6 +23778,20 @@ static BOOL native_reclaim_refused(void)
            mutex_held_here( &horizon_trace_mutex );
 }
 
+/* The locks of this file a thread waits for in a hang, named for the watch
+ * file's report (thread_profile.c, wine_nx_lock_note): from runtime.c as the
+ * watch file opens. */
+void horizon_locks_note( void )
+{
+    if (!wine_nx_lock_note) return;
+    wine_nx_lock_note( &mapping_mutex.normal, "map" );
+    wine_nx_lock_note( &horizon_server_objects_mutex.normal, "obj" );
+    wine_nx_lock_note( &file_pages_mutex.normal, "file-pages" );
+    wine_nx_lock_note( &horizon_registry_flush_mutex.normal, "registry-flush" );
+    wine_nx_lock_note( &horizon_trace_mutex.normal, "trace" );
+    wine_nx_lock_note( &section_pages_mutex.normal, "section-pages" );
+}
+
 /* The heap of the runtime itself refused an allocation (native_heap.c), before
  * the 192 MB reserve goes: give pages up and hand the arenas they empty back.
  * Called with the heap's lock let go. Only if mapping_mutex is free -- a
@@ -25401,6 +25424,7 @@ static void cmem_worker( void *arg )
     u64 sleep_ns = 0;
 
     (void)arg;
+    if (wine_nx_thread_name_self) wine_nx_thread_name_self( "cmem" );
     for (;;)
     {
         mutexLock( &cmem_wake_lock );
@@ -25465,6 +25489,7 @@ static BOOL cmem_repack_one(void)
 static void cmem_helper( void *arg )
 {
     (void)arg;
+    if (wine_nx_thread_name_self) wine_nx_thread_name_self( "cmem-helper" );
     for (;;)
     {
         struct cm_packed packed;

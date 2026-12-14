@@ -687,6 +687,8 @@ unsigned int wine_nx_threads_other( void )
     return count;
 }
 
+static void thread_name_ended( Handle handle, unsigned int tid, char kind );
+
 void wine_nx_thread_unregister( void )
 {
     Handle handle = threadGetCurHandle();
@@ -696,6 +698,7 @@ void wine_nx_thread_unregister( void )
     for (i = 0; i < NX_PROF_MAX_THREADS; i++)
         if (registry[i].handle == handle)
         {
+            thread_name_ended( handle, registry[i].tid, registry[i].kind ? registry[i].kind : '?' );
             __atomic_fetch_or( &registry[i].stop[0], WINE_NX_STOP_GONE, __ATOMIC_SEQ_CST );
             svcSignalToAddress( (void *)&registry[i].stop[0], SignalType_Signal, 0, -1 );
             registry[i].handle = 0;
@@ -1723,9 +1726,74 @@ void wine_nx_threads_report_stalled( void )
  * without registry_mutex: its slots change whole while a thread starts or
  * ends, and a slot read half-way through only blurs a diagnostic. */
 
-/* "<tid><kind>" of the registered thread with this handle; 0 if none is. */
+/* The runtime's own threads -- compression and its helper, the SD cache's
+ * read-ahead, the log's flusher -- are not in the registry, which holds the
+ * program's, the server's and the compositor, and drives their cores and
+ * their end. A watch file had RE2's mapping_mutex held by "h0x3681e1",
+ * a thread nothing could name. Each names itself here as it
+ * starts (wine_nx_thread_name_self); a registered thread that ends keeps its
+ * "<tid><kind>" a while, for what it may still hold on its way out. Read
+ * without a lock: a slot's handle is stored last. */
+#define NX_NAMED_THREADS 24
+#define NX_ENDED_THREADS 16
+struct nx_named_thread
+{
+    Handle handle;
+    char name[16];
+};
+static struct nx_named_thread named_threads[NX_NAMED_THREADS];
+static struct nx_named_thread ended_threads[NX_ENDED_THREADS];
+static unsigned int named_taken, ended_next;
+
+void wine_nx_thread_name_self( const char *name )
+{
+    unsigned int slot = __atomic_fetch_add( &named_taken, 1, __ATOMIC_RELAXED );
+
+    if (slot >= NX_NAMED_THREADS) return;
+    snprintf( named_threads[slot].name, sizeof(named_threads[slot].name), "%s", name );
+    __atomic_store_n( &named_threads[slot].handle, threadGetCurHandle(), __ATOMIC_RELEASE );
+}
+
+/* Under registry_mutex. */
+static void thread_name_ended( Handle handle, unsigned int tid, char kind )
+{
+    struct nx_named_thread *slot = &ended_threads[ended_next++ % NX_ENDED_THREADS];
+
+    __atomic_store_n( &slot->handle, 0, __ATOMIC_RELAXED );
+    snprintf( slot->name, sizeof(slot->name), "%u%c-ended", tid, kind );
+    __atomic_store_n( &slot->handle, handle, __ATOMIC_RELEASE );
+}
+
+static const char *thread_named( Handle handle )
+{
+    unsigned int i;
+
+    for (i = 0; handle && i < NX_NAMED_THREADS; i++)
+        if (__atomic_load_n( &named_threads[i].handle, __ATOMIC_ACQUIRE ) == handle) return named_threads[i].name;
+    for (i = 0; handle && i < NX_ENDED_THREADS; i++)
+        if (__atomic_load_n( &ended_threads[i].handle, __ATOMIC_ACQUIRE ) == handle) return ended_threads[i].name;
+    return NULL;
+}
+
+/* The runtime's own threads that named themselves, at most max. */
+unsigned int wine_nx_threads_named_list( unsigned int *handles, unsigned int max )
+{
+    unsigned int i, n = 0;
+
+    for (i = 0; i < NX_NAMED_THREADS && n < max; i++)
+    {
+        Handle handle = __atomic_load_n( &named_threads[i].handle, __ATOMIC_ACQUIRE );
+
+        if (handle) handles[n++] = handle;
+    }
+    return n;
+}
+
+/* "<tid><kind>" of the registered thread with this handle, or the name a
+ * thread of the runtime gave itself; 0 if none. */
 int wine_nx_thread_describe( unsigned int handle, char *buf, size_t size )
 {
+    const char *name;
     unsigned int i;
 
     for (i = 0; handle && i < NX_PROF_MAX_THREADS; i++)
@@ -1734,7 +1802,37 @@ int wine_nx_thread_describe( unsigned int handle, char *buf, size_t size )
         snprintf( buf, size, "%u%c", registry[i].tid, registry[i].kind ? registry[i].kind : '?' );
         return 1;
     }
-    return 0;
+    if (!(name = thread_named( handle ))) return 0;
+    snprintf( buf, size, "%s", name );
+    return 1;
+}
+
+/* Locks a report can name: a thread waiting in svcArbitrateLock has the
+ * address of the lock's word in x1, and the word says who has it. Noted
+ * once at start, from one thread (runtime.c, runtime_watch_open). */
+#define NX_KNOWN_LOCKS 24
+static struct { uintptr_t word; const char *name; } known_locks[NX_KNOWN_LOCKS];
+static unsigned int known_lock_count;
+
+void wine_nx_lock_note( const void *word, const char *name )
+{
+    unsigned int i, n = __atomic_load_n( &known_lock_count, __ATOMIC_ACQUIRE );
+
+    if (!word || n >= NX_KNOWN_LOCKS) return;
+    for (i = 0; i < n; i++)
+        if (known_locks[i].word == (uintptr_t)word) return;
+    known_locks[n].word = (uintptr_t)word;
+    known_locks[n].name = name;
+    __atomic_store_n( &known_lock_count, n + 1, __ATOMIC_RELEASE );
+}
+
+static const char *lock_named( uint64_t word )
+{
+    unsigned int i, n = __atomic_load_n( &known_lock_count, __ATOMIC_ACQUIRE );
+
+    for (i = 0; i < n; i++)
+        if (known_locks[i].word == word) return known_locks[i].name;
+    return NULL;
 }
 
 /* The handles of the registered threads, at most max. */
@@ -1771,32 +1869,74 @@ void wine_nx_threads_pause_end( void )
     pthread_mutex_unlock( &profile_mutex );
 }
 
+static int brief_address( char *buf, size_t size, const char *prefix, uint64_t address )
+{
+    if (wine_nx_in_runtime_code( address ))
+        return snprintf( buf, size, "%srt+%#lx", prefix, (unsigned long)(address - runtime_base) );
+    return snprintf( buf, size, "%s%#lx", prefix, (unsigned long)address );
+}
+
 /* "pc=rt+0x1234 lr=rt+0x5678" (offsets into wine-nx-runtime.elf, as [PROF]
  * gives them; others as they are) of a thread paused just long enough to read
- * it, between wine_nx_threads_pause_begin and _end. 0 if it could not be read. */
+ * it, between wine_nx_threads_pause_begin and _end. 0 if it could not be read.
+ * A thread waiting for a lock (svcArbitrateLock) says which, by name when it
+ * is a known one (wine_nx_lock_note), and who has it, as
+ * " waits heap=12w" ("!" for others waiting too), then who asked for it:
+ * " < rt+0x..." up its frame chain. An earlier report had pc and lr alone, the
+ * same for every lock. A wait on a condition variable names its
+ * mutex the same way, " cv heap". */
 int wine_nx_thread_where_brief( unsigned int handle, char *buf, size_t size )
 {
     ThreadContext ctx;
+    MemoryInfo info;
     Result rc;
-    int tries, len = 0;
-    uint64_t at[2];
-    unsigned int i;
+    int tries, len = 0, lock = 0;
+    uint64_t callers[NX_PROF_DEPTH], word = 0;
+    unsigned int i, frames = 0;
 
     if (!handle || handle == threadGetCurHandle()) return 0;
     if (R_FAILED( svcSetThreadActivity( handle, ThreadActivity_Paused ) )) return 0;
     for (tries = 0; R_FAILED( rc = svcGetThreadContext3( &ctx, handle ) ) && tries < 4; tries++)
         svcSleepThread( 0 );
+    if (R_SUCCEEDED( rc ))
+    {
+        if (ctx.pc.x - (uintptr_t)&__real_svcArbitrateLock < 8)
+        {
+            lock = 1;
+            word = ctx.cpu_gprs[1].x;
+        }
+        else if (ctx.pc.x - (uintptr_t)&__real_svcWaitProcessWideKeyAtomic < 8)
+        {
+            lock = 2;
+            word = ctx.cpu_gprs[0].x;
+        }
+        /* Who asked for the lock: the frames are read while it stands. */
+        if (lock == 1) frames = walk_callers( &ctx, callers );
+    }
     svcSetThreadActivity( handle, ThreadActivity_Runnable );
     if (R_FAILED( rc )) return 0;
-    at[0] = ctx.pc.x;
-    at[1] = ctx.lr;
-    for (i = 0; i < 2 && (size_t)len < size; i++)
+    len += brief_address( buf + len, size - len, "pc=", ctx.pc.x );
+    if ((size_t)len < size) len += brief_address( buf + len, size - len, " lr=", ctx.lr );
+    if (lock && (size_t)len < size)
     {
-        if (wine_nx_in_runtime_code( at[i] ))
-            len += snprintf( buf + len, size - len, "%s=rt+%#lx", i ? " lr" : "pc",
-                             (unsigned long)(at[i] - runtime_base) );
-        else len += snprintf( buf + len, size - len, "%s=%#lx", i ? " lr" : "pc", (unsigned long)at[i] );
+        const char *name = lock_named( word );
+        char owner[24];
+
+        if (name) len += snprintf( buf + len, size - len, lock == 1 ? " waits %s" : " cv %s", name );
+        else len += snprintf( buf + len, size - len, lock == 1 ? " waits %#lx" : " cv %#lx", (unsigned long)word );
+        if (lock == 1 && (size_t)len < size && !(word & 3) && readable_size( word, 4, &info ))
+        {
+            unsigned int value = read_word32( word ), holder = value & ~0x40000000u;
+
+            if (!holder) snprintf( owner, sizeof(owner), "free" );
+            else if (!wine_nx_thread_describe( holder, owner, sizeof(owner) ))
+                snprintf( owner, sizeof(owner), "h%#x", holder );
+            len += snprintf( buf + len, size - len, "=%s%s", owner, value & 0x40000000u ? "!" : "" );
+        }
     }
+    /* The first caller is lr itself. */
+    for (i = frames && callers[0] == ctx.lr ? 1 : 0; i < frames && i < 6 && (size_t)len < size; i++)
+        len += brief_address( buf + len, size - len, " < ", callers[i] );
     return 1;
 }
 

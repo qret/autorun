@@ -120,6 +120,14 @@ check_mutants('rules', header, {
     'ten seconds taken for over ten': ('if (flusher_s > WATCH_STUCK_S', 'if (flusher_s >= WATCH_STUCK_S'),
     'a long line not cut': ('    return (size_t)len >= size ? (int)size - 1 : len;', '    return len;'),
     'waiters not said': ('l->waiters ? "!" : ""', '""'),
+    'the new locks not said': ('    for (i = 0; i < WATCH_LOCKS; i++)\n    {\n        const struct watch_lock_view *l',
+                               '    for (i = 0; i < 3; i++)\n    {\n        const struct watch_lock_view *l'),
+    'a page back read forward': ('    if (page & (1ll << 20)) page -= 1ll << 21;', ''),
+    'the page not its own': ('    return (pc & ~0xfffull) +', '    return pc +'),
+    'any register taken for x0': ("    if ((adrp & 0x9f00001fu) != 0x90000000u) return 0;",
+                                  "    if ((adrp & 0x9f000000u) != 0x90000000u) return 0;"),
+    'add from another register': ("    if ((add & 0xffc003ffu) != 0x91000000u) return 0;",
+                                  "    if ((add & 0xffc0001fu) != 0x91000000u) return 0;"),
 }, run_rules)
 
 
@@ -230,7 +238,21 @@ static u64 log_mutex_noted_tick, log_flusher_beat;
 static int log_flusher_phase, log_flusher_running = 1;
 static struct watch_flush log_flusher_wait;
 static volatile int runtime_crash_pending, wine_nx_quit_requested;
-static unsigned int sd_word, map_word;
+static unsigned int sd_word, map_word, heap_word, obj_word;
+/* The heap's lock read from newlib's code; virtmemLock's not, as when the
+ * code is not as expected: the record leaves it out. */
+static const unsigned int *runtime_watch_heap_word, *runtime_watch_vm_word;
+static int locks_noted;
+static void runtime_watch_locks_note( void ) { runtime_watch_heap_word = &heap_word; locks_noted = 1; }
+static unsigned int horizon_server_objects_mutex_word( void ) { return obj_word; }
+static int named;
+static void wine_nx_thread_name_self( const char *name ) { assert( !strcmp( name, "watch" ) ); named = 1; }
+static unsigned int wine_nx_threads_named_list( unsigned int *handles, unsigned int max )
+{
+    assert( max >= 1 );
+    handles[0] = 0x33;   /* compression's thread */
+    return 1;
+}
 static void wine_nx_sd_cache_holder( unsigned int *word, unsigned int *noted, unsigned long long *noted_tick )
 {
     *word = sd_word;
@@ -240,8 +262,8 @@ static void wine_nx_sd_cache_holder( unsigned int *word, unsigned int *noted, un
 static unsigned int horizon_mapping_mutex_word( void ) { return map_word; }
 static int wine_nx_thread_describe( unsigned int handle, char *buf, size_t size )
 {
-    if (handle != 0x99 && handle != 0x55) return 0;
-    snprintf( buf, size, handle == 0x99 ? "48w" : "12w" );
+    if (handle != 0x99 && handle != 0x55 && handle != 0x33) return 0;
+    snprintf( buf, size, handle == 0x99 ? "48w" : handle == 0x55 ? "12w" : "cmem" );
     return 1;
 }
 static unsigned int wine_nx_threads_list( unsigned int *handles, unsigned int max )
@@ -344,6 +366,7 @@ int main( void )
     unsigned long long seq;
 
     runtime_watch_begin();
+    assert( named );
     /* The stall watch looks before the game's log is open: nothing yet. */
     now = 50 * S;
     runtime_watch_look( 0, 0 );
@@ -351,7 +374,7 @@ int main( void )
     assert( !writes );
     now = 100 * S;
     runtime_watch_open( "sdmc:/switch/wine/logs/Fallout4.log" );
-    assert( opened && lines == 1 );
+    assert( opened && lines == 1 && locks_noted );
     seq = last_seq( &kind, line, sizeof(line) );
     assert( seq == 0 && kind == 'S' && strstr( line, "watch file of sdmc:/switch/wine/logs/Fallout4.log" ) );
     watch_thread = 1;
@@ -364,7 +387,8 @@ int main( void )
     }
     seq = last_seq( &kind, line, sizeof(line) );
     printf( "%s\n", line );
-    assert( seq == 12 && kind == 'W' && strstr( line, " t=60 " ) && strstr( line, " log=free sd=free map=free" ) );
+    assert( seq == 12 && kind == 'W' && strstr( line, " t=60 " ) &&
+            strstr( line, " log=free sd=free map=free heap=free obj=free" ) && !strstr( line, " vm=" ) );
     assert( strstr( line, " flusher=200ms/asleep " ) );
 
     /* At 161 s thread 48w takes log_mutex for an urgent line and its write
@@ -377,6 +401,8 @@ int main( void )
     log_flusher_phase = WATCH_PHASE_LOG_LOCK;
     log_flusher_wait.waiting_since = 162 * S;
     sd_word = 0x55;
+    heap_word = 0x33 | WATCH_MUTEX_WAITERS;   /* compression holds the heap, others wait */
+    obj_word = 0x99;
     for (t = 165; t <= 165 + 3600; t += 5)
     {
         unsigned long long before = last_seq( &kind, line, sizeof(line) );
@@ -396,7 +422,11 @@ int main( void )
             printf( "%.*s", (int)(strchr( report, '\n' ) - report + 1), report );
             assert( in_report( " R " ) && in_report( "log=48w/14s!" ) && in_report( "sd=12w/" ) );
             assert( in_report( "\n12w pc=rt+0x550 lr=rt+0x554" ) && in_report( "\n48w pc=rt+0x990" ) &&
-                    in_report( "\nflusher pc=rt+0x110" ) );
+                    in_report( "\nflusher pc=rt+0x110" ) && in_report( "\ncmem pc=rt+0x330" ) );
+            assert( in_report( " heap=cmem/" ) && in_report( "! obj=48w/" ) );
+            /* The holders first, then the flusher: a report cut short keeps them. */
+            assert( (char *)memmem( report, WATCH_DUMP_SIZE, "\ncmem pc", 8 ) <
+                    (char *)memmem( report, WATCH_DUMP_SIZE, "\nflusher pc", 11 ) );
             assert( report[WATCH_DUMP_SIZE - 1] == '\n' && !memchr( report, 0, WATCH_DUMP_SIZE ) );
         }
     }
@@ -503,6 +533,32 @@ def gate(watch_c, runtime):
             assert banned not in body, f'{name}: {banned}'
     assert 'pthread_mutex_trylock( &profile_mutex )' in function(profile, 'int wine_nx_threads_pause_begin(')
 
+    # A thread waiting for a lock says which and who has it: the
+    # word's address from x1 of svcArbitrateLock (x0, the mutex, for a
+    # condition variable), its frames read while it stands, the runtime's own
+    # threads and the ended ones by name, every lock the record names noted.
+    brief = function(profile, 'int wine_nx_thread_where_brief(')
+    arbitrate = brief.index('if (ctx.pc.x - (uintptr_t)&__real_svcArbitrateLock < 8)')
+    assert brief.index('word = ctx.cpu_gprs[1].x;', arbitrate) < brief.index('__real_svcWaitProcessWideKeyAtomic')
+    assert 'word = ctx.cpu_gprs[0].x;' in brief[brief.index('__real_svcWaitProcessWideKeyAtomic'):]
+    assert brief.index('walk_callers( &ctx, callers )') < brief.index('ThreadActivity_Runnable')
+    assert 'readable_size( word, 4, &info )' in brief and 'lock_named( word )' in brief
+    assert 'thread_named( handle )' in function(profile, 'int wine_nx_thread_describe(')
+    assert 'thread_name_ended( handle,' in function(profile, 'void wine_nx_thread_unregister(')
+    for body, name in ((function(horizon, 'static void cmem_worker('), '"cmem"'),
+                       (function(horizon, 'static void cmem_helper('), '"cmem-helper"'),
+                       (function(horizon, 'static void *horizon_sock_poller_thread('), '"sock-poller"'),
+                       (function(sd_cache, 'static void *sd_ahead_main('), '"sd-ahead"'),
+                       (function(runtime, 'static void *log_flusher('), '"flusher"'),
+                       (function(runtime, 'static void crash_watch('), '"crash-watch"')):
+        assert f'wine_nx_thread_name_self( {name} );' in body, name
+    noted = function(runtime, 'static void runtime_watch_locks_note(')
+    for name in ('"log"', '"sd"', '"heap"', '"vm"'):
+        assert name + ' );' in noted, name
+    assert 'horizon_locks_note();' in noted and 'runtime_watch_locks_note();' in section
+    for name in ('"map"', '"obj"', '"file-pages"'):
+        assert name + ' );' in function(horizon, 'void horizon_locks_note(')
+
     # The holders: the mutex words, and the notes right after taking.
     assert 'return __atomic_load_n( &mapping_mutex.normal, __ATOMIC_RELAXED );' in \
         function(horizon, 'unsigned int horizon_mapping_mutex_word( void )')
@@ -568,6 +624,8 @@ gate_mutants = {
     'the flusher waits for good': ('runtime', '        if (log_flusher_lock())\n',
                                    '        pthread_mutex_lock( &log_mutex );\n        if (1)\n'),
     'the record after the [STALL] report': ('runtime', '        runtime_watch_look( frames, quiet * 5 );\n', ''),
+    'the heap\'s lock not named': ('runtime', '    wine_nx_lock_note( runtime_watch_heap_word, "heap" );\n', ''),
+    'the flusher unnamed': ('runtime', '    wine_nx_thread_name_self( "flusher" );\n', ''),
 }
 for name, (which, old, new) in gate_mutants.items():
     texts = {'watch_c': watch_c, 'runtime': runtime}
