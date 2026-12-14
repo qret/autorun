@@ -2958,6 +2958,8 @@ void WINAPI glDeleteSync( GLsync sync )
 
     TRACE( "sync %p\n", sync );
 
+    /* "If sync is zero, it is silently ignored." */
+    if (!sync) return;
     if (!(ctx = context_from_handle( teb->glCurrentRC ))) return;
     if (!(ptr = get_handle_ptr( &ctx->lists->syncs, sync ))) return set_gl_error( GL_INVALID_VALUE );
     args.sync = ptr->user_data;

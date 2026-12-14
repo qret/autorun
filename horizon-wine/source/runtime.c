@@ -1299,6 +1299,10 @@ extern int wine_nx_nouveau_skip_clean __attribute__((weak));
 extern int wine_nx_sleep_without_yield __attribute__((weak));
 /* dlls/ntdll/unix/horizon.c: a thread given every core is the core placement's. */
 extern int wine_nx_affinity_all_cores_free __attribute__((weak));
+/* dlls/ntdll/unix/file.c: a file's NT name from its unix name (file-object-names). */
+extern int wine_nx_file_object_names __attribute__((weak));
+/* dlls/ntdll/unix/signal_arm64.c: a fault in a unix call returns its status (unix-call-faults-return). */
+extern int wine_nx_unix_call_faults_return __attribute__((weak));
 
 /* Whether the display driver registers its GPU, source and monitor with
  * win32u's device manager, which programs enumerate and wined3d insists on.
@@ -7770,6 +7774,20 @@ int main( int argc, char **argv )
         log_line( "[INIT] a thread the program gives all cores %s (affinity-all-cores-free)",
                   wine_nx_affinity_all_cores_free ? "stays the core placement's"
                                                   : "is pinned there at core 0, as before" );
+    }
+    if (&wine_nx_file_object_names)
+    {
+        wine_nx_file_object_names = wine_nx_config_bool( &runtime_config, "file-object-names", 1 );
+        log_line( "[INIT] a file's name for GetFinalPathNameByHandle %s (file-object-names)",
+                  wine_nx_file_object_names ? "is made from its unix name, C:\\... or Z:\\..."
+                                            : "is not known, as before" );
+    }
+    if (&wine_nx_unix_call_faults_return)
+    {
+        wine_nx_unix_call_faults_return = wine_nx_config_bool( &runtime_config, "unix-call-faults-return", 1 );
+        log_line( "[INIT] a fault in Wine's Unix side of a program's call %s (unix-call-faults-return)",
+                  wine_nx_unix_call_faults_return ? "returns its status to the call, as Wine on Linux"
+                                                  : "goes to the program as an exception, as before" );
     }
     runtime_fork_dlls = config_bool( "fork-dlls", 1, "no-fork-dlls.txt", 1 );
     log_line( "[INIT] the fork's own Windows modules and FEX (fork-dlls): %s", runtime_fork_dlls ? "on" : "off" );

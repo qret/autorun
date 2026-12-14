@@ -20884,6 +20884,41 @@ static BOOL horizon_exception_ends_thread( const ThreadExceptionDump *ctx )
            wine_nx_in_runtime_code && !wine_nx_in_runtime_code( ctx->pc.x );
 }
 
+/* signal_arm64.c: the Unix call a fault is in, and the way out of it. */
+extern const void *wine_nx_unix_call_fault_frame( ULONG_PTR sp ) __attribute__((weak));
+extern void wine_nx_unix_call_escape( void ) __attribute__((weak));
+
+/* A memory fault in Wine's Unix side of a call the program made returns the
+ * fault's status from the call, as on Linux (handle_syscall_fault), instead of
+ * reaching the program as an exception at an address it knows nothing of.
+ * Only the runtime's code and only aborts: a fault __TRY or the memory
+ * handlers take is theirs first. Locks the call held stay held, as on Linux. */
+static BOOL horizon_unix_call_fault( ThreadExceptionDump *ctx, NTSTATUS status )
+{
+    static unsigned int returned;
+    unsigned int exception_class = ctx->esr >> 26, count;
+    ULONG_PTR code = exception_class == 0x20 || exception_class == 0x21 ? ctx->lr.x : ctx->pc.x;
+    const void *frame;
+    char buf[256];
+
+    if (!wine_nx_unix_call_fault_frame || !wine_nx_unix_call_escape || !wine_nx_in_runtime_code) return FALSE;
+    if (exception_class != 0x20 && exception_class != 0x21 && exception_class != 0x24 && exception_class != 0x25)
+        return FALSE;
+    if (!wine_nx_in_runtime_code( code ) || !(frame = wine_nx_unix_call_fault_frame( ctx->sp.x ))) return FALSE;
+    count = __atomic_add_fetch( &returned, 1, __ATOMIC_RELAXED );
+    if (count <= 8 || !(count & (count - 1)))
+    {
+        snprintf( buf, sizeof(buf), "[EXC] fault in a Unix call at pc=0x%llx far=0x%llx lr=0x%llx; the call "
+                  "returns 0x%08x, as Wine on Linux (unix-call-faults-return, %u)", (unsigned long long)ctx->pc.x,
+                  (unsigned long long)ctx->far.x, (unsigned long long)ctx->lr.x, (unsigned)status, count );
+        wine_nx_runtime_trace( buf );
+    }
+    ctx->cpu_gprs[0].x = status;
+    ctx->sp.x = (ULONG_PTR)frame;
+    ctx->pc.x = (ULONG_PTR)wine_nx_unix_call_escape;
+    return TRUE;
+}
+
 #if defined(__aarch64__)
 /* What the exception path itself does
  *
@@ -21131,6 +21166,7 @@ void __libnx_exception_handler( ThreadExceptionDump *ctx )
             horizon_resume_exception( ctx );
         }
         rec.ExceptionCode = status;
+        if (horizon_unix_call_fault( ctx, status )) horizon_resume_exception( ctx );
         horizon_trace_program_fault( ctx, &rec, data->teb );
         horizon_exception_context( ctx, &context );
         status = call_user_exception_dispatcher( data, &rec, &context );
@@ -21228,6 +21264,7 @@ void __libnx_exception_handler( ThreadExceptionDump *ctx )
         wine_nx_runtime_trace( "[EXC] returning to the __TRY handler that probed it" );
         horizon_resume_exception( ctx );
     }
+    if (status && get_thread_data() && horizon_unix_call_fault( ctx, status )) horizon_resume_exception( ctx );
 #endif
 unhandled_exception:
     if (status)

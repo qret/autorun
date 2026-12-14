@@ -1033,18 +1033,69 @@ void __wine_syscall_dispatcher_return(void)
  */
 typedef NTSTATUS (*unixlib_entry_t)( void *args );
 
+/* A fault in the Unix side of a program's call returns its status to the call
+ * on Linux (handle_syscall_fault): opengl32 read a sync object through the 0
+ * Wolfenstein: The New Order hands glIsSync, and the program then got an
+ * exception in code it cannot unwind. Here the fault handler sends the thread
+ * to wine_nx_unix_call_escape, which leaves the call as its dispatcher would,
+ * with the frame's callee-saved registers. A call the program made (it has the
+ * kernel frame) marks its frame in words the frame leaves free: the frame it
+ * was made in, the call it is inside, and a check word cleared on the way out.
+ * The fault handler takes only the innermost call, and only while it has the
+ * kernel frame: not in a callback to the program, nor in the emulator's own. */
+#define UNIX_CALL_OUTER 7
+#define UNIX_CALL_PREV  8
+#define UNIX_CALL_CHECK 9
+#define UNIX_CALL_MAGIC 0x756e697863616c6cull  /* "unixcall" */
+
+int wine_nx_unix_call_faults_return = 1;
+static __thread ULONG_PTR *unix_call_frame;
+
 NTSTATUS __wine_unix_call_dispatcher_impl( unixlib_handle_t handle, unsigned int index, void *args,
                                            const ULONG_PTR *frame )
 {
     const unixlib_entry_t *table = (const unixlib_entry_t *)(ULONG_PTR)handle;
+    ULONG_PTR *mark = (ULONG_PTR *)frame;
     const void *outer;
     NTSTATUS status;
 
     if (!table) return STATUS_INVALID_PARAMETER;
     outer = enter_kernel( frame );
+    if (wine_nx_kernel_frame != frame)
+    {
+        status = table[index]( args );
+        leave_kernel( outer );
+        return status;
+    }
+    mark[UNIX_CALL_OUTER] = (ULONG_PTR)outer;
+    mark[UNIX_CALL_PREV] = (ULONG_PTR)unix_call_frame;
+    mark[UNIX_CALL_CHECK] = (ULONG_PTR)frame ^ UNIX_CALL_MAGIC;
+    unix_call_frame = mark;
     status = table[index]( args );
+    unix_call_frame = (ULONG_PTR *)mark[UNIX_CALL_PREV];
+    mark[UNIX_CALL_CHECK] = 0;
     leave_kernel( outer );
     return status;
+}
+
+/* The frame of the Unix call a fault at sp is in, for the fault handler to
+ * leave it (__libnx_exception_handler), or NULL. */
+const void *wine_nx_unix_call_fault_frame( ULONG_PTR sp )
+{
+    ULONG_PTR *frame = unix_call_frame;
+
+    if (!wine_nx_unix_call_faults_return || !frame || frame != wine_nx_kernel_frame) return NULL;
+    if (frame[UNIX_CALL_CHECK] != ((ULONG_PTR)frame ^ UNIX_CALL_MAGIC) || sp >= (ULONG_PTR)frame) return NULL;
+    return frame;
+}
+
+/* wine_nx_unix_call_escape, on the frame of the call that faulted: what the
+ * dispatcher does after the call. */
+void wine_nx_unix_call_escaped( ULONG_PTR *frame )
+{
+    unix_call_frame = (ULONG_PTR *)frame[UNIX_CALL_PREV];
+    frame[UNIX_CALL_CHECK] = 0;
+    leave_kernel( (const void *)frame[UNIX_CALL_OUTER] );
 }
 
 __asm__(
@@ -1093,6 +1144,35 @@ __asm__(
     "    ret\n"
     ".size __wine_unix_call_dispatcher, . - __wine_unix_call_dispatcher\n"
     ".size wine_nx_pe_unix_call_dispatcher, . - wine_nx_pe_unix_call_dispatcher\n"
+);
+
+/* x0 = the status, sp = the frame of the call that faulted. The call did not
+ * finish, so every callee-saved register comes from the frame. */
+__asm__(
+    ".global wine_nx_unix_call_escape\n"
+    ".type wine_nx_unix_call_escape, %function\n"
+    "wine_nx_unix_call_escape:\n"
+    "    mov x19, x0\n"
+    "    mov x0, sp\n"
+    "    bl wine_nx_unix_call_escaped\n"
+    "    bl wine_nx_current_teb\n"
+    "    mov x18, x0\n"
+    "    mov x0, x19\n"
+    "    ldr x16, [sp, #392]\n"
+    "    msr fpcr, x16\n"
+    "    ldp x19, x20, [sp, #16]\n"
+    "    ldp x21, x22, [sp, #32]\n"
+    "    ldp x23, x24, [sp, #256]\n"
+    "    ldp x25, x26, [sp, #272]\n"
+    "    ldp x27, x28, [sp, #288]\n"
+    "    ldp q8, q9, [sp, #96]\n"
+    "    ldp q10, q11, [sp, #128]\n"
+    "    ldp q12, q13, [sp, #160]\n"
+    "    ldp q14, q15, [sp, #192]\n"
+    "    ldp q6, q7, [sp, #224]\n"
+    "    ldp x29, x30, [sp], #416\n"
+    "    ret\n"
+    ".size wine_nx_unix_call_escape, . - wine_nx_unix_call_escape\n"
 );
 
 
