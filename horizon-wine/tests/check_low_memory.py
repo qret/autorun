@@ -1,0 +1,273 @@
+#!/usr/bin/env python3
+"""Low memory: our DXVK's 32 MB chunks for every game, and a game that ran
+out of memory starting its next run on our DXVK with smaller textures
+(source/low_memory.h; runtime.c, runtime_low_memory_dxvk,
+runtime_dxvk_chunk_default, runtime_low_memory_check; launcher.c,
+dxvk_taken_over).
+
+One remedy for every game short of
+memory, not a profile for each. A run that runs out leaves a mark beside the
+game's settings file, written once from the log flusher, its end or the crash
+watch -- never from the fault handler, never through the heap; the next run
+on DXVK takes DXVK 3.1.1-autorun with the profile's lines and a [LOWMEM]
+line; low-memory=0, no-low-memory.txt and game-fix=0 turn it off. Every
+game on our DXVK gets dxvk.maxChunkSize = 32 unless a line chose a size.
+
+Runs tests/low_memory.c on the header as it is and on mutants of it, and
+reads the runtime's and the launcher's part from the source, with mutants of
+it too.
+
+The scratch folders are left in a new temporary directory, named at the end."""
+from pathlib import Path
+import os
+import shutil
+import subprocess
+import tempfile
+
+root = Path(__file__).resolve().parents[2]
+hw = root / 'horizon-wine'
+header = (hw / 'source/low_memory.h').read_text()
+test = (hw / 'tests/low_memory.c').read_text()
+runtime = (hw / 'source/runtime.c').read_text(encoding='utf-8')
+launcher = (hw / 'source/launcher.c').read_text()
+profiles = (hw / 'source/games/profiles.h').read_text()
+cc = os.environ.get('CC') or shutil.which('clang') or 'cc'
+work = Path(tempfile.mkdtemp(prefix='low-memory-'))
+
+
+def run(name, text):
+    tree = work / name
+    (tree / 'source').mkdir(parents=True)
+    (tree / 'tests').mkdir()
+    (tree / 'scratch').mkdir()
+    (tree / 'source/low_memory.h').write_text(text)
+    (tree / 'tests/low_memory.c').write_text(test)
+    built = subprocess.run([cc, '-std=gnu11', '-Wall', '-Wextra', '-Werror', '-fsanitize=address,undefined', '-g',
+                            str(tree / 'tests/low_memory.c'), '-o', str(tree / 'low_memory')],
+                           capture_output=True, text=True)
+    # A mutant that does not build proves nothing: each must build and fail.
+    assert not built.returncode, f'{name} does not build:\n{built.stderr}'
+    env = dict(os.environ, TMPDIR=str(tree / 'scratch'), ASAN_OPTIONS='detect_leaks=0',
+               UBSAN_OPTIONS='halt_on_error=1')
+    return subprocess.run([str(tree / 'low_memory')], env=env, capture_output=True, text=True, timeout=60)
+
+
+def block(text, signature):
+    begin = text.index(signature)
+    return text[begin:text.index('\n}\n', begin) + 3]
+
+
+def runtime_checks(text, launcher_text):
+    assert '#include "low_memory.h"' in text
+    # On by default, reset for each game before its settings; the file in its
+    # folder read before them, and the setting only turns it off.
+    assert 'static int runtime_low_memory = 1;' in text
+    reset = text.index('        runtime_profile_dxvk_taken = 0;\n        runtime_low_memory = 1;\n'
+                       '        runtime_low_memory_from = "default";\n        runtime_low_memory_dxvk_on = 0;\n')
+    bootstrap = text.index('            runtime_unreal_bootstrapper( target, sizeof(target), enabled );\n', reset)
+    prepare = text.index('        runtime_low_memory_prepare( target, settings_target );\n', bootstrap)
+    load = text.index('            launcher_kv_load( &kv, settings_path ))\n', prepare)
+    read = text.index('if (launcher_kv_get( &kv, LOW_MEMORY_SETTING, low, sizeof(low) ) && !low_memory_setting( low ))',
+                      load)
+    assert '                    runtime_low_memory = 0;\n' in text[read:read + 200]
+    game_fix = text.index('runtime_game_fix = strcmp( fix, "0" ) && strcasecmp( fix, "off" );', load)
+    prep = block(text, 'static void runtime_low_memory_prepare(')
+    assert '"%.*s" LOW_MEMORY_OFF_FILE' in prep
+    assert prep.index('            runtime_low_memory = 0;\n') < prep.index('    runtime_low_memory_mark[0] = 0;\n')
+    assert 'launcher_program_settings_path( RUNTIME_DIR, settings_target, settings, sizeof(settings) )' in prep
+    assert 'low_memory_mark_path( settings, runtime_low_memory_mark, sizeof(runtime_low_memory_mark) );' in prep
+    # The DXVK block: the launcher's lines, a profile's, the mark's, the
+    # version resolved, the chunk line, the options, the game's dxvk.conf,
+    # the file DXVK reads.
+    launcher_lines = text.index('                if (!launcher_dxvk_config( &settings, graphics.text, sizeof(graphics.text) ))\n',
+                                read)
+    profile = text.index('                    if (!runtime_profile_dxvk( game_profile_find( target ), machine,\n',
+                         launcher_lines)
+    low = text.index('                    if (!runtime_low_memory_dxvk( machine, graphics.text, sizeof(graphics.text) ))\n',
+                     profile)
+    resolve = text.index('                    dxvk_resolve_version( runtime_dxvk_source, RUNTIME_DIR, machine, '
+                         'runtime_dxvk_version, &selected );\n', low)
+    chunk = text.index('                        !runtime_dxvk_chunk_default( selected.version, graphics.text, '
+                       'sizeof(graphics.text) ))\n', resolve)
+    options = text.index('dxvk_options_apply( &kv, runtime_dxvk_source, selected.version,', chunk)
+    game = text.index('                        strcpy( slash + 1, "dxvk.conf" );\n', options)
+    saved = text.index('launcher_kv_save( &graphics, WINE_USER_DIR "/AppData/Local/Autorun/dxvk.conf" )', game)
+    assert game_fix < launcher_lines < profile < low < resolve < chunk < options < game < saved
+    # A profile that took its DXVK says so.
+    assert 'runtime_profile_dxvk_taken = 1;' in block(text, 'static int runtime_profile_dxvk(')
+    # The mark's DXVK: the step with every switch, our DXVK only when on the
+    # card, over the game's choice with a [LOWMEM] line, the lines added.
+    low_fn = block(text, 'static int runtime_low_memory_dxvk(')
+    assert 'low_memory_mark_read( runtime_low_memory_mark, reason, sizeof(reason) )' in low_fn
+    assert 'dxvk_release_installed( DXVK_SOURCE_OFFICIAL, RUNTIME_DIR, machine,\n' \
+           '                                                      LOW_MEMORY_DXVK_VERSION )' in low_fn
+    step = low_fn.index('    switch (low_memory_step( marked, runtime_low_memory, runtime_game_fix, '
+                        'runtime_profile_dxvk_taken, installed ))\n')
+    for case in ('    case LOW_MEMORY_NONE:\n', '    case LOW_MEMORY_OFF:\n', '    case LOW_MEMORY_GAME_FIX:\n',
+                 '    case LOW_MEMORY_PROFILE:\n', '    case LOW_MEMORY_NOT_ON_CARD:\n'):
+        at = low_fn.index(case, step)
+        assert low_fn.index('        return 1;\n', at) < low_fn.index('    }\n', step), case
+        if case != '    case LOW_MEMORY_NONE:\n':
+            assert low_fn.index('log_line( "[LOWMEM]', at) < low_fn.index('        return 1;\n', at), case
+    over = low_fn.index('LOW_MEMORY_DXVK_VERSION " over the "', step)
+    taken = low_fn.index('    runtime_dxvk_source = DXVK_SOURCE_OFFICIAL;\n'
+                         '    snprintf( runtime_dxvk_version, sizeof(runtime_dxvk_version), "%s", LOW_MEMORY_DXVK_VERSION );\n',
+                         over)
+    lines = low_fn.index('    if (!launcher_dxvk_config_add( conf, size, LOW_MEMORY_DXVK_CONF, '
+                         'sizeof(LOW_MEMORY_DXVK_CONF) - 1 )) return 0;\n', taken)
+    assert low_fn.index('log_line( "[LOWMEM] dxvk.conf gets %s", lines );', lines)
+    # The chunk line: for our build only, unless a line chose a size.
+    chunk_fn = block(text, 'static int runtime_dxvk_chunk_default(')
+    wanted = chunk_fn.index('    if (!low_memory_chunk_wanted( runtime_dxvk_source == DXVK_SOURCE_OFFICIAL, version, conf )) '
+                            'return 1;\n')
+    added = chunk_fn.index('launcher_dxvk_config_add( conf, size, LOW_MEMORY_CHUNK_LINE, sizeof(LOW_MEMORY_CHUNK_LINE) - 1 )',
+                           wanted)
+    assert chunk_fn.index('log_line( "[DXVK] %s: dxvk.maxChunkSize = 32 for every game on our build', added)
+    # The mark written: the fault handler only sets a flag; the flusher
+    # every tick, its end and the crash watch before the note write it,
+    # straight to the card, once.
+    crash = block(text, 'const void *teb )\n{\n    static int crashed;')
+    assert 'if (low == STALL_CRASH_MEMORY_OUT) __atomic_store_n( &runtime_low_memory_crash, 1, __ATOMIC_RELEASE );' \
+        in crash
+    assert 'runtime_low_memory_check()' not in crash
+    flusher = block(text, 'static void *log_flusher( void *arg )')
+    assert flusher.index('            runtime_report_memory( NULL, NULL );\n') < \
+        flusher.index('        runtime_low_memory_check();\n') < flusher.index('        if (++ticks % 25 == 0)\n')
+    stop = block(text, 'static void stop_log_flusher( void )')
+    assert stop.index('    pthread_join( log_flusher_thread, NULL );\n') < stop.index('    runtime_low_memory_check();\n')
+    watch = block(text, 'static void runtime_crash_watch( unsigned int step )')
+    assert watch.index('    case STALL_CRASH_ASK_QUIT:\n        runtime_low_memory_check();\n') < \
+        watch.index('crash_note_write( LAUNCH_NOTE, runtime_crash_note )')
+    check = block(text, 'static void runtime_low_memory_check( void )\n{')
+    off = check.index('    if (!runtime_low_memory || !runtime_low_memory_mark[0] ||\n'
+                      '        __atomic_load_n( &runtime_low_memory_written, __ATOMIC_ACQUIRE )) return;\n')
+    ran = check.index('    if (!low_memory_ran_out( lines, heap, given, crash )) return;\n', off)
+    once = check.index('    if (!__atomic_compare_exchange_n( &runtime_low_memory_written, &expected, 1, 0,', ran)
+    write = check.index('    if (card_write_direct( runtime_low_memory_mark, text, translated, line, sizeof(line) ))\n',
+                        once)
+    assert check.index('log_line( "[LOWMEM] %s: %s; the next run on DXVK', write)
+    assert 'fopen' not in check and 'first_run_mark_write' not in check
+    assert '        __atomic_store_n( &runtime_low_memory_written, 0, __ATOMIC_RELEASE );\n' in check
+    assert 'runtime_memory_refusals' in check and 'wine_nx_native_heap_refusals( &last )' in check
+    assert 'wine_nx_native_ballast_given()' in check
+    # The launcher shows the DXVK the game gets.
+    over_fn = block(launcher_text, 'static int dxvk_taken_over(')
+    assert over_fn.index('if (launcher_kv_get( &kv, "game-fix", value, sizeof(value) ))') < \
+        over_fn.index('    if (!game_fix) return DXVK_OVER_NONE;\n')
+    assert 'if (launcher_kv_get( &kv, LOW_MEMORY_SETTING, value, sizeof(value) )) low = low_memory_setting( value );' \
+        in over_fn
+    assert '"%s" LOW_MEMORY_OFF_FILE' in over_fn
+    assert 'if (n > 0 && (size_t)n < sizeof(path) - length && file_exists( path )) low = 0;' in over_fn
+    assert '    if (!low || !low_memory_mark_path( settings, mark, sizeof(mark) ) || !file_exists( mark ) ||\n' \
+           '        !dxvk_release_installed( DXVK_SOURCE_OFFICIAL, runtime_dir, p->machine, LOW_MEMORY_DXVK_VERSION ))\n' \
+        in over_fn
+    row = launcher_text.index('                int over = dxvk_taken_over( l, p, &over_version );\n')
+    version_row = launcher_text.index('ADD_ROW( ROW_DXVK_VERSION, SECTION_GRAPHICS, "DXVK version",', row)
+    shown = launcher_text.index('over == DXVK_OVER_LOW_MEMORY ? "low memory" : "game profile", chosen );', version_row)
+    assert shown - row < 3000
+
+
+result = run('original', header)
+print(result.stdout, end='')
+assert result.returncode == 0, result.stdout + result.stderr
+runtime_checks(runtime, launcher)
+# The mark's DXVK and lines are those of the profiles of Replaced and Resident Evil 2.
+profile_line = '"3.1.1-autorun", "d3d11.downscaleTextures = 512\\nd3d11.downscaleLevels = 2\\ndxvk.maxChunkSize = 32\\n" },'
+assert profiles.count(profile_line) == 2
+assert '#define LOW_MEMORY_DXVK_VERSION    "3.1.1-autorun"\n' in header
+assert '#define LOW_MEMORY_DXVK_CONF       "d3d11.downscaleTextures = 512\\nd3d11.downscaleLevels = 2\\n' \
+       'dxvk.maxChunkSize = 32\\n"\n' in header
+
+mutants = {
+    'any refusal is running out': ('    if (refusal_lines && (heap_refusals || reserve_given)) return 1;\n',
+                                   '    (void)reserve_given;\n    if (refusal_lines) return 1;\n'),
+    'the reserve alone is running out': ('    if (refusal_lines && (heap_refusals || reserve_given)) return 1;\n',
+                                         '    if (refusal_lines || reserve_given) return 1;\n'),
+    'the reserve not counted': ('    if (refusal_lines && (heap_refusals || reserve_given)) return 1;\n',
+                                '    (void)reserve_given;\n    if (refusal_lines && heap_refusals) return 1;\n'),
+    'any crash for memory': ('    return crash_out && heap_refusals;\n', '    return crash_out;\n'),
+    'a crash not counted': ('    return crash_out && heap_refusals;\n', '    (void)crash_out;\n    return 0;\n'),
+    'switch after the profile': ('    if (!enabled) return LOW_MEMORY_OFF;\n    if (!game_fix) return LOW_MEMORY_GAME_FIX;\n'
+                                 '    if (profile_taken) return LOW_MEMORY_PROFILE;\n',
+                                 '    if (profile_taken) return LOW_MEMORY_PROFILE;\n'
+                                 '    if (!enabled) return LOW_MEMORY_OFF;\n    if (!game_fix) return LOW_MEMORY_GAME_FIX;\n'),
+    'game-fix ignored': ('    if (!game_fix) return LOW_MEMORY_GAME_FIX;\n', '    (void)game_fix;\n'),
+    'taken without the card': ('    if (!installed) return LOW_MEMORY_NOT_ON_CARD;\n', '    (void)installed;\n'),
+    'off by default': ('    return !value || (strcmp( value, "0" ) && strcasecmp( value, "off" ));',
+                       '    return value && strcmp( value, "0" ) && strcasecmp( value, "off" );'),
+    'off only as 0': ('(strcmp( value, "0" ) && strcasecmp( value, "off" ))', '(strcmp( value, "0" ))'),
+    'mark named as the first run\'s': ('#define LOW_MEMORY_MARK_SUFFIX     ".wine-nx-lowmem.txt"',
+                                       '#define LOW_MEMORY_MARK_SUFFIX     ".wine-nx-firstrun.txt"'),
+    'mark beside any file': ('    if (length <= suffix || strcmp( settings_path + length - suffix, LOW_MEMORY_SETTINGS_SUFFIX )) return 0;\n',
+                             '    if (length <= suffix) return 0;\n'),
+    'line end kept': ('        n = strcspn( out, "\\r\\n" );', '        n = strcspn( out, "\\n" );'),
+    'Sarek\'s rebuild taken': ('    return official && length > suffix', '    (void)official;\n    return length > suffix'),
+    'a release taken for ours': ('!strcmp( version + length - suffix, LOW_MEMORY_OWN_SUFFIX )', '1'),
+    'option told by its start': ('            if (*p == \'=\') return 1;\n', '            return 1;\n'),
+    'first line only': ('        line = strchr( line, \'\\n\' );\n        if (line) line++;\n', '        line = NULL;\n'),
+    'chunks over a chosen size': (' && !low_memory_conf_sets( conf, LOW_MEMORY_CHUNK_OPTION );', ' && conf != NULL;'),
+    'chunks of 64 MB': ('#define LOW_MEMORY_CHUNK_LINE      "dxvk.maxChunkSize = 32\\n"',
+                        '#define LOW_MEMORY_CHUNK_LINE      "dxvk.maxChunkSize = 64\\n"'),
+}
+for name, (old, new) in mutants.items():
+    assert header.count(old) == 1, name
+    result = run(name.replace(' ', '-').replace("'", ''), header.replace(old, new))
+    assert result.returncode != 0, f'mutant survived: {name}'
+    print(f'mutant fails as it should: {name}')
+
+source_mutants = {
+    'the mark written from the fault handler': ('runtime',
+        '    if (low == STALL_CRASH_MEMORY_OUT) __atomic_store_n( &runtime_low_memory_crash, 1, __ATOMIC_RELEASE );\n',
+        '    if (low == STALL_CRASH_MEMORY_OUT) runtime_low_memory_check();\n'),
+    'the flusher does not look': ('runtime', '        runtime_low_memory_check();\n        if (++ticks % 25 == 0)\n',
+                                  '        if (++ticks % 25 == 0)\n'),
+    'the crash watch does not look': ('runtime', '    case STALL_CRASH_ASK_QUIT:\n        runtime_low_memory_check();\n',
+                                      '    case STALL_CRASH_ASK_QUIT:\n'),
+    'the mark through the heap': ('runtime',
+        '    if (card_write_direct( runtime_low_memory_mark, text, translated, line, sizeof(line) ))\n',
+        '    if (first_run_mark_write( runtime_low_memory_mark, text ))\n'),
+    'written more than once': ('runtime',
+        '    if (!__atomic_compare_exchange_n( &runtime_low_memory_written, &expected, 1, 0,',
+        '    if (expected && !__atomic_compare_exchange_n( &runtime_low_memory_written, &expected, 1, 0,'),
+    'the setting turns it on over the file': ('runtime',
+        'if (launcher_kv_get( &kv, LOW_MEMORY_SETTING, low, sizeof(low) ) && !low_memory_setting( low ))',
+        'if (launcher_kv_get( &kv, LOW_MEMORY_SETTING, low, sizeof(low) ))'),
+    'game-fix not asked': ('runtime',
+        '    switch (low_memory_step( marked, runtime_low_memory, runtime_game_fix, runtime_profile_dxvk_taken, installed ))\n',
+        '    switch (low_memory_step( marked, runtime_low_memory, 1, runtime_profile_dxvk_taken, installed ))\n'),
+    'the mark after the version is resolved': ('runtime',
+        '                    if (!runtime_low_memory_dxvk( machine, graphics.text, sizeof(graphics.text) ))\n'
+        '                    {\n'
+        '                        log_line( "[DXVK] the low-memory settings exceed the configuration limit" );\n'
+        '                        return return_to_launcher();\n'
+        '                    }\n'
+        '                    dxvk_resolve_version( runtime_dxvk_source, RUNTIME_DIR, machine, runtime_dxvk_version, &selected );\n',
+        '                    dxvk_resolve_version( runtime_dxvk_source, RUNTIME_DIR, machine, runtime_dxvk_version, &selected );\n'
+        '                    if (!runtime_low_memory_dxvk( machine, graphics.text, sizeof(graphics.text) ))\n'
+        '                    {\n'
+        '                        log_line( "[DXVK] the low-memory settings exceed the configuration limit" );\n'
+        '                        return return_to_launcher();\n'
+        '                    }\n'),
+    'no chunk line': ('runtime',
+        '                    if (selected.installed &&\n'
+        '                        !runtime_dxvk_chunk_default( selected.version, graphics.text, sizeof(graphics.text) ))\n',
+        '                    if (0)\n'),
+    'the mark\'s lines left out': ('runtime',
+        '    if (!launcher_dxvk_config_add( conf, size, LOW_MEMORY_DXVK_CONF, sizeof(LOW_MEMORY_DXVK_CONF) - 1 )) return 0;\n',
+        ''),
+    'the profile never said taken': ('runtime', '    runtime_profile_dxvk_taken = 1;\n', ''),
+    'the launcher ignores the mark': ('launcher', ' || !file_exists( mark ) ||\n', ' ||\n'),
+    'the launcher ignores no-low-memory.txt': ('launcher',
+        'if (n > 0 && (size_t)n < sizeof(path) - length && file_exists( path )) low = 0;', '(void)n;'),
+}
+for name, (which, old, new) in source_mutants.items():
+    texts = {'runtime': runtime, 'launcher': launcher}
+    assert texts[which].count(old) == 1, name
+    texts[which] = texts[which].replace(old, new)
+    try:
+        runtime_checks(texts['runtime'], texts['launcher'])
+    except (AssertionError, ValueError):
+        print(f'mutant fails as it should: {name}')
+    else:
+        raise AssertionError(f'mutant survived: {name}')
+print(f'low memory check passed; scratch in {work}')

@@ -55,6 +55,7 @@ void wine_nx_runtime_trace( const char *msg );
 #include "games/gog_script.h"
 #include "games/unreal.h"
 #include "first_run.h"
+#include "low_memory.h"
 #include "launcher_pe.h"
 #include "horizon_registry_fill.h"
 #include "horizon_exit_notes.h"
@@ -328,6 +329,7 @@ void wine_nx_frame_mark( void )
 
 static void runtime_tick_std_streams(void);
 static void runtime_report_interpreter(void);
+static void runtime_low_memory_check( void );
 static void runtime_report_memory( struct mallinfo *heap_out, unsigned long long *free_out );
 
 /* Memory refused -- a commit, a backing, NtAllocateVirtualMemory -- says so in
@@ -609,6 +611,8 @@ static void *log_flusher( void *arg )
                       __atomic_load_n( &runtime_memory_refusals, __ATOMIC_RELAXED ) );
             runtime_report_memory( NULL, NULL );
         }
+        /* After the memory lines, so the mark's [LOWMEM] line follows them. */
+        runtime_low_memory_check();
         if (++ticks % 25 == 0)
         {
             log_flusher_at( WATCH_PHASE_TEN_S );
@@ -684,6 +688,7 @@ static void stop_log_flusher( void )
     pthread_join( log_flusher_thread, NULL );
     log_flusher_running = 0;
     runtime_sync_auto_check();
+    runtime_low_memory_check();
 }
 
 /* Logging must not be able to stop the program. The flusher holds this lock
@@ -1233,6 +1238,24 @@ static const char *runtime_first_run_low_from = "default";
  * also leaves out a game profile's DXVK and its dxvk.conf lines
  * (runtime_profile_dxvk). */
 static int runtime_game_fix;
+/* Whether a profile's DXVK was taken for this run (runtime_profile_dxvk). */
+static int runtime_profile_dxvk_taken;
+/* low-memory=0 in the game's settings, or no-low-memory.txt in its folder:
+ * a run that runs out of memory leaves no mark, and a mark an earlier run
+ * left does not put the next on our DXVK with smaller textures
+ * (low_memory.h, runtime_low_memory_dxvk). On by default. The mark's path,
+ * empty when the program has no settings file to put it beside; whether
+ * this run is on that DXVK, by the mark or a profile; and the writer's
+ * state: 0 not written, 1 being written or written, 2 given up. */
+static int runtime_low_memory = 1;
+static const char *runtime_low_memory_from = "default";
+static char runtime_low_memory_mark[1100];
+static int runtime_low_memory_dxvk_on;
+static int runtime_low_memory_written;
+static unsigned int runtime_low_memory_tries;
+/* Set by wine_nx_native_crash when its [CRASH] line says memory had
+ * probably run out; the mark is written elsewhere. */
+static int runtime_low_memory_crash;
 /* bink-player=0 in the game's settings, or no-bink-player.txt in its folder:
  * the game's own binkw32.dll or binkw64.dll decodes its movies on the thread
  * that shows them, as before, in place of the fork's player (bink_setup.h,
@@ -3263,6 +3286,7 @@ static int runtime_profile_dxvk( const struct game_profile *profile, USHORT mach
         log_line( "[PROFILE] %s: DXVK %s, as the game's settings choose", profile->name, profile->dxvk_version );
     runtime_dxvk_source = DXVK_SOURCE_OFFICIAL;
     snprintf( runtime_dxvk_version, sizeof(runtime_dxvk_version), "%s", profile->dxvk_version );
+    runtime_profile_dxvk_taken = 1;
     if (!profile->dxvk_conf || !profile->dxvk_conf[0]) return 1;
     if (!launcher_dxvk_config_add( conf, size, profile->dxvk_conf, strlen( profile->dxvk_conf ) )) return 0;
     /* The lines on one line of the log. */
@@ -3272,7 +3296,110 @@ static int runtime_profile_dxvk( const struct game_profile *profile, USHORT mach
     log_line( "[PROFILE] %s: dxvk.conf gets %s", profile->name, lines );
     return 1;
 }
+
+/* The mark an earlier run left when its memory ran out (low_memory.h): this
+ * run takes our DXVK with the lines the profiles of Replaced and Resident
+ * Evil 2 have, over the game's choice, said in the log with what the mark
+ * says. A profile that took it already, the switches and a card without it
+ * leave the game as it is, said too. After runtime_profile_dxvk and before
+ * the version is resolved; the game's own dxvk.conf still comes after the
+ * lines and can turn them off. Returns 0 when the lines do not fit. */
+static int runtime_low_memory_dxvk( USHORT machine, char *conf, size_t size )
+{
+    char reason[300] = "", lines[256];
+    const char *mark = path_basename( runtime_low_memory_mark );
+    int marked = runtime_low_memory_mark[0] &&
+                 low_memory_mark_read( runtime_low_memory_mark, reason, sizeof(reason) );
+    int installed = marked && dxvk_release_installed( DXVK_SOURCE_OFFICIAL, RUNTIME_DIR, machine,
+                                                      LOW_MEMORY_DXVK_VERSION );
+    size_t i;
+
+    runtime_low_memory_dxvk_on = runtime_profile_dxvk_taken;
+    if (!reason[0]) snprintf( reason, sizeof(reason), "no reason written" );
+    switch (low_memory_step( marked, runtime_low_memory, runtime_game_fix, runtime_profile_dxvk_taken, installed ))
+    {
+    case LOW_MEMORY_NONE:
+        return 1;
+    case LOW_MEMORY_OFF:
+        log_line( "[LOWMEM] off (%s): %s from an earlier run (%s) kept, the game's DXVK and settings stay as they are",
+                  runtime_low_memory_from, mark, reason );
+        return 1;
+    case LOW_MEMORY_GAME_FIX:
+        log_line( "[LOWMEM] game-fix=0 in the game's settings: %s from an earlier run (%s) kept, DXVK "
+                  LOW_MEMORY_DXVK_VERSION " and smaller textures left out", mark, reason );
+        return 1;
+    case LOW_MEMORY_PROFILE:
+        log_line( "[LOWMEM] %s from an earlier run (%s): the game's profile has taken DXVK %s already",
+                  mark, reason, runtime_dxvk_version );
+        return 1;
+    case LOW_MEMORY_NOT_ON_CARD:
+        log_line( "[LOWMEM] %s from an earlier run (%s), but DXVK " LOW_MEMORY_DXVK_VERSION " is not on the card for "
+                  "this program: the game's DXVK and settings stay as they are", mark, reason );
+        return 1;
+    }
+    if (runtime_dxvk_source != DXVK_SOURCE_OFFICIAL || strcmp( runtime_dxvk_version, LOW_MEMORY_DXVK_VERSION ))
+        log_line( "[LOWMEM] an earlier run ran out of memory (%s: %s): DXVK " LOW_MEMORY_DXVK_VERSION " over the "
+                  "game's choice, %s %s, with smaller textures; low-memory=0 in the game's settings or "
+                  LOW_MEMORY_OFF_FILE " turns it off, deleting %s forgets it", mark, reason,
+                  runtime_dxvk_source == DXVK_SOURCE_SAREK ? "Sarek" :
+                  runtime_dxvk_source == DXVK_SOURCE_GPLASYNC ? "GPLAsync" : "DXVK",
+                  runtime_dxvk_version[0] ? runtime_dxvk_version : "newest", mark );
+    else
+        log_line( "[LOWMEM] an earlier run ran out of memory (%s: %s): DXVK " LOW_MEMORY_DXVK_VERSION ", as the "
+                  "game's settings choose, with smaller textures; low-memory=0 in the game's settings or "
+                  LOW_MEMORY_OFF_FILE " turns it off, deleting %s forgets it", mark, reason, mark );
+    runtime_dxvk_source = DXVK_SOURCE_OFFICIAL;
+    snprintf( runtime_dxvk_version, sizeof(runtime_dxvk_version), "%s", LOW_MEMORY_DXVK_VERSION );
+    runtime_low_memory_dxvk_on = 1;
+    if (!launcher_dxvk_config_add( conf, size, LOW_MEMORY_DXVK_CONF, sizeof(LOW_MEMORY_DXVK_CONF) - 1 )) return 0;
+    snprintf( lines, sizeof(lines), "%s", LOW_MEMORY_DXVK_CONF );
+    for (i = strlen( lines ); i && lines[i - 1] == '\n'; i--) lines[i - 1] = 0;
+    for (i = 0; lines[i]; i++) if (lines[i] == '\n') lines[i] = ';';
+    log_line( "[LOWMEM] dxvk.conf gets %s", lines );
+    return 1;
+}
+
+/* Chunks of 32 MB for every game on our DXVK (low_memory.h): the line goes
+ * after the launcher's and a profile's or the mark's, unless one of them
+ * chose a size, and before the game's own dxvk.conf, which can choose
+ * another. Returns 0 when it does not fit. */
+static int runtime_dxvk_chunk_default( const char *version, char *conf, size_t size )
+{
+    if (!low_memory_chunk_wanted( runtime_dxvk_source == DXVK_SOURCE_OFFICIAL, version, conf )) return 1;
+    if (!launcher_dxvk_config_add( conf, size, LOW_MEMORY_CHUNK_LINE, sizeof(LOW_MEMORY_CHUNK_LINE) - 1 )) return 0;
+    log_line( "[DXVK] %s: dxvk.maxChunkSize = 32 for every game on our build -- Vulkan memory asked for in chunks "
+              "of 32 MB at most, not up to 256; a dxvk.conf beside the game can choose another", version );
+    return 1;
+}
 #endif
+
+/* low-memory=0 is read with the game's settings; here the file that turns it
+ * off, beside the program or beside the bootstrapper an Unreal game was
+ * started in place of, and the mark's path beside the settings file of the
+ * program chosen, as the first run's (runtime_first_run). */
+static void runtime_low_memory_prepare( const char *target, const char *settings_target )
+{
+    const char *folders[2] = { target, settings_target };
+    char path[1024], settings[1024];
+    int i;
+
+    for (i = 0; i < 2 && runtime_low_memory; i++)
+    {
+        const char *slash = strrchr( folders[i], '/' );
+        int length = slash ? snprintf( path, sizeof(path), "%.*s" LOW_MEMORY_OFF_FILE,
+                                       (int)(slash + 1 - folders[i]), folders[i] ) : -1;
+
+        if (length > 0 && (size_t)length < sizeof(path) && !access( path, F_OK ))
+        {
+            runtime_low_memory = 0;
+            runtime_low_memory_from = LOW_MEMORY_OFF_FILE;
+        }
+    }
+    runtime_low_memory_mark[0] = 0;
+    if (settings_target[1] != ':' &&
+        launcher_program_settings_path( RUNTIME_DIR, settings_target, settings, sizeof(settings) ))
+        low_memory_mark_path( settings, runtime_low_memory_mark, sizeof(runtime_low_memory_mark) );
+}
 
 /* Whether DXVK finds its state cache, and if not, why: a game that compiles
  * its pipelines again stutters for its first minutes, and DXVK's own "No state
@@ -6251,6 +6378,9 @@ void wine_nx_native_crash( unsigned int status, unsigned long long pc, unsigned 
     /* Where the last refusal was: newlib's small heap and the slabs after it
      * (a request under 64 KB, or a realloc of newlib's block), or the aligned
      * storage. */
+    /* Only the flag: the mark is written by the flusher or the crash watch
+     * (runtime_low_memory_check). */
+    if (low == STALL_CRASH_MEMORY_OUT) __atomic_store_n( &runtime_low_memory_crash, 1, __ATOMIC_RELEASE );
     if (low == STALL_CRASH_MEMORY_OUT)
         log_line( "[CRASH] memory had probably run out: %u allocations refused (the last of %zu bytes, by %s), the "
                   "192 MB reserve given back %u times; at the last [MEMUSE] %u MB free, %u MB of it in one piece",
@@ -6316,16 +6446,15 @@ static void runtime_close_now( void )
 /* The note, straight to the card: fopen allocates under newlib's heap lock and
  * goes through the SD cache. At Mewgenics's crash the heap refused even small
  * allocations and the note was not left. */
-static int crash_note_write( const char *path, const char *text )
+static int card_write_direct( const char *path, const char *text, char *translated, char *line, size_t size )
 {
-    static char translated[FS_MAX_PATH], line[sizeof(runtime_crash_note) + 1];
     FsFileSystem *device;
     FsFile file;
     size_t len;
     Result rc;
 
-    len = (size_t)snprintf( line, sizeof(line), "%s\n", text );
-    if (len >= sizeof(line)) len = sizeof(line) - 1;
+    len = (size_t)snprintf( line, size, "%s\n", text );
+    if (len >= size) len = size - 1;
     if (fsdevTranslatePath( path, &device, translated )) return 0;
     fsFsDeleteFile( device, translated );
     if (R_FAILED( fsFsCreateFile( device, translated, len, 0 ) )) return 0;
@@ -6333,6 +6462,57 @@ static int crash_note_write( const char *path, const char *text )
     rc = fsFileWrite( &file, 0, line, len, FsWriteOption_Flush );
     fsFileClose( &file );
     return R_SUCCEEDED( rc );
+}
+
+static int crash_note_write( const char *path, const char *text )
+{
+    static char translated[FS_MAX_PATH], line[sizeof(runtime_crash_note) + 1];
+
+    return card_write_direct( path, text, translated, line, sizeof(line) );
+}
+
+/* The mark of a run whose memory ran out (low_memory.h), once, from the log
+ * flusher every tick, from its end, and from the crash watch before the
+ * note: never from the fault handler that sees the crash, which only sets
+ * runtime_low_memory_crash, nor under a lock. Straight to the card as the
+ * note is: by then the heap refuses even small allocations, and the SD
+ * cache's lock may be held by a thread that stopped. Three tries, then a
+ * line and no more. */
+static void runtime_low_memory_check( void )
+{
+    static char translated[FS_MAX_PATH], line[400];
+    unsigned int lines, heap, given;
+    size_t last;
+    int crash, expected = 0;
+    char text[380];
+
+    if (!runtime_low_memory || !runtime_low_memory_mark[0] ||
+        __atomic_load_n( &runtime_low_memory_written, __ATOMIC_ACQUIRE )) return;
+    lines = __atomic_load_n( &runtime_memory_refusals, __ATOMIC_RELAXED );
+    heap = wine_nx_native_heap_refusals( &last );
+    given = wine_nx_native_ballast_given();
+    crash = __atomic_load_n( &runtime_low_memory_crash, __ATOMIC_ACQUIRE );
+    if (!low_memory_ran_out( lines, heap, given, crash )) return;
+    /* The flusher and the crash watch may both get here. */
+    if (!__atomic_compare_exchange_n( &runtime_low_memory_written, &expected, 1, 0, __ATOMIC_ACQ_REL,
+                                      __ATOMIC_ACQUIRE )) return;
+    low_memory_mark_text( text, sizeof(text), lines, heap, given, crash, runtime_low_memory_dxvk_on );
+    if (card_write_direct( runtime_low_memory_mark, text, translated, line, sizeof(line) ))
+    {
+        log_line( "[LOWMEM] %s: %s; the next run on DXVK (Direct3D 8 to 11) takes DXVK " LOW_MEMORY_DXVK_VERSION
+                  " with smaller textures%s; low-memory=0 in the game's settings or " LOW_MEMORY_OFF_FILE
+                  " turns it off", runtime_low_memory_mark, text,
+                  runtime_low_memory_dxvk_on ? " again, and this run had it already" : "" );
+        return;
+    }
+    if (++runtime_low_memory_tries < 3)
+    {
+        __atomic_store_n( &runtime_low_memory_written, 0, __ATOMIC_RELEASE );
+        return;
+    }
+    __atomic_store_n( &runtime_low_memory_written, 2, __ATOMIC_RELEASE );
+    log_line( "[LOWMEM] memory ran out (%s), but %s could not be written: the next run starts as this one did",
+              text, runtime_low_memory_mark );
 }
 
 /* From the crash watch, every `step` seconds. */
@@ -6345,6 +6525,7 @@ static void runtime_crash_watch( unsigned int step )
     case STALL_CRASH_WAIT:
         return;
     case STALL_CRASH_ASK_QUIT:
+        runtime_low_memory_check();
         if (!crash_note_write( LAUNCH_NOTE, runtime_crash_note ))
             log_line( "[FAIL] could not leave a note for the launcher" );
         wine_nx_request_quit( "a crash in native code" );
@@ -7826,6 +8007,10 @@ int main( int argc, char **argv )
         runtime_first_run_low = 1;
         runtime_first_run_low_from = "default";
         runtime_game_fix = 1;
+        runtime_profile_dxvk_taken = 0;
+        runtime_low_memory = 1;
+        runtime_low_memory_from = "default";
+        runtime_low_memory_dxvk_on = 0;
         runtime_nvk_cached = 1;
         runtime_locale_setting[0] = 0;
         horizon_fast_sync_enabled = 0;
@@ -7855,6 +8040,7 @@ int main( int argc, char **argv )
                 enabled = strcmp( keep, "0" ) && strcasecmp( keep, "off" );
             runtime_unreal_bootstrapper( target, sizeof(target), enabled );
         }
+        runtime_low_memory_prepare( target, settings_target );
         if (settings_target[1] != ':' &&
             launcher_program_settings_path( RUNTIME_DIR, settings_target, settings_path, sizeof(settings_path) ) &&
             launcher_kv_load( &kv, settings_path ))
@@ -7947,6 +8133,16 @@ int main( int argc, char **argv )
                     runtime_game_fix = strcmp( fix, "0" ) && strcasecmp( fix, "off" );
             }
             {
+                char low[8];
+
+                /* Only off: no-low-memory.txt, read before, wins over a 1. */
+                if (launcher_kv_get( &kv, LOW_MEMORY_SETTING, low, sizeof(low) ) && !low_memory_setting( low ))
+                {
+                    runtime_low_memory = 0;
+                    runtime_low_memory_from = "low-memory=0 in the game's settings";
+                }
+            }
+            {
                 char bink[8];
 
                 if (launcher_kv_get( &kv, "bink-player", bink, sizeof(bink) ))
@@ -7985,8 +8181,19 @@ int main( int argc, char **argv )
                         log_line( "[DXVK] the game profile's settings exceed the configuration limit" );
                         return return_to_launcher();
                     }
+                    if (!runtime_low_memory_dxvk( machine, graphics.text, sizeof(graphics.text) ))
+                    {
+                        log_line( "[DXVK] the low-memory settings exceed the configuration limit" );
+                        return return_to_launcher();
+                    }
                     runtime_dxvk_stand_in( machine );
                     dxvk_resolve_version( runtime_dxvk_source, RUNTIME_DIR, machine, runtime_dxvk_version, &selected );
+                    if (selected.installed &&
+                        !runtime_dxvk_chunk_default( selected.version, graphics.text, sizeof(graphics.text) ))
+                    {
+                        log_line( "[DXVK] the chunk size line exceeds the configuration limit" );
+                        return return_to_launcher();
+                    }
                     if (selected.installed && !dxvk_options_apply( &kv, runtime_dxvk_source, selected.version,
                                                                   graphics.text, sizeof(graphics.text) ))
                     {

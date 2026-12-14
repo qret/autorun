@@ -57,6 +57,7 @@
 #include "box64_options.h"
 #include "fex_options.h"
 #include "games/profiles.h"
+#include "low_memory.h"
 #ifdef WINE_NX_SWAP_POC
 #include "launcher_swap.h"
 #include "swap_store.h"
@@ -2459,6 +2460,52 @@ static void fex_options_menu( struct launcher *l, struct program *p )
     }
 }
 
+/* What the runtime puts over the DXVK chosen here, so the row shows the one
+ * the game gets: a profile's DXVK (runtime.c, runtime_profile_dxvk), or ours
+ * with smaller textures after a run that ran out of memory
+ * (runtime_low_memory_dxvk, low_memory.h), each only when it is on the card
+ * and game-fix=0 does not leave it out. 0 none, 1 the profile's, 2 the
+ * low-memory mark's; version gets the DXVK taken. */
+enum { DXVK_OVER_NONE, DXVK_OVER_PROFILE, DXVK_OVER_LOW_MEMORY };
+
+static int dxvk_taken_over( const struct launcher *l, const struct program *p, const char **version )
+{
+    const struct game_profile *profile = game_profile_find( p->path );
+    const char *runtime_dir = l->options->runtime_dir;
+    struct launcher_kv kv;
+    char settings[768], mark[800], path[768], value[8];
+    size_t length;
+    int game_fix = 1, low = 1, n;
+
+    *version = NULL;
+    if (p->settings.d3d == LAUNCHER_D3D_WINE ||
+        !launcher_program_settings_path( runtime_dir, p->path, settings, sizeof(settings) )) return DXVK_OVER_NONE;
+    if (launcher_kv_load( &kv, settings ))
+    {
+        if (launcher_kv_get( &kv, "game-fix", value, sizeof(value) ))
+            game_fix = strcmp( value, "0" ) && strcasecmp( value, "off" );
+        if (launcher_kv_get( &kv, LOW_MEMORY_SETTING, value, sizeof(value) )) low = low_memory_setting( value );
+    }
+    if (!game_fix) return DXVK_OVER_NONE;
+    if (profile && profile->dxvk_version &&
+        dxvk_release_installed( DXVK_SOURCE_OFFICIAL, runtime_dir, p->machine, profile->dxvk_version ))
+    {
+        *version = profile->dxvk_version;
+        return DXVK_OVER_PROFILE;
+    }
+    snprintf( path, sizeof(path), "%s", p->path );
+    parent_dir( path );
+    length = strlen( path );
+    n = snprintf( path + length, sizeof(path) - length, "%s" LOW_MEMORY_OFF_FILE,
+                  length && path[length - 1] == '/' ? "" : "/" );
+    if (n > 0 && (size_t)n < sizeof(path) - length && file_exists( path )) low = 0;
+    if (!low || !low_memory_mark_path( settings, mark, sizeof(mark) ) || !file_exists( mark ) ||
+        !dxvk_release_installed( DXVK_SOURCE_OFFICIAL, runtime_dir, p->machine, LOW_MEMORY_DXVK_VERSION ))
+        return DXVK_OVER_NONE;
+    *version = LOW_MEMORY_DXVK_VERSION;
+    return DXVK_OVER_LOW_MEMORY;
+}
+
 /* Returns 1 when the program is to be started. */
 /* The sections of Game Settings, in the order they stand in the list. */
 enum program_section
@@ -2716,16 +2763,35 @@ static int program_menu_run( struct launcher *l, struct program *p, char *target
 
             if (p->settings.d3d != LAUNCHER_D3D_WINE)
             {
+                const char *over_version;
+                int over = dxvk_taken_over( l, p, &over_version );
+
                 ADD_ROW( ROW_DXVK_VERSION, SECTION_GRAPHICS, "DXVK version",
+                         over == DXVK_OVER_LOW_MEMORY ?
+                         "Memory ran out on an earlier run: the game starts on Autorun's DXVK with smaller textures "
+                         "over the release chosen here. low-memory=0 in its settings, no-low-memory.txt beside it "
+                         "or deleting its .wine-nx-lowmem.txt turns it off." :
+                         over == DXVK_OVER_PROFILE ?
+                         "This game's profile starts it on Autorun's DXVK with smaller textures over the release "
+                         "chosen here. game-fix=0 in its settings turns it off." :
                          p->settings.d3d == LAUNCHER_D3D_DXVK_VKD3D ?
                          "Choose an Official or GPLAsync release, version 2.1 or newer." :
                          "Choose an Official, Sarek or GPLAsync release." );
                 row->kind = UI_ROW_DROPDOWN;
-                row->download = !dxvk_ready;
+                row->download = !dxvk_ready && !over;
                 snprintf( row->value, sizeof(row->value), "%s %s",
                           p->settings.dxvk_source == DXVK_SOURCE_SAREK ? "Sarek" :
                           p->settings.dxvk_source == DXVK_SOURCE_GPLASYNC ? "GPLAsync" : "Official",
                           !dxvk_ready ? "Not installed" : dxvk.version[0] ? dxvk.version : "Bundled" );
+                /* The one the game gets, then the choice under it. */
+                if (over)
+                {
+                    char chosen[sizeof(row->value)];
+
+                    snprintf( chosen, sizeof(chosen), "%s", row->value );
+                    snprintf( row->value, sizeof(row->value), "Official %s (%s; chosen: %.80s)", over_version,
+                              over == DXVK_OVER_LOW_MEMORY ? "low memory" : "game profile", chosen );
+                }
                 ADD_ROW( ROW_DXVK_HUD, SECTION_GRAPHICS, "DXVK HUD",
                          "FPS shows only the frame rate. Compact shows the DirectX version, FPS and frame times. "
                          "Full also shows the DXVK version, GPU, video memory and shader compiler activity. "
