@@ -59,6 +59,8 @@ static unsigned int games;
 /* The game's 2 MB blocks until the heap refuses one. */
 static void fill( void )
 {
+    /* Not newlib's free room: posix_memalign here never runs out. */
+    wine_nx_native_aligned_small = 0;
     while (games < 256 && (game[games] = __wrap__memalign_r( _REENT, 2 * mb, 2 * mb ))) games++;
     assert( games < 256 );
 }

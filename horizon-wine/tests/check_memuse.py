@@ -335,8 +335,8 @@ memuse_mutants = {
     'newlib room not asked': ('        wine_nx_native_small_room( &small_free, &small_gap );\n', ''),
     'aligned blocks in newlib not asked': ('        wine_nx_native_aligned_small_stats( &aligned_small_tried, &aligned_small_taken );\n',
                                            '        aligned_small_tried = aligned_small_taken = 0;\n'),
-    'aligned blocks in newlib swapped': ('heap_refusals, aligned_small_taken, aligned_small_tried );',
-                                         'heap_refusals, aligned_small_tried, aligned_small_taken );'),
+    'aligned blocks in newlib swapped': ('fex_code_refusals, aligned_small_taken, aligned_small_tried );',
+                                         'fex_code_refusals, aligned_small_tried, aligned_small_taken );'),
 }
 for name, (old, new) in memuse_mutants.items():
     assert runtime.count(old) == 1, name
