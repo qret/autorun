@@ -201,6 +201,7 @@ job 'TMPDIR="$build" python3 "$root/horizon-wine/tests/check_find_file_in_dir.py
 job 'python3 "$root/horizon-wine/tests/check_horizon_sock_bind.py"'
 job 'python3 "$root/horizon-wine/tests/check_afd_layouts.py"'
 job 'python3 "$root/horizon-wine/tests/check_afd_poll_timeout.py"'
+job 'python3 "$root/horizon-wine/tests/check_tcp_keepalive_tolerant.py"'
 job 'python3 "$root/horizon-wine/tests/check_wow64_buffer_flush.py"'
 job 'python3 "$root/horizon-wine/tests/check_dxvk_payload.py"'
 job 'python3 "$root/horizon-wine/tests/check_vulkan_wow64_mapping.py"'

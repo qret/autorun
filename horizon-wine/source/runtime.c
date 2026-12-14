@@ -1434,6 +1434,8 @@ extern int wine_nx_file_unix_name __attribute__((weak));
 extern int wine_nx_unix_call_faults_return __attribute__((weak));
 /* dlls/ntdll/unix/horizon.c: AFD_POLL's timeout rounded up to 1 ms, absolute kept (afd-poll-timeout-exact). */
 extern int wine_nx_afd_poll_timeout_exact __attribute__((weak));
+/* dlls/ntdll/unix/socket.c: a refused keepalive timing is not the program's failure (tcp-keepalive-tolerant). */
+extern int wine_nx_tcp_keepalive_tolerant __attribute__((weak));
 
 /* Whether the display driver registers its GPU, source and monitor with
  * win32u's device manager, which programs enumerate and wined3d insists on.
@@ -8240,6 +8242,13 @@ int main( int argc, char **argv )
         log_line( "[INIT] a socket poll's timeout %s (afd-poll-timeout-exact)",
                   wine_nx_afd_poll_timeout_exact ? "under 1 ms waits 1 ms, an absolute one waits until then"
                                                  : "under 1 ms does not wait, an absolute one polls once, as before" );
+    }
+    if (&wine_nx_tcp_keepalive_tolerant)
+    {
+        wine_nx_tcp_keepalive_tolerant = wine_nx_config_bool( &runtime_config, "tcp-keepalive-tolerant", 1 );
+        log_line( "[INIT] keepalive timing the socket service refuses %s (tcp-keepalive-tolerant)",
+                  wine_nx_tcp_keepalive_tolerant ? "is left to it; the program is not told it failed"
+                                                 : "fails the program's call, as before" );
     }
     runtime_fork_dlls = config_bool( "fork-dlls", 1, "no-fork-dlls.txt", 1 );
     log_line( "[INIT] the fork's own Windows modules and FEX (fork-dlls): %s", runtime_fork_dlls ? "on" : "off" );

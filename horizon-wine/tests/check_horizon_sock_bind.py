@@ -358,11 +358,11 @@ def wired(source):
 def lenient(text):
     part = text[text.index('static NTSTATUS do_setsockopt('):]
     part = part[:part.index('\n}\n')]
-    return ('#ifdef __SWITCH__' in part and 'ret = 0;' in part and
+    return ('#ifdef __SWITCH__' in part and '        ret = 0;\n    }\n' in part and
             all(o in part for o in ('option == IP_ADD_MEMBERSHIP', 'option == IP_MULTICAST_IF', 'option == IP_MULTICAST_TTL',
                                     'option == IP_MULTICAST_LOOP')) and
             'if (!__atomic_exchange_n( &said, 1, __ATOMIC_RELAXED ) && &wine_nx_runtime_trace)' in part and
-            part.index('ret = 0;') < part.index('if (ret) return sock_errno_to_status( errno );'))
+            part.index('        ret = 0;\n    }\n') < part.index('if (ret) return sock_errno_to_status( errno );'))
 
 
 assert wired(original) and lenient(socket_c)
@@ -392,7 +392,8 @@ for name, (old, new) in {
     assert original.count(old) == 1 and not wired(original.replace(old, new)), 'mutant survived: ' + name
     print('mutant fails as it should:', name)
 for name, (old, new) in {
-    'a refused group fails the socket': ('        ret = 0;\n    }\n#endif', '    }\n#endif'),
+    'a refused group fails the socket': ('        ret = 0;\n    }\n    if (ret && horizon_keepalive_timing_refused(',
+                                         '    }\n    if (ret && horizon_keepalive_timing_refused('),
     'the refusal said each time': ('if (!__atomic_exchange_n( &said, 1, __ATOMIC_RELAXED ) && &wine_nx_runtime_trace)',
                                    'if (&wine_nx_runtime_trace)'),
 }.items():
