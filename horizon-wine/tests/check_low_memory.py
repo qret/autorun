@@ -13,6 +13,15 @@ on DXVK takes DXVK 3.1.1-autorun with the profile's lines and a [LOWMEM]
 line; low-memory=0, no-low-memory.txt and game-fix=0 turn it off. Every
 game on our DXVK gets dxvk.maxChunkSize = 32 unless a line chose a size.
 
+The mark only when the graphics are a notable part of what ran out --
+Vulkan at 768 MB or more, or 128 MB more than its lowest of the last minute
+(low_memory_graphics; Queen's Domain ran out with Vulkan at 529 MB and
+steady, its mark gave 15 MB), low-memory=always marks any run. With Direct3D
+DXVK + VKD3D neither a profile's DXVK nor the mark's goes over the DXVK
+paired with VKD3D (the game draws through Direct3D 12). A run on DXVK that
+did not write dxvk.conf with the program's settings writes it from the
+game's own, or removes it, so DXVK never reads an earlier game's.
+
 Runs tests/low_memory.c on the header as it is and on mutants of it, and
 reads the runtime's and the launcher's part from the source, with mutants of
 it too.
@@ -156,8 +165,52 @@ def runtime_checks(text, launcher_text):
     assert '        __atomic_store_n( &runtime_low_memory_written, 0, __ATOMIC_RELEASE );\n' in check
     assert 'runtime_memory_refusals' in check and 'wine_nx_native_heap_refusals( &last )' in check
     assert 'wine_nx_native_ballast_given()' in check
+    # The graphics asked before the mark is written: no mark, said once, and
+    # looked at again; low-memory=always reads before.
+    graphics = check.index('    graphics = low_memory_graphics( vulkan, lowest, runtime_low_memory_always );\n', ran)
+    assert check.index('    lowest = low_memory_vulkan_lowest( samples, count, vulkan );\n', ran) < graphics < once
+    small = check.index('    if (graphics == LOW_MEMORY_GRAPHICS_SMALL)\n', graphics)
+    said = check.index('if (!__atomic_exchange_n( &runtime_low_memory_small_said, 1, __ATOMIC_ACQ_REL ))', small)
+    assert small < said < check.index('log_line( "[LOWMEM] memory ran out (', said) < \
+        check.index('        return;\n    }\n', said) < once
+    assert 'vulkan, vulkan - lowest, graphics_why[graphics] );' in check
+    vk = block(text, 'static unsigned int runtime_vulkan_mb( void )')
+    assert 'wine_nx_vulkan_total_bytes( NULL ) >> 20' in vk
+    sample = block(text, 'static void runtime_low_memory_sample( void )\n{')
+    assert 'runtime_low_memory_vulkan[at % LOW_MEMORY_VULKAN_SAMPLES], runtime_vulkan_mb()' in sample
+    tick = flusher.index('            if (ticks % 50 == 0)\n            {\n')
+    assert flusher.index('                runtime_low_memory_sample();\n', tick) - tick < 400
+    assert ('        runtime_low_memory_always = 0;\n        runtime_low_memory_small_said = 0;\n'
+            '        runtime_low_memory_vulkan_count = 0;\n') in text[reset:reset + 400]
+    always = text.index('                else if (launcher_kv_get( &kv, LOW_MEMORY_SETTING, low, sizeof(low) ) && '
+                        'low_memory_setting_always( low ))\n                    runtime_low_memory_always = 1;\n', read)
+    assert always < launcher_lines
+    # With VKD3D neither a profile's DXVK nor the mark's, said in the log.
+    profile_fn = block(text, 'static int runtime_profile_dxvk(')
+    vkd3d = profile_fn.index('    if (runtime_d3d == LAUNCHER_D3D_DXVK_VKD3D)\n    {\n        log_line( "[PROFILE] %s: Direct3D DXVK + VKD3D')
+    assert vkd3d < profile_fn.index('        return 1;\n', vkd3d) < profile_fn.index('    if (!runtime_game_fix)\n') < \
+        profile_fn.index('    runtime_profile_dxvk_taken = 1;\n')
+    low_vkd3d = low_fn.index('    if (marked && runtime_d3d == LAUNCHER_D3D_DXVK_VKD3D)\n    {\n        log_line( "[LOWMEM]')
+    assert low_vkd3d < low_fn.index('        return 1;\n', low_vkd3d) < step
+    assert text.index('            runtime_d3d = settings.d3d;\n', read) < launcher_lines
+    # dxvk.conf: written with the settings, said so; else written from the
+    # game's own on a run on DXVK, after Direct3D is final, before the payload.
+    assert text.index('                runtime_dxvk_conf_written = 1;\n', saved) - saved < 300
+    assert '        runtime_dxvk_conf_written = 0;\n' in text[reset - 200:reset + 400]
+    create = block(text, 'static RTL_USER_PROCESS_PARAMETERS *runtime_create_process_params(')
+    final = create.index('    if (api) runtime_d3d = api == 11 ? LAUNCHER_D3D_DXVK : LAUNCHER_D3D_DXVK_VKD3D;\n')
+    on_dxvk = create.index('    if (runtime_d3d != LAUNCHER_D3D_WINE)\n    {\n', final)
+    fallback = create.index('        if (!runtime_dxvk_conf_written)\n            runtime_dxvk_conf_fallback( target,', on_dxvk)
+    assert fallback < create.index('runtime_dxvk_stand_in( main_image_info.Machine );', on_dxvk)
+    fb = block(text, 'static void runtime_dxvk_conf_fallback( const char *target, const char *why )')
+    assert fb.index('strcpy( slash + 1, "dxvk.conf" );') < fb.index('launcher_dxvk_config_add( graphics.text,') < \
+        fb.index('    graphics.size = strlen( graphics.text );\n') < \
+        fb.index('launcher_kv_save( &graphics, WINE_USER_DIR "/AppData/Local/Autorun/dxvk.conf" )') < \
+        fb.index('    runtime_dxvk_conf_written = 1;\n') < fb.index('log_line( "[DXVK] %s: dxvk.conf written with %s')
+    assert '    graphics.text[0] = 0;\n' in fb
     # The launcher shows the DXVK the game gets.
     over_fn = block(launcher_text, 'static int dxvk_taken_over(')
+    assert 'if (p->settings.d3d == LAUNCHER_D3D_WINE || p->settings.d3d == LAUNCHER_D3D_DXVK_VKD3D ||' in over_fn
     assert over_fn.index('if (launcher_kv_get( &kv, "game-fix", value, sizeof(value) ))') < \
         over_fn.index('    if (!game_fix) return DXVK_OVER_NONE;\n')
     assert 'if (launcher_kv_get( &kv, LOW_MEMORY_SETTING, value, sizeof(value) )) low = low_memory_setting( value );' \
@@ -216,6 +269,19 @@ mutants = {
     'chunks of 64 MB': ('#define LOW_MEMORY_CHUNK_LINE      "dxvk.maxChunkSize = 32\\n"',
                         '#define LOW_MEMORY_CHUNK_LINE      "dxvk.maxChunkSize = 64\\n"'),
     'a 32-bit game taken': ('    return machine == LOW_MEMORY_MACHINE;\n', '    (void)machine;\n    return 1;\n'),
+    'the graphics not asked': ('    if (always) return LOW_MEMORY_GRAPHICS_ALWAYS;\n', '    if (always || 1) return LOW_MEMORY_GRAPHICS_ALWAYS;\n'),
+    'always not heard': ('    if (always) return LOW_MEMORY_GRAPHICS_ALWAYS;\n', '    (void)always;\n'),
+    'Vulkan large at 1 GB': ('#define LOW_MEMORY_VULKAN_MB         768', '#define LOW_MEMORY_VULKAN_MB         1024'),
+    'Vulkan large at 512 MB': ('#define LOW_MEMORY_VULKAN_MB         768', '#define LOW_MEMORY_VULKAN_MB         512'),
+    'growth not counted': ('    if (vulkan_mb > lowest_mb && vulkan_mb - lowest_mb >= LOW_MEMORY_VULKAN_GROWTH_MB)\n',
+                           '    if (lowest_mb && 0)\n'),
+    'growth counted when it fell': ('    if (vulkan_mb > lowest_mb && vulkan_mb - lowest_mb >= LOW_MEMORY_VULKAN_GROWTH_MB)\n',
+                                    '    if (vulkan_mb - lowest_mb >= LOW_MEMORY_VULKAN_GROWTH_MB)\n'),
+    'growth of 8 MB is enough': ('#define LOW_MEMORY_VULKAN_GROWTH_MB  128', '#define LOW_MEMORY_VULKAN_GROWTH_MB  8'),
+    'the samples not read': ('    for (i = 0; i < count; i++) if (samples[i] < lowest) lowest = samples[i];\n', '    (void)samples; (void)i;\n'),
+    'more samples than kept': ('    if (count > LOW_MEMORY_VULKAN_SAMPLES) count = LOW_MEMORY_VULKAN_SAMPLES;\n    for (i = 0;',
+                               '    for (i = 0;'),
+    'always as on': ('    return value && !strcasecmp( value, LOW_MEMORY_ALWAYS );', '    return value && strcmp( value, "0" );'),
 }
 for name, (old, new) in mutants.items():
     assert header.count(old) == 1, name
@@ -270,6 +336,20 @@ source_mutants = {
         ''),
     'the profile never said taken': ('runtime', '    runtime_profile_dxvk_taken = 1;\n', ''),
     'the launcher ignores the mark': ('launcher', ' || !file_exists( mark ) ||\n', ' ||\n'),
+    'a mark whatever the graphics': ('runtime', '    if (graphics == LOW_MEMORY_GRAPHICS_SMALL)\n', '    if (0)\n'),
+    'no Vulkan samples': ('runtime', '                runtime_low_memory_sample();\n', ''),
+    'always never read': ('runtime', '                    runtime_low_memory_always = 1;\n', ''),
+    'the profile over VKD3D': ('runtime', '    if (runtime_d3d == LAUNCHER_D3D_DXVK_VKD3D)\n    {\n        log_line( "[PROFILE]',
+                               '    if (0)\n    {\n        log_line( "[PROFILE]'),
+    'the mark over VKD3D': ('runtime', '    if (marked && runtime_d3d == LAUNCHER_D3D_DXVK_VKD3D)\n',
+                            '    if (marked && 0)\n'),
+    'the launcher shows VKD3D taken over': ('launcher', ' || p->settings.d3d == LAUNCHER_D3D_DXVK_VKD3D ||', ' ||'),
+    'dxvk.conf never written without settings': ('runtime',
+        '        if (!runtime_dxvk_conf_written)\n            runtime_dxvk_conf_fallback( target,',
+        '        if (0)\n            runtime_dxvk_conf_fallback( target,'),
+    'written with the settings never said': ('runtime', '                runtime_dxvk_conf_written = 1;\n', ''),
+    'the fallback keeps the last lines': ('runtime', '    graphics.text[0] = 0;\n    snprintf( game_conf,',
+                                          '    snprintf( game_conf,'),
     'the launcher ignores no-low-memory.txt': ('launcher',
         'if (n > 0 && (size_t)n < sizeof(path) - length && file_exists( path )) low = 0;', '(void)n;'),
 }

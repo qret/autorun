@@ -2478,7 +2478,9 @@ static int dxvk_taken_over( const struct launcher *l, const struct program *p, c
     int game_fix = 1, low = 1, n;
 
     *version = NULL;
-    if (p->settings.d3d == LAUNCHER_D3D_WINE ||
+    /* With VKD3D the game draws through Direct3D 12 and keeps the DXVK
+     * paired with it (runtime.c, runtime_profile_dxvk). */
+    if (p->settings.d3d == LAUNCHER_D3D_WINE || p->settings.d3d == LAUNCHER_D3D_DXVK_VKD3D ||
         !launcher_program_settings_path( runtime_dir, p->path, settings, sizeof(settings) )) return DXVK_OVER_NONE;
     if (launcher_kv_load( &kv, settings ))
     {

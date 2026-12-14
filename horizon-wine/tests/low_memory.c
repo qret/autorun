@@ -30,6 +30,36 @@ int main( void )
     assert( !low_memory_ran_out( 0, 0, 0, 0 ) );
     puts( "a run has run out when refusals came with the heap's own, or a crash with them" );
 
+    /* The mark only when the graphics are a notable part of it: all of the
+     * program's Vulkan memory at the moment, against its lowest of the last
+     * minute (samples every 10 s). */
+    {
+        const unsigned int fallout4[] = { 505, 505, 505, 505, 505, 505 };    /* before the load */
+        const unsigned int queens[] = { 521, 521, 529, 529, 529, 529 };      /* QueensDomain */
+        const unsigned int re2[] = { 899, 1053, 1053, 1053, 1126, 1126 };    /* RE2 */
+        const unsigned int late[] = { 900, 700, 600, 500, 400, 300, 10 };    /* the seventh is not kept */
+
+        assert( low_memory_vulkan_lowest( fallout4, 6, 761 ) == 505 );
+        assert( low_memory_graphics( 761, low_memory_vulkan_lowest( fallout4, 6, 761 ), 0 ) ==
+                LOW_MEMORY_GRAPHICS_GROWING );                                /* a chunk of 256 MB as the load began */
+        assert( low_memory_graphics( 1126, low_memory_vulkan_lowest( re2, 6, 1126 ), 0 ) == LOW_MEMORY_GRAPHICS_LARGE );
+        assert( low_memory_graphics( 1510, 1510, 0 ) == LOW_MEMORY_GRAPHICS_LARGE );
+        assert( low_memory_graphics( 768, 768, 0 ) == LOW_MEMORY_GRAPHICS_LARGE );
+        assert( low_memory_graphics( 529, low_memory_vulkan_lowest( queens, 6, 529 ), 0 ) == LOW_MEMORY_GRAPHICS_SMALL );
+        assert( low_memory_graphics( 529, low_memory_vulkan_lowest( queens, 6, 529 ), 1 ) == LOW_MEMORY_GRAPHICS_ALWAYS );
+        assert( low_memory_graphics( 767, 640, 0 ) == LOW_MEMORY_GRAPHICS_SMALL );    /* 127 more */
+        assert( low_memory_graphics( 767, 639, 0 ) == LOW_MEMORY_GRAPHICS_GROWING );  /* 128 more */
+        assert( low_memory_graphics( 300, 700, 0 ) == LOW_MEMORY_GRAPHICS_SMALL );    /* it fell */
+        assert( low_memory_graphics( 0, 0, 0 ) == LOW_MEMORY_GRAPHICS_SMALL );
+        assert( low_memory_vulkan_lowest( fallout4, 0, 761 ) == 761 );                /* no sample yet */
+        assert( low_memory_vulkan_lowest( late, 7, 800 ) == 300 );
+        assert( low_memory_vulkan_lowest( queens, 6, 100 ) == 100 );
+        assert( low_memory_setting_always( "always" ) && low_memory_setting_always( "ALWAYS" ) );
+        assert( !low_memory_setting_always( "1" ) && !low_memory_setting_always( NULL ) );
+        assert( low_memory_setting( "always" ) );
+    }
+    puts( "the mark when Vulkan holds 768 MB or grew 128 MB in a minute: Fallout 4 and RE2 yes, Queen's Domain no" );
+
     /* The step: the mark, the switches, the profile, the card. */
     assert( low_memory_step( 0, 1, 1, 0, 1 ) == LOW_MEMORY_NONE );
     assert( low_memory_step( 0, 0, 0, 1, 0 ) == LOW_MEMORY_NONE );

@@ -219,6 +219,9 @@ static Result svcQueryMemory( MemoryInfo *info, u32 *page, u64 addr ) { (void)ad
 static unsigned int wine_nx_native_heap_refusals( size_t *last ) { *last = 512; return 23; }
 static int wine_nx_native_heap_refused_aligned( void ) { return 0; }
 static unsigned int wine_nx_native_ballast_given( void ) { return 1; }
+/* Vulkan's memory at the crash: 1 GB, so the mark is the graphics' too (low_memory_graphics). */
+__attribute__((weak)) unsigned long long wine_nx_vulkan_total_bytes( unsigned long long *in_program )
+{ if (in_program) *in_program = 0; return 1ull << 30; }
 static int horizon_file_pages_crash_line( char *line, size_t size ) { (void)line; (void)size; return 0; }
 static int horizon_cmem_crash_line( char *line, size_t size ) { (void)line; (void)size; return 0; }
 static size_t wine_nx_guest_x86_here( const void *teb, char *buf, size_t size ) { (void)teb; (void)buf; (void)size; return 0; }
@@ -395,6 +398,10 @@ def source(text, sd_text):
              line(text, 'static int runtime_low_memory_written;'),
              line(text, 'static unsigned int runtime_low_memory_tries;'),
              line(text, 'static int runtime_low_memory_crash;'),
+             line(text, 'static unsigned int runtime_low_memory_vulkan[LOW_MEMORY_VULKAN_SAMPLES];'),
+             line(text, 'static unsigned int runtime_low_memory_vulkan_count;'),
+             line(text, 'static int runtime_low_memory_always;'),
+             line(text, 'static int runtime_low_memory_small_said;'),
              function(text, 'static const char *path_basename( const char *path )'),
              function(text, 'static int log_lock_bounded( void )'),
              function(text, 'static int write_line( const char *path, const char *text )'),
