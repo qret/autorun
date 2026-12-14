@@ -118,6 +118,7 @@ static size_t wine_nx_native_ballast_tick( unsigned int *given, unsigned int *ta
 { (void)given; (void)taken; (void)largest; return 0; }
 int horizon_registry_flush( void ) { return 0; }
 void wine_nx_thread_balance( void ) {}
+void wine_nx_thread_name_self( const char *name ) { (void)name; }
 void wine_nx_threads_report_ending( void ) {}
 void wine_nx_sd_cache_flush( void ) {}
 static int wine_mono_missing_line( const char *line ) { (void)line; return 0; }
