@@ -1,8 +1,10 @@
 #!/usr/bin/env python3
 """Our patched DXVK (tools/build-dxvk.sh) reaches the card as a version of
 its own, <release>-autorun, beside the releases the launcher downloads, and
+so does its variant with Carafe's patches, 3.1.1-carafe-autorun;
 verify-package.py refuses anything else in those folders, a build that logs
-the release's version or lacks the options of the patches. Our DXVK Sarek
+the release's version or lacks the options of the patches, a variant it
+does not know or one without the options of Carafe's patches. Our DXVK Sarek
 builds (tools/build-dxvk-sarek.sh) are its releases' DLLs without a change
 of ours: now build.sh does not build them, package-autorun.py does not
 stage them, and verify-package.py refuses a package with Sarek in it."""
@@ -43,7 +45,11 @@ assert "toolchains/build-dxvk-sarek'" not in package and 'DXVK-Sarek-zlib.txt' n
 assert 'The archive holds no Windows modules' not in package, 'the old description of the archive is back'
 build_tool = (tools / 'build-dxvk.sh').read_text()
 assert 'sdk@sha256:' in build_tool, 'the SDK image is not pinned by digest'
-assert re.search(r"^(versions=')?3\.1\.1 [0-9a-f]{40}'?$", build_tool, re.M), 'DXVK 3.1.1 is not pinned to a commit'
+assert re.search(r"^builds='3\.1\.1-autorun [0-9a-f]{40} dxvk-3\.1\.1$", build_tool, re.M), \
+    'DXVK 3.1.1 is not pinned to a commit with our patches'
+assert re.search(r"^3\.1\.1-carafe-autorun [0-9a-f]{40} dxvk-3\.1\.1-carafe dxvk-3\.1\.1'$", build_tool, re.M), \
+    "DXVK 3.1.1 with Carafe's patches, then ours, is not built"
+assert sorted((root / 'horizon-wine/patches/dxvk-3.1.1-carafe').glob('*.patch')), "Carafe's DXVK patches are missing"
 assert 'tools/build-dxvk.sh' in (root / 'build.sh').read_text(), 'build.sh does not build our DXVK'
 assert sorted((root / 'horizon-wine/patches/dxvk-3.1.1').glob('*.patch')), 'DXVK 3.1.1 has no patches'
 assert 'echo "$patch_lines"' in build_tool and '[ "$described" = "v$label" ]' in build_tool, \
@@ -155,6 +161,59 @@ for kind, k in KINDS.items():
         (x64 / 'd3d11.dll').unlink()
         rejects(stage, dlls, kind, 'lacks d3d11.dll')
     print(f'PASS: our {kind} builds are staged as <release>-autorun versions and checked')
+
+
+# The variant with Carafe's patches beside our build: staged and accepted as
+# it is, refused without the options of Carafe's patches in its d3d9.dll,
+# logging another version, or as a variant verify-package.py does not know.
+CARAFE_OPTIONS = (b'd3d9.frontEndThread', b'd3d9.effectThread', b'd3d9.effectPassMerge', b'd3d9.managedBufferCopies',
+                  b'dxvk.shaderCompilationMethod')
+with tempfile.TemporaryDirectory(prefix='autorun-carafe-') as temp:
+    temp = Path(temp)
+    builds, dlls = temp / 'build-dxvk', temp / 'dlls'
+    dlls.mkdir()
+    names = ('d3d8.dll', 'd3d9.dll', 'd3d10core.dll', 'd3d11.dll', 'dxgi.dll')
+    options = b'd3d11.downscaleTextures\0d3d11.downscaleLevels\0dxvk.maxChunkSize\0'
+    carafe = b'\0'.join(CARAFE_OPTIONS) + b'\0'
+
+    def build(label, extra):
+        for arch, machine in (('x32', 0x14c), ('x64', 0x8664)):
+            (builds / label / arch).mkdir(parents=True)
+            for name in names:
+                (builds / label / arch / name).write_bytes(pe(machine, f'v{label}\0'.encode() +
+                    (options if name == 'd3d11.dll' else extra if name == 'd3d9.dll' else b'')))
+        (builds / label / 'DXVK-zlib.txt').write_text('zlib\n')
+        (builds / label / 'build-info.txt').write_text(f'version {label}\nsource https://example/dxvk.git v3.1.1\n'
+                                                      'commit 0123456789abcdef\nimage sdk@sha256:00\n')
+
+    build('3.1.1-autorun', b'')
+    build('3.1.1-carafe-autorun', carafe)
+
+    def staged():
+        stage = temp / 'stage'
+        shutil.rmtree(stage, ignore_errors=True)
+        (stage / 'licenses').mkdir(parents=True)
+        assert stage_own_dxvk(builds, stage, stage / 'licenses', ('dxvk', 'dxvk64'), 'DXVK-zlib.txt') == \
+            ['3.1.1-autorun', '3.1.1-carafe-autorun']
+        return stage
+
+    stage = staged()
+    check_own_dxvk(stage, dlls, 'dxvk')
+    x32 = stage / 'drive_c/dxvk/versions/3.1.1-carafe-autorun'
+    for option in CARAFE_OPTIONS:
+        stage = staged()
+        (x32 / 'd3d9.dll').write_bytes(pe(0x14c, b'v3.1.1-carafe-autorun\0' + carafe.replace(option + b'\0', b'other\0')))
+        rejects(stage, dlls, 'dxvk', f'does not read {option.decode()}')
+    stage = staged()
+    (x32 / 'd3d9.dll').write_bytes(pe(0x14c, b'v3.1.1-autorun\0' + carafe))
+    rejects(stage, dlls, 'dxvk', 'is not of release')
+    stage = staged()
+    shutil.copytree(x32, x32.parent / '3.1.1-other-autorun')
+    rejects(stage, dlls, 'dxvk', 'no variant other of our builds')
+    stage = staged()
+    shutil.copytree(x32, x32.parent / '3.1.1-Carafe-autorun')
+    rejects(stage, dlls, 'dxvk', 'is not one of our builds')
+print("PASS: our DXVK with Carafe's patches is staged as 3.1.1-carafe-autorun and checked")
 
 
 # DXVK Sarek: a package with any of it, or its licence alone, is refused.

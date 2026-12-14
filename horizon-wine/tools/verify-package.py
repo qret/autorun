@@ -69,7 +69,9 @@ if own_fex.exists():
     assert b"WINE_NX_FEX_WINDOW_SHIFT" not in own_fex.read_bytes(), f"{fex_arm64ec} is the alias window build"
     assert (stage / "licenses/FEX-MIT.txt").is_file(), "FEX's license is not beside its module"
 # Our builds of DXVK with our patches (tools/build-dxvk.sh): only under
-# versions of their own, <release>-autorun, never as a release the launcher
+# versions of their own, <release>-autorun or <release>-<variant>-autorun
+# (3.1.1-carafe-autorun: Carafe's patches, which its d3d9.dll and the
+# options it reads show, then ours), never as a release the launcher
 # downloads or in the folder's root; the same DLLs for both architectures,
 # each of its own. DXVK's root is the DLL repository's bundled release, so
 # there only our versions must not be its too. Our patched DXVK logs its
@@ -83,7 +85,9 @@ SAREK_FOLDERS = ("drive_c/dxvk-sarek", "drive_c/dxvk-sarek64")
 OWN_DXVK = {
     "dxvk": dict(folders=(("drive_c/dxvk", 0x14c), ("drive_c/dxvk64", 0x8664)),
                  license="DXVK-zlib.txt", shared=True, patched=True,
-                 options=(b"d3d11.downscaleTextures\0", b"d3d11.downscaleLevels\0", b"dxvk.maxChunkSize\0")),
+                 options=(b"d3d11.downscaleTextures\0", b"d3d11.downscaleLevels\0", b"dxvk.maxChunkSize\0"),
+                 variants={"carafe": (b"d3d9.frontEndThread\0", b"d3d9.effectThread\0", b"d3d9.effectPassMerge\0",
+                                      b"d3d9.managedBufferCopies\0", b"dxvk.shaderCompilationMethod\0")}),
 }
 
 
@@ -97,8 +101,11 @@ def check_own_dxvk(stage, dlls, kind="dxvk"):
         assert own["shared"] or not (dlls / folder).exists(), f"the DLL repository has {folder} too"
         assert not [p for p in (stage / folder).iterdir() if p.name != "versions"], f"{folder} holds more than versions/"
         for version in (stage / folder / "versions").iterdir():
-            assert re.fullmatch(r"\d+\.\d+(\.\d+)?-autorun", version.name), \
-                f"{folder}/versions/{version.name} is not one of our builds (<release>-autorun)"
+            match = re.fullmatch(r"\d+\.\d+(?:\.\d+)?(?:-([a-z]+))?-autorun", version.name)
+            assert match, f"{folder}/versions/{version.name} is not one of our builds (<release>-autorun)"
+            variant = match.group(1)
+            assert variant is None or variant in own.get("variants", {}), \
+                f"{folder}/versions/{version.name}: no variant {variant} of our builds"
             assert not (dlls / folder / "versions" / version.name).exists(), \
                 f"the DLL repository has {folder}/versions/{version.name} too"
             modules = sorted(p.name for p in version.glob("*.dll"))
@@ -116,6 +123,8 @@ def check_own_dxvk(stage, dlls, kind="dxvk"):
                 assert name not in ("d3d9.dll", "dxgi.dll") or logged.encode() in data, \
                     f"{version / name} is not of release {version.name}"
                 for option in own["options"] if name == "d3d11.dll" else ():
+                    assert option in data, f"{version / name} does not read {option[:-1].decode()}"
+                for option in own["variants"][variant] if variant and name == "d3d9.dll" else ():
                     assert option in data, f"{version / name} does not read {option[:-1].decode()}"
             assert (version / "release.ini").is_file(), f"{version} has no release.ini"
     if staged:

@@ -1,0 +1,26 @@
+Carafe: reject ProcessVertices when neither an output declaration nor a destination FVF describes its output.
+zlib, as the file it changes.
+
+--- a/src/d3d9/d3d9_device.cpp
++++ b/src/d3d9/d3d9_device.cpp
+@@ -3262,8 +3262,12 @@
+     D3D9DeviceLock lock = LockDevice();
+
+     if (unlikely(pDestBuffer == nullptr))
+       return D3DERR_INVALIDCALL;
+
++    D3D9CommonBuffer* dst = static_cast<D3D9VertexBuffer*>(pDestBuffer)->GetCommonBuffer();
++    if (unlikely(!pVertexDecl && !dst->Desc()->FVF))
++      return D3DERR_INVALIDCALL;
++
+     // When vertex shader 3.0 or above is set as the current vertex shader,
+     // the output vertex declaration must be present.
+     if (UseProgrammableVS()) {
+@@ -3285,7 +3289,6 @@
+     if (unlikely(!VertexCount))
+       return D3D_OK;
+
+-    D3D9CommonBuffer* dst  = static_cast<D3D9VertexBuffer*>(pDestBuffer)->GetCommonBuffer();
+     D3D9VertexDecl*   decl = static_cast<D3D9VertexDecl*>  (pVertexDecl);
+
+     bool dynamicSysmemVBOs;
