@@ -107,6 +107,13 @@ int main(void)
     assert( !find( "DmC/Win32/DMC-DevilMayCry.exe" ) );
     assert( !find( "DmC/Binaries/Win32/witcher.exe" ) );
     assert( !find( "DmC/Binaries/Win32/StyxGame.exe" ) );
+    /* Its Direct3D 9 on our DXVK with Carafe's patches, no lines of its own,
+     * with a reason of its own for the log; no other profile has one. */
+    assert( !strcmp( dmc->dxvk_version, CARAFE_DXVK_VERSION ) && carafe_dxvk_build( dmc->dxvk_version ) );
+    assert( !dmc->dxvk_conf && dmc->dxvk_why && strstr( dmc->dxvk_why, "Direct3D 9" ) );
+    for (size_t i = 0; i < sizeof(game_profiles) / sizeof(game_profiles[0]); i++)
+        assert( game_profiles + i == dmc || (!game_profiles[i].dxvk_why &&
+                (!game_profiles[i].dxvk_version || !carafe_dxvk_build( game_profiles[i].dxvk_version ))) );
     assert( game_profile_fex_choice( dmc, nx_fex_options + NX_FEX_TSO ) == 1 );
 
     /* Styx: Binaries\Win64\StyxGame.exe, its config read from ..\..\Engine. */

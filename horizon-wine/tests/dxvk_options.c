@@ -33,6 +33,8 @@ static void versions(void)
     assert( dxvk_options_version( DXVK_SOURCE_SAREK, "1.14.1-autorun" ) ==
             dxvk_options_version( DXVK_SOURCE_SAREK, "1.14.1" ) );
     assert( dxvk_options_version( DXVK_SOURCE_OFFICIAL, "3.1.1-autorun" ) == 30101 );
+    /* A variant of ours, Carafe's patches on top, takes its release's options too. */
+    assert( dxvk_options_version( DXVK_SOURCE_OFFICIAL, "3.1.1-carafe-autorun" ) == 30101 );
     assert( find( "dxvk.maxMemoryBudget", DXVK_SOURCE_SAREK, "1.13.0-autorun" ) );
     assert( !dxvk_options_version( DXVK_SOURCE_SAREK, "1.13.0-other" ) );
     assert( !dxvk_options_version( DXVK_SOURCE_SAREK, "-autorun" ) );
