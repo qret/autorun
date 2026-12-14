@@ -264,7 +264,8 @@ def hooks(debug_text, runtime_text):
     note = function(runtime_text, 'static void runtime_exit_note( void )')
     assert 'if (code == ~0u) return;' in note
     assert 'if (!write_line( LAUNCH_NOTE, note ))' in note
-    assert 'wine_nx_d3d12_wine_adapter_refused(),\n                            runtime_d3d == LAUNCHER_D3D_DXVK ))' in note
+    assert 'int refused = wine_nx_d3d12_wine_adapter_refused();' in note
+    assert 'code, dll, by, refused, runtime_d3d == LAUNCHER_D3D_DXVK ))' in note
     assert write.index('horizon_note_dll_missing( dll, by );') < write.index(
         'else if (horizon_exit_wine_adapter_refused( buf ) &&\n'
         '                 !__atomic_exchange_n( &wine_nx_d3d12_refused, 1, __ATOMIC_RELAXED ))\n'
@@ -325,7 +326,8 @@ for name, (old, new) in note_mutants.items():
 for name, (text, old, new) in {
     'the debug output not read': (debug_c, '            horizon_note_dll_missing( dll, by );\n', '            (void)0;\n'),
     'no note before leaving': (runtime_c, '    runtime_exit_note();\n', ''),
-    'Direct3D 12 under DXVK + VKD3D too': (runtime_c, 'runtime_d3d == LAUNCHER_D3D_DXVK ))', 'runtime_d3d != LAUNCHER_D3D_WINE ))'),
+    'Direct3D 12 under DXVK + VKD3D too': (runtime_c, 'by, refused, runtime_d3d == LAUNCHER_D3D_DXVK ))',
+                                           'by, refused, runtime_d3d != LAUNCHER_D3D_WINE ))'),
     'no [D3D12] line': (debug_c, '            wine_nx_runtime_trace( "[D3D12] ', '            (void)( "[D3D12] '),
     'a note while the program runs': (runtime_c, '    if (code == ~0u) return;\n', ''),
 }.items():

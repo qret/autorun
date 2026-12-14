@@ -56,6 +56,7 @@ void wine_nx_runtime_trace( const char *msg );
 #include "games/unreal.h"
 #include "first_run.h"
 #include "low_memory.h"
+#include "d3d12_mark.h"
 #include "launcher_pe.h"
 #include "horizon_registry_fill.h"
 #include "horizon_exit_notes.h"
@@ -1312,6 +1313,14 @@ static char runtime_low_memory_mark[1100];
 static int runtime_low_memory_dxvk_on;
 static int runtime_low_memory_written;
 static unsigned int runtime_low_memory_tries;
+/* d3d12-mark=0 in the game's settings, or no-d3d12-mark.txt in its folder: a
+ * run that closes because Direct3D 12 does not start under Direct3D DXVK
+ * leaves no mark, and a mark an earlier one left does not take the next to
+ * DXVK + VKD3D (d3d12_mark.h). On by default. The mark's path, empty when
+ * the program has no settings file to put it beside. */
+static int runtime_d3d12_mark_on = 1;
+static const char *runtime_d3d12_mark_from = "default";
+static char runtime_d3d12_mark[1100];
 /* Set by wine_nx_native_crash when its [CRASH] line says memory had
  * probably run out; the mark is written elsewhere. */
 static int runtime_low_memory_crash;
@@ -3645,6 +3654,68 @@ static void runtime_dxvk_conf_fallback( const char *target, const char *why )
     }
     runtime_dxvk_conf_written = 1;
     log_line( "[DXVK] %s: dxvk.conf written with %s, so DXVK does not read an earlier game's lines", why, from );
+}
+
+/* The Direct3D 12 mark's path beside the settings file, and the file that
+ * turns it off beside the program (d3d12_mark.h). */
+static void runtime_d3d12_mark_prepare( const char *target, const char *settings_path )
+{
+    char path[1024];
+    const char *slash = strrchr( target, '/' );
+    int length = slash ? snprintf( path, sizeof(path), "%.*s" D3D12_MARK_OFF_FILE, (int)(slash + 1 - target), target )
+                       : -1;
+
+    if (runtime_d3d12_mark_on && length > 0 && (size_t)length < sizeof(path) && !access( path, F_OK ))
+    {
+        runtime_d3d12_mark_on = 0;
+        runtime_d3d12_mark_from = D3D12_MARK_OFF_FILE;
+    }
+    d3d12_mark_path( settings_path, runtime_d3d12_mark, sizeof(runtime_d3d12_mark) );
+}
+
+/* A game an earlier run marked for Direct3D 12 (d3d12_mark.h) and set to
+ * Direct3D DXVK, the default, takes DXVK + VKD3D: the VKD3D its settings
+ * name, or the newest on the card (vkd3d_resolve_version), which the
+ * launcher fetched before the start as it does for that renderer; and a
+ * DXVK that pairs with VKD3D, as the settings reader makes it when DXVK +
+ * VKD3D is chosen (launcher_settings_read). After the settings are read and
+ * before the DXVK block, whose profile and memory mark then leave the
+ * paired DXVK alone. */
+static void runtime_d3d12_mark_take( const char *target, const char *settings_path )
+{
+    char reason[300] = "";
+    const char *mark;
+    int marked;
+
+    runtime_d3d12_mark_prepare( target, settings_path );
+    marked = runtime_d3d12_mark[0] && d3d12_mark_read( runtime_d3d12_mark, reason, sizeof(reason) );
+    mark = path_basename( runtime_d3d12_mark );
+    if (!reason[0]) snprintf( reason, sizeof(reason), "no reason written" );
+    switch (d3d12_mark_step( marked, runtime_d3d12_mark_on, runtime_d3d == LAUNCHER_D3D_DXVK ))
+    {
+    case D3D12_MARK_NONE:
+        return;
+    case D3D12_MARK_OFF:
+        log_line( "[D3D12] off (%s): %s from an earlier run (%s) kept, Direct3D stays as the game's settings choose",
+                  runtime_d3d12_mark_from, mark, reason );
+        return;
+    case D3D12_MARK_CHOSEN:
+        log_line( "[D3D12] %s from an earlier run (%s): the game's settings choose Direct3D %s, which stays",
+                  mark, reason, runtime_d3d == LAUNCHER_D3D_WINE ? "Wine" : "DXVK + VKD3D" );
+        return;
+    }
+    runtime_d3d = LAUNCHER_D3D_DXVK_VKD3D;
+    if (runtime_dxvk_source == DXVK_SOURCE_SAREK ||
+        (runtime_dxvk_version[0] && !launcher_dxvk_vkd3d_compatible( runtime_dxvk_source, runtime_dxvk_version )))
+    {
+        runtime_dxvk_source = DXVK_SOURCE_OFFICIAL;
+        runtime_dxvk_version[0] = 0;
+    }
+    log_line( "[D3D12] %s from an earlier run (%s): Direct3D DXVK + VKD3D over the game's choice, DXVK, with VKD3D "
+              "%s and DXVK %s; choosing the Direct3D renderer in Game Settings forgets it, d3d12-mark=0 in the "
+              "game's settings or " D3D12_MARK_OFF_FILE " turns it off", mark, reason,
+              runtime_vkd3d_version[0] ? runtime_vkd3d_version : "newest on the card",
+              runtime_dxvk_version[0] ? runtime_dxvk_version : "newest" );
 }
 
 static RTL_USER_PROCESS_PARAMETERS *runtime_create_process_params( const char *target,
@@ -6430,13 +6501,31 @@ static void runtime_exit_note( void )
 {
     char note[sizeof(launch_note)], dll[64], by[96];
     unsigned int code = wine_nx_program_exit_code;
+    int refused = wine_nx_d3d12_wine_adapter_refused();
 
     if (code == ~0u) return;
     if (!wine_nx_dll_missing( dll, sizeof(dll), by, sizeof(by) )) dll[0] = by[0] = 0;
     if (!horizon_exit_note( note, sizeof(note), runtime_program[0] ? path_basename( runtime_program ) : "The game",
-                            code, dll, by, wine_nx_d3d12_wine_adapter_refused(),
-                            runtime_d3d == LAUNCHER_D3D_DXVK ))
+                            code, dll, by, refused, runtime_d3d == LAUNCHER_D3D_DXVK ))
         return;
+    /* Direct3D 12 under DXVK: the next start takes DXVK + VKD3D by itself
+     * (d3d12_mark.h), and the note says so. */
+    if (d3d12_mark_wanted( code, refused, runtime_d3d == LAUNCHER_D3D_DXVK, runtime_d3d12_mark_on ) &&
+        runtime_d3d12_mark[0] && code != HORIZON_EXIT_DLL_NOT_FOUND)
+    {
+        char text[300];
+        const char *program = runtime_program[0] ? path_basename( runtime_program ) : NULL;
+
+        if (d3d12_mark_text( text, sizeof(text), program ? program : "the game", code ) &&
+            write_line( runtime_d3d12_mark, text ))
+        {
+            log_line( "[D3D12] %s: %s; the next run takes Direct3D DXVK + VKD3D (choosing the Direct3D renderer in "
+                      "Game Settings forgets it, d3d12-mark=0 or " D3D12_MARK_OFF_FILE " turns it off)",
+                      runtime_d3d12_mark, text );
+            d3d12_mark_note( note, sizeof(note), program ? program : "The game" );
+        }
+        else log_line( "[D3D12] %s could not be written: the next run starts as this one did", runtime_d3d12_mark );
+    }
     log_line( "[EXIT] the launcher will say: %s", note );
     if (!write_line( LAUNCH_NOTE, note )) log_line( "[FAIL] could not leave a note for the launcher" );
 }
@@ -8201,6 +8290,9 @@ int main( int argc, char **argv )
         runtime_first_run_low = 1;
         runtime_first_run_low_from = "default";
         runtime_game_fix = 1;
+        runtime_d3d12_mark_on = 1;
+        runtime_d3d12_mark[0] = 0;
+        runtime_d3d12_mark_from = "default";
         runtime_dxvk_conf_written = 0;
         runtime_profile_dxvk_taken = 0;
         runtime_low_memory = 1;
@@ -8349,6 +8441,15 @@ int main( int argc, char **argv )
                     runtime_low_memory_always = 1;
             }
             {
+                char mark[8];
+
+                if (launcher_kv_get( &kv, D3D12_MARK_SETTING, mark, sizeof(mark) ) && !d3d12_mark_setting( mark ))
+                {
+                    runtime_d3d12_mark_on = 0;
+                    runtime_d3d12_mark_from = "d3d12-mark=0 in the game's settings";
+                }
+            }
+            {
                 char bink[8];
 
                 if (launcher_kv_get( &kv, "bink-player", bink, sizeof(bink) ))
@@ -8371,6 +8472,7 @@ int main( int argc, char **argv )
 #endif
             memcpy( runtime_vkd3d_version, settings.vkd3d_version, sizeof(runtime_vkd3d_version) );
             memcpy( runtime_dxvk_version, settings.dxvk_version, sizeof(runtime_dxvk_version) );
+            runtime_d3d12_mark_take( target, settings_path );
             if (runtime_d3d != LAUNCHER_D3D_WINE)
             {
                 struct launcher_kv graphics;

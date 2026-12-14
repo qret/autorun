@@ -87,6 +87,7 @@ job 'TMPDIR="$build" python3 "$root/horizon-wine/tests/check_game_profiles.py"'
 job 'TMPDIR="$build" python3 "$root/horizon-wine/tests/check_unreal.py"'
 job 'TMPDIR="$build" python3 "$root/horizon-wine/tests/check_first_run.py"'
 job 'TMPDIR="$build" python3 "$root/horizon-wine/tests/check_low_memory.py"'
+job 'TMPDIR="$build" python3 "$root/horizon-wine/tests/check_d3d12_mark.py"'
 job 'TMPDIR="$build" python3 "$root/horizon-wine/tests/check_combase_implicit_mta.py"'
 # The fork's user32.dll keeps the process's DPI awareness context (dlls/user32/sysparams.c)
 job 'TMPDIR="$build" python3 "$root/horizon-wine/tests/check_user32_dpi_cache.py"'
