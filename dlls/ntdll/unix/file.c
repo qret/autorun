@@ -3623,6 +3623,47 @@ static unsigned int get_cached_dir_data( HANDLE handle, struct dir_data **data_r
 
 #ifdef __SWITCH__
 
+/* The Horizon server's listing (horizon.c, horizon_server_handle_query_directory_file)
+ * gave every byte of a card name's UTF-8 as a character of its own, so a name
+ * not in Latin letters came out garbled and could not be opened by what the
+ * listing gave; it matched its mask by ASCII alone, '?' for anything else, '<',
+ * '>' and '"' not as Wine reads them, and gave no short (8.3) names. Carafe found
+ * it (runtime/patches/autorun/0139, 0140, LGPL-2.1): a name is now decoded as
+ * UTF-8 and matched by Wine's match_filename, as append_entry matches on Linux,
+ * against its long name and then its short name, which the listing gives too.
+ * dir-names-wine=false in settings.json (runtime.c) goes back to all of that as
+ * */
+int wine_nx_dir_names_wine = 1;
+
+/* A name's short name, as append_entry makes one: none for a legal 8.3 name. */
+static unsigned int horizon_directory_short_name( const WCHAR *name, unsigned int length, WCHAR *short_name )
+{
+    unsigned int short_length = 0;
+
+    if (length && !is_legal_8dot3_name( name, length ))
+        short_length = hash_short_file_name( name, length, short_name );
+    short_name[short_length] = 0;
+    wcsupr( short_name );
+    return short_length;
+}
+
+/* For the Horizon server: whether a name matches the mask of a listing, its
+ * long name or its short one. */
+int horizon_directory_name_matches( const WCHAR *name, unsigned int length,
+                                    const WCHAR *mask, unsigned int mask_bytes )
+{
+    UNICODE_STRING pattern;
+    WCHAR short_name[13];
+    unsigned int short_length;
+
+    if (!mask || !mask_bytes) return TRUE;
+    pattern.Buffer = (WCHAR *)mask;
+    pattern.Length = pattern.MaximumLength = mask_bytes;
+    if (match_filename( name, length, &pattern )) return TRUE;
+    short_length = horizon_directory_short_name( name, length, short_name );
+    return short_length && match_filename( short_name, short_length, &pattern );
+}
+
 static char *horizon_dir_entry_unix_name( const char *dir, const WCHAR *name, unsigned int name_chars )
 {
     char *utf8, *path;
@@ -3643,7 +3684,7 @@ static NTSTATUS horizon_query_directory_file( HANDLE handle, IO_STATUS_BLOCK *io
                                               FILE_INFORMATION_CLASS info_class, BOOLEAN restart_scan,
                                               const UNICODE_STRING *mask )
 {
-    static const WCHAR empty_name[1];
+    WCHAR short_name[13];
     const ULONG entry_size = sizeof(struct directory_file_entry) + (MAX_DIR_ENTRY_LEN + 1) * sizeof(WCHAR);
     union file_directory_info *last_info = NULL;
     struct directory_file_entry *entry;
@@ -3693,7 +3734,9 @@ static NTSTATUS horizon_query_directory_file( HANDLE handle, IO_STATUS_BLOCK *io
 
         memset( &data, 0, sizeof(data) );
         names.long_name = long_name;
-        names.short_name = empty_name;
+        short_name[0] = 0;
+        if (wine_nx_dir_names_wine) horizon_directory_short_name( long_name, name_chars, short_name );
+        names.short_name = short_name;
         names.unix_name = unix_name;
         data.names = &names;
         data.size = data.count = 1;

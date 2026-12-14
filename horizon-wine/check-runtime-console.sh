@@ -64,6 +64,8 @@ job 'python3 "$root/horizon-wine/tests/check_cdrom.py"'
 job 'TMPDIR="$build" python3 "$root/horizon-wine/tests/check_file_object_name.py"'
 # A card file's object id from its path: CopyFile over another file is no sharing violation (Carafe 0141), with mutants.
 job 'TMPDIR="$build" python3 "$root/horizon-wine/tests/check_object_id.py"'
+# Card names out of ASCII in a listing, masks by Wine's rules, short names (Carafe 0139/0140), with mutants.
+job 'TMPDIR="$build" python3 "$root/horizon-wine/tests/check_dir_names.py"'
 # opengl32: a sync of 0 goes to the driver as 0, glDeleteSync(0) is ignored (Wolfenstein TNO), with mutants.
 job 'TMPDIR="$build" python3 "$root/horizon-wine/tests/check_gl_sync_null.py"'
 # A fault in a Unix call returns its status, as on Linux: dispatcher and escape under qemu-aarch64, with mutants.

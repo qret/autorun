@@ -23,11 +23,17 @@ import os
 import re
 import shutil
 import subprocess
+import sys
 import tempfile
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from wine_names_fixture import wine_names  # noqa: E402
 
 root = Path(__file__).resolve().parents[2]
 unix = root / 'dlls/ntdll/unix'
 source = (unix / 'horizon.c').read_text()
+# Names are matched by Wine's rules in file.c (dir-names-wine, check_dir_names.py).
+names = wine_names((unix / 'file.c').read_text(errors='surrogateescape'))
 
 
 def function(name, text=source):
@@ -76,6 +82,7 @@ helpers = '\n\n'.join(function(name) for name in (
     'static int horizon_server_wildcard_match_tail(',
     'static int horizon_server_wildcard_match(',
     'static char *horizon_server_dir_mask_from_utf16(',
+    'static int horizon_server_dir_name_matches(',
     'static int horizon_dir_entry_is_resource_fork(',
     'static void horizon_report_resource_fork(',
 ))
@@ -91,13 +98,20 @@ fixture = r'''
 #include <string.h>
 #include <sys/stat.h>
 #include <unistd.h>
+@NAMES@
 #include "horizon_file_access.h"
 @STATUSES@
 #define HORIZON_SERVER_OBJECT_FILE 1
 static void horizon_trace( const char *format, ... ) { (void)format; }
 @STRUCTS@
 struct horizon_server_connection { int reply_fd; };
-struct horizon_server_object { int type, file_is_dir, dir_queried; char *file_name, *dir_mask; unsigned int dir_enum_index; };
+struct horizon_server_object
+{
+    int type, file_is_dir, dir_queried;
+    char *file_name, *dir_mask;
+    WCHAR *dir_mask_wide;
+    unsigned int dir_mask_bytes, dir_enum_index;
+};
 struct horizon_server_handle_entry { unsigned int handle; struct horizon_server_object *object; };
 static pthread_mutex_t horizon_server_objects_mutex = PTHREAD_MUTEX_INITIALIZER;
 static void wine_nx_runtime_trace( const char *message ) { (void)message; }
@@ -171,7 +185,7 @@ static void setup( unsigned int handle, const char *path )
     for (int s = 0; s < 2; s++)
     {
         struct horizon_server_object *o = &objects[s][handle - 1];
-        if (o->file_name) { side = s; if (!s) horizon_dir_stream_drop( o ); free( o->file_name ); free( o->dir_mask ); }
+        if (o->file_name) { side = s; if (!s) horizon_dir_stream_drop( o ); free( o->file_name ); free( o->dir_mask ); free( o->dir_mask_wide ); }
         memset( o, 0, sizeof(*o) );
         o->type = HORIZON_SERVER_OBJECT_FILE; o->file_is_dir = 1; o->file_name = strdup( path );
         entries[s][handle - 1].handle = handle; entries[s][handle - 1].object = o;
@@ -280,7 +294,7 @@ int main( int argc, char **argv )
 }
 '''
 
-source_text = (fixture.replace('@STATUSES@', statuses)
+source_text = (fixture.replace('@NAMES@', names).replace('@STATUSES@', statuses)
                .replace('@STRUCTS@', '\n'.join(struct(name) for name in (
                    'horizon_server_request_header', 'horizon_server_reply_header', 'horizon_directory_file_entry',
                    'horizon_query_directory_file_request', 'horizon_query_directory_file_reply')))

@@ -1432,6 +1432,8 @@ extern int wine_nx_file_object_names __attribute__((weak));
 extern int wine_nx_file_unix_name __attribute__((weak));
 /* dlls/ntdll/unix/file.c: a file without an inode gets an object id from its path (object-id-from-path). */
 extern int wine_nx_object_id_from_path __attribute__((weak));
+/* dlls/ntdll/unix/file.c: card names in a listing as UTF-8, matched by Wine's rules (dir-names-wine). */
+extern int wine_nx_dir_names_wine __attribute__((weak));
 /* dlls/ntdll/unix/signal_arm64.c: a fault in a unix call returns its status (unix-call-faults-return). */
 extern int wine_nx_unix_call_faults_return __attribute__((weak));
 
@@ -8233,6 +8235,13 @@ int main( int argc, char **argv )
         log_line( "[INIT] a file on the card, which has no inode number, %s (object-id-from-path)",
                   wine_nx_object_id_from_path ? "has an object id made from its path, CopyFile over another file works"
                                               : "has the object id of every other, as before" );
+    }
+    if (&wine_nx_dir_names_wine)
+    {
+        wine_nx_dir_names_wine = wine_nx_config_bool( &runtime_config, "dir-names-wine", 1 );
+        log_line( "[INIT] names in a folder listing %s (dir-names-wine)",
+                  wine_nx_dir_names_wine ? "are read as UTF-8 and matched by Wine's rules, short 8.3 names too"
+                                         : "are read byte by byte and matched in ASCII, as before" );
     }
     if (&wine_nx_unix_call_faults_return)
     {

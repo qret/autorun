@@ -3670,6 +3670,8 @@ struct horizon_server_object
     unsigned int dir_enum_index;
     int dir_queried;                /* a directory query has run on this handle */
     char *dir_mask;
+    WCHAR *dir_mask_wide;           /* the mask as the program gave it, UTF-16 */
+    unsigned int dir_mask_bytes;
     int sock_nonblocking;
     unsigned int sock_rcvtimeo, sock_sndtimeo;
     int sock_bound;                 /* bind() succeeded; Windows fails a second bind */
@@ -5803,6 +5805,7 @@ static void horizon_server_free_object( struct horizon_server_object *object )
     free( object->file_name );
     free( object->mapping_version );
     free( object->dir_mask );
+    free( object->dir_mask_wide );
     free( object->name );
     free( object );
 }
@@ -6660,15 +6663,30 @@ done:
     return status;
 }
 
+/* dlls/ntdll/unix/file.c: names on the card are UTF-8 (dir-names-wine). Off,
+ * each byte is a character, as before. */
+extern int wine_nx_dir_names_wine;
+
 static unsigned int horizon_server_utf16_name_len( const char *name )
 {
-    return name ? strlen( name ) * sizeof(unsigned short) : 0;
+    DWORD bytes = 0;
+
+    if (!name) return 0;
+    if (!wine_nx_dir_names_wine) return strlen( name ) * sizeof(unsigned short);
+    RtlUTF8ToUnicodeN( NULL, 0, &bytes, name, strlen( name ) );
+    return bytes;
 }
 
 static void horizon_server_write_utf16_name( unsigned char *dst, const char *name )
 {
     unsigned short *wide = (unsigned short *)dst;
+    DWORD bytes;
 
+    if (name && wine_nx_dir_names_wine)
+    {
+        RtlUTF8ToUnicodeN( (WCHAR *)dst, horizon_server_utf16_name_len( name ), &bytes, name, strlen( name ) );
+        return;
+    }
     for (; name && *name; name++, wide++)
         *wide = (unsigned char)*name;
 }
@@ -13228,6 +13246,29 @@ static char *horizon_server_dir_mask_from_utf16( const unsigned char *data, unsi
     return mask;
 }
 
+/* dlls/ntdll/unix/file.c: Wine's match_filename, on the long name and the short one. */
+extern int horizon_directory_name_matches( const WCHAR *name, unsigned int length,
+                                           const WCHAR *mask, unsigned int mask_bytes );
+
+/* Whether a name read from the card is listed under the object's mask: 1, 0,
+ * or -1 for no memory. */
+static int horizon_server_dir_name_matches( const struct horizon_server_object *object, const char *name )
+{
+    WCHAR stack[260], *wide = stack;
+    unsigned int bytes;
+    int matches;
+
+    if (!wine_nx_dir_names_wine) return horizon_server_wildcard_match( object->dir_mask, name );
+    if (!object->dir_mask_wide) return 1;
+    bytes = horizon_server_utf16_name_len( name );
+    if (bytes > sizeof(stack) && !(wide = malloc( bytes ))) return -1;
+    horizon_server_write_utf16_name( (unsigned char *)wide, name );
+    matches = horizon_directory_name_matches( wide, bytes / sizeof(WCHAR), object->dir_mask_wide,
+                                              object->dir_mask_bytes );
+    if (wide != stack) free( wide );
+    return matches;
+}
+
 /* A card is formatted FAT, which has nowhere to keep a file's resource fork, so
  * macOS writes the fork of FILE to a second file named ._FILE beside it. That is
  * AppleDouble, and it is the same thing NTFS keeps in an alternate data stream,
@@ -13360,21 +13401,29 @@ static int horizon_server_handle_query_directory_file( struct horizon_server_con
     char trace_mask[128] = "<all>";
     unsigned int trace_index = 0;
     char *new_mask = NULL;
+    WCHAR *new_mask_wide = NULL;
     DIR *dir = NULL;
     unsigned int raw_index = 0;
-    int mask_changed = 0;
+    int mask_changed = 0, matches;
     int ret;
 
     memset( &reply, 0, sizeof(reply) );
 
     if (data_size)
     {
-        if (data_size & 1) reply.header.error = HORIZON_STATUS_INVALID_PARAMETER;
-        else if (!(new_mask = horizon_server_dir_mask_from_utf16( data, data_size )))
+        if ((data_size & 1) || data_size > 0xffff) reply.header.error = HORIZON_STATUS_INVALID_PARAMETER;
+        else if (!(new_mask = horizon_server_dir_mask_from_utf16( data, data_size )) ||
+                 !(new_mask_wide = malloc( data_size )))
             reply.header.error = HORIZON_STATUS_NO_MEMORY;
-        else mask_changed = 1;
+        else
+        {
+            memcpy( new_mask_wide, data, data_size );
+            mask_changed = 1;
+        }
     }
-    else if (request->restart_scan) mask_changed = 1;
+    /* As Wine's dir_data_cache: the mask of a scan's first query stays, a
+     * restart with a mask of its own replaces it, one without keeps it. */
+    else if (request->restart_scan && !wine_nx_dir_names_wine) mask_changed = 1;
 
     pthread_mutex_lock( &horizon_server_objects_mutex );
     if (!reply.header.error)
@@ -13390,11 +13439,15 @@ static int horizon_server_handle_query_directory_file( struct horizon_server_con
     if (!reply.header.error)
     {
         if (request->restart_scan) object->dir_enum_index = 0;
-        if (mask_changed)
+        if (mask_changed && (!wine_nx_dir_names_wine || !object->dir_queried || request->restart_scan))
         {
             free( object->dir_mask );
+            free( object->dir_mask_wide );
             object->dir_mask = new_mask;
+            object->dir_mask_wide = new_mask_wide;
+            object->dir_mask_bytes = new_mask_wide ? data_size : 0;
             new_mask = NULL;
+            new_mask_wide = NULL;
         }
 
         if ((dir = horizon_dir_stream_take( object, object->dir_enum_index ))) raw_index = object->dir_enum_index;
@@ -13429,7 +13482,12 @@ static int horizon_server_handle_query_directory_file( struct horizon_server_con
         }
 
         if (raw_index++ < object->dir_enum_index) continue;
-        if (!horizon_server_wildcard_match( object->dir_mask, name )) continue;
+        if ((matches = horizon_server_dir_name_matches( object, name )) < 0)
+        {
+            reply.header.error = HORIZON_STATUS_NO_MEMORY;
+            break;
+        }
+        if (!matches) continue;
 
         name_len = horizon_server_utf16_name_len( name );
         entry_size = (sizeof(dir_entry) + name_len + 3) & ~3;
@@ -13469,6 +13527,7 @@ static int horizon_server_handle_query_directory_file( struct horizon_server_con
                    request->handle, request->restart_scan, trace_mask, trace_name,
                    trace_index, reply.header.error );
     free( new_mask );
+    free( new_mask_wide );
 
     ret = horizon_server_write_reply( connection->reply_fd, &reply, sizeof(reply), out, out_size );
     free( out );
