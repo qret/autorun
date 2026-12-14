@@ -406,6 +406,54 @@ static LONGLONG nx_memory_alloc_bytes, nx_memory_free_bytes;
  * gave, a handle on memory allocated here before. */
 static LONGLONG nx_memory_elsewhere_bytes;
 
+/* What lives by its size, to tell a translation layer's own blocks from the
+ * program's resources: vkd3d-proton's blocks are 16 and 32 MB, its
+ * scratch buffers 1 MB, DXVK's chunks a power of two up to its
+ * dxvk.maxChunkSize; a texture or a heap of the program's is any size. */
+#define NX_MEMORY_CLASSES 7
+static const char *const nx_memory_class_names[NX_MEMORY_CLASSES] =
+{
+    "<1MB", "1MB", "1-16MB", "16MB", "32MB", "16-64MB", ">=64MB"
+};
+static LONG nx_memory_class_count[NX_MEMORY_CLASSES];
+static LONGLONG nx_memory_class_bytes[NX_MEMORY_CLASSES];
+
+static unsigned int nx_memory_class( VkDeviceSize size )
+{
+    const VkDeviceSize mb = 1 << 20;
+
+    if (size < mb) return 0;
+    if (size == mb) return 1;
+    if (size < 16 * mb) return 2;
+    if (size == 16 * mb) return 3;
+    if (size == 32 * mb) return 4;
+    if (size < 64 * mb) return 5;
+    return 6;
+}
+
+static void nx_memory_note_class( VkDeviceSize size, int sign )
+{
+    const unsigned int c = nx_memory_class( size );
+
+    __atomic_add_fetch( &nx_memory_class_count[c], sign, __ATOMIC_RELAXED );
+    __atomic_add_fetch( &nx_memory_class_bytes[c], sign * (LONGLONG)size, __ATOMIC_RELAXED );
+}
+
+/* "[NXVK] memory live by size: <1MB 120 of 30 MB, 1MB 4 of 4 MB, ..." */
+static void nx_memory_trace_classes( const char *when )
+{
+    char text[300];
+    size_t used = 0;
+    unsigned int c;
+
+    for (c = 0; c < NX_MEMORY_CLASSES && used < sizeof(text); c++)
+        used += snprintf( text + used, sizeof(text) - used, "%s%s %d of %lld MB", c ? ", " : "",
+                          nx_memory_class_names[c],
+                          (int)__atomic_load_n( &nx_memory_class_count[c], __ATOMIC_RELAXED ),
+                          __atomic_load_n( &nx_memory_class_bytes[c], __ATOMIC_RELAXED ) >> 20 );
+    nx_vk_trace( "[NXVK] memory live by size%s: %s", when, text );
+}
+
 static void nx_memory_note_alloc( VkDeviceSize size, BOOL imported, BOOL elsewhere )
 {
     const LONG allocs = __atomic_add_fetch( &nx_memory_allocs, 1, __ATOMIC_RELAXED );
@@ -414,6 +462,8 @@ static void nx_memory_note_alloc( VkDeviceSize size, BOOL imported, BOOL elsewhe
 
     if (elsewhere) __atomic_add_fetch( &nx_memory_elsewhere_bytes, (LONGLONG)size, __ATOMIC_RELAXED );
     if (imported) __atomic_add_fetch( &nx_memory_imports, 1, __ATOMIC_RELAXED );
+    nx_memory_note_class( size, 1 );
+    if (!(allocs % 2048)) nx_memory_trace_classes( "" );
     if (allocs % 256) return;
     freed = __atomic_load_n( &nx_memory_free_bytes, __ATOMIC_RELAXED );
     nx_vk_trace( "[NXVK] memory: %d allocations of %lld MB, %d frees of %lld MB, %lld MB live, "
@@ -426,6 +476,7 @@ static void nx_memory_note_free( VkDeviceSize size, BOOL elsewhere )
 {
     __atomic_add_fetch( &nx_memory_frees, 1, __ATOMIC_RELAXED );
     __atomic_add_fetch( &nx_memory_free_bytes, (LONGLONG)size, __ATOMIC_RELAXED );
+    nx_memory_note_class( size, -1 );
     if (elsewhere) __atomic_sub_fetch( &nx_memory_elsewhere_bytes, (LONGLONG)size, __ATOMIC_RELAXED );
 }
 
@@ -1709,6 +1760,7 @@ failed:
         nx_vk_trace( "[NXVK] vkAllocateMemory of %llu bytes of memory type %u failed: %d%s",
                      (unsigned long long)alloc_info->allocationSize, alloc_info->memoryTypeIndex, res,
                      mapping ? " (with an imported host mapping)" : "" );
+        nx_memory_trace_classes( " as it failed" );
     }
 #endif
     if (host_device_memory) device->p_vkFreeMemory( device->host.device, host_device_memory, NULL );
