@@ -164,7 +164,41 @@ static size_t free_lower_bound_locked(void)
 #ifndef WINE_NX_BALLAST_MARGIN
 #define WINE_NX_BALLAST_MARGIN (128 * (size_t)1048576)
 #endif
+/* FEX's code reserve: 16 MB of those 192, a block of its own, for FEX's code
+ * alone. FEX's code buffers are 16 MB and up (fex/code_storage.h, MinChunk),
+ * each an arena of one piece of this heap (fex_jit.c), and refused one of 16
+ * MB FEX stops the game ("Couldn't allocate ... byte code buffer"). The
+ * reserve went to whichever request failed first, and the game's pages had
+ * it long before: Mewgenics, entering its first level, had 99 MB free in
+ * pieces, the reserve gone in the menu, and stopped there for want of 16 MB
+ * in one. So the game is given 176 MB back, and the rest
+ * goes only to an arena's block of 16 MB or less (wine_nx_native_code_reserve_use,
+ * fex_jit.c) that the heap, file pages given up and all, has no room for --
+ * before the 176 MB, which then stays for the game. Taken again, first, when
+ * the heap has room, as the 176 MB is: in all the reserve is 192 MB, as before.
+ *
+ * A block of the heap held back rather than an arena of FEX's made ahead:
+ * an arena is one of the ten code memory objects Horizon has for the whole
+ * system (box64_code_arena.h) and two reservations of address space, held
+ * for good, and it would be counted as FEX's code. The block is 2 MB aligned
+ * as the arenas' blocks are (FEX_ARENA_LARGE_ALIGNMENT): freed, it leaves a
+ * hole any arena block up to its size fits, whatever the pieces around it.
+ *
+ * On for a game FEX runs, unless no-fex-code-reserve.txt is in its folder
+ * (runtime.c); off, as before, the reserve is 192 MB in one block. */
+#ifndef WINE_NX_CODE_RESERVE_SIZE
+#define WINE_NX_CODE_RESERVE_SIZE (16 * (size_t)1048576)
+#endif
+#define WINE_NX_CODE_RESERVE_ALIGNMENT (2 * (size_t)1048576)
+int wine_nx_native_code_reserve;
+static void *code_reserve;
+static unsigned int code_reserve_given, code_reserve_taken;
+/* Set by fex_jit.c around an arena's block, as ballast_keep_depth is; and
+ * whether the reserve went to this thread's request since. */
+static __thread unsigned int code_reserve_depth, code_reserve_went;
 static void *ballast;
+/* The size of the block held: 192 MB, or 176 with FEX's code reserve beside it. */
+static size_t ballast_size;
 static unsigned int ballast_given, ballast_taken, ballast_kept;
 static size_t ballast_last_request;
 /* Set by a caller whose failure costs only time, around its allocation:
@@ -181,7 +215,7 @@ static __thread unsigned int ballast_keep_depth;
  * request made under wine_nx_native_ballast_keep, which is only counted. */
 static int ballast_give_locked( size_t size )
 {
-    if (!ballast || size > free_lower_bound_locked() + WINE_NX_BALLAST_SIZE) return 0;
+    if (!ballast || size > free_lower_bound_locked() + ballast_size) return 0;
     if (ballast_keep_depth)
     {
         ballast_kept++;
@@ -201,6 +235,49 @@ void wine_nx_native_ballast_keep( int keep )
 {
     if (keep) ballast_keep_depth++;
     else if (ballast_keep_depth) ballast_keep_depth--;
+}
+
+/* FEX's code reserve given back, for a block it can hold, to a request made
+ * under wine_nx_native_code_reserve_use only; the caller asks the heap again. */
+static int code_reserve_give_locked( size_t size, size_t alignment )
+{
+    if (!code_reserve || !code_reserve_depth || size > WINE_NX_CODE_RESERVE_SIZE ||
+        alignment > WINE_NX_CODE_RESERVE_ALIGNMENT) return 0;
+    backing_free( &heap, code_reserve );
+    __atomic_store_n( &backing_start, heap.base + (size_t)heap.bottom * BACKING_UNIT, __ATOMIC_RELEASE );
+    code_reserve = NULL;
+    code_reserve_given++;
+    code_reserve_went = 1;
+    return 1;
+}
+
+/* Between use(1) and use(0) on this thread, a block of the aligned storage
+ * the heap has no room for may take FEX's code reserve; calls nest. use(0)
+ * says whether it went to this thread meanwhile. */
+int wine_nx_native_code_reserve_use( int use )
+{
+    if (use)
+    {
+        if (!code_reserve_depth++) code_reserve_went = 0;
+        return 0;
+    }
+    if (code_reserve_depth) code_reserve_depth--;
+    return code_reserve_went;
+}
+
+/* For [MEMUSE] and FEX's refused arenas: 0 off, 1 held, 2 on but not held
+ * (given, or not taken yet); what of the heap it holds, how often it was
+ * given back. */
+int wine_nx_native_code_reserve_state( size_t *held, unsigned int *given )
+{
+    int state;
+
+    __malloc_lock( _REENT );
+    state = !wine_nx_native_code_reserve ? 0 : code_reserve ? 1 : 2;
+    if (held) *held = code_reserve ? WINE_NX_CODE_RESERVE_SIZE : 0;
+    if (given) *given = code_reserve_given;
+    __malloc_unlock( _REENT );
+    return state;
 }
 
 /* For a crash report, which cannot take the heap's lock: how often the
@@ -432,6 +509,10 @@ retry:
         floor = (uintptr_t)__real__sbrk_r( reent, 0 );
         result = backing_alloc( &heap, floor, alignment, size );
     }
+    /* FEX's code reserve before the game's: an arena's block it fits leaves
+     * the 176 MB to the game (code_reserve). */
+    if (!result && heap.blocks && code_reserve_give_locked( size, alignment ))
+        result = backing_alloc( &heap, floor, alignment, size );
     if (!result && heap.blocks && ballast_give_locked( size )) result = backing_alloc( &heap, floor, alignment, size );
     if (result)
         __atomic_store_n( &backing_start, heap.base + (size_t)heap.bottom * BACKING_UNIT, __ATOMIC_RELEASE );
@@ -600,25 +681,45 @@ bool __wrap_os_get_available_system_memory( uint64_t *available )
     return capacity != 0;
 }
 
-/* Takes the reserve when the heap has room for it and some to spare; says
- * how much of the heap it holds (0 or all of it), how often it was given back
- * and taken, and the largest free piece of the heap. */
+/* Takes the reserve when the heap has room for it and some to spare, FEX's
+ * code reserve first; says how much of the heap the game's reserve holds (0
+ * or all of it), how often it was given back and taken, and the largest free
+ * piece of the heap. */
 size_t wine_nx_native_ballast_tick( unsigned int *given, unsigned int *taken, size_t *largest )
 {
     uintptr_t floor, limit;
-    size_t held;
+    size_t held, wanted;
+    int code = WINE_NX_CODE_RESERVE_SIZE && WINE_NX_CODE_RESERVE_SIZE < WINE_NX_BALLAST_SIZE &&
+               wine_nx_native_code_reserve;
     __malloc_lock( _REENT );
     init_heap();
-    if (!ballast && heap.blocks && free_lower_bound_locked() >= WINE_NX_BALLAST_SIZE + WINE_NX_BALLAST_MARGIN)
+    /* The split changed -- the reserve was taken while the launcher ran, and
+     * the game is FEX's, or not -- so the blocks are laid out again. */
+    wanted = WINE_NX_BALLAST_SIZE - (code ? WINE_NX_CODE_RESERVE_SIZE : 0);
+    if (ballast && ballast_size != wanted)
     {
-        floor = (uintptr_t)__real__sbrk_r( _REENT, 0 );
-        if ((ballast = backing_alloc( &heap, floor, BACKING_UNIT, WINE_NX_BALLAST_SIZE )))
-        {
-            __atomic_store_n( &backing_start, heap.base + (size_t)heap.bottom * BACKING_UNIT, __ATOMIC_RELEASE );
-            ballast_taken++;
-        }
+        backing_free( &heap, ballast );
+        ballast = NULL;
     }
-    held = ballast ? WINE_NX_BALLAST_SIZE : 0;
+    if (code_reserve && !code)
+    {
+        backing_free( &heap, code_reserve );
+        code_reserve = NULL;
+    }
+    floor = (uintptr_t)__real__sbrk_r( _REENT, 0 );
+    if (code && !code_reserve && heap.blocks &&
+        free_lower_bound_locked() >= WINE_NX_CODE_RESERVE_SIZE + WINE_NX_BALLAST_MARGIN &&
+        (code_reserve = backing_alloc( &heap, floor, WINE_NX_CODE_RESERVE_ALIGNMENT, WINE_NX_CODE_RESERVE_SIZE )))
+        code_reserve_taken++;
+    if (!ballast && heap.blocks && free_lower_bound_locked() >= wanted + WINE_NX_BALLAST_MARGIN &&
+        (ballast = backing_alloc( &heap, floor, BACKING_UNIT, wanted )))
+    {
+        ballast_size = wanted;
+        ballast_taken++;
+    }
+    if (heap.blocks)
+        __atomic_store_n( &backing_start, heap.base + (size_t)heap.bottom * BACKING_UNIT, __ATOMIC_RELEASE );
+    held = ballast ? ballast_size : 0;
     *given = ballast_given;
     *taken = ballast_taken;
     floor = (uintptr_t)__real__sbrk_r( _REENT, 0 );

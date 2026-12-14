@@ -60,6 +60,10 @@ fixes="$fixes $horizon_wine/fex/block-list-in-segments.patch"
 # which sums them for [FEXSTAT] every 10 s; upstream hands them out through a
 # shared memory file Horizon has not (fex/thread-stats-to-the-runtime.patch).
 fixes="$fixes $horizon_wine/fex/thread-stats-to-the-runtime.patch"
+# Ours: FEX's errors and ERROR_AND_DIE's reach the runtime's log as
+# [FEXLOG] lines, formatted on the stack; a Mewgenics run stopped on "Couldn't
+# allocate ... code buffer" with nothing said (fex/errors-to-the-runtime-log.patch).
+fixes="$fixes $horizon_wine/fex/errors-to-the-runtime-log.patch"
 if [ "$fork" = 1 ]; then
     source_dir="${WINE_NX_FEX_FORK_DIR:-$horizon_wine/toolchains/fex-2611-fork}"
     build="${WINE_NX_FEX_FORK_BUILD_DIR:-$horizon_wine/toolchains/build-fex-2611-fork}"
