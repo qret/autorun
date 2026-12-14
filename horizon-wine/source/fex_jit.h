@@ -10,5 +10,7 @@ size_t wine_nx_fex_jit_size( const void *rx );
 size_t wine_nx_fex_jit_release(void);
 /* The code memory its arenas hold; what FEX was handed of it, and how many. */
 size_t wine_nx_fex_code_bytes( size_t *mapped, unsigned int *arenas_held );
+/* Buffers FEX asked for and got no code memory for ([FEXCODE] refused). */
+unsigned int wine_nx_fex_code_refusals( void );
 
 #endif

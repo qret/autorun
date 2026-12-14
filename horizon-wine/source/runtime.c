@@ -345,6 +345,7 @@ static int runtime_line_is_refusal( const char *line )
 {
     return !strncmp( line, "[VAFAIL]", 8 ) || !strncmp( line, "[VA] out of address space", 25 ) ||
            !strncmp( line, "[FEXHEAP]", 9 ) ||
+           !strncmp( line, "[FEXCODE] refused", 17 ) ||
            (!strncmp( line, "[HMAP]", 6 ) && strstr( line, " failed" ) && strstr( line, "errno=12" ));
 }
 
@@ -2634,8 +2635,15 @@ static void runtime_report_memory( struct mallinfo *heap_out, unsigned long long
         unsigned long long program = horizon_memory_program_bytes ? horizon_memory_program_bytes() : 0;
         unsigned long long vulkan = wine_nx_vulkan_live_bytes ? wine_nx_vulkan_live_bytes() : 0;
         unsigned long long cache = (unsigned long long)wine_nx_sd_cache_mb() << 20;
-        /* The reserve is in used too, as a block of the heap: not the rest. */
-        unsigned long long known = program + vulkan + cache + runtime_reserve.held;
+        /* FEX's code reserve, 16 MB of the 192 that only FEX's code takes
+         * (native_heap.c): off, held or not, and how often it was given back;
+         * last in the line, with how often FEX was refused code memory. */
+        size_t code_held = 0;
+        unsigned int code_reserve_given = 0, fex_code_refusals = 0;
+        int code_reserve = wine_nx_native_code_reserve_state( &code_held, &code_reserve_given );
+        /* The reserve is in used too, as a block of the heap: not the rest;
+         * FEX's code reserve as well. */
+        unsigned long long known = program + vulkan + cache + runtime_reserve.held + code_held;
         unsigned long long rest = used > known ? used - known : 0;
         /* The rest taken apart where it can be counted, every field after
          * those the log parsers read: the code memory of
@@ -2658,6 +2666,7 @@ static void runtime_report_memory( struct mallinfo *heap_out, unsigned long long
 
 #ifdef WINE_NX_FEX
         fex_code = wine_nx_fex_code_bytes( &fex_mapped, &fex_arenas );
+        fex_code_refusals = wine_nx_fex_code_refusals();
 #endif
 #ifdef WINE_NX_BOX64_DYNAREC
         {
@@ -2680,15 +2689,18 @@ static void runtime_report_memory( struct mallinfo *heap_out, unsigned long long
                   "fex_code_mb=%llu fex_mapped_mb=%llu fex_arenas=%u box64_code_mb=%llu stacks_mb=%llu "
                   "stack_threads=%u other_mb=%llu reserve_last_kb=%llu reserve_kept=%u spill_slabs=%u spill_allocs=%llu "
                   "small_free_kb=%llu small_gap_kb=%llu pool_free_mb=%llu heap_refusals=%u "
+                  "code_reserve=%s code_reserve_given=%u fex_code_refusals=%u "
                   "(rest: FEX and Box64 code, stacks, other: GPU driver, Wine, modules; reserve: 192 MB given "
-                  "back when an allocation fails, for FEX code only at 16 MB)", used >> 20, program >> 20, vulkan >> 20,
+                  "back when an allocation fails, 16 MB of it only to FEX's code while code_reserve is not off)",
+                  used >> 20, program >> 20, vulkan >> 20,
                   cache >> 20, rest >> 20, heap_free >> 20,
                   runtime_reserve.largest >> 20, runtime_reserve.held ? "held" : "free", runtime_reserve.given,
                   runtime_reserve.taken, fex_code >> 20, (unsigned long long)fex_mapped >> 20, fex_arenas,
                   box64_code >> 20, stacks >> 20, stack_threads, rest > counted ? (rest - counted) >> 20 : 0,
                   (unsigned long long)reserve_request >> 10, reserve_kept, spill_slabs, spill_allocs,
                   (unsigned long long)small_free >> 10, (unsigned long long)small_gap >> 10, pool_free >> 20,
-                  heap_refusals );
+                  heap_refusals, code_reserve == 1 ? "held" : code_reserve ? "free" : "off", code_reserve_given,
+                  fex_code_refusals );
         /* Then the program's memory by what holds it (horizon.c), with all of
          * its Vulkan memory and how much of that is in program_mb already. */
         {
@@ -8668,6 +8680,25 @@ int main( int argc, char **argv )
     if (runtime_file_pages && wine_nx_file_pages_verify)
         log_line( "[INIT] file pages are also compared with their file byte for byte (file-pages-verify.txt): "
                   "slower, for checking only" );
+    /* FEX's code reserve (native_heap.c): 16 MB of the heap's 192 MB
+     * reserve that only a block for FEX's code takes, for a game FEX runs;
+     * no-fex-code-reserve.txt in its folder keeps the 192 MB as before. The
+     * reserve is laid out again at the log flusher's next look. */
+    {
+        char marker[520];
+        const char *slash = strrchr( target, '/' );
+        int length = slash ? snprintf( marker, sizeof(marker), "%.*sno-fex-code-reserve.txt",
+                                       (int)(slash + 1 - target), target ) : -1;
+        int off = length > 0 && (size_t)length < sizeof(marker) && !access( marker, F_OK );
+
+        wine_nx_native_code_reserve = runtime_fex && !off;
+        log_line( "[INIT] code reserve for FEX (fex-code-reserve): %s",
+                  wine_nx_native_code_reserve ?
+                  "on: 16 MB of the heap's 192 MB reserve go only to FEX's code, when the heap has no room for "
+                  "a code buffer, and are taken again when it has; no-fex-code-reserve.txt turns it off" :
+                  off ? "off (no-fex-code-reserve.txt): the reserve is 192 MB for anything" :
+                        "off: the game does not run through FEX" );
+    }
     /* Only now, for the game: the launcher ran as if it were not built in. */
     {
         char line[600];

@@ -36,6 +36,10 @@ void wine_nx_native_small_room( size_t *small_free, size_t *gap );
 unsigned int wine_nx_native_ballast_given( void );
 void wine_nx_native_ballast_keep( int keep );
 void wine_nx_native_ballast_info( size_t *last_request, unsigned int *kept );
+/* FEX's code reserve, 16 MB of the 192 (native_heap.c): on for a game FEX runs. */
+extern int wine_nx_native_code_reserve;
+int wine_nx_native_code_reserve_use( int use );
+int wine_nx_native_code_reserve_state( size_t *held, unsigned int *given );
 /* Requests newlib refused, served from slabs of the aligned storage instead:
  * the slabs taken, and how many requests in all. */
 void wine_nx_native_spill_stats( unsigned int *slabs, unsigned long long *allocations );

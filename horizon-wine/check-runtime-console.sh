@@ -171,6 +171,7 @@ job 'TMPDIR="$build" python3 "$root/horizon-wine/tests/check_native_heap.py"'
 # Wine's heap with the traps of the fork's ntdll.dll (dlls/ntdll/heap.c, HEAPTRAP)
 job 'TMPDIR="$build" python3 "$root/horizon-wine/tests/check_heap_traps.py"'
 job 'TMPDIR="$build" python3 "$root/horizon-wine/tests/check_fex_code_memory.py"'
+job 'TMPDIR="$build" python3 "$root/horizon-wine/tests/check_fex_code_reserve.py"'
 job 'python3 "$root/horizon-wine/tests/check_user_profile.py"'
 job 'python3 "$root/horizon-wine/tests/check_sims2_setup.py"'
 job 'python3 "$root/horizon-wine/tests/check_sims2_layout.py"'

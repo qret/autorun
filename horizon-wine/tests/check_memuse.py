@@ -111,6 +111,12 @@ __attribute__((weak)) unsigned long long horizon_memory_pool_free_bytes(void) { 
 static unsigned int refusals = 16;
 unsigned int wine_nx_native_heap_refusals( size_t *last ) { *last = 9ull << 20; return refusals; }
 uint64_t wine_nx_box64_arena_bytes = 16ull << 20;
+/* FEX's code reserve (native_heap.c), 16 MB of the 192, out of the rest
+ * while held, and FEX's code memory refused (fex_jit.c). */
+static int code_state;
+int wine_nx_native_code_reserve_state( size_t *held, unsigned int *given )
+{ *held = code_state == 1 ? 16ull << 20 : 0; *given = 4; return code_state; }
+unsigned int wine_nx_fex_code_refusals( void ) { return 3; }
 /* [FILEPAGE], written after [MEMUSE], is check_file_pages.py's. */
 static int horizon_file_pages_report( char *text, size_t size ) { (void)text; (void)size; return 0; }
 /* [KMAP], the kernel's map, needs the kernel: none here. */
@@ -135,7 +141,8 @@ int main(void)
                           "largest_free_mb=0 reserve=free reserve_given=0 reserve_taken=0 fex_code_mb=" ) == line );
     assert( strstr( line, " reserve_taken=0 fex_code_mb=112 fex_mapped_mb=40 fex_arenas=3 box64_code_mb=16 "
                           "stacks_mb=50 stack_threads=50 other_mb=758 reserve_last_kb=4608 reserve_kept=2 spill_slabs=12 spill_allocs=4779 "
-                          "small_free_kb=300 small_gap_kb=3072 pool_free_mb=555 heap_refusals=16 (" ) );
+                          "small_free_kb=300 small_gap_kb=3072 pool_free_mb=555 heap_refusals=16 "
+                          "code_reserve=off code_reserve_given=4 fex_code_refusals=3 (" ) );
     assert( strstr( line, "reserve: 192 MB given back when an allocation fails" ) );
     runtime_reserve.held = 192ull << 20;
     runtime_reserve.largest = 300ull << 20;
@@ -151,7 +158,18 @@ int main(void)
     assert( strstr( line, " stacks_mb=900 " ) && strstr( line, " other_mb=0 " ) );
     refusals = 17;
     report();
-    assert( strstr( line, " heap_refusals=17 (" ) );
+    assert( strstr( line, " heap_refusals=17 code_reserve=off " ) );
+    /* FEX's code reserve held is out of the rest, as the reserve is. */
+    stack_total = 50ull << 20;
+    report();
+    assert( strstr( line, " rest_mb=744 " ) && strstr( line, " other_mb=566 " ) );
+    code_state = 1;
+    report();
+    assert( strstr( line, " rest_mb=728 " ) && strstr( line, " other_mb=550 " ) &&
+            strstr( line, " code_reserve=held code_reserve_given=4 " ) );
+    code_state = 2;
+    report();
+    assert( strstr( line, " rest_mb=744 " ) && strstr( line, " code_reserve=free " ) );
     puts( line );
     return 0;
 }
@@ -267,7 +285,11 @@ for name, (old, new) in {
         raise AssertionError(f'mutant survived: {name}')
 
 memuse_mutants = {
-    'reserve in the rest': ('cache + runtime_reserve.held;', 'cache;'),
+    'reserve in the rest': ('cache + runtime_reserve.held + code_held;', 'cache + code_held;'),
+    'FEX code reserve in the rest': ('cache + runtime_reserve.held + code_held;', 'cache + runtime_reserve.held;'),
+    'FEX code reserve held said free': ('code_reserve == 1 ? "held" : code_reserve ? "free" : "off"',
+                                        'code_reserve ? "free" : "off"'),
+    'FEX code refusals not read': ('        fex_code_refusals = wine_nx_fex_code_refusals();\n', ''),
     'stacks left in other': ('fex_code + box64_code + stacks;', 'fex_code + box64_code;'),
     'Box64 code left in other': ('fex_code + box64_code + stacks;', 'fex_code + stacks;'),
     'other wraps below zero': ('rest > counted ? (rest - counted) >> 20 : 0,', '(rest - counted) >> 20,'),

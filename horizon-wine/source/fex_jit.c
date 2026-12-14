@@ -4,6 +4,7 @@
 #include <errno.h>
 #include <pthread.h>
 #include <stdint.h>
+#include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #ifdef __SWITCH__
@@ -53,6 +54,27 @@ static int close_arena( struct fex_jit_arena *arena );
  * mapping_lock. */
 static size_t arena_bytes, mapped_bytes;
 static unsigned int arena_count;
+/* Code memory refused: no arena for a buffer FEX asked for. FEX halves a
+ * buffer refused down to 16 MB and stops when that is refused, and nothing
+ * of it reached the log: a Mewgenics run ended entering a level with only
+ * the address of a brk. Counted for [MEMUSE] (fex_code_refusals=),
+ * and each of the first 16, then every power of two, is a line. */
+static unsigned int code_refusals;
+
+unsigned int wine_nx_fex_code_refusals( void )
+{
+    return __atomic_load_n( &code_refusals, __ATOMIC_RELAXED );
+}
+
+/* What creating an arena came to, for the line written once mapping_lock is
+ * let go: the line takes the heap's lock and the log's. */
+struct arena_note
+{
+    size_t capacity;
+    const char *stage;
+    unsigned int result;
+    int tried, reserve_given;
+};
 
 static void note_arena( size_t size, int added )
 {
@@ -80,8 +102,10 @@ extern void *horizon_reserve_native_code( size_t size, void **token );
 extern void horizon_release_native_code( void *token );
 extern void horizon_get_address_space_limits( void **start, void **limit );
 extern void wine_nx_native_ballast_keep( int keep ) __attribute__((weak));  /* native_heap.c */
+extern int wine_nx_native_code_reserve_use( int use ) __attribute__((weak));
 
-static Result create_code_arena( struct fex_jit_arena *arena, size_t size, size_t alignment, const char **stage )
+static Result create_code_arena( struct fex_jit_arena *arena, size_t size, size_t alignment, const char **stage,
+                                 int *reserve_given )
 {
     void *rw, *rx;
     Handle handle;
@@ -111,10 +135,18 @@ static Result create_code_arena( struct fex_jit_arena *arena, size_t size, size_
      * memory and the GPU driver's may be what keeps the game running. At
      * 16 MB, FEX's first code buffer after such a clear, a refusal stops
      * FEX ("Couldn't allocate code buffer"), and the reserve goes: the arena
-     * takes 16 MB of its 192, the rest is the heap's again. */
+     * takes 16 MB of its 192, the rest is the heap's again.
+     *
+     * By then the game had often had the reserve (Mewgenics), so 16 MB
+     * of it is FEX's code reserve, which only an arena's block takes
+     * (native_heap.c, code_reserve): any block, asked for under use(1), as
+     * the heap gives it only to a block it can hold, 16 MB and less, and
+     * before the game's 176. */
     keep = size > FEX_ARENA_FIRST_SIZE && wine_nx_native_ballast_keep;
     if (keep) wine_nx_native_ballast_keep( 1 );
+    if (wine_nx_native_code_reserve_use) wine_nx_native_code_reserve_use( 1 );
     arena->backing = aligned_alloc( alignment, size );
+    if (wine_nx_native_code_reserve_use && wine_nx_native_code_reserve_use( 0 )) *reserve_given = 1;
     if (keep) wine_nx_native_ballast_keep( 0 );
     if (!arena->backing)
     {
@@ -182,7 +214,7 @@ static int small_buffer_held(void)
  * least chunk, which FEX's first fills (6 arenas of 258 MB, 10 of 514); and
  * while no small buffer is held, an arena below the largest chunk keeps 2 MB
  * for one that comes later. */
-static struct fex_jit_arena *create_arena( size_t size )
+static struct fex_jit_arena *create_arena( size_t size, struct arena_note *note )
 {
     struct fex_jit_arena *arena = calloc( 1, sizeof(*arena) );
     size_t capacity = (size + FEX_ARENA_LARGE_ALIGNMENT - 1) & ~(size_t)(FEX_ARENA_LARGE_ALIGNMENT - 1);
@@ -194,6 +226,7 @@ static struct fex_jit_arena *create_arena( size_t size )
     if (capacity < FEX_ARENA_FIRST_SIZE) capacity += FEX_ARENA_FIRST_SIZE;
     else if (capacity < FEX_ARENA_MAX_SIZE && !small_buffer_held()) capacity += FEX_ARENA_LARGE_ALIGNMENT;
     if (!arena) return NULL;
+    note->tried = 1;
 #ifdef __SWITCH__
     {
         void *start, *limit;
@@ -205,7 +238,7 @@ static struct fex_jit_arena *create_arena( size_t size )
          * size, the room beside it first; a chunk alone is refused as it is. */
         for (;;)
         {
-            result = create_code_arena( arena, capacity, alignment, &stage );
+            result = create_code_arena( arena, capacity, alignment, &stage, &note->reserve_given );
             if (R_SUCCEEDED(result) || arena->size || !can_shrink_arena( result, stage )) break;
             if (capacity == size) break;
             capacity = capacity / 2 < size ? size : capacity / 2;
@@ -214,6 +247,9 @@ static struct fex_jit_arena *create_arena( size_t size )
     }
     if (R_FAILED(result))
     {
+        note->capacity = capacity;
+        note->stage = stage;
+        note->result = result;
         if (arena->size)
         {
             arena->next = arenas;
@@ -240,6 +276,8 @@ static struct fex_jit_arena *create_arena( size_t size )
         {
             if (write != MAP_FAILED) munmap( write, capacity );
             if (exec != MAP_FAILED) munmap( exec, capacity );
+            note->capacity = capacity;
+            note->stage = "memfd";
             free( arena );
             return NULL;
         }
@@ -286,10 +324,45 @@ static struct fex_jit_mapping *find_mapping( const void *address, size_t size )
     return NULL;
 }
 
+extern void wine_nx_runtime_trace( const char *msg ) __attribute__((weak));
+extern size_t wine_nx_native_heap_free_lower_bound( void ) __attribute__((weak));
+extern size_t wine_nx_native_heap_largest( void ) __attribute__((weak));
+extern int wine_nx_native_code_reserve_state( size_t *held, unsigned int *given ) __attribute__((weak));
+
+/* A buffer refused, or given FEX's code reserve: said with what the heap has
+ * now. The refusal's line counts as one for the memory lines (runtime.c,
+ * runtime_line_is_refusal). Not under mapping_lock. */
+static void report_arena( size_t size, const struct arena_note *note, int refused )
+{
+    unsigned int n = 0, given = 0;
+    size_t free_bytes, largest;
+    int state;
+    char line[400];
+
+    if (refused) n = __atomic_add_fetch( &code_refusals, 1, __ATOMIC_RELAXED );
+    if (!wine_nx_runtime_trace || (refused && n > 16 && (n & (n - 1)))) return;
+    free_bytes = wine_nx_native_heap_free_lower_bound ? wine_nx_native_heap_free_lower_bound() : 0;
+    largest = wine_nx_native_heap_largest ? wine_nx_native_heap_largest() : 0;
+    state = wine_nx_native_code_reserve_state ? wine_nx_native_code_reserve_state( NULL, &given ) : 0;
+    if (!refused)
+        snprintf( line, sizeof(line), "[FEXCODE] code reserve given: FEX's %zu KB code buffer had no room elsewhere "
+                  "in the heap (now %zu MB free, %zu MB the largest piece); given %u time(s), taken again when the "
+                  "heap has room", size >> 10, free_bytes >> 20, largest >> 20, given );
+    else
+        snprintf( line, sizeof(line), "[FEXCODE] refused FEX %zu KB of code memory (arena of %zu KB, at %s, "
+                  "result 0x%x); code reserve %s; heap %zu MB free, %zu MB the largest piece; refusal %u",
+                  size >> 10, note->capacity >> 10, note->stage ? note->stage : "?", note->result,
+                  note->reserve_given ? "given to it, and still refused" :
+                  state == 1 ? "held, for buffers up to 16 MB" :
+                  state == 2 ? "given already, not taken again yet" : "off", free_bytes >> 20, largest >> 20, n );
+    wine_nx_runtime_trace( line );
+}
+
 int wine_nx_fex_jit_create( size_t size, void **rx, void **rw )
 {
     struct fex_jit_mapping *mapping;
     struct fex_jit_arena *arena, *candidate;
+    struct arena_note note = { 0 };
     size_t offset = 0;
     int error = ENOMEM;
 
@@ -311,7 +384,7 @@ int wine_nx_fex_jit_create( size_t size, void **rx, void **rw )
             offset = candidate_offset;
         }
     }
-    if (!arena && !(arena = create_arena( size ))) goto done;
+    if (!arena && !(arena = create_arena( size, &note ))) goto done;
     arena->users++;
     mapping->arena = arena;
     mapping->offset = offset;
@@ -333,6 +406,7 @@ done:
         else free( mapping );
     }
     pthread_mutex_unlock( &mapping_lock );
+    if (note.tried && (error || note.reserve_given)) report_arena( size, &note, error != 0 );
     return error;
 }
 

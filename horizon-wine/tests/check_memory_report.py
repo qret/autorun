@@ -11,7 +11,8 @@ log_flusher was alive all along: its [BALANCE] lines went on.
 The real log_flusher, wine_nx_runtime_trace and the functions between them run
 on the host, a tick at a time (svcSleepThread hands the turn to the test). A
 refusal -- [VAFAIL], [VA] out of address space, [HMAP] ... failed ... errno=12,
-[FEXHEAP] (FEX's heap: a refused 10 MB went by unseen)
+[FEXHEAP] (FEX's heap: a refused 10 MB went by unseen),
+[FEXCODE] refused (FEX's code memory: Mewgenics stopped unseen)
 -- has the memory lines written at the next tick, once a second at most while
 refusals go on, and no more once they stop; other lines have none written.
 Each mutant below must fail."""
@@ -166,8 +167,9 @@ int main( void )
             "[HMAP] create_backing failed addr=0x43e7060000 size=0xa0000 prot=0x0 errno=12",
             "[HMAP] commit reservation failed range=0x43e7350000/0x10000 prot=0x3 errno=12",
             "[FEXHEAP] FEX was refused 10240 KB (allocation), refusal 1; the memory lines follow",
+            "[FEXCODE] refused FEX 16384 KB of code memory (arena of 16384 KB, at backing, result 0x559); code reserve off",
         };
-        for (i = 0; i < 5; i++)
+        for (i = 0; i < 6; i++)
         {
             assert( !reports_over( 5, NULL ) );   /* a second apart */
             n = written_count;
@@ -223,6 +225,8 @@ mutants = {
                                         '0'),
     # FEX's heap refused: no memory lines (a hang went by unseen)
     'FEX heap refusal unseen': ('           !strncmp( line, "[FEXHEAP]", 9 ) ||\n', ''),
+    # FEX refused code memory: no memory lines (Mewgenics)
+    'FEX code refusal unseen': ('           !strncmp( line, "[FEXCODE] refused", 17 ) ||\n', ''),
     # any [HMAP] failure, whatever errno
     'any mapping failure': ('strstr( line, " failed" ) && strstr( line, "errno=12" )', 'strstr( line, " failed" )'),
     # every refusal a report: the card flooded
