@@ -1436,6 +1436,9 @@ extern int wine_nx_unix_call_faults_return __attribute__((weak));
 extern int wine_nx_afd_poll_timeout_exact __attribute__((weak));
 /* dlls/ntdll/unix/socket.c: a refused keepalive timing is not the program's failure (tcp-keepalive-tolerant). */
 extern int wine_nx_tcp_keepalive_tolerant __attribute__((weak));
+/* xinput_unix.c: XInput's motors on the controller's HD Rumble (controller-vibration). */
+extern int wine_nx_xinput_vibration;
+void wine_nx_xinput_vibration_stop( void );
 
 /* Whether the display driver registers its GPU, source and monitor with
  * win32u's device manager, which programs enumerate and wined3d insists on.
@@ -7305,6 +7308,8 @@ static int return_to_launcher( void )
 
         if (&wine_nx_input_thread_stop) wine_nx_input_thread_stop();
     }
+    /* A motor the program left running would go on in the menu. */
+    wine_nx_xinput_vibration_stop();
     wine_nx_compositor_stop();
     wine_nx_profile_stop();
 #ifdef WINE_NX_USB_STORAGE
@@ -8250,6 +8255,9 @@ int main( int argc, char **argv )
                   wine_nx_tcp_keepalive_tolerant ? "is left to it; the program is not told it failed"
                                                  : "fails the program's call, as before" );
     }
+    wine_nx_xinput_vibration = wine_nx_config_bool( &runtime_config, "controller-vibration", 1 );
+    log_line( "[INIT] a game's XInput rumble %s (controller-vibration)",
+              wine_nx_xinput_vibration ? "goes to the controller's HD Rumble" : "is not sent, as before" );
     runtime_fork_dlls = config_bool( "fork-dlls", 1, "no-fork-dlls.txt", 1 );
     log_line( "[INIT] the fork's own Windows modules and FEX (fork-dlls): %s", runtime_fork_dlls ? "on" : "off" );
     if (runtime_config_moved && wine_nx_config_save( &runtime_config, CONFIG_FILE ))
