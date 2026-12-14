@@ -61,6 +61,7 @@ void wine_nx_runtime_trace( const char *msg );
 #include "horizon_registry_fill.h"
 #include "horizon_exit_notes.h"
 #include "games/ff7remake.h"
+#include "games/re2_config.h"
 #include "fex_options.h"
 #include "../fex/unixlib.h"
 #include "games/profiles.h"
@@ -2735,6 +2736,7 @@ static void runtime_report_memory( struct mallinfo *heap_out, unsigned long long
          * Mesa was refused 16 KB with 345 MB of them. */
         size_t fex_mapped = 0, reserve_request = 0, small_free = 0, small_gap = 0, refused_last = 0;
         unsigned int fex_arenas = 0, stack_threads = 0, reserve_kept = 0, spill_slabs = 0, heap_refusals;
+        unsigned int aligned_small_tried, aligned_small_taken;
         unsigned long long fex_code = 0, box64_code = 0, stacks, counted, spill_allocs = 0, pool_free;
 
         __atomic_store_n( &runtime_memuse_free_mb, (unsigned int)(heap_free >> 20), __ATOMIC_RELAXED );
@@ -2762,12 +2764,13 @@ static void runtime_report_memory( struct mallinfo *heap_out, unsigned long long
          * free -- and how often the heap refused an allocation. */
         pool_free = horizon_memory_pool_free_bytes ? horizon_memory_pool_free_bytes() : 0;
         heap_refusals = wine_nx_native_heap_refusals( &refused_last );
+        wine_nx_native_aligned_small_stats( &aligned_small_tried, &aligned_small_taken );
         log_line( "[MEMUSE] used_mb=%llu program_mb=%llu vulkan_mb=%llu sdcache_mb=%llu rest_mb=%llu free_mb=%llu "
                   "largest_free_mb=%zu reserve=%s reserve_given=%u reserve_taken=%u "
                   "fex_code_mb=%llu fex_mapped_mb=%llu fex_arenas=%u box64_code_mb=%llu stacks_mb=%llu "
                   "stack_threads=%u other_mb=%llu reserve_last_kb=%llu reserve_kept=%u spill_slabs=%u spill_allocs=%llu "
                   "small_free_kb=%llu small_gap_kb=%llu pool_free_mb=%llu heap_refusals=%u "
-                  "code_reserve=%s code_reserve_given=%u fex_code_refusals=%u "
+                  "code_reserve=%s code_reserve_given=%u fex_code_refusals=%u aligned_in_small=%u/%u "
                   "(rest: FEX and Box64 code, stacks, other: GPU driver, Wine, modules; reserve: 192 MB given "
                   "back when an allocation fails, 16 MB of it only to FEX's code while code_reserve is not off)",
                   used >> 20, program >> 20, vulkan >> 20,
@@ -2778,7 +2781,7 @@ static void runtime_report_memory( struct mallinfo *heap_out, unsigned long long
                   (unsigned long long)reserve_request >> 10, reserve_kept, spill_slabs, spill_allocs,
                   (unsigned long long)small_free >> 10, (unsigned long long)small_gap >> 10, pool_free >> 20,
                   heap_refusals, code_reserve == 1 ? "held" : code_reserve ? "free" : "off", code_reserve_given,
-                  fex_code_refusals );
+                  fex_code_refusals, aligned_small_taken, aligned_small_tried );
         /* Then the program's memory by what holds it (horizon.c), with all of
          * its Vulkan memory and how much of that is in program_mb already. */
         {
@@ -5178,6 +5181,98 @@ static void runtime_mewgenics_settings( const char *target )
               "game-config=0 turns it off", game->folder, result.files, result.last[0] ? result.last : "none",
               result.set, result.made ? " (file made)" : "", result.changed, result.kept,
               result.failed ? ", some not read or written" : "" );
+}
+
+/* Resident Evil 2 on Direct3D DXVK + VKD3D: its re2_config.ini at its lowest
+ * graphics settings before it starts (games/re2_config.h), since on Direct3D
+ * 12 it ran out of memory in its first scene. Each run,
+ * so a menu's choice above them lasts until the game is closed; game-config=0
+ * in its settings or no-game-config.txt in its folder leaves the file to the
+ * game and the player. Direct3D 11 is left to the game: the profile's DXVK
+ * there has smaller textures already (games/profiles.h). */
+static void runtime_re2_settings( const char *target )
+{
+    static char text[RE2_CONFIG_MAX], lowered[RE2_CONFIG_MAX + 2048];
+    char dir[768], path[800], temporary[820], backup[820], changes[1024];
+    size_t size = 0;
+    FILE *file;
+    int result, made = 1, failed;
+
+    if (strcasecmp( path_basename( target ), "re2.exe" )) return;
+#ifdef WINE_NX_MESA_SWITCH
+    if (runtime_d3d != LAUNCHER_D3D_DXVK_VKD3D)
+#endif
+    {
+        log_line( "[PROFILE] Resident Evil 2: not on Direct3D DXVK + VKD3D, " RE2_CONFIG_FILE " left to the game" );
+        return;
+    }
+    if (!runtime_game_config)
+    {
+        log_line( "[PROFILE] Resident Evil 2: " RE2_CONFIG_FILE " left to the game (game-config=0 in its settings "
+                  "or no-game-config.txt in its folder)" );
+        return;
+    }
+    path_dirname( target, dir, sizeof(dir) );
+    if (snprintf( path, sizeof(path), "%s/" RE2_CONFIG_FILE, dir ) >= (int)sizeof(path) ||
+        snprintf( temporary, sizeof(temporary), "%s.autorun-new", path ) >= (int)sizeof(temporary) ||
+        snprintf( backup, sizeof(backup), "%s.autorun-old", path ) >= (int)sizeof(backup))
+        return;
+    if ((file = fopen( path, "rb" )))
+    {
+        made = 0;
+        size = fread( text, 1, sizeof(text), file );
+        fclose( file );
+        if (size == sizeof(text))
+        {
+            log_line( "[PROFILE] Resident Evil 2: %s larger than %u bytes, left to the game", path,
+                      (unsigned int)sizeof(text) - 1 );
+            return;
+        }
+    }
+    result = re2_config_lower( text, size, lowered, sizeof(lowered), changes, sizeof(changes) );
+    if (result < 0)
+    {
+        log_line( "[PROFILE] Resident Evil 2: %s not lowered, too large", path );
+        return;
+    }
+    if (!result)
+    {
+        log_line( "[PROFILE] Resident Evil 2: %s at the lowest graphics settings already; game-config=0 "
+                  "turns it off", path );
+        return;
+    }
+    /* A new file beside it, then in its place: a file cut short leaves the
+     * game its own defaults, not half a section. FAT does not rename over a
+     * file, so the old one steps aside first and comes back on a failure
+     * (game_settings_save). */
+    size = strlen( lowered );
+    failed = 1;
+    if ((file = fopen( temporary, "wb" )))
+    {
+        int error, moved = 0;
+
+        failed = fwrite( lowered, 1, size, file ) != size;
+        failed |= fclose( file ) != 0;
+        if (!failed && !made)
+        {
+            failed = (remove( backup ) && errno != ENOENT) || rename( path, backup );
+            moved = !failed;
+        }
+        if (!failed) failed = rename( temporary, path ) != 0;
+        error = errno;
+        if (failed && moved) rename( backup, path );
+        if (failed) remove( temporary );
+        else if (moved) remove( backup );
+        errno = error;
+    }
+    if (failed)
+    {
+        log_line( "[PROFILE] Resident Evil 2: %s not written (%s): left as it was", path, strerror( errno ) );
+        return;
+    }
+    log_line( "[PROFILE] Resident Evil 2: %s%s set to the lowest graphics settings for Direct3D 12's memory, %d "
+              "line(s): %s; the game's menu changes them until it closes, game-config=0 turns it off", path,
+              made ? " (made)" : "", result, changes );
 }
 
 /* What runtime_gog_registry keeps while it reads one script. */
@@ -8110,6 +8205,12 @@ int main( int argc, char **argv )
                   wine_nx_affinity_all_cores_free ? "stays the core placement's"
                                                   : "is pinned there at core 0, as before" );
     }
+    /* native_heap.c: newlib's free room for an aligned block the aligned
+     * storage has none for, before the reserve. */
+    wine_nx_native_aligned_small = wine_nx_config_bool( &runtime_config, "heap-aligned-in-small", 1 );
+    log_line( "[INIT] an aligned block with no room among the aligned blocks %s (heap-aligned-in-small)",
+              wine_nx_native_aligned_small ? "is tried in newlib's free room before the reserve goes"
+                                           : "goes to the reserve, newlib's free room not tried, as before" );
     if (&wine_nx_file_object_names)
     {
         wine_nx_file_object_names = wine_nx_config_bool( &runtime_config, "file-object-names", 1 );
@@ -9374,6 +9475,7 @@ int main( int argc, char **argv )
         runtime_first_run( target );
         runtime_mewgenics_settings( target );
         runtime_opengl_diagnostics( target );
+        runtime_re2_settings( target );
 
 #ifdef WINE_NX_AMD64
         if (target_machine == IMAGE_FILE_MACHINE_AMD64)

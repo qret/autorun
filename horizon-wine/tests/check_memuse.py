@@ -62,6 +62,25 @@ int main(void)
     nx_memory_note_free( 100 << 20, 0 );
     nx_memory_note_free( 8 << 20, 1 );
     assert( !wine_nx_vulkan_live_bytes() && nx_memory_frees == 3 );
+    /* What lives by size, vkd3d-proton's blocks of 16 and 32 MB and
+     * scratch of 1 MB apart from the rest; nothing left once all is freed. */
+    for (unsigned int c = 0; c < NX_MEMORY_CLASSES; c++)
+        assert( !nx_memory_class_count[c] && !nx_memory_class_bytes[c] );
+    nx_memory_note_alloc( 1 << 20, 0, 0 );
+    nx_memory_note_alloc( 16 << 20, 0, 0 );
+    nx_memory_note_alloc( 16 << 20, 0, 0 );
+    nx_memory_note_alloc( 32 << 20, 0, 0 );
+    nx_memory_note_alloc( (16 << 20) + 65536, 0, 0 );
+    nx_memory_note_alloc( 5373952, 0, 0 );
+    nx_memory_note_alloc( 65536, 0, 0 );
+    nx_memory_note_alloc( 64 << 20, 0, 0 );
+    assert( nx_memory_class_count[0] == 1 && nx_memory_class_bytes[0] == 65536 );
+    assert( nx_memory_class_count[1] == 1 && nx_memory_class_count[2] == 1 && nx_memory_class_bytes[2] == 5373952 );
+    assert( nx_memory_class_count[3] == 2 && nx_memory_class_bytes[3] == 32 << 20 );
+    assert( nx_memory_class_count[4] == 1 && nx_memory_class_count[5] == 1 && nx_memory_class_count[6] == 1 );
+    nx_memory_note_free( 16 << 20, 0 );
+    assert( nx_memory_class_count[3] == 1 && nx_memory_class_bytes[3] == 16 << 20 );
+    nx_memory_trace_classes( " as it failed" );
     return 0;
 }
 '''
@@ -74,6 +93,8 @@ def vulkan_sites(vulkan):
     assert '    memory->nx_elsewhere = mapping || pointer_info || import_win32;\n' in alloc
     assert 'nx_memory_note_alloc( memory->size, mapping != NULL, memory->nx_elsewhere );' in alloc
     assert 'nx_memory_note_free( memory->size, memory->nx_elsewhere );' in free
+    failed = alloc[alloc.index('failed:\n'):]
+    assert failed.index('nx_memory_trace_classes( " as it failed" );') < failed.index('    if (host_device_memory)')
 
 
 def runtime_memuse(runtime):
@@ -110,6 +131,8 @@ void wine_nx_native_small_room( size_t *small_free, size_t *gap ) { *small_free 
 __attribute__((weak)) unsigned long long horizon_memory_pool_free_bytes(void) { return 555ull << 20; }
 static unsigned int refusals = 16;
 unsigned int wine_nx_native_heap_refusals( size_t *last ) { *last = 9ull << 20; return refusals; }
+/* Aligned blocks tried in newlib's free room, and taken there. */
+void wine_nx_native_aligned_small_stats( unsigned int *tried, unsigned int *taken ) { *tried = 5; *taken = 3; }
 uint64_t wine_nx_box64_arena_bytes = 16ull << 20;
 /* FEX's code reserve (native_heap.c), 16 MB of the 192, out of the rest
  * while held, and FEX's code memory refused (fex_jit.c). */
@@ -142,7 +165,7 @@ int main(void)
     assert( strstr( line, " reserve_taken=0 fex_code_mb=112 fex_mapped_mb=40 fex_arenas=3 box64_code_mb=16 "
                           "stacks_mb=50 stack_threads=50 other_mb=758 reserve_last_kb=4608 reserve_kept=2 spill_slabs=12 spill_allocs=4779 "
                           "small_free_kb=300 small_gap_kb=3072 pool_free_mb=555 heap_refusals=16 "
-                          "code_reserve=off code_reserve_given=4 fex_code_refusals=3 (" ) );
+                          "code_reserve=off code_reserve_given=4 fex_code_refusals=3 aligned_in_small=3/5 (" ) );
     assert( strstr( line, "reserve: 192 MB given back when an allocation fails" ) );
     runtime_reserve.held = 192ull << 20;
     runtime_reserve.largest = 300ull << 20;
@@ -170,6 +193,7 @@ int main(void)
     code_state = 2;
     report();
     assert( strstr( line, " rest_mb=744 " ) && strstr( line, " code_reserve=free " ) );
+    assert( strstr( line, " fex_code_refusals=3 aligned_in_small=3/5 (" ) );
     puts( line );
     return 0;
 }
@@ -263,6 +287,9 @@ vulkan_mutants = {
         '                    __atomic_load_n( &nx_memory_free_bytes, __ATOMIC_RELAXED ) -\n'
         '                    __atomic_load_n( &nx_memory_elsewhere_bytes, __ATOMIC_RELAXED );',
         '                    __atomic_load_n( &nx_memory_free_bytes, __ATOMIC_RELAXED );'),
+    'a free not counted by size': ('    nx_memory_note_class( size, -1 );', '    nx_memory_note_class( size, 0 );'),
+    '16 MB not apart': ('    if (size == 16 * mb) return 3;\n', ''),
+    'scratch not apart': ('    if (size == mb) return 1;\n', ''),
     'freed import left counted elsewhere': (
         '    if (elsewhere) __atomic_sub_fetch( &nx_memory_elsewhere_bytes', '    if (elsewhere && 0) __atomic_sub_fetch( &nx_memory_elsewhere_bytes'),
 }
@@ -275,11 +302,12 @@ for name, (old, new) in {
                                 'memory->nx_elsewhere = mapping != NULL;'),
     'free not told': ('nx_memory_note_free( memory->size, memory->nx_elsewhere );',
                       'nx_memory_note_free( memory->size, FALSE );'),
+    'sizes not logged as it failed': ('        nx_memory_trace_classes( " as it failed" );\n', ''),
 }.items():
     assert vulkan.count(old) == 1, name
     try:
         vulkan_sites(vulkan.replace(old, new))
-    except AssertionError:
+    except (AssertionError, ValueError):
         print(f'mutant fails as it should: {name}')
     else:
         raise AssertionError(f'mutant survived: {name}')
@@ -305,6 +333,10 @@ memuse_mutants = {
                                 '        static unsigned int once;\n'
                                 '        heap_refusals = once ? once : (once = wine_nx_native_heap_refusals( &refused_last ));\n'),
     'newlib room not asked': ('        wine_nx_native_small_room( &small_free, &small_gap );\n', ''),
+    'aligned blocks in newlib not asked': ('        wine_nx_native_aligned_small_stats( &aligned_small_tried, &aligned_small_taken );\n',
+                                           '        aligned_small_tried = aligned_small_taken = 0;\n'),
+    'aligned blocks in newlib swapped': ('heap_refusals, aligned_small_taken, aligned_small_tried );',
+                                         'heap_refusals, aligned_small_tried, aligned_small_taken );'),
 }
 for name, (old, new) in memuse_mutants.items():
     assert runtime.count(old) == 1, name

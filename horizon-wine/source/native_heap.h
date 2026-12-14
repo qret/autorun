@@ -43,5 +43,9 @@ int wine_nx_native_code_reserve_state( size_t *held, unsigned int *given );
 /* Requests newlib refused, served from slabs of the aligned storage instead:
  * the slabs taken, and how many requests in all. */
 void wine_nx_native_spill_stats( unsigned int *slabs, unsigned long long *allocations );
+/* Aligned blocks the aligned storage had no room for, tried in newlib's free
+ * room before the reserve goes: on unless 0; how often tried and taken. */
+extern int wine_nx_native_aligned_small;
+void wine_nx_native_aligned_small_stats( unsigned int *tried, unsigned int *taken );
 
 #endif
