@@ -58,6 +58,7 @@
 #include "fex_options.h"
 #include "games/profiles.h"
 #include "low_memory.h"
+#include "d3d12_mark.h"
 #ifdef WINE_NX_SWAP_POC
 #include "launcher_swap.h"
 #include "swap_store.h"
@@ -2120,12 +2121,15 @@ static int prepare_program_graphics( struct launcher *l, struct program *p )
 }
 
 
+static int program_d3d12_marked( const struct launcher *l, const struct program *p );
+
 static int start_program( struct launcher *l, struct program *p, char *target, size_t size )
 {
     struct ui *ui = &l->ui;
     unsigned long long forwarder;
-    char path[512];
-    int api;
+    char path[512], dxvk[sizeof(p->settings.dxvk_version)];
+    enum dxvk_source source;
+    int api, d3d, ready;
 
     if (!file_exists( p->path ) || l->options->machine_of( p->path, &p->machine ))
     {
@@ -2164,7 +2168,32 @@ static int start_program( struct launcher *l, struct program *p, char *target, s
         if (p->settings.d3d != (api == 11 ? LAUNCHER_D3D_DXVK : LAUNCHER_D3D_DXVK_VKD3D) ||
             (api == 12 && p->settings.dxvk_source == DXVK_SOURCE_SAREK)) return 0;
     }
-    if (p->settings.d3d != LAUNCHER_D3D_WINE && !prepare_program_graphics( l, p )) return 0;
+    /* A game an earlier run marked for Direct3D 12 (d3d12_mark.h) starts
+     * with DXVK + VKD3D: what that renderer needs is fetched as when it is
+     * chosen; its settings keep DXVK, and the runtime takes the mark. */
+    d3d = p->settings.d3d;
+    source = p->settings.dxvk_source;
+    strcpy( dxvk, p->settings.dxvk_version );
+    if (p->settings.d3d == LAUNCHER_D3D_DXVK && program_d3d12_marked( l, p ))
+    {
+        p->settings.d3d = LAUNCHER_D3D_DXVK_VKD3D;
+        if (p->settings.dxvk_source == DXVK_SOURCE_SAREK ||
+            (p->settings.dxvk_version[0] &&
+             !launcher_dxvk_vkd3d_compatible( p->settings.dxvk_source, p->settings.dxvk_version )))
+        {
+            p->settings.dxvk_source = DXVK_SOURCE_OFFICIAL;
+            p->settings.dxvk_version[0] = 0;
+        }
+    }
+    ready = p->settings.d3d == LAUNCHER_D3D_WINE || prepare_program_graphics( l, p );
+    /* The renderer and DXVK the settings chose stay what Game Settings shows. */
+    if ((int)p->settings.d3d != d3d)
+    {
+        p->settings.dxvk_source = source;
+        strcpy( p->settings.dxvk_version, dxvk );
+    }
+    p->settings.d3d = d3d;
+    if (!ready) return 0;
     p->missing = 0;
     p->launched_order = l->catalog.next_order++;
     save_library( l );
@@ -2468,6 +2497,47 @@ static void fex_options_menu( struct launcher *l, struct program *p )
  * low-memory mark's; version gets the DXVK taken. */
 enum { DXVK_OVER_NONE, DXVK_OVER_PROFILE, DXVK_OVER_LOW_MEMORY };
 
+/* The Direct3D 12 mark an earlier run left (d3d12_mark.h): path gets it,
+ * beside the game's settings file; 0 without a settings path. */
+static int program_d3d12_mark_path( const struct launcher *l, const struct program *p, char *mark, size_t size )
+{
+    char settings[768];
+
+    return launcher_program_settings_path( l->options->runtime_dir, p->path, settings, sizeof(settings) ) &&
+           d3d12_mark_path( settings, mark, size );
+}
+
+/* Whether the runtime takes DXVK + VKD3D for this game set to DXVK: the mark
+ * is there and neither d3d12-mark=0 nor no-d3d12-mark.txt turns it off, as
+ * the runtime reads them (runtime_d3d12_mark_take). */
+static int program_d3d12_marked( const struct launcher *l, const struct program *p )
+{
+    struct launcher_kv kv;
+    char settings[768], mark[800], path[768], value[8];
+    size_t length;
+    int n;
+
+    if (!program_d3d12_mark_path( l, p, mark, sizeof(mark) ) || !file_exists( mark ) ||
+        !launcher_program_settings_path( l->options->runtime_dir, p->path, settings, sizeof(settings) )) return 0;
+    if (launcher_kv_load( &kv, settings ) && launcher_kv_get( &kv, D3D12_MARK_SETTING, value, sizeof(value) ) &&
+        !d3d12_mark_setting( value )) return 0;
+    snprintf( path, sizeof(path), "%s", p->path );
+    parent_dir( path );
+    length = strlen( path );
+    n = snprintf( path + length, sizeof(path) - length, "%s" D3D12_MARK_OFF_FILE,
+                  length && path[length - 1] == '/' ? "" : "/" );
+    if (n > 0 && (size_t)n < sizeof(path) - length && file_exists( path )) return 0;
+    return 1;
+}
+
+/* The player chose the Direct3D renderer: the mark goes, the choice decides. */
+static void program_d3d12_forget( const struct launcher *l, const struct program *p )
+{
+    char mark[800];
+
+    if (program_d3d12_mark_path( l, p, mark, sizeof(mark) ) && file_exists( mark )) remove( mark );
+}
+
 static int dxvk_taken_over( const struct launcher *l, const struct program *p, const char **version )
 {
     const struct game_profile *profile = game_profile_find( p->path );
@@ -2478,7 +2548,10 @@ static int dxvk_taken_over( const struct launcher *l, const struct program *p, c
     int game_fix = 1, low = 1, n;
 
     *version = NULL;
-    if (p->settings.d3d == LAUNCHER_D3D_WINE ||
+    /* With VKD3D the game draws through Direct3D 12 and keeps the DXVK
+     * paired with it (runtime.c, runtime_profile_dxvk). */
+    if (p->settings.d3d == LAUNCHER_D3D_WINE || p->settings.d3d == LAUNCHER_D3D_DXVK_VKD3D ||
+        program_d3d12_marked( l, p ) ||
         !launcher_program_settings_path( runtime_dir, p->path, settings, sizeof(settings) )) return DXVK_OVER_NONE;
     if (launcher_kv_load( &kv, settings ))
     {
@@ -2744,13 +2817,20 @@ static int program_menu_run( struct launcher *l, struct program *p, char *target
                      "Graphics DLLs next to the game have priority." );
             row->kind = UI_ROW_DROPDOWN;
             row->choices = 3;
-            row->download = p->settings.d3d != LAUNCHER_D3D_WINE &&
-                            (!dxvk_ready || (p->settings.d3d == LAUNCHER_D3D_DXVK_VKD3D && !vkd3d.installed));
-            snprintf( row->value, sizeof(row->value), "%s%s%s",
-                      p->settings.d3d == LAUNCHER_D3D_WINE ? "Wine" :
-                      p->settings.d3d == LAUNCHER_D3D_DXVK ? "DXVK" : "DXVK + VKD3D",
-                      row->download ? " (download required)" : "",
-                      dxvk_beside ? " (app DLL first)" : "" );
+            {
+                /* Set to DXVK and marked for Direct3D 12: runs with DXVK + VKD3D. */
+                int d3d12 = p->settings.d3d == LAUNCHER_D3D_DXVK && program_d3d12_marked( l, p );
+
+                row->download = p->settings.d3d != LAUNCHER_D3D_WINE &&
+                                (!dxvk_ready || ((p->settings.d3d == LAUNCHER_D3D_DXVK_VKD3D || d3d12) &&
+                                                 !vkd3d.installed));
+                snprintf( row->value, sizeof(row->value), "%s%s%s%s",
+                          p->settings.d3d == LAUNCHER_D3D_WINE ? "Wine" :
+                          p->settings.d3d == LAUNCHER_D3D_DXVK ? "DXVK" : "DXVK + VKD3D",
+                          d3d12 ? " (Direct3D 12: DXVK + VKD3D)" : "",
+                          row->download ? " (download required)" : "",
+                          dxvk_beside ? " (app DLL first)" : "" );
+            }
 
             if (p->settings.d3d == LAUNCHER_D3D_DXVK_VKD3D)
             {
@@ -3067,6 +3147,8 @@ static int program_menu_run( struct launcher *l, struct program *p, char *target
                 if (selected < 0) break;
             }
             else break;
+            /* Chosen by the player: an earlier run's Direct3D 12 mark no longer decides. */
+            program_d3d12_forget( l, p );
             p->settings.d3d = selected;
             if (selected == LAUNCHER_D3D_DXVK_VKD3D &&
                 (p->settings.dxvk_source == DXVK_SOURCE_SAREK ||

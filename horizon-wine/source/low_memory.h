@@ -70,6 +70,62 @@ static inline int low_memory_ran_out( unsigned int refusal_lines, unsigned int h
     return crash_out && heap_refusals;
 }
 
+/* A run that ran out leaves the mark only when the graphics are a notable
+ * part of what filled the memory: the mark's remedy, smaller textures and
+ * chunks of 32 MB, makes Vulkan's memory smaller and nothing else. Queen's
+ * Domain ran out with Vulkan standing at 521-529 MB for two minutes while
+ * the program's own memory grew by 790 MB; its next runs on
+ * the mark saved some 15 MB and changed the GPU's path.
+ * Resident Evil 2 ran out with 1126-1510 MB of Vulkan,
+ * Fallout 4 with 505 MB plus a chunk of 256 MB taken as its load began, and
+ * three more after, Replaced with 1.2 GB.
+ * So: Vulkan holds a quarter of the console's ~3 GB or more, or it grew by
+ * 128 MB or more in the last minute (Fallout 4: 761 MB, 256 more than a
+ * minute before; Queen's Domain: 8 more). low-memory=always in the game's
+ * settings leaves the mark whatever the graphics hold. The counts are all
+ * of the program's Vulkan memory, imported host mappings among it
+ * (win32u vulkan.c, wine_nx_vulkan_total_bytes). */
+#define LOW_MEMORY_VULKAN_MB         768
+#define LOW_MEMORY_VULKAN_GROWTH_MB  128
+/* Samples of Vulkan's memory, one every 10 s: the last minute. */
+#define LOW_MEMORY_VULKAN_SAMPLES    6
+#define LOW_MEMORY_ALWAYS            "always"
+
+enum low_memory_graphics
+{
+    LOW_MEMORY_GRAPHICS_SMALL,    /* Vulkan small and steady: no mark */
+    LOW_MEMORY_GRAPHICS_LARGE,    /* LOW_MEMORY_VULKAN_MB or more */
+    LOW_MEMORY_GRAPHICS_GROWING,  /* LOW_MEMORY_VULKAN_GROWTH_MB more than its lowest of the last minute */
+    LOW_MEMORY_GRAPHICS_ALWAYS,   /* low-memory=always: not asked */
+};
+
+static inline int low_memory_graphics( unsigned int vulkan_mb, unsigned int lowest_mb, int always )
+{
+    if (always) return LOW_MEMORY_GRAPHICS_ALWAYS;
+    if (vulkan_mb >= LOW_MEMORY_VULKAN_MB) return LOW_MEMORY_GRAPHICS_LARGE;
+    if (vulkan_mb > lowest_mb && vulkan_mb - lowest_mb >= LOW_MEMORY_VULKAN_GROWTH_MB)
+        return LOW_MEMORY_GRAPHICS_GROWING;
+    return LOW_MEMORY_GRAPHICS_SMALL;
+}
+
+/* The lowest of now and the samples taken (count of them, the newest
+ * LOW_MEMORY_VULKAN_SAMPLES kept). */
+static inline unsigned int low_memory_vulkan_lowest( const unsigned int *samples, unsigned int count,
+                                                     unsigned int now_mb )
+{
+    unsigned int i, lowest = now_mb;
+
+    if (count > LOW_MEMORY_VULKAN_SAMPLES) count = LOW_MEMORY_VULKAN_SAMPLES;
+    for (i = 0; i < count; i++) if (samples[i] < lowest) lowest = samples[i];
+    return lowest;
+}
+
+/* low-memory=always: the mark whatever the graphics hold. */
+static inline int low_memory_setting_always( const char *value )
+{
+    return value && !strcasecmp( value, LOW_MEMORY_ALWAYS );
+}
+
 /* What a run does with the mark. The mark first: without it there is
  * nothing to say. Then the switches, then what is already done, then the
  * card. */

@@ -56,6 +56,7 @@ void wine_nx_runtime_trace( const char *msg );
 #include "games/unreal.h"
 #include "first_run.h"
 #include "low_memory.h"
+#include "d3d12_mark.h"
 #include "launcher_pe.h"
 #include "horizon_registry_fill.h"
 #include "horizon_exit_notes.h"
@@ -331,6 +332,7 @@ void wine_nx_frame_mark( void )
 static void runtime_tick_std_streams(void);
 static void runtime_report_interpreter(void);
 static void runtime_low_memory_check( void );
+static void runtime_low_memory_sample( void );
 static void runtime_report_memory( struct mallinfo *heap_out, unsigned long long *free_out );
 
 /* Memory refused -- a commit, a backing, NtAllocateVirtualMemory -- says so in
@@ -516,6 +518,9 @@ static int runtime_memuse_seen;
 static char runtime_settings_path[520];
 static int runtime_sync_auto, runtime_sync_auto_mark, runtime_sync_auto_written, runtime_sync_auto_unity;
 static int runtime_sync_auto_unreal;
+/* An Unreal Engine 3 game started so (games/unreal.h, unreal3_engine_game):
+ * the folder its packages are cooked into, for the log; empty for none. */
+static char runtime_sync_auto_unreal3[160];
 
 static void runtime_sync_auto_check( void )
 {
@@ -625,8 +630,11 @@ static void *log_flusher( void *arg )
             log_flusher_at( WATCH_PHASE_TEN_S );
             /* Just before [MEMUSE], which comes every other time. */
             if (ticks % 50 == 0)
+            {
                 runtime_reserve.held = wine_nx_native_ballast_tick( &runtime_reserve.given, &runtime_reserve.taken,
                                                                     &runtime_reserve.largest );
+                runtime_low_memory_sample();
+            }
             runtime_sync_auto_check();
 #ifdef WINE_NX_SWAP_POC
             if (__atomic_load_n( &game_swap_open, __ATOMIC_ACQUIRE ))
@@ -1339,6 +1347,9 @@ static const char *runtime_first_run_low_from = "default";
 static int runtime_game_fix;
 /* Whether a profile's DXVK was taken for this run (runtime_profile_dxvk). */
 static int runtime_profile_dxvk_taken;
+/* Whether this run wrote dxvk.conf with the program's settings; if not, the
+ * run on DXVK writes it from the game's own (runtime_dxvk_conf_fallback). */
+static int runtime_dxvk_conf_written;
 /* low-memory=0 in the game's settings, or no-low-memory.txt in its folder:
  * a run that runs out of memory leaves no mark, and a mark an earlier run
  * left does not put the next on our DXVK with smaller textures
@@ -1352,9 +1363,26 @@ static char runtime_low_memory_mark[1100];
 static int runtime_low_memory_dxvk_on;
 static int runtime_low_memory_written;
 static unsigned int runtime_low_memory_tries;
+/* d3d12-mark=0 in the game's settings, or no-d3d12-mark.txt in its folder: a
+ * run that closes because Direct3D 12 does not start under Direct3D DXVK
+ * leaves no mark, and a mark an earlier one left does not take the next to
+ * DXVK + VKD3D (d3d12_mark.h). On by default. The mark's path, empty when
+ * the program has no settings file to put it beside. */
+static int runtime_d3d12_mark_on = 1;
+static const char *runtime_d3d12_mark_from = "default";
+static char runtime_d3d12_mark[1100];
 /* Set by wine_nx_native_crash when its [CRASH] line says memory had
  * probably run out; the mark is written elsewhere. */
 static int runtime_low_memory_crash;
+/* The mark only when the graphics are a notable part of what ran out
+ * (low_memory.h, low_memory_graphics): Vulkan's memory every 10 s for the
+ * last minute, from the log flusher; low-memory=always in the game's
+ * settings marks any run that ran out; whether a run that ran out with
+ * Vulkan small was said already. */
+static unsigned int runtime_low_memory_vulkan[LOW_MEMORY_VULKAN_SAMPLES];
+static unsigned int runtime_low_memory_vulkan_count;
+static int runtime_low_memory_always;
+static int runtime_low_memory_small_said;
 /* bink-player=0 in the game's settings, or no-bink-player.txt in its folder:
  * the game's own binkw32.dll or binkw64.dll decodes its movies on the thread
  * that shows them, as before, in place of the fork's player (bink_setup.h,
@@ -3388,6 +3416,19 @@ static int runtime_profile_dxvk( const struct game_profile *profile, USHORT mach
     size_t i;
 
     if (!profile || !profile->dxvk_version) return 1;
+    /* Direct3D DXVK + VKD3D: the game draws through Direct3D 12 (VKD3D),
+     * and DXVK gives it no more than dxgi, so a profile's DXVK and its
+     * d3d11 lines change nothing there but the DXVK the launcher paired
+     * with VKD3D (launcher_dxvk_vkd3d_compatible). Resident Evil 2's newest
+     * build is such a game, and its profile, made for the Direct3D 11 build,
+     * put DXVK 3.1.1-autorun under VKD3D 3.0.1 there. */
+    if (runtime_d3d == LAUNCHER_D3D_DXVK_VKD3D)
+    {
+        log_line( "[PROFILE] %s: Direct3D DXVK + VKD3D chosen -- the game draws through Direct3D 12 and DXVK gives it "
+                  "only dxgi: DXVK %s and its dxvk.conf lines left out, the DXVK paired with VKD3D stays",
+                  profile->name, profile->dxvk_version );
+        return 1;
+    }
     if (!runtime_game_fix)
     {
         log_line( "[PROFILE] %s: game-fix=0 in the game's settings; DXVK %s and its dxvk.conf lines left out, "
@@ -3439,6 +3480,15 @@ static int runtime_low_memory_dxvk( USHORT machine, char *conf, size_t size )
 
     runtime_low_memory_dxvk_on = runtime_profile_dxvk_taken;
     if (!reason[0]) snprintf( reason, sizeof(reason), "no reason written" );
+    /* As a profile's (runtime_profile_dxvk): smaller d3d11 textures are
+     * nothing to a game drawing through Direct3D 12. */
+    if (marked && runtime_d3d == LAUNCHER_D3D_DXVK_VKD3D)
+    {
+        log_line( "[LOWMEM] %s from an earlier run (%s): Direct3D DXVK + VKD3D chosen -- the game draws through "
+                  "Direct3D 12 and DXVK gives it only dxgi: DXVK " LOW_MEMORY_DXVK_VERSION " and smaller textures "
+                  "left out, the DXVK paired with VKD3D stays", mark, reason );
+        return 1;
+    }
     if (marked && runtime_low_memory && runtime_game_fix && !runtime_profile_dxvk_taken &&
         !low_memory_machine_taken( machine ))
     {
@@ -3642,6 +3692,102 @@ static void runtime_opengl_diagnostics( const char *target )
     runtime_report_mesa_shader_cache();
 }
 
+/* dxvk.conf is the one file DXVK reads (DXVK_CONFIG_FILE in
+ * runtime_environment), and an earlier game's lines stay in it until it is
+ * written again. It is written with the program's settings when they are
+ * read with Direct3D on DXVK; a run on DXVK that did not write it -- its
+ * settings not read (a Windows path, a file too large), or its game's own
+ * settings choosing Direct3D 11 or 12 over Wine's (game_settings_d3d_api)
+ * -- writes it here with the game's own dxvk.conf beside it, or removes it
+ * when there is none. Before, such a run read the last game's. */
+static void runtime_dxvk_conf_fallback( const char *target, const char *why )
+{
+    static struct launcher_kv graphics, game;
+    char game_conf[520], *slash;
+    const char *from = "no lines (the file removed)";
+
+    graphics.text[0] = 0;
+    snprintf( game_conf, sizeof(game_conf), "%s", target );
+    if ((slash = strrchr( game_conf, '/' )) &&
+        (size_t)(slash + 1 - game_conf) + sizeof("dxvk.conf") <= sizeof(game_conf))
+    {
+        strcpy( slash + 1, "dxvk.conf" );
+        if (launcher_kv_load( &game, game_conf ) && game.size &&
+            launcher_dxvk_config_add( graphics.text, sizeof(graphics.text), game.text, game.size ))
+            from = game_conf;
+    }
+    graphics.size = strlen( graphics.text );
+    if (!launcher_kv_save( &graphics, WINE_USER_DIR "/AppData/Local/Autorun/dxvk.conf" ))
+    {
+        log_line( "[DXVK] %s: dxvk.conf could not be written, and DXVK may read an earlier game's lines", why );
+        return;
+    }
+    runtime_dxvk_conf_written = 1;
+    log_line( "[DXVK] %s: dxvk.conf written with %s, so DXVK does not read an earlier game's lines", why, from );
+}
+
+/* The Direct3D 12 mark's path beside the settings file, and the file that
+ * turns it off beside the program (d3d12_mark.h). */
+static void runtime_d3d12_mark_prepare( const char *target, const char *settings_path )
+{
+    char path[1024];
+    const char *slash = strrchr( target, '/' );
+    int length = slash ? snprintf( path, sizeof(path), "%.*s" D3D12_MARK_OFF_FILE, (int)(slash + 1 - target), target )
+                       : -1;
+
+    if (runtime_d3d12_mark_on && length > 0 && (size_t)length < sizeof(path) && !access( path, F_OK ))
+    {
+        runtime_d3d12_mark_on = 0;
+        runtime_d3d12_mark_from = D3D12_MARK_OFF_FILE;
+    }
+    d3d12_mark_path( settings_path, runtime_d3d12_mark, sizeof(runtime_d3d12_mark) );
+}
+
+/* A game an earlier run marked for Direct3D 12 (d3d12_mark.h) and set to
+ * Direct3D DXVK, the default, takes DXVK + VKD3D: the VKD3D its settings
+ * name, or the newest on the card (vkd3d_resolve_version), which the
+ * launcher fetched before the start as it does for that renderer; and a
+ * DXVK that pairs with VKD3D, as the settings reader makes it when DXVK +
+ * VKD3D is chosen (launcher_settings_read). After the settings are read and
+ * before the DXVK block, whose profile and memory mark then leave the
+ * paired DXVK alone. */
+static void runtime_d3d12_mark_take( const char *target, const char *settings_path )
+{
+    char reason[300] = "";
+    const char *mark;
+    int marked;
+
+    runtime_d3d12_mark_prepare( target, settings_path );
+    marked = runtime_d3d12_mark[0] && d3d12_mark_read( runtime_d3d12_mark, reason, sizeof(reason) );
+    mark = path_basename( runtime_d3d12_mark );
+    if (!reason[0]) snprintf( reason, sizeof(reason), "no reason written" );
+    switch (d3d12_mark_step( marked, runtime_d3d12_mark_on, runtime_d3d == LAUNCHER_D3D_DXVK ))
+    {
+    case D3D12_MARK_NONE:
+        return;
+    case D3D12_MARK_OFF:
+        log_line( "[D3D12] off (%s): %s from an earlier run (%s) kept, Direct3D stays as the game's settings choose",
+                  runtime_d3d12_mark_from, mark, reason );
+        return;
+    case D3D12_MARK_CHOSEN:
+        log_line( "[D3D12] %s from an earlier run (%s): the game's settings choose Direct3D %s, which stays",
+                  mark, reason, runtime_d3d == LAUNCHER_D3D_WINE ? "Wine" : "DXVK + VKD3D" );
+        return;
+    }
+    runtime_d3d = LAUNCHER_D3D_DXVK_VKD3D;
+    if (runtime_dxvk_source == DXVK_SOURCE_SAREK ||
+        (runtime_dxvk_version[0] && !launcher_dxvk_vkd3d_compatible( runtime_dxvk_source, runtime_dxvk_version )))
+    {
+        runtime_dxvk_source = DXVK_SOURCE_OFFICIAL;
+        runtime_dxvk_version[0] = 0;
+    }
+    log_line( "[D3D12] %s from an earlier run (%s): Direct3D DXVK + VKD3D over the game's choice, DXVK, with VKD3D "
+              "%s and DXVK %s; choosing the Direct3D renderer in Game Settings forgets it, d3d12-mark=0 in the "
+              "game's settings or " D3D12_MARK_OFF_FILE " turns it off", mark, reason,
+              runtime_vkd3d_version[0] ? runtime_vkd3d_version : "newest on the card",
+              runtime_dxvk_version[0] ? runtime_dxvk_version : "newest" );
+}
+
 static RTL_USER_PROCESS_PARAMETERS *runtime_create_process_params( const char *target,
                                                                    UNICODE_STRING *main_nt_name,
                                                                    char *dos_path, size_t dos_path_size )
@@ -3663,6 +3809,9 @@ static RTL_USER_PROCESS_PARAMETERS *runtime_create_process_params( const char *t
     if (api) runtime_d3d = api == 11 ? LAUNCHER_D3D_DXVK : LAUNCHER_D3D_DXVK_VKD3D;
     if (runtime_d3d != LAUNCHER_D3D_WINE)
     {
+        if (!runtime_dxvk_conf_written)
+            runtime_dxvk_conf_fallback( target, api ? "the game's own settings chose Direct3D on DXVK"
+                                                    : "the program's settings were not read" );
         runtime_dxvk_stand_in( main_image_info.Machine );
         dxvk_resolve_version( runtime_dxvk_source, RUNTIME_DIR, main_image_info.Machine, runtime_dxvk_version, &dxvk );
         if (runtime_d3d == LAUNCHER_D3D_DXVK_VKD3D)
@@ -6422,13 +6571,31 @@ static void runtime_exit_note( void )
 {
     char note[sizeof(launch_note)], dll[64], by[96];
     unsigned int code = wine_nx_program_exit_code;
+    int refused = wine_nx_d3d12_wine_adapter_refused();
 
     if (code == ~0u) return;
     if (!wine_nx_dll_missing( dll, sizeof(dll), by, sizeof(by) )) dll[0] = by[0] = 0;
     if (!horizon_exit_note( note, sizeof(note), runtime_program[0] ? path_basename( runtime_program ) : "The game",
-                            code, dll, by, wine_nx_d3d12_wine_adapter_refused(),
-                            runtime_d3d == LAUNCHER_D3D_DXVK ))
+                            code, dll, by, refused, runtime_d3d == LAUNCHER_D3D_DXVK ))
         return;
+    /* Direct3D 12 under DXVK: the next start takes DXVK + VKD3D by itself
+     * (d3d12_mark.h), and the note says so. */
+    if (d3d12_mark_wanted( code, refused, runtime_d3d == LAUNCHER_D3D_DXVK, runtime_d3d12_mark_on ) &&
+        runtime_d3d12_mark[0] && code != HORIZON_EXIT_DLL_NOT_FOUND)
+    {
+        char text[300];
+        const char *program = runtime_program[0] ? path_basename( runtime_program ) : NULL;
+
+        if (d3d12_mark_text( text, sizeof(text), program ? program : "the game", code ) &&
+            write_line( runtime_d3d12_mark, text ))
+        {
+            log_line( "[D3D12] %s: %s; the next run takes Direct3D DXVK + VKD3D (choosing the Direct3D renderer in "
+                      "Game Settings forgets it, d3d12-mark=0 or " D3D12_MARK_OFF_FILE " turns it off)",
+                      runtime_d3d12_mark, text );
+            d3d12_mark_note( note, sizeof(note), program ? program : "The game" );
+        }
+        else log_line( "[D3D12] %s could not be written: the next run starts as this one did", runtime_d3d12_mark );
+    }
     log_line( "[EXIT] the launcher will say: %s", note );
     if (!write_line( LAUNCH_NOTE, note )) log_line( "[FAIL] could not leave a note for the launcher" );
 }
@@ -6608,12 +6775,33 @@ static int crash_note_write( const char *path, const char *text )
  * note is: by then the heap refuses even small allocations, and the SD
  * cache's lock may be held by a thread that stopped. Three tries, then a
  * line and no more. */
+/* All of the program's Vulkan memory now, in MB (win32u vulkan.c). */
+static unsigned int runtime_vulkan_mb( void )
+{
+    extern unsigned long long wine_nx_vulkan_total_bytes( unsigned long long *in_program ) __attribute__((weak));
+
+    return wine_nx_vulkan_total_bytes ? (unsigned int)(wine_nx_vulkan_total_bytes( NULL ) >> 20) : 0;
+}
+
+/* One sample of it, from the log flusher every 10 s, for the last minute's
+ * lowest (runtime_low_memory_check). */
+static void runtime_low_memory_sample( void )
+{
+    unsigned int at = __atomic_fetch_add( &runtime_low_memory_vulkan_count, 1, __ATOMIC_RELAXED );
+
+    __atomic_store_n( &runtime_low_memory_vulkan[at % LOW_MEMORY_VULKAN_SAMPLES], runtime_vulkan_mb(),
+                      __ATOMIC_RELAXED );
+}
+
 static void runtime_low_memory_check( void )
 {
     static char translated[FS_MAX_PATH], line[400];
-    unsigned int lines, heap, given;
+    static const char *const graphics_why[] = {
+        "small and steady", "a quarter of the memory or more",
+        "grown fast in the last minute", "low-memory=always in the game's settings" };
+    unsigned int lines, heap, given, samples[LOW_MEMORY_VULKAN_SAMPLES], count, vulkan, lowest, i;
     size_t last;
-    int crash, expected = 0;
+    int crash, graphics, expected = 0;
     char text[380];
 
     if (!runtime_low_memory || !runtime_low_memory_mark[0] ||
@@ -6623,6 +6811,25 @@ static void runtime_low_memory_check( void )
     given = wine_nx_native_ballast_given();
     crash = __atomic_load_n( &runtime_low_memory_crash, __ATOMIC_ACQUIRE );
     if (!low_memory_ran_out( lines, heap, given, crash )) return;
+    /* Whether the graphics are a notable part of it: if not, no mark yet,
+     * said once, and looked at again while the run lasts. */
+    count = __atomic_load_n( &runtime_low_memory_vulkan_count, __ATOMIC_RELAXED );
+    if (count > LOW_MEMORY_VULKAN_SAMPLES) count = LOW_MEMORY_VULKAN_SAMPLES;
+    for (i = 0; i < count; i++) samples[i] = __atomic_load_n( &runtime_low_memory_vulkan[i], __ATOMIC_RELAXED );
+    vulkan = runtime_vulkan_mb();
+    lowest = low_memory_vulkan_lowest( samples, count, vulkan );
+    graphics = low_memory_graphics( vulkan, lowest, runtime_low_memory_always );
+    if (graphics == LOW_MEMORY_GRAPHICS_SMALL)
+    {
+        if (!__atomic_exchange_n( &runtime_low_memory_small_said, 1, __ATOMIC_ACQ_REL ))
+            log_line( "[LOWMEM] memory ran out (%u refusal line(s), %u heap allocation(s) refused, the reserve given "
+                      "back %u time(s)), but Vulkan holds %u MB, %u more than its lowest of the last minute: the "
+                      "program's own memory filled it, which DXVK " LOW_MEMORY_DXVK_VERSION " with smaller textures "
+                      "does not make smaller -- no mark (it needs %u MB or %u more in a minute; looked at again "
+                      "while the run lasts; low-memory=always in the game's settings marks it anyway)", lines, heap,
+                      given, vulkan, vulkan - lowest, LOW_MEMORY_VULKAN_MB, LOW_MEMORY_VULKAN_GROWTH_MB );
+        return;
+    }
     /* The flusher and the crash watch may both get here. */
     if (!__atomic_compare_exchange_n( &runtime_low_memory_written, &expected, 1, 0, __ATOMIC_ACQ_REL,
                                       __ATOMIC_ACQUIRE )) return;
@@ -6630,9 +6837,10 @@ static void runtime_low_memory_check( void )
     if (card_write_direct( runtime_low_memory_mark, text, translated, line, sizeof(line) ))
     {
         log_line( "[LOWMEM] %s: %s; the next run on DXVK (Direct3D 8 to 11) takes DXVK " LOW_MEMORY_DXVK_VERSION
-                  " with smaller textures%s; low-memory=0 in the game's settings or " LOW_MEMORY_OFF_FILE
-                  " turns it off", runtime_low_memory_mark, text,
-                  runtime_low_memory_dxvk_on ? " again, and this run had it already" : "" );
+                  " with smaller textures%s; Vulkan holds %u MB, %u more than its lowest of the last minute (%s); "
+                  "low-memory=0 in the game's settings or " LOW_MEMORY_OFF_FILE " turns it off",
+                  runtime_low_memory_mark, text, runtime_low_memory_dxvk_on ? " again, and this run had it already" : "",
+                  vulkan, vulkan - lowest, graphics_why[graphics] );
         return;
     }
     if (++runtime_low_memory_tries < 3)
@@ -8161,16 +8369,24 @@ int main( int argc, char **argv )
         runtime_first_run_low = 1;
         runtime_first_run_low_from = "default";
         runtime_game_fix = 1;
+        runtime_d3d12_mark_on = 1;
+        runtime_d3d12_mark[0] = 0;
+        runtime_d3d12_mark_from = "default";
+        runtime_dxvk_conf_written = 0;
         runtime_profile_dxvk_taken = 0;
         runtime_low_memory = 1;
         runtime_low_memory_from = "default";
         runtime_low_memory_dxvk_on = 0;
+        runtime_low_memory_always = 0;
+        runtime_low_memory_small_said = 0;
+        runtime_low_memory_vulkan_count = 0;
         runtime_nvk_cached = 1;
         runtime_locale_setting[0] = 0;
         horizon_fast_sync_enabled = 0;
         runtime_settings_path[0] = 0;
         runtime_sync_auto = 1;
         runtime_sync_auto_mark = runtime_sync_auto_written = runtime_sync_auto_unity = runtime_sync_auto_unreal = 0;
+        runtime_sync_auto_unreal3[0] = 0;
 #ifdef WINE_NX_MESA_SWITCH
         wine_nx_graphics_configure( 0, 1 );
         wine_nx_upscaling_configure( 0, 0.4f );
@@ -8210,7 +8426,10 @@ int main( int argc, char **argv )
              * holds while the pool serves every worker; a refused one
              * writes Standard, and from then the mark decides. An Unreal
              * game the same: Queen's Domain's first run under Standard
-             * reached the 96 threads and lost its sound. */
+             * reached the 96 threads and lost its sound. Unreal
+             * Engine 3 too, told by its layout, as its version resource
+             * does not say: DmC's first run under Standard reached the 96
+             * threads and closed, the next with Horizon loaded. */
             if (runtime_sync_auto && !settings.sync_auto_set)
             {
                 char unity_data[1024];
@@ -8218,6 +8437,8 @@ int main( int argc, char **argv )
                     horizon_fast_sync_enabled = runtime_sync_auto_mark = runtime_sync_auto_unity = 1;
                 else if (runtime_unreal_game( target ))
                     horizon_fast_sync_enabled = runtime_sync_auto_mark = runtime_sync_auto_unreal = 1;
+                else if (unreal3_engine_game( target, runtime_sync_auto_unreal3, sizeof(runtime_sync_auto_unreal3) ))
+                    horizon_fast_sync_enabled = runtime_sync_auto_mark = 1;
             }
             memcpy( runtime_settings_path, settings_path, sizeof(runtime_settings_path) );
             wine_nx_lazy_file_views = settings.lazy_file_views;
@@ -8303,6 +8524,17 @@ int main( int argc, char **argv )
                     runtime_low_memory = 0;
                     runtime_low_memory_from = "low-memory=0 in the game's settings";
                 }
+                else if (launcher_kv_get( &kv, LOW_MEMORY_SETTING, low, sizeof(low) ) && low_memory_setting_always( low ))
+                    runtime_low_memory_always = 1;
+            }
+            {
+                char mark[8];
+
+                if (launcher_kv_get( &kv, D3D12_MARK_SETTING, mark, sizeof(mark) ) && !d3d12_mark_setting( mark ))
+                {
+                    runtime_d3d12_mark_on = 0;
+                    runtime_d3d12_mark_from = "d3d12-mark=0 in the game's settings";
+                }
             }
             {
                 char bink[8];
@@ -8327,6 +8559,7 @@ int main( int argc, char **argv )
 #endif
             memcpy( runtime_vkd3d_version, settings.vkd3d_version, sizeof(runtime_vkd3d_version) );
             memcpy( runtime_dxvk_version, settings.dxvk_version, sizeof(runtime_dxvk_version) );
+            runtime_d3d12_mark_take( target, settings_path );
             if (runtime_d3d != LAUNCHER_D3D_WINE)
             {
                 struct launcher_kv graphics;
@@ -8385,6 +8618,7 @@ int main( int argc, char **argv )
                     log_line( "[DXVK] could not write graphics settings" );
                     return return_to_launcher();
                 }
+                runtime_dxvk_conf_written = 1;
                 log_line( "[DXVK] HUD %s, frame limit %s, VSync %s",
                           launcher_hud_labels[settings.dxvk_hud], launcher_frame_limit_labels[settings.frame_limit],
                           settings.vsync ? "on" : "off" );
@@ -8692,6 +8926,10 @@ int main( int argc, char **argv )
         log_line( "[SYNC] Auto: a Unity player's first run, so Horizon from the start (Standard runs out of threads)" );
     if (runtime_sync_auto_unreal)
         log_line( "[SYNC] Auto: an Unreal game's first run, so Horizon from the start (Standard runs out of threads)" );
+    if (runtime_sync_auto_unreal3[0])
+        log_line( "[SYNC] Auto: an Unreal Engine 3 game's first run (its program under Binaries, %s beside it), so "
+                  "Horizon from the start (Standard runs out of threads); Sync Standard in the game's settings keeps "
+                  "Standard", runtime_sync_auto_unreal3 );
     wine_nx_thread_configure_cores( runtime_four_cores );
     wine_nx_thread_configure_spread( runtime_thread_spread );
     wine_nx_thread_configure_shared( runtime_shared_cores_all && runtime_shared_cores );

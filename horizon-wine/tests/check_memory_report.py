@@ -108,6 +108,7 @@ static unsigned int interpreter_reports;
 static void runtime_tick_std_streams( void ) {}
 static void runtime_sync_auto_check( void ) {}
 static void runtime_low_memory_check( void ) {}
+static void runtime_low_memory_sample( void ) {}
 static void runtime_report_interpreter( void ) { interpreter_reports++; }
 static void runtime_alternate_clean( void ) {}
 /* The watch file's marks (watch_rules.h, runtime.c log_flusher_at) as nothing,

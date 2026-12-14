@@ -2,7 +2,10 @@
  * and the bootstrapper known by its version resource. */
 #include <assert.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
+#include <sys/stat.h>
+#include <unistd.h>
 
 #include "../source/games/unreal.h"
 
@@ -46,6 +49,83 @@ int main( void )
     assert( !unreal_engine_game( "sdmc:/g/Game-Win64-Shipping.exe.bak", NULL ) );
     assert( !unreal_engine_game( NULL, NULL ) );
     puts( "an Unreal game known by ++UE4+ or ++UE5+ in its version, or by <Name>-Win64-Shipping.exe" );
+
+    /* Unreal Engine 3: the root above Binaries, as users' copies are laid out. */
+    assert( unreal3_root( "sdmc:/PC Games/DmC Devil May Cry/Binaries/Win32/DMC-DevilMayCry.exe", out, sizeof(out) ) );
+    assert( !strcmp( out, "sdmc:/PC Games/DmC Devil May Cry" ) );
+    assert( unreal3_root( "sdmc:/PC Games/Styx - Masters of Shadows/Binaries/Win64/StyxGame.exe", out, sizeof(out) ) );
+    assert( !strcmp( out, "sdmc:/PC Games/Styx - Masters of Shadows" ) );
+    assert( unreal3_root( "sdmc:/PC Games/Stranglehold/Binaries/Retail-Stranglehold.exe", out, sizeof(out) ) );
+    assert( !strcmp( out, "sdmc:/PC Games/Stranglehold" ) );
+    assert( unreal3_root( "C:\\Games\\Dishonored\\BINARIES\\win32\\Dishonored.exe", out, sizeof(out) ) );
+    assert( !strcmp( out, "C:\\Games\\Dishonored" ) );
+    /* Not under Binaries: Mafia II, Wolfenstein, Helldivers' binaries/x64, a drive alone. */
+    assert( !unreal3_root( "sdmc:/PC Games/Mafia II/pc/mafia2.exe", out, sizeof(out) ) && !out[0] );
+    assert( !unreal3_root( "sdmc:/PC Games/Wolfenstein The New Order/WolfNewOrder_x64.exe", out, sizeof(out) ) );
+    assert( !unreal3_root( "sdmc:/PC Games/Helldivers/binaries/x64/helldivers.exe", out, sizeof(out) ) );
+    assert( !unreal3_root( "sdmc:/Binaries/Win32/Game.exe", out, sizeof(out) ) );
+    assert( !unreal3_root( "Binaries/Game.exe", out, sizeof(out) ) );
+    assert( !unreal3_root( "sdmc:/g/Win32/Game.exe", out, sizeof(out) ) );
+    assert( !unreal3_root( "sdmc:/g/Binaries/Win32/", out, sizeof(out) ) );
+    assert( !unreal3_root( "sdmc:/PC Games/DmC/Binaries/Win32/DMC-DevilMayCry.exe", out, 10 ) && !out[0] );
+    assert( !unreal3_root( NULL, out, sizeof(out) ) );
+    assert( unreal3_cooked_name( "CookedPCConsole" ) && unreal3_cooked_name( "cookedpc" ) );
+    assert( !unreal3_cooked_name( "Content" ) && !unreal3_cooked_name( "Cooke" ) && !unreal3_cooked_name( NULL ) );
+    puts( "Unreal Engine 3's root is the folder above Binaries, Win32 or Win64 or not" );
+
+    /* Folders on a scratch disk: DmC's layout, then a UE4 game's, then Mafia II's. */
+    {
+        const char *tmp = getenv( "TMPDIR" );
+        char base[600], dir[900], where[200];
+
+        assert( tmp && (size_t)snprintf( base, sizeof(base), "%s/unreal3-%d", tmp, (int)getpid() ) < sizeof(base) );
+        assert( !mkdir( base, 0777 ) );
+        snprintf( dir, sizeof(dir), "%s/DmC", base );
+        assert( !mkdir( dir, 0777 ) );
+        snprintf( dir, sizeof(dir), "%s/DmC/Binaries", base );
+        assert( !mkdir( dir, 0777 ) );
+        snprintf( dir, sizeof(dir), "%s/DmC/Binaries/Win32", base );
+        assert( !mkdir( dir, 0777 ) );
+        snprintf( dir, sizeof(dir), "%s/DmC/Engine", base );
+        assert( !mkdir( dir, 0777 ) );
+        snprintf( dir, sizeof(dir), "%s/DmC/DevilGame", base );
+        assert( !mkdir( dir, 0777 ) );
+        snprintf( dir, sizeof(dir), "%s/DmC/Binaries/Win32/DMC-DevilMayCry.exe", base );
+        assert( !unreal3_engine_game( dir, where, sizeof(where) ) && !where[0] );   /* no packages cooked yet */
+        snprintf( dir, sizeof(dir), "%s/DmC/DevilGame/CookedPCConsole", base );
+        assert( !mkdir( dir, 0777 ) );
+        snprintf( dir, sizeof(dir), "%s/DmC/Binaries/Win32/DMC-DevilMayCry.exe", base );
+        assert( unreal3_engine_game( dir, where, sizeof(where) ) && !strcmp( where, "DevilGame/CookedPCConsole" ) );
+        /* A file named so is no folder of packages. */
+        snprintf( dir, sizeof(dir), "%s/UE4", base );
+        assert( !mkdir( dir, 0777 ) );
+        snprintf( dir, sizeof(dir), "%s/UE4/Binaries", base );
+        assert( !mkdir( dir, 0777 ) );
+        snprintf( dir, sizeof(dir), "%s/UE4/Binaries/Win64", base );
+        assert( !mkdir( dir, 0777 ) );
+        snprintf( dir, sizeof(dir), "%s/UE4/Content", base );
+        assert( !mkdir( dir, 0777 ) );
+        snprintf( dir, sizeof(dir), "%s/UE4/Content/Paks", base );
+        assert( !mkdir( dir, 0777 ) );
+        snprintf( dir, sizeof(dir), "%s/UE4/Cooked.txt", base );
+        {
+            FILE *file = fopen( dir, "w" );
+            assert( file && !fclose( file ) );
+        }
+        snprintf( dir, sizeof(dir), "%s/UE4/Binaries/Win64/Game-Win64-Shipping.exe", base );
+        assert( !unreal3_engine_game( dir, where, sizeof(where) ) && !where[0] );
+        snprintf( dir, sizeof(dir), "%s/Mafia II", base );
+        assert( !mkdir( dir, 0777 ) );
+        snprintf( dir, sizeof(dir), "%s/Mafia II/pc", base );
+        assert( !mkdir( dir, 0777 ) );
+        snprintf( dir, sizeof(dir), "%s/Mafia II/CookedPC", base );
+        assert( !mkdir( dir, 0777 ) );
+        snprintf( dir, sizeof(dir), "%s/Mafia II/pc/mafia2.exe", base );
+        assert( !unreal3_engine_game( dir, where, sizeof(where) ) );
+        snprintf( dir, sizeof(dir), "%s/Missing/Binaries/Win32/Game.exe", base );
+        assert( !unreal3_engine_game( dir, where, sizeof(where) ) );
+    }
+    puts( "Unreal Engine 3 known by a Cooked folder beside Binaries, UE4 and Mafia II not" );
     puts( "Unreal bootstrapper passed" );
     return 0;
 }
