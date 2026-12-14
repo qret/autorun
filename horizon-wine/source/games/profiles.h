@@ -65,6 +65,17 @@ static const struct game_profile game_profiles[] =
     { "Replaced", "Replaced.exe", "", "Replaced_Data", 0, NULL, NULL,
       "its textures and DXVK's memory chunks did not fit the console's memory",
       "3.1.1-autorun", "d3d11.downscaleTextures = 512\nd3d11.downscaleLevels = 2\ndxvk.maxChunkSize = 32\n" },
+    /* Resident Evil 2 (2019), RE Engine, Direct3D 11. Twice in two runs it
+     * reached its menu and ran out of memory as the first load began, about
+     * 2.94 GB taken, 1.13 GB of it Vulkan's, two chunks of 256 MB among
+     * that, on Sarek 1.14.1. The same remedy as
+     * Replaced. Its folder holds the program, its .pak files and no folder
+     * of its own to tell it by: re2.exe is the remake's program only (the
+     * 1998 game's is ResidentEvil2.exe), so the game's folder itself is
+     * what stands beside it. */
+    { "Resident Evil 2", "re2.exe", "", "", 0, NULL, NULL,
+      "its textures and DXVK's memory chunks did not fit the console's memory",
+      "3.1.1-autorun", "d3d11.downscaleTextures = 512\nd3d11.downscaleLevels = 2\ndxvk.maxChunkSize = 32\n" },
     /* Any Unity game whose scripts Mono compiles as it runs: with page
      * tracking FEX ran BALDI at 42-52 FPS instead of 3-7 and CloverPit at 28
      * instead of 1. Last, so a game's own profile wins. */

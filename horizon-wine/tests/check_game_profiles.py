@@ -150,6 +150,9 @@ sys.stdout.write(result.stdout)
 assert result.returncode == 0, result.stdout + result.stderr
 runtime_checks(runtime, launcher, settings)
 
+DXVK_LINE = '      "3.1.1-autorun", "d3d11.downscaleTextures = 512\\nd3d11.downscaleLevels = 2\\ndxvk.maxChunkSize = 32\\n" },\n'
+REPLACED_DXVK = DXVK_LINE + '    /* Resident Evil 2 (2019)'
+RE2_DXVK = DXVK_LINE + '    /* Any Unity game'
 mutants = {
     'Witcher on FEX': ('"Data", 1, NULL, NULL,', '"Data", 0, NULL, NULL,'),
     'DmC without TSO': ('"DevilGame", 0,\n      "FEX_TSOENABLED", "1",', '"DevilGame", 0,\n      "FEX_TSOENABLED", "0",'),
@@ -185,10 +188,17 @@ mutants = {
                                         '"Replaced", "Replaced.exe", "Bin", "Replaced_Data",'),
     'Replaced without its data folder': ('"Replaced", "Replaced.exe", "", "Replaced_Data",',
                                          '"Replaced", "Replaced.exe", "", "Data",'),
-    'Replaced with the release DXVK': ('"3.1.1-autorun", "d3d11.downscaleTextures', '"3.1.1", "d3d11.downscaleTextures'),
-    'Replaced textures kept': ('"d3d11.downscaleTextures = 512\\n', '"d3d11.downscaleTextures = 0\\n'),
-    'Replaced halved once': ('d3d11.downscaleLevels = 2\\n', 'd3d11.downscaleLevels = 1\\n'),
-    'Replaced chunks as DXVK has them': ('dxvk.maxChunkSize = 32\\n"', 'dxvk.maxChunkSize = 0\\n"'),
+    # Replaced's DXVK line, told from Resident Evil 2's same one by what follows it.
+    'Replaced with the release DXVK': (REPLACED_DXVK, REPLACED_DXVK.replace('"3.1.1-autorun"', '"3.1.1"')),
+    'Replaced textures kept': (REPLACED_DXVK, REPLACED_DXVK.replace('downscaleTextures = 512', 'downscaleTextures = 0')),
+    'Replaced halved once': (REPLACED_DXVK, REPLACED_DXVK.replace('downscaleLevels = 2', 'downscaleLevels = 1')),
+    'Replaced chunks as DXVK has them': (REPLACED_DXVK, REPLACED_DXVK.replace('maxChunkSize = 32', 'maxChunkSize = 0')),
+    'Resident Evil 2 textures kept': (RE2_DXVK, RE2_DXVK.replace('downscaleTextures = 512', 'downscaleTextures = 0')),
+    'Resident Evil 2 chunks as DXVK has them': (RE2_DXVK, RE2_DXVK.replace('maxChunkSize = 32', 'maxChunkSize = 0')),
+    'Resident Evil 2 under a folder': ('"Resident Evil 2", "re2.exe", "", "",', '"Resident Evil 2", "re2.exe", "Bin", "",'),
+    'Resident Evil 2 by another name': ('"Resident Evil 2", "re2.exe", "", "",', '"Resident Evil 2", "re3.exe", "", "",'),
+    'Resident Evil 2 on the game\'s DXVK': ('"Resident Evil 2", "re2.exe", "", "", 0, NULL, NULL,\n      "its textures and DXVK\'s memory chunks did not fit the console\'s memory",\n      "3.1.1-autorun"',
+                                           '"Resident Evil 2", "re2.exe", "", "", 0, NULL, NULL,\n      "its textures and DXVK\'s memory chunks did not fit the console\'s memory",\n      NULL'),
     'no folders taken as any': (': snprintf( suffix, sizeof(suffix), "/%s", profile->program );',
                                 ': snprintf( suffix, sizeof(suffix), "%s", profile->program );'),
 }

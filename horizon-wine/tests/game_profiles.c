@@ -55,7 +55,7 @@ int main(void)
 {
     const struct game_profile *witcher = named( "The Witcher" ), *dmc = named( "DmC: Devil May Cry" ),
                               *styx = named( "Styx: Master of Shadows" ), *unity = named( "Unity on Mono" ),
-                              *replaced = named( "Replaced" );
+                              *replaced = named( "Replaced" ), *re2 = named( "Resident Evil 2" );
     char path[1024], *p;
     const char *tmp = getenv( "TMPDIR" );
 
@@ -148,6 +148,20 @@ int main(void)
     assert( !strcmp( replaced->dxvk_conf, "d3d11.downscaleTextures = 512\nd3d11.downscaleLevels = 2\ndxvk.maxChunkSize = 32\n" ) );
     assert( !replaced->box64 && !replaced->fex_option );
     assert( game_profile_fex( replaced, 0, 1 ) );
+
+    /* Resident Evil 2: re2.exe, any case, told by its name alone (no folder
+     * of its own beside it); no other program of the folder. */
+    folder( "RE2" );
+    file( "RE2/re2.exe" );
+    file( "RE2/re_chunk_000.pak" );
+    assert( find( "RE2/re2.exe" ) == re2 );
+    assert( find( "RE2/RE2.EXE" ) == re2 );
+    file( "RE2/xre2.exe" );
+    assert( !find( "RE2/xre2.exe" ) );
+    assert( !find( "RE2/re3.exe" ) );
+    assert( !strcmp( re2->dxvk_version, "3.1.1-autorun" ) );
+    assert( !strcmp( re2->dxvk_conf, "d3d11.downscaleTextures = 512\nd3d11.downscaleLevels = 2\ndxvk.maxChunkSize = 32\n" ) );
+    assert( !re2->box64 && !re2->fex_option );
 
     /* Unity on Mono: <game>.exe beside <game>_Data and Mono's runtime, as
      * BALDI and CloverPit are laid out; IL2CPP's players are left alone. */
@@ -263,11 +277,14 @@ int main(void)
         const struct game_profile *profile = game_profiles + i;
         int found = !profile->fex_option;
 
-        if (profile == replaced) assert( !profile->folders[0] );
+        if (profile == replaced || profile == re2) assert( !profile->folders[0] );
         else if (profile->program) assert( profile->folders[0] );
 
         assert( profile->name[0] && profile->why[0] );
-        assert( !profile->program || (profile->beside[0] && profile->folders) );
+        /* A folder of the game's beside its program, so another program of
+         * that name is left alone; Resident Evil 2 has none to tell it by,
+         * its program's name is its own (profiles.h). */
+        assert( !profile->program || ((profile->beside[0] || profile == re2) && profile->folders) );
         /* A DXVK of ours only, and its lines whole. */
         assert( !profile->dxvk_version || (strlen( profile->dxvk_version ) > 8 &&
                 !strcmp( profile->dxvk_version + strlen( profile->dxvk_version ) - 8, "-autorun" )) );
@@ -279,7 +296,7 @@ int main(void)
                     nx_fex_option_choice( nx_fex_options + k, profile->fex_value ) >= 0;
         assert( found );
     }
-    puts( "game profiles: The Witcher, DmC, Styx and Replaced told by their folders, Unity on Mono by its runtime, "
+    puts( "game profiles: The Witcher, DmC, Styx, Replaced and Resident Evil 2 told by their folders, Unity on Mono by its runtime, "
           "translator, FEX and DXVK defaults passed" );
     return 0;
 }
