@@ -119,7 +119,7 @@ struct horizon_server_object
 {
     int type, refs, signaled, file_fd;
     unsigned int file_access, file_options;
-    int sock_bound, sock_nonblocking;
+    int sock_bound, sock_nonblocking, sock_reuseaddr, sock_exclusive;
     unsigned int sock_rcvtimeo, sock_sndtimeo;
     int sock_family, sock_type, sock_protocol, sock_v6only;
     unsigned int sock_event_handle;
