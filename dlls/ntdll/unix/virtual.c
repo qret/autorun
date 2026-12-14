@@ -2083,10 +2083,16 @@ BOOL wine_nx_image_at( const void *addr, void **base, char *name, size_t size )
 }
 
 /* server.c's mask call, which this file had none of: on Horizon nothing
- * is blocked (server.c, wine_pthread_sigmask). */
+ * is blocked (server.c, wine_pthread_sigmask). A function, not a macro: a
+ * NULL old mask would have the macro take sizeof(*NULL). */
 #ifdef __SWITCH__
-#define wine_pthread_sigmask( how, set, old ) \
-    ((old) ? (void)memset( (old), 0, sizeof(*(old)) ) : (void)0, (void)(set), 0)
+static inline int wine_pthread_sigmask( int how, const sigset_t *set, sigset_t *oldset )
+{
+    (void)how;
+    (void)set;
+    if (oldset) memset( oldset, 0, sizeof(*oldset) );
+    return 0;
+}
 #else
 #define wine_pthread_sigmask pthread_sigmask
 #endif

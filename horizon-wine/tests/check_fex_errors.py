@@ -69,7 +69,7 @@ def static_error(t):
     if '        static const char no_errors[] = "WINE_NX_FEX_ERRORS=0";\n' not in r or \
             '    if (!runtime_fex_errors)\n' not in r:
         return 'WINE_NX_FEX_ERRORS=0 never set'
-    if '[INIT] FEX\'s errors in this log (fex-errors): %s' not in r:
+    if '[INIT] FEX\'s errors in this log (no-fex-errors.txt turns it off): %s' not in r:
         return 'not said in [INIT]'
     if 'tests/check_fex_errors.py' not in t['console']:
         return 'not run with the rest'
@@ -87,7 +87,7 @@ static_mutants = {
     'no switch': ('patch', 'getenv("WINE_NX_FEX_ERRORS")', 'nullptr'),
     'mark unread': ('runtime', '"%.*sno-fex-errors.txt"', '"%.*sno-fex-log.txt"'),
     'variable unset': ('runtime', '    if (!runtime_fex_errors)\n', '    if (0)\n'),
-    'unsaid': ('runtime', '[INIT] FEX\'s errors in this log (fex-errors): %s', '[INIT] %s'),
+    'unsaid': ('runtime', '[INIT] FEX\'s errors in this log (no-fex-errors.txt turns it off): %s', '[INIT] %s'),
 }
 for name, (key, old, new) in static_mutants.items():
     assert texts[key].count(old) == 1, name

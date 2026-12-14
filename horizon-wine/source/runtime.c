@@ -9139,21 +9139,21 @@ int main( int argc, char **argv )
         int off = length > 0 && (size_t)length < sizeof(marker) && !access( marker, F_OK );
 
         wine_nx_native_code_reserve = runtime_fex && !off;
-        log_line( "[INIT] code reserve for FEX (fex-code-reserve): %s",
+        log_line( "[INIT] code reserve for FEX (no-fex-code-reserve.txt turns it off): %s",
                   wine_nx_native_code_reserve ?
                   "on: 16 MB of the heap's 192 MB reserve go only to FEX's code, when the heap has no room for "
-                  "a code buffer, and are taken again when it has; no-fex-code-reserve.txt turns it off" :
-                  off ? "off (no-fex-code-reserve.txt): the reserve is 192 MB for anything" :
+                  "a code buffer, and are taken again when it has" :
+                  off ? "off, the file is there: the reserve is 192 MB for anything" :
                         "off: the game does not run through FEX" );
         /* And FEX's own errors in this log (fex/errors-to-the-runtime-log.patch). */
         length = slash ? snprintf( marker, sizeof(marker), "%.*sno-fex-errors.txt",
                                    (int)(slash + 1 - target), target ) : -1;
         runtime_fex_errors = !(length > 0 && (size_t)length < sizeof(marker) && !access( marker, F_OK ));
         if (runtime_fex)
-            log_line( "[INIT] FEX's errors in this log (fex-errors): %s", runtime_fex_errors ?
+            log_line( "[INIT] FEX's errors in this log (no-fex-errors.txt turns it off): %s", runtime_fex_errors ?
                       "on: the fork's FEX writes its errors, \"Couldn't allocate ... code buffer\" among them, as "
-                      "[FEXLOG] lines, 64 at most; no-fex-errors.txt turns it off" :
-                      "off (no-fex-errors.txt)" );
+                      "[FEXLOG] lines, 64 at most" :
+                      "off, the file is there" );
     }
     /* Only now, for the game: the launcher ran as if it were not built in. */
     {

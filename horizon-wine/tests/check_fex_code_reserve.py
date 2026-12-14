@@ -352,7 +352,7 @@ def wiring(text):
         return 'the code reserve is not set from runtime_fex once FEX is chosen'
     if '"%.*sno-fex-code-reserve.txt"' not in text[switch - 600:switch]:
         return 'no-fex-code-reserve.txt not read'
-    if '[INIT] code reserve for FEX (fex-code-reserve): %s' not in text[switch:switch + 600]:
+    if '[INIT] code reserve for FEX (no-fex-code-reserve.txt turns it off): %s' not in text[switch:switch + 600]:
         return 'not said in [INIT]'
     if '           !strncmp( line, "[FEXCODE] refused", 17 ) ||\n' not in text:
         return 'a refused code buffer is no refusal for the memory lines'
@@ -363,7 +363,7 @@ assert wiring(runtime) is None, wiring(runtime)
 for name, (old, new) in {
     'set before FEX is chosen': ('        wine_nx_native_code_reserve = runtime_fex && !off;\n', '        (void)off;\n'),
     'marker unread': ('"%.*sno-fex-code-reserve.txt"', '"%.*sno-fex-code.txt"'),
-    'unsaid': ('[INIT] code reserve for FEX (fex-code-reserve): %s', '[INIT] %s'),
+    'unsaid': ('[INIT] code reserve for FEX (no-fex-code-reserve.txt turns it off): %s', '[INIT] %s'),
     'refusal unseen': ('           !strncmp( line, "[FEXCODE] refused", 17 ) ||\n', ''),
 }.items():
     assert runtime.count(old) == 1, name
