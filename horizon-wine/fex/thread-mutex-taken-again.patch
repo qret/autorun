@@ -1,0 +1,98 @@
+ThreadCreationMutex taken again by the thread that holds it goes on instead
+of waiting for itself. wow64 NtProtectVirtualMemory holds the mutex across
+the call (BTCpuNotifyMemoryProtect before and after) and writes the old
+protection where the program asked; on a page of its own code that MTrack
+keeps unwritable the write faults, the fault reaches
+BTCpuResetToConsistentState, and its SMC path takes the mutex again: a
+std::mutex waits for ever there. Carafe FEX 0028 and CorkDeck make it a
+std::recursive_mutex; FEX ARM64EC module has one already. Here a mutex of
+our own counts the times (FEXLOG at 1, 16, 256, 4096), and
+WINE_NX_FEX_RECURSIVE_LOCK=0 (no-fex-recursive-lock.txt in the game folder,
+runtime.c) keeps the plain mutex. Ours (Autorun), after Carafe. MIT, as the
+file it changes.
+
+diff --git a/Source/Windows/WOW64/Module.cpp b/Source/Windows/WOW64/Module.cpp
+index 2ef02a3..98c266e 100644
+--- a/Source/Windows/WOW64/Module.cpp
++++ b/Source/Windows/WOW64/Module.cpp
+@@ -54,6 +54,8 @@ $end_info$
+ #include <cstdint>
+ #include <type_traits>
+ #include <atomic>
++#include <cstdlib>
++#include <cstring>
+ #include <mutex>
+ #include <utility>
+ #include <unordered_map>
+@@ -143,7 +145,71 @@ std::optional<FEX::Windows::CPUFeatures> CPUFeatures;
+ std::optional<FEX::Windows::OvercommitTracker> OvercommitTracker;
+ std::optional<FEX::Windows::ImageTracker> ImageTracker;
+ 
++#ifdef FEX_HORIZON
++// Taken again by the thread that holds it, ThreadCreationMutex counts the
++// time instead of waiting for itself. wow64's NtProtectVirtualMemory holds it
++// across the call (BTCpuNotifyMemoryProtect before and after), and the call
++// writes the old protection where the program asked: on a page of its own
++// code that MTrack keeps unwritable, that write faults, the fault comes to
++// BTCpuResetToConsistentState, and its SMC path takes the mutex again -- a
++// std::mutex there waits for ever (Carafe's FEX 0028; FEX's ARM64EC module
++// has a recursive_mutex already). The first time, and at 16, 256 and 4096,
++// it says so ([FEXLOG]). WINE_NX_FEX_RECURSIVE_LOCK=0 (the runtime sets it
++// for no-fex-recursive-lock.txt in the game's folder) keeps FEX's plain
++// mutex. Ours (Autorun).
++class HorizonThreadMutex final {
++public:
++  void lock() {
++    const DWORD Self = GetCurrentThreadId();
++    if (Recursive() && Owner.load(std::memory_order_relaxed) == Self) {
++      ++Depth;
++      NoteAgain();
++      return;
++    }
++    Mutex.lock();
++    Owner.store(Self, std::memory_order_relaxed);
++    Depth = 1;
++  }
++
++  void unlock() {
++    if (--Depth) {
++      return;
++    }
++    Owner.store(0, std::memory_order_relaxed);
++    Mutex.unlock();
++  }
++
++private:
++  // Read once, without a lock: the first may come in the fault itself.
++  static bool Recursive() {
++    static std::atomic<int> Value {-1};
++    int Known = Value.load(std::memory_order_relaxed);
++    if (Known < 0) {
++      const char* Switch = getenv("WINE_NX_FEX_RECURSIVE_LOCK");
++      Known = !(Switch && !strcmp(Switch, "0"));
++      Value.store(Known, std::memory_order_relaxed);
++    }
++    return Known;
++  }
++
++  static void NoteAgain() {
++    static std::atomic<uint32_t> Count;
++    const uint32_t Times = Count.fetch_add(1, std::memory_order_relaxed) + 1;
++    if (Times == 1 || Times == 16 || Times == 256 || Times == 4096) {
++      LogMan::Msg::EFmt("ThreadCreationMutex taken again by the thread that holds it ({} so far): a memory call "
++                        "faulted on code SMC tracking guards, and goes on (fex-recursive-lock)",
++                        Times);
++    }
++  }
++
++  std::mutex Mutex;
++  std::atomic<DWORD> Owner {};
++  uint32_t Depth {};
++};
++HorizonThreadMutex ThreadCreationMutex;
++#else
+ std::mutex ThreadCreationMutex;
++#endif
+ // Map of TIDs to their FEX thread state, `ThreadCreationMutex` must be locked when accessing
+ std::unordered_map<DWORD, FEXCore::Core::InternalThreadState*> Threads;
+ 

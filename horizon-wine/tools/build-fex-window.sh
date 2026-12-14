@@ -64,6 +64,10 @@ fixes="$fixes $horizon_wine/fex/thread-stats-to-the-runtime.patch"
 # [FEXLOG] lines, formatted on the stack; a Mewgenics run stopped on "Couldn't
 # allocate ... code buffer" with nothing said (fex/errors-to-the-runtime-log.patch).
 fixes="$fixes $horizon_wine/fex/errors-to-the-runtime-log.patch"
+# Ours (after Carafe's FEX 0028): ThreadCreationMutex taken again by its
+# holder -- a memory call's write faulting on SMC-guarded code -- goes on
+# instead of waiting for itself (fex/thread-mutex-taken-again.patch).
+fixes="$fixes $horizon_wine/fex/thread-mutex-taken-again.patch"
 if [ "$fork" = 1 ]; then
     source_dir="${WINE_NX_FEX_FORK_DIR:-$horizon_wine/toolchains/fex-2611-fork}"
     build="${WINE_NX_FEX_FORK_BUILD_DIR:-$horizon_wine/toolchains/build-fex-2611-fork}"

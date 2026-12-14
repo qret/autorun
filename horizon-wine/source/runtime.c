@@ -1228,6 +1228,10 @@ static int runtime_fex;
  * unless no-fex-errors.txt is in the game's folder: then
  * WINE_NX_FEX_ERRORS=0 in its environment (runtime_fex_environment). */
 static int runtime_fex_errors = 1;
+/* FEX's ThreadCreationMutex taken again by its holder goes on
+ * (fex/thread-mutex-taken-again.patch) unless no-fex-recursive-lock.txt
+ * is in the game's folder: then WINE_NX_FEX_RECURSIVE_LOCK=0. */
+static int runtime_fex_recursive_lock = 1;
 /* Whether the game's settings choose its translator (cpu=), and its defaults
  * where they choose nothing (games/profiles.h). */
 static int runtime_cpu_chosen;
@@ -3160,6 +3164,14 @@ static size_t runtime_fex_environment( const char *target, char *buffer, size_t 
         if (sizeof(no_errors) > size - used) return 0;
         memcpy( buffer + used, no_errors, sizeof(no_errors) );
         used += sizeof(no_errors);
+    }
+    if (!runtime_fex_recursive_lock)
+    {
+        static const char plain_lock[] = "WINE_NX_FEX_RECURSIVE_LOCK=0";
+
+        if (sizeof(plain_lock) > size - used) return 0;
+        memcpy( buffer + used, plain_lock, sizeof(plain_lock) );
+        used += sizeof(plain_lock);
     }
     if (runtime_fex_window && runtime_window_shift)
     {
@@ -9130,6 +9142,15 @@ int main( int argc, char **argv )
                       "on: the fork's FEX writes its errors, \"Couldn't allocate ... code buffer\" among them, as "
                       "[FEXLOG] lines, 64 at most; no-fex-errors.txt turns it off" :
                       "off (no-fex-errors.txt)" );
+        /* FEX's thread mutex taken again (fex/thread-mutex-taken-again.patch). */
+        length = slash ? snprintf( marker, sizeof(marker), "%.*sno-fex-recursive-lock.txt",
+                                   (int)(slash + 1 - target), target ) : -1;
+        runtime_fex_recursive_lock = !(length > 0 && (size_t)length < sizeof(marker) && !access( marker, F_OK ));
+        if (runtime_fex)
+            log_line( "[INIT] FEX's thread mutex taken again (fex-recursive-lock): %s", runtime_fex_recursive_lock ?
+                      "on: a memory call that faults on code FEX guards goes on instead of hanging, said as "
+                      "[FEXLOG] \"ThreadCreationMutex taken again\"; no-fex-recursive-lock.txt turns it off" :
+                      "off (no-fex-recursive-lock.txt): FEX's plain mutex" );
     }
     /* Only now, for the game: the launcher ran as if it were not built in. */
     {
