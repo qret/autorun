@@ -515,6 +515,9 @@ static int runtime_memuse_seen;
 static char runtime_settings_path[520];
 static int runtime_sync_auto, runtime_sync_auto_mark, runtime_sync_auto_written, runtime_sync_auto_unity;
 static int runtime_sync_auto_unreal;
+/* An Unreal Engine 3 game started so (games/unreal.h, unreal3_engine_game):
+ * the folder its packages are cooked into, for the log; empty for none. */
+static char runtime_sync_auto_unreal3[160];
 
 static void runtime_sync_auto_check( void )
 {
@@ -8092,6 +8095,7 @@ int main( int argc, char **argv )
         runtime_settings_path[0] = 0;
         runtime_sync_auto = 1;
         runtime_sync_auto_mark = runtime_sync_auto_written = runtime_sync_auto_unity = runtime_sync_auto_unreal = 0;
+        runtime_sync_auto_unreal3[0] = 0;
 #ifdef WINE_NX_MESA_SWITCH
         wine_nx_graphics_configure( 0, 1 );
         wine_nx_upscaling_configure( 0, 0.4f );
@@ -8131,7 +8135,10 @@ int main( int argc, char **argv )
              * holds while the pool serves every worker; a refused one
              * writes Standard, and from then the mark decides. An Unreal
              * game the same: Queen's Domain's first run under Standard
-             * reached the 96 threads and lost its sound. */
+             * reached the 96 threads and lost its sound. Unreal
+             * Engine 3 too, told by its layout, as its version resource
+             * does not say: DmC's first run under Standard reached the 96
+             * threads and closed, the next with Horizon loaded. */
             if (runtime_sync_auto && !settings.sync_auto_set)
             {
                 char unity_data[1024];
@@ -8139,6 +8146,8 @@ int main( int argc, char **argv )
                     horizon_fast_sync_enabled = runtime_sync_auto_mark = runtime_sync_auto_unity = 1;
                 else if (runtime_unreal_game( target ))
                     horizon_fast_sync_enabled = runtime_sync_auto_mark = runtime_sync_auto_unreal = 1;
+                else if (unreal3_engine_game( target, runtime_sync_auto_unreal3, sizeof(runtime_sync_auto_unreal3) ))
+                    horizon_fast_sync_enabled = runtime_sync_auto_mark = 1;
             }
             memcpy( runtime_settings_path, settings_path, sizeof(runtime_settings_path) );
             wine_nx_lazy_file_views = settings.lazy_file_views;
@@ -8596,6 +8605,10 @@ int main( int argc, char **argv )
         log_line( "[SYNC] Auto: a Unity player's first run, so Horizon from the start (Standard runs out of threads)" );
     if (runtime_sync_auto_unreal)
         log_line( "[SYNC] Auto: an Unreal game's first run, so Horizon from the start (Standard runs out of threads)" );
+    if (runtime_sync_auto_unreal3[0])
+        log_line( "[SYNC] Auto: an Unreal Engine 3 game's first run (its program under Binaries, %s beside it), so "
+                  "Horizon from the start (Standard runs out of threads); Sync Standard in the game's settings keeps "
+                  "Standard", runtime_sync_auto_unreal3 );
     wine_nx_thread_configure_cores( runtime_four_cores );
     wine_nx_thread_configure_spread( runtime_thread_spread );
     wine_nx_thread_configure_shared( runtime_shared_cores_all && runtime_shared_cores );
