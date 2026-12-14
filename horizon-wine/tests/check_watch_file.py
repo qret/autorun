@@ -25,7 +25,14 @@ so it goes on when the log cannot, and says which lock stood.
 4. The gate on the sources: the file is written on an FS session of its own
    with fsFileWrite, never through newlib, the SD cache, log_mutex, the log or
    the heap; the flusher's hold is bounded; the stall watch writes its record
-   before anything that can wait; the switch, the build and the test run.
+   before anything that can wait, and the report of where the threads stand
+   before the log's when a lock or the flusher stands; the switch, the build
+   and the test run.
+5. Naming an address in a report of where threads stand: the real
+   wine_nx_image_at_try (virtual.c) and thread_profile.c's name_address run
+   on the host while another thread holds virtual_mutex for good -- the bare
+   address, counted, at once (QueensDomain: the watch waited
+   there for good). Mutants must fail it.
 
 The scratch folders are left in a new temporary directory, named at the end."""
 from concurrent.futures import ThreadPoolExecutor
@@ -44,6 +51,7 @@ runtime = (source / 'runtime.c').read_text(encoding='utf-8')
 sd_cache = (source / 'sd_cache.c').read_text()
 profile = (source / 'thread_profile.c').read_text()
 horizon = (root / 'dlls/ntdll/unix/horizon.c').read_text()
+virtual = (root / 'dlls/ntdll/unix/virtual.c').read_text()
 cmake = (root / 'horizon-wine/CMakeLists.txt').read_text(encoding='utf-8')
 console = (root / 'horizon-wine/check-runtime-console.sh').read_text()
 test = (root / 'horizon-wine/tests/watch_rules.c').read_text()
@@ -128,6 +136,15 @@ check_mutants('rules', header, {
                                   "    if ((adrp & 0x9f000000u) != 0x90000000u) return 0;"),
     'add from another register': ("    if ((add & 0xffc003ffu) != 0x91000000u) return 0;",
                                   "    if ((add & 0xffc0001fu) != 0x91000000u) return 0;"),
+    'a lock standing at its first look': ('if (waited[i] && waited[i] == s->waited[i]) standing = 1;',
+                                          'if (waited[i]) standing = 1;'),
+    'a lock that moves taken for one that stands': ('if (waited[i] && waited[i] == s->waited[i]) standing = 1;',
+                                                    'if (waited[i] && s->waited[i]) standing = 1;'),
+    'the look before not kept': ('        s->waited[i] = waited[i];\n', ''),
+    'the flusher\'s step not counted': ('int i, standing = flusher && phase_s >= WATCH_PHASE_STUCK_S;',
+                                        'int i, standing = flusher && phase_s >= ~0u;'),
+    'five seconds taken for over five': ('standing = flusher && phase_s >= WATCH_PHASE_STUCK_S;',
+                                         'standing = flusher && phase_s > WATCH_PHASE_STUCK_S;'),
 }, run_rules)
 
 
@@ -234,7 +251,7 @@ static u64 armTicksToNs( u64 ticks ) { return ticks; }
 static unsigned int threadGetCurHandle( void ) { return 0x77; }   /* the stall watch */
 static struct { int type; unsigned int normal; } log_mutex;
 static unsigned int log_mutex_noted_owner, log_flusher_handle = 0x11, log_lines_dropped;
-static u64 log_mutex_noted_tick, log_flusher_beat;
+static u64 log_mutex_noted_tick, log_flusher_beat, log_flusher_phase_tick;
 static int log_flusher_phase, log_flusher_running = 1;
 static struct watch_flush log_flusher_wait;
 static volatile int runtime_crash_pending, wine_nx_quit_requested;
@@ -437,6 +454,52 @@ int main( void )
     assert( strstr( line, " flusher=3603000ms/log-lock " ) && strstr( line, " logwait=3603 " ) );
     assert( lates == 1 && reports >= 60 && reports <= 62 );
 
+    /* QueensDomain: the card back and every lock free; then the
+     * main thread (12w) holds mapping_mutex with others waiting and the
+     * flusher goes into its 10 s work, both short of the minute's report.
+     * The first look says nothing yet; the second sees the same holder
+     * waited for again, and the report goes before the [STALL] report of the
+     * log, which waits for locks of its own -- once a look. */
+    log_mutex.normal = 0;
+    sd_word = heap_word = obj_word = 0;
+    log_flusher_wait.waiting_since = 0;
+    log_flusher_phase = WATCH_PHASE_ASLEEP;
+    log_flusher_beat = log_flusher_phase_tick = 3769 * S;
+    look( 3770, frames );
+    map_word = 0x55 | WATCH_MUTEX_WAITERS;
+    /* Its pass began at 3770 s, the step at 3771 s: 5 s into the pass, 4 in the step. */
+    log_flusher_phase = WATCH_PHASE_TEN_S;
+    log_flusher_beat = 3770 * S;
+    log_flusher_phase_tick = 3771 * S;
+    report[0] = '-';
+    look( 3775, frames );
+    runtime_watch_before_stall();
+    assert( report[0] == '-' );
+    /* The flusher on to its next step, not 5 s in it: the lock alone says it. */
+    log_flusher_phase = WATCH_PHASE_REGISTRY;
+    log_flusher_phase_tick = 3776 * S;
+    look( 3780, frames );
+    seq = last_seq( &kind, line, sizeof(line) );
+    assert( kind == 'W' && report[0] == '-' );
+    runtime_watch_before_stall();
+    printf( "%.*s", (int)(strchr( report, '\n' ) - report + 1), report );
+    assert( report[0] == '#' && in_report( " map=12w/" ) && in_report( "\n12w pc=rt+0x550" ) &&
+            in_report( " flusher=10000ms/registry " ) );
+    assert( last_seq( &kind, line, sizeof(line) ) == seq + 1 && kind == 'R' && strstr( line, "before [STALL]" ) );
+    report[0] = '-';
+    runtime_watch_before_stall();
+    assert( report[0] == '-' && last_seq( &kind, line, sizeof(line) ) == seq + 1 );
+    /* The flusher alone, five seconds into one step. */
+    map_word = 0;
+    log_flusher_beat = log_flusher_phase_tick = 3782 * S;
+    look( 3785, frames );
+    runtime_watch_before_stall();
+    assert( report[0] == '-' );
+    look( 3790, frames );
+    runtime_watch_before_stall();
+    assert( report[0] == '#' && in_report( " flusher=8000ms/registry " ) && in_report( " map=free " ) );
+    printf( "the report before [STALL]'s: a lock waited for at two looks, the flusher 5 s in one step\n" );
+
     /* A crash: records go on, the threads are not paused for a report. */
     runtime_crash_pending = 1;
     report[0] = '-';
@@ -480,6 +543,12 @@ check_mutants('watch section', watch_test, {
     'the watch says it in the log': ('    runtime_watch_put( \'W\', NULL );\n',
                                      '    runtime_watch_put( \'W\', NULL );\n    log_line( "[WATCH]" );\n'),
     'no end said': ('    runtime_watch_put( \'E\', "the watch ends" );\n', ''),
+    'no report before [STALL]\'s': ('    if (!__atomic_load_n( &runtime_watch_ready, __ATOMIC_ACQUIRE ) || !runtime_watch_standing ||',
+                                    '    if (1 ||'),
+    'the report twice a look': ('|| !runtime_watch_standing ||\n        runtime_watch_reported)',
+                                '|| !runtime_watch_standing)'),
+    'the waiters of a lock not noted': ('    runtime_watch_waited[i] = view->waiters ? watch_mutex_owner( word ) : 0;\n', ''),
+    'the step timed from the pass': ('__atomic_load_n( &log_flusher_phase_tick,', '__atomic_load_n( &log_flusher_beat,'),
 }, run_watch)
 
 
@@ -593,6 +662,11 @@ def gate(watch_c, runtime):
     assert look_at < stall.index('stall_dump();')
     parts = stall.split('stall_dump();')
     assert len(parts) == 3 and all("runtime_watch_event( 'T'," in p[p.rindex('log_line('):] for p in parts[:2])
+    # The report of where the threads stand before the log's, which can wait (QueensDomain).
+    assert all('runtime_watch_before_stall();' in p[p.rindex('if ('):p.rindex('log_line(')] for p in parts[:2])
+    at = function(runtime, 'static void log_flusher_at( int phase )')
+    assert '__atomic_store_n( &log_flusher_phase_tick, now, __ATOMIC_RELAXED );' in at
+    assert at.index('if (phase == WATCH_PHASE_ASLEEP)') < at.index('__atomic_store_n( &log_flusher_phase, phase')
     assert stall.index('runtime_watch_begin();') < stall.index('while (')
     assert stall.rstrip().endswith('runtime_watch_end();\n}')
 
@@ -626,6 +700,11 @@ gate_mutants = {
     'the record after the [STALL] report': ('runtime', '        runtime_watch_look( frames, quiet * 5 );\n', ''),
     'the heap\'s lock not named': ('runtime', '    wine_nx_lock_note( runtime_watch_heap_word, "heap" );\n', ''),
     'the flusher unnamed': ('runtime', '    wine_nx_thread_name_self( "flusher" );\n', ''),
+    'no report before [STALL]\'s (no frame)': ('runtime', '            runtime_watch_before_stall();\n            log_line( "[STALL] no frame',
+                                                '            log_line( "[STALL] no frame'),
+    'no report before [STALL]\'s (nothing read)': ('runtime', '            runtime_watch_before_stall();\n            log_line( "[STALL] frames are drawn',
+                                                    '            log_line( "[STALL] frames are drawn'),
+    'the step not timed': ('runtime', '    __atomic_store_n( &log_flusher_phase_tick, now, __ATOMIC_RELAXED );\n', ''),
 }
 for name, (which, old, new) in gate_mutants.items():
     texts = {'watch_c': watch_c, 'runtime': runtime}
@@ -637,6 +716,133 @@ for name, (which, old, new) in gate_mutants.items():
         print(f'mutant fails as it should (gate): {name}')
     else:
         raise AssertionError(f'gate: mutant survived: {name}')
+
+# ---- 5. Naming an address without waiting for virtual_mutex -----------------
+NAME_TEST = r'''
+#define _GNU_SOURCE
+#include <assert.h>
+#include <pthread.h>
+#include <signal.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <string.h>
+#include <unistd.h>
+#define SEC_IMAGE 0x1000000
+typedef int BOOL;
+struct file_view { void *base; size_t size; unsigned int protect; };
+static pthread_mutex_t virtual_mutex;
+static sigset_t server_block_set;
+static BOOL process_exiting;
+static int wine_pthread_sigmask( int how, const sigset_t *set, sigset_t *old )
+{
+    return pthread_sigmask( how, set, old );
+}
+static struct file_view game = { (void *)0x140000000ull, 0x100000, SEC_IMAGE }, heap = { (void *)0x200000000ull, 0x10000, 0 };
+static struct file_view *find_view( const void *addr, size_t size )
+{
+    (void)size;
+    if ((uintptr_t)addr - 0x140000000ull < 0x100000) return &game;
+    if ((uintptr_t)addr - 0x200000000ull < 0x10000) return &heap;
+    return NULL;
+}
+static const char *wine_nx_module_export_name( void *module ) { return module == game.base ? "game.exe" : NULL; }
+@@TRY@@
+@@NAMES@@
+static void *holder( void *arg )
+{
+    (void)arg;
+    pthread_mutex_lock( &virtual_mutex );   /* a thread that stopped holding it */
+    pause();
+    return NULL;
+}
+static void on_alarm( int sig )
+{
+    static const char text[] = "HUNG: naming an address waited for virtual_mutex\n";
+
+    (void)sig;
+    if (write( 1, text, sizeof(text) - 1 )) {}
+    _exit( 2 );
+}
+int main( void )
+{
+    pthread_mutexattr_t attr;
+    sigset_t now;
+    pthread_t t;
+    char buf[64];
+
+    signal( SIGALRM, on_alarm );
+    alarm( 5 );
+    pthread_mutexattr_init( &attr );
+    pthread_mutexattr_settype( &attr, PTHREAD_MUTEX_RECURSIVE );
+    pthread_mutex_init( &virtual_mutex, &attr );
+    sigemptyset( &server_block_set );
+    sigaddset( &server_block_set, SIGUSR1 );
+
+    /* Free: the module and the offset; memory of no image, the bare address. */
+    name_address( 0x140001010ull, buf, sizeof(buf) );
+    assert( !strcmp( buf, "game.exe+0x1010" ) && !names_busy );
+    name_address( 0x200000010ull, buf, sizeof(buf) );
+    assert( !strcmp( buf, "0x200000010" ) && !names_busy );
+
+    /* Held for good by another thread: the bare address at once, counted,
+     * and the signal mask as it was. */
+    pthread_create( &t, NULL, holder, NULL );
+    usleep( 50000 );
+    name_address( 0x140001010ull, buf, sizeof(buf) );
+    assert( !strcmp( buf, "0x140001010" ) && names_busy == 1 );
+    pthread_sigmask( SIG_BLOCK, NULL, &now );
+    assert( !sigismember( &now, SIGUSR1 ) );
+    printf( "name_address: the module when virtual_mutex is free, the bare address at once when it is held\n" );
+    return 0;
+}
+'''
+
+
+def name_source(virtual_text, profile_text):
+    names = (re.search(r'^extern int wine_nx_image_at_try\(.*$', profile_text, re.M).group(0) + '\n' +
+             profile_text[profile_text.index('static unsigned int names_busy;'):
+                          profile_text.index('static void name_site(')])
+    try_ = function(virtual_text, 'int wine_nx_image_at_try(').replace('int wine_nx_image_at_try(',
+                                                                        'static int wine_nx_image_at_try(', 1)
+    return NAME_TEST.replace('@@TRY@@', try_).replace('@@NAMES@@', names.replace(
+        'extern int wine_nx_image_at_try(', 'static int wine_nx_image_at_try(').replace(
+        ' __attribute__((weak));', ';'))
+
+
+def run_names(name, virtual_text, profile_text):
+    return build_and_run('names-' + re.sub(r'\W+', '-', name), {'test.c': name_source(virtual_text, profile_text)})
+
+
+result = run_names('original', virtual, profile)
+print(result.stdout, end='')
+assert result.returncode == 0, result.stdout + result.stderr
+for name, (which, old, new) in {
+    'virtual_mutex waited for': ('virtual', 'if (process_exiting || pthread_mutex_trylock( &virtual_mutex ))',
+                                             'if (process_exiting || pthread_mutex_lock( &virtual_mutex ))'),
+    'the mask kept blocked when busy': ('virtual', '        wine_pthread_sigmask( SIG_SETMASK, &sigset, NULL );\n        return -1;',
+                                        '        return -1;'),
+    'busy not counted': ('profile', '    __atomic_add_fetch( &names_busy, 1, __ATOMIC_RELAXED );\n', ''),
+    'the waiting lookup for a report': ('profile', '    if (image_at_free( address, &base, module, sizeof(module) ))',
+                                        '    if (image_at_free( address, &base, module, sizeof(module) ) || '
+                                        '(pthread_mutex_lock( &virtual_mutex ), 0))'),
+}.items():
+    texts = {'virtual': virtual, 'profile': profile}
+    assert texts[which].count(old) == 1, f'names: {name}: {texts[which].count(old)} matches'
+    texts[which] = texts[which].replace(old, new)
+    result = run_names(name, texts['virtual'], texts['profile'])
+    assert result.returncode != 0, f'names: mutant survived: {name}'
+    print(f'mutant fails as it should (names): {name}')
+
+# Every lookup on the way of a report of where threads stand goes through
+# image_at_free; the waiting image_at is the profiler's tables' alone.
+for head in ('static void name_address(', 'static int guest_is_return(', 'static int guest_is_return64(',
+             'static int guest_format(', 'static int guest_format_x64(', 'void wine_nx_threads_report_stalled(',
+             'static int image_at_free('):
+    body = code(function(profile, head))
+    assert not re.search(r'\bimage_at\(', body) and 'wine_nx_image_at(' not in body, head
+assert 'wine_nx_image_at_try(' in function(profile, 'static int image_at_free(')
+assert 'server_enter_uninterrupted_section' not in function(virtual, 'int wine_nx_image_at_try(')
+print('reports name addresses without waiting for virtual_mutex')
 
 # Built, and run with the rest.
 assert 'target_sources(wine-nx-runtime PRIVATE source/watch_file.c)' in cmake

@@ -274,6 +274,7 @@ static void wine_nx_sd_cache_flush( void )
 static void runtime_watch_begin( void ) {}
 static void runtime_watch_look( unsigned int frames, unsigned int noframe_s ) { (void)frames; (void)noframe_s; }
 static void runtime_watch_event( char kind, const char *note ) { (void)kind; (void)note; }
+static void runtime_watch_before_stall( void ) {}
 static void runtime_watch_end( void ) {}
 
 static int closing_ok( void );

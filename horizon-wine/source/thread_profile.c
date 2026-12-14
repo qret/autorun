@@ -54,6 +54,7 @@
 extern void wine_nx_runtime_trace( const char *msg );
 extern int wine_nx_box64_pc_to_x86( uintptr_t pc, uintptr_t *x86 ) __attribute__((weak));
 extern int wine_nx_image_at( const void *addr, void **base, char *name, size_t size ) __attribute__((weak));
+extern int wine_nx_image_at_try( const void *addr, void **base, char *name, size_t size ) __attribute__((weak));
 extern char __end__[];
 /* dlls/ntdll/unix/server.c: round trips to the in-process server by request. */
 extern unsigned int wine_nx_server_request_count __attribute__((weak));
@@ -1369,9 +1370,31 @@ static unsigned int share( uint32_t count, uint32_t total )
     return total ? (unsigned int)((uint64_t)count * 1000 / total) : 0;
 }
 
+/* Waits for virtual_mutex: for the profiler's own tables, never a report of
+ * where threads stand (image_at_free, below). */
 static int image_at( uint64_t address, void **base, char *name, size_t size )
 {
     return &wine_nx_image_at && wine_nx_image_at( (void *)(uintptr_t)address, base, name, size );
+}
+
+/* An address's image for the reports of where threads stand, which must not
+ * wait on the threads they describe: virtual_mutex only if it is free
+ * (wine_nx_image_at_try). The stall watch waited for it inside its [STALL]
+ * report of a QueensDomain run, held by a thread that had stopped,
+ * and neither the log nor the watch file said more. Busy, the address is not
+ * named -- the report says how many were not (wine_nx_threads_report_stalled)
+ * -- and a return address not taken for one: the stack is read for words in
+ * a module, so it shows fewer callers. */
+static unsigned int names_busy;
+
+static int image_at_free( uint64_t address, void **base, char *name, size_t size )
+{
+    int ret;
+
+    if (!&wine_nx_image_at_try) return 0;
+    if ((ret = wine_nx_image_at_try( (void *)(uintptr_t)address, base, name, size )) >= 0) return ret;
+    __atomic_add_fetch( &names_busy, 1, __ATOMIC_RELAXED );
+    return 0;
 }
 
 static void name_address( uint64_t address, char *buf, size_t size )
@@ -1379,7 +1402,7 @@ static void name_address( uint64_t address, char *buf, size_t size )
     char module[64];
     void *base;
 
-    if (image_at( address, &base, module, sizeof(module) ))
+    if (image_at_free( address, &base, module, sizeof(module) ))
         snprintf( buf, size, "%s+%#lx", module[0] ? module : "exe", (unsigned long)(address - (uintptr_t)base) );
     else
         snprintf( buf, size, "%#lx", (unsigned long)address );
@@ -1490,7 +1513,7 @@ static int guest_is_return( uint32_t address )
 
     uint64_t host;
 
-    if (!image_at( address, &base, name, sizeof(name) ) || address - 8 < (uintptr_t)base) return 0;
+    if (!image_at_free( address, &base, name, sizeof(name) ) || address - 8 < (uintptr_t)base) return 0;
     host = guest_host( address - 8 );
     if (!live_readable( host, 8 )) return 0;
     memcpy( code, (const void *)(uintptr_t)host, sizeof(code) );
@@ -1526,7 +1549,7 @@ static int guest_format( struct nx_guest_where *w, const uint32_t *stack, char *
     if (n > w->exact) len = appendf( line, len, " | stack:" );
     for (i = w->exact; i < n; i++)
     {
-        if (!image_at( w->callers[i], &base, module, sizeof(module) )) module[0] = 0;
+        if (!image_at_free( w->callers[i], &base, module, sizeof(module) )) module[0] = 0;
         if (!module[0]) snprintf( module, sizeof(module), "exe" );
         if (run && !strcmp( module, last ))
         {
@@ -1625,7 +1648,7 @@ static int guest_is_return64( uint64_t address )
     char name[8];
     void *base;
 
-    if (!image_at( address, &base, name, sizeof(name) ) || address - 8 < (uintptr_t)base) return 0;
+    if (!image_at_free( address, &base, name, sizeof(name) ) || address - 8 < (uintptr_t)base) return 0;
     if (!live_readable( address - 8, 8 )) return 0;
     memcpy( code, (const void *)(uintptr_t)(address - 8), sizeof(code) );
     return nx_prof_x86_after_call( code );
@@ -1691,7 +1714,7 @@ static int guest_format_x64( struct nx_guest_where64 *w, const uint64_t *stack, 
     if (n) len = appendf( line, len, " | stack:" );
     for (i = 0; i < n; i++)
     {
-        if (!image_at( w->callers[i], &base, module, sizeof(module) )) module[0] = 0;
+        if (!image_at_free( w->callers[i], &base, module, sizeof(module) )) module[0] = 0;
         if (!module[0]) snprintf( module, sizeof(module), "exe" );
         if (run && !strcmp( module, last ))
         {
@@ -1749,8 +1772,9 @@ void wine_nx_threads_report_stalled( void )
         uint64_t x64[NX_GUEST_STACK_WORDS / 2];
     } guest_stack;
     Handle self = threadGetCurHandle();
-    unsigned int i, reported = 0;
+    unsigned int i, reported = 0, busy;
 
+    __atomic_store_n( &names_busy, 0, __ATOMIC_RELAXED );
     for (i = 0; i < NX_PROF_MAX_THREADS; i++)
     {
         uint64_t callers[NX_PROF_DEPTH];
@@ -1806,7 +1830,10 @@ void wine_nx_threads_report_stalled( void )
     {
         char line[NX_PROF_LINE];
 
-        snprintf( line, sizeof(line), "[STALL] %u of %u threads read", reported, wine_nx_threads_other() );
+        int len = snprintf( line, sizeof(line), "[STALL] %u of %u threads read", reported, wine_nx_threads_other() );
+
+        if ((busy = __atomic_load_n( &names_busy, __ATOMIC_RELAXED )))
+            snprintf( line + len, sizeof(line) - len, "; %u addresses left bare: virtual_mutex was held", busy );
         wine_nx_runtime_trace( line );
     }
 }

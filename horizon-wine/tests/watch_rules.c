@@ -227,6 +227,33 @@ int main(void)
     assert( !watch_adrp_add_x0( 0x1a2d820, 0xd001bb60, 0x91040020 ) );                 /* add x0, x1 */
     assert( !watch_adrp_add_x0( 0x1a2d820, 0xa9bf7bfd, 0x910003fd ) );                 /* stp; mov x29, sp */
 
+    /* The report before [STALL]'s (QueensDomain): mapping_mutex
+     * held by the main thread with others waiting at two looks in a row, or
+     * the flusher in one step for 5 s. */
+    {
+        struct watch_state w;
+        unsigned int waited[WATCH_LOCKS] = { 0 };
+
+        memset( &w, 0, sizeof(w) );
+        assert( !watch_standing( &w, waited, 1, 0 ) );          /* t=8: all free */
+        waited[2] = 0x4c;                                       /* t=13: map=4w/0s+! */
+        assert( !watch_standing( &w, waited, 1, 4 ) );          /* the flusher 4.7 s in its 10 s work */
+        assert( watch_standing( &w, waited, 1, 4 ) );           /* t=18: the same holder, still waited for */
+        waited[2] = 0x58;                                       /* another holder: a lock that moves */
+        assert( !watch_standing( &w, waited, 1, 0 ) );
+        waited[2] = 0;
+        waited[3] = 0x58;                                       /* the same thread, another lock */
+        assert( !watch_standing( &w, waited, 1, 0 ) );
+        waited[3] = 0;
+        assert( !watch_standing( &w, waited, 1, 0 ) );
+        assert( watch_standing( &w, waited, 1, WATCH_PHASE_STUCK_S ) );   /* 5 s in one step */
+        assert( !watch_standing( &w, waited, 1, WATCH_PHASE_STUCK_S - 1 ) );
+        assert( !watch_standing( &w, waited, 0, 100 ) );        /* no flusher, no step */
+        waited[5] = 0x4c;
+        assert( !watch_standing( &w, waited, 0, 0 ) );
+        assert( watch_standing( &w, waited, 0, 0 ) );           /* the server's lock, as any other */
+    }
+
     /* Every phase has a name; one out of range does not read past them. */
     for (i = 0; i < WATCH_PHASES; i++) assert( strcmp( watch_phase_name( (int)i ), "?" ) );
     assert( !strcmp( watch_phase_name( WATCH_PHASES ), "?" ) && !strcmp( watch_phase_name( -1 ), "?" ) );

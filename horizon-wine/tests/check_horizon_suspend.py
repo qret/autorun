@@ -398,7 +398,7 @@ typedef struct { struct { uint64_t x; } pc; uint64_t sp, lr; } ThreadContext;
 enum { ThreadActivity_Paused, ThreadActivity_Runnable };
 static struct { Handle handle; unsigned tid; char kind; uint64_t teb; } registry[] = {{1, 4, 'w', 0x7000}, {2, 8, 's', 0}};
 static pthread_mutex_t profile_mutex = PTHREAD_MUTEX_INITIALIZER;
-static unsigned names, logs, paused;
+static unsigned names, logs, paused, names_busy;
 static int failure;
 static Handle threadGetCurHandle(void) { return 99; }
 static unsigned wine_nx_threads_other(void) { return 2; }

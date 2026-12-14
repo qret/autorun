@@ -557,13 +557,17 @@ static void runtime_sync_auto_check( void )
 static unsigned int log_flusher_handle;
 static int log_flusher_phase;
 static u64 log_flusher_beat;
+static u64 log_flusher_phase_tick;   /* when it went into the step it is in */
 static struct watch_flush log_flusher_wait;
 
 static void log_flusher_at( int phase )
 {
+    u64 now = armGetSystemTick();
+
     if (!log_flusher_handle) __atomic_store_n( &log_flusher_handle, threadGetCurHandle(), __ATOMIC_RELAXED );
     /* Asleep: the pass before is done. */
-    if (phase == WATCH_PHASE_ASLEEP) __atomic_store_n( &log_flusher_beat, armGetSystemTick(), __ATOMIC_RELAXED );
+    if (phase == WATCH_PHASE_ASLEEP) __atomic_store_n( &log_flusher_beat, now, __ATOMIC_RELAXED );
+    __atomic_store_n( &log_flusher_phase_tick, now, __ATOMIC_RELAXED );
     __atomic_store_n( &log_flusher_phase, phase, __ATOMIC_RELAXED );
 }
 
@@ -893,6 +897,10 @@ static struct watch_held runtime_watch_held[WATCH_LOCKS];
 static struct watch_sample runtime_watch_sample;
 static char runtime_watch_record[WATCH_RECORD_SIZE];
 static char runtime_watch_report_text[WATCH_DUMP_SIZE];
+static unsigned int runtime_watch_waited[WATCH_LOCKS];   /* each lock's holder when others wait, at this look */
+static unsigned int runtime_watch_phase_s;               /* log_flusher in the step it is in, at this look */
+static int runtime_watch_standing;                       /* watch_standing at this look */
+static int runtime_watch_reported;                       /* the report written at this look */
 
 static void runtime_watch_who( unsigned int handle, char *buf, size_t size )
 {
@@ -915,6 +923,7 @@ static void runtime_watch_lock( unsigned int i, const char *name, unsigned int w
     view->held_s = (unsigned int)(armTicksToNs( now - since ) / 1000000000ull);
     view->exact = exact;
     view->waiters = (word & WATCH_MUTEX_WAITERS) != 0;
+    runtime_watch_waited[i] = view->waiters ? watch_mutex_owner( word ) : 0;
 }
 
 /* The record's numbers as they stand, at a look of the stall watch. */
@@ -933,6 +942,11 @@ static void runtime_watch_take( unsigned int frames, unsigned int noframe_s )
                                                                                     __ATOMIC_RELAXED ) ) / 1000000ull)
                                : 0;
     s->phase = __atomic_load_n( &log_flusher_phase, __ATOMIC_RELAXED );
+    runtime_watch_phase_s = s->flusher ? (unsigned int)(armTicksToNs( now - __atomic_load_n( &log_flusher_phase_tick,
+                                                                                           __ATOMIC_RELAXED ) ) /
+                                                        1000000000ull)
+                                       : 0;
+    memset( runtime_watch_waited, 0, sizeof(runtime_watch_waited) );
     waiting = __atomic_load_n( &log_flusher_wait.waiting_since, __ATOMIC_RELAXED );
     s->flush_wait_s = waiting && now > waiting ? (unsigned int)(armTicksToNs( now - waiting ) / 1000000000ull) : 0;
     s->flush_skipped = __atomic_load_n( &log_flusher_wait.skipped, __ATOMIC_RELAXED );
@@ -1028,6 +1042,9 @@ static void runtime_watch_look( unsigned int frames, unsigned int noframe_s )
     if (!__atomic_load_n( &runtime_watch_ready, __ATOMIC_ACQUIRE )) return;
     runtime_watch_take( frames, noframe_s );
     runtime_watch_put( 'W', NULL );
+    runtime_watch_standing = watch_standing( &runtime_watch_state, runtime_watch_waited,
+                                             runtime_watch_sample.flusher, runtime_watch_phase_s );
+    runtime_watch_reported = 0;
     say = watch_step( &runtime_watch_state, runtime_watch_sample.t_s,
                       runtime_watch_sample.flusher ? runtime_watch_sample.flusher_ms / 1000 : 0,
                       runtime_watch_sample.locks[0].who[0] ? runtime_watch_sample.locks[0].held_s : 0,
@@ -1039,7 +1056,22 @@ static void runtime_watch_look( unsigned int frames, unsigned int noframe_s )
     {
         runtime_watch_report();
         runtime_watch_put( 'R', "the log stands still: where the threads stand is at the end of this file" );
+        runtime_watch_reported = 1;
     }
+}
+
+/* Before the [STALL] report of the log (stall_watch), which waits for locks
+ * of its own: the report of where the threads stand first, when the last
+ * look found a lock or the flusher standing (watch_standing) and wrote none.
+ * The stall watch skips both after a crash and while the program closes. */
+static void runtime_watch_before_stall( void )
+{
+    if (!__atomic_load_n( &runtime_watch_ready, __ATOMIC_ACQUIRE ) || !runtime_watch_standing ||
+        runtime_watch_reported)
+        return;
+    runtime_watch_report();
+    runtime_watch_put( 'R', "a lock or the flusher stands: the threads are at the end of this file, before [STALL]" );
+    runtime_watch_reported = 1;
 }
 
 /* Before the [STALL] report of the log, which waits for locks of its own: a
@@ -1129,6 +1161,7 @@ static void stall_watch( void *arg )
          * this says its piece three times and then leaves the log alone. */
         if (quiet >= 2 && reported < 3)
         {
+            runtime_watch_before_stall();
             log_line( "[STALL] no frame drawn for %u s; where the threads are standing", quiet * 5 );
             runtime_watch_event( 'T', "into the [STALL] report of the log (no frame)" );
             stall_dump();
@@ -1140,6 +1173,7 @@ static void stall_watch( void *arg )
         running += 5;
         if (still)
         {
+            runtime_watch_before_stall();
             log_line( "[STALL] frames are drawn but nothing has been read for %u s; where the threads are standing",
                       still );
             runtime_watch_event( 'T', "into the [STALL] report of the log (nothing read)" );
