@@ -172,6 +172,8 @@ job 'TMPDIR="$build" python3 "$root/horizon-wine/tests/check_native_heap.py"'
 job 'TMPDIR="$build" python3 "$root/horizon-wine/tests/check_heap_traps.py"'
 job 'TMPDIR="$build" python3 "$root/horizon-wine/tests/check_fex_code_memory.py"'
 job 'TMPDIR="$build" python3 "$root/horizon-wine/tests/check_fex_code_reserve.py"'
+# FEX's errors to the log (fex/errors-to-the-runtime-log.patch), LogMan run on the host
+job 'WINE_NX_FEX_DIR="$root/horizon-wine/toolchains/fex-2611-fork" TMPDIR="$build" python3 "$root/horizon-wine/tests/check_fex_errors.py"'
 job 'python3 "$root/horizon-wine/tests/check_user_profile.py"'
 job 'python3 "$root/horizon-wine/tests/check_sims2_setup.py"'
 job 'python3 "$root/horizon-wine/tests/check_sims2_layout.py"'

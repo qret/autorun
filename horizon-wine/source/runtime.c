@@ -1181,6 +1181,10 @@ int wine_nx_runtime_verbose;
 static enum launcher_d3d_renderer runtime_d3d;
 static enum dxvk_source runtime_dxvk_source;
 static int runtime_fex;
+/* FEX's errors in this log as [FEXLOG] lines (fex/errors-to-the-runtime-log.patch,
+ * unless no-fex-errors.txt is in the game's folder: then
+ * WINE_NX_FEX_ERRORS=0 in its environment (runtime_fex_environment). */
+static int runtime_fex_errors = 1;
 /* Whether the game's settings choose its translator (cpu=), and its defaults
  * where they choose nothing (games/profiles.h). */
 static int runtime_cpu_chosen;
@@ -3071,6 +3075,14 @@ static size_t runtime_fex_environment( const char *target, char *buffer, size_t 
             memcpy( buffer, wide_host, sizeof(wide_host) );
             used = sizeof(wide_host);
         }
+    }
+    if (!runtime_fex_errors)
+    {
+        static const char no_errors[] = "WINE_NX_FEX_ERRORS=0";
+
+        if (sizeof(no_errors) > size - used) return 0;
+        memcpy( buffer + used, no_errors, sizeof(no_errors) );
+        used += sizeof(no_errors);
     }
     if (runtime_fex_window && runtime_window_shift)
     {
@@ -8698,6 +8710,15 @@ int main( int argc, char **argv )
                   "a code buffer, and are taken again when it has; no-fex-code-reserve.txt turns it off" :
                   off ? "off (no-fex-code-reserve.txt): the reserve is 192 MB for anything" :
                         "off: the game does not run through FEX" );
+        /* And FEX's own errors in this log (fex/errors-to-the-runtime-log.patch). */
+        length = slash ? snprintf( marker, sizeof(marker), "%.*sno-fex-errors.txt",
+                                   (int)(slash + 1 - target), target ) : -1;
+        runtime_fex_errors = !(length > 0 && (size_t)length < sizeof(marker) && !access( marker, F_OK ));
+        if (runtime_fex)
+            log_line( "[INIT] FEX's errors in this log (fex-errors): %s", runtime_fex_errors ?
+                      "on: the fork's FEX writes its errors, \"Couldn't allocate ... code buffer\" among them, as "
+                      "[FEXLOG] lines, 64 at most; no-fex-errors.txt turns it off" :
+                      "off (no-fex-errors.txt)" );
     }
     /* Only now, for the game: the launcher ran as if it were not built in. */
     {

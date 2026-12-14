@@ -1,0 +1,162 @@
+FEX's errors to the runtime's log. FEX's messages go through LogMan, whose
+handlers FEX's Windows side installs only with SilentLog off (on by default),
+so nothing FEX said reached Autorun's log: an earlier build's Mewgenics stopped on
+ERROR_AND_DIE("Couldn't allocate {} byte code buffer") and the log had only
+the address of a brk. Turning SilentLog off is no answer on the
+Switch: every exception FEX handles says debug messages ("Exception: Code:
+...", "Reconstructing context"), each formatted on FEX's heap, inside the
+handler.
+
+With FEX_HORIZON, LogMan formats a message on the stack (512 bytes, cut
+there) and passes on only errors and ERROR_AND_DIE's; Logging.cpp's handlers,
+installed whatever SilentLog says, write "[FEXLOG] <level> <thread> <message>"
+through ntdll's __wine_dbg_output, which the runtime puts in its log, at most
+64 lines a run, with no heap of FEX's asked. WINE_NX_FEX_ERRORS=0 in the
+environment (no-fex-errors.txt in the game's folder, runtime.c) installs none.
+Ours (Autorun). MIT, as the files it changes.
+
+diff --git a/FEXCore/Source/Utils/LogManager.cpp b/FEXCore/Source/Utils/LogManager.cpp
+index 002bb62..eaaa10d 100644
+--- a/FEXCore/Source/Utils/LogManager.cpp
++++ b/FEXCore/Source/Utils/LogManager.cpp
+@@ -11,6 +11,19 @@ $end_info$
+ 
+ namespace LogMan {
+ 
++#ifdef FEX_HORIZON
++namespace {
++  // Formatted on the stack: an error may come where FEX's heap cannot be
++  // asked, with its lock held or memory gone (Source/Windows/Common/Logging.cpp).
++  template<size_t Size>
++  const char* FormatOnStack(char (&Buffer)[Size], const char* Format, const fmt::format_args& Args) {
++    const auto Result = ::fmt::vformat_to_n(Buffer, Size - 1, Format, Args);
++    *Result.out = 0;
++    return Buffer;
++  }
++} // namespace
++#endif
++
+ namespace Throw {
+   ThrowHandler Handler {};
+   void InstallHandler(ThrowHandler _Handler) {
+@@ -22,8 +35,13 @@ namespace Throw {
+ 
+   void MFmt(const char* fmt, const fmt::format_args& args) {
+     if (Handler) {
++#ifdef FEX_HORIZON
++      char Buffer[512];
++      Handler(FormatOnStack(Buffer, fmt, args));
++#else
+       auto msg = fextl::fmt::vformat(fmt, args);
+       Handler(msg.c_str());
++#endif
+     }
+ 
+     FEX_TRAP_EXECUTION;
+@@ -40,10 +58,20 @@ namespace Msg {
+   }
+ 
+   void MFmtImpl(DebugLevels level, const char* fmt, const fmt::format_args& args) {
++#ifdef FEX_HORIZON
++    // Errors only, and ERROR_AND_DIE's: the debug and info messages come from
++    // every exception FEX handles ("Exception: Code: ...", "Reconstructing
++    // context") and would be formatted there for nothing.
++    if (Handler && level <= ERROR) {
++      char Buffer[512];
++      Handler(level, FormatOnStack(Buffer, fmt, args));
++    }
++#else
+     if (Handler) {
+       const auto msg = fextl::fmt::vformat(fmt, args);
+       Handler(level, msg.c_str());
+     }
++#endif
+   }
+ 
+ } // namespace Msg
+diff --git a/Source/Windows/Common/Logging.cpp b/Source/Windows/Common/Logging.cpp
+index 21fbdfd..c307eb5 100644
+--- a/Source/Windows/Common/Logging.cpp
++++ b/Source/Windows/Common/Logging.cpp
+@@ -8,11 +8,47 @@
+ #include <windef.h>
+ #include <winternl.h>
+ #include <winnt.h>
++#ifdef FEX_HORIZON
++#include <atomic>
++#include <cstdlib>
++#include <cstring>
++#endif
+ 
+ namespace {
+ void (*WineDbgOut)(const char* Message);
+ FILE* LogFile;
+ 
++#ifdef FEX_HORIZON
++// On Horizon (Autorun) FEX's errors go to the runtime's log, which
++// __wine_dbg_output writes to there (dlls/ntdll/unix/debug.c,
++// wine_nx_dbg_write), as "[FEXLOG] <level> <thread> <message>": an earlier
++// Mewgenics stopped on "Couldn't allocate ... byte code buffer" and the log
++// had only the address of a brk. SilentLog, on by default, is not
++// asked: LogManager.cpp passes on errors alone, formatted on the stack, and so
++// is this line, no more than 64 of them in a run; nothing goes to a file.
++// WINE_NX_FEX_ERRORS=0 in the environment (the runtime sets it for
++// no-fex-errors.txt in the game's folder) keeps them out.
++std::atomic<uint32_t> HorizonLines;
++
++static void HorizonOutput(const char* Level, const char* Message) {
++  if (HorizonLines.fetch_add(1, std::memory_order_relaxed) >= 64) {
++    return;
++  }
++  char Line[640];
++  auto Result = ::fmt::format_to_n(Line, sizeof(Line) - 2, "[FEXLOG] {} {:X} {}", Level, GetCurrentThreadId(), Message);
++  *Result.out++ = '\n';
++  *Result.out = 0;
++  WineDbgOut(Line);
++}
++
++static void MsgHandler(LogMan::DebugLevels Level, const char* Message) {
++  HorizonOutput(LogMan::DebugLevelStr(Level), Message);
++}
++
++static void AssertHandler(const char* Message) {
++  HorizonOutput("A", Message);
++}
++#else
+ static void MsgHandler(LogMan::DebugLevels Level, const char* Message) {
+   const auto Output = fextl::fmt::format("{} {:X} {}\n", LogMan::DebugLevelStr(Level), GetCurrentThreadId(), Message);
+   if (WineDbgOut) {
+@@ -30,6 +66,7 @@ static void AssertHandler(const char* Message) {
+     fwrite(Output.c_str(), 1, Output.size(), LogFile);
+   }
+ }
++#endif
+ } // namespace
+ 
+ 
+@@ -40,6 +77,17 @@ void UnimplementedLog(const char* Func) {
+ } // namespace FEX::Windows::Logging
+ namespace FEX::Windows::Logging {
+ void Init() {
++#ifdef FEX_HORIZON
++  const char* Errors = getenv("WINE_NX_FEX_ERRORS");
++  if (Errors && !strcmp(Errors, "0")) {
++    return;
++  }
++  WineDbgOut = reinterpret_cast<decltype(WineDbgOut)>(GetProcAddress(GetModuleHandleW(L"ntdll.dll"), "__wine_dbg_output"));
++  if (!WineDbgOut) {
++    return;
++  }
++  (void)LogFile;
++#else
+   FEX_CONFIG_OPT(SilentLog, SILENTLOG);
+   if (SilentLog()) {
+     return;
+@@ -50,6 +98,7 @@ void Init() {
+     const auto Path = fextl::fmt::format("{}\\fex-{}.log", getenv("LOCALAPPDATA"), GetCurrentProcessId());
+     LogFile = fopen(Path.c_str(), "a");
+   }
++#endif
+   LogMan::Throw::InstallHandler(AssertHandler);
+   LogMan::Msg::InstallHandler(MsgHandler);
+ }
