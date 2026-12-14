@@ -20899,6 +20899,10 @@ static BOOL horizon_exception_ends_thread( const ThreadExceptionDump *ctx )
 /* signal_arm64.c: the Unix call a fault is in, and the way out of it. */
 extern const void *wine_nx_unix_call_fault_frame( ULONG_PTR sp ) __attribute__((weak));
 extern void wine_nx_unix_call_escape( void ) __attribute__((weak));
+/* wow64_box64_engine.c: whether this thread runs a program in Box64, whose
+ * guest code all runs inside one Unix call (winebox64_run). */
+extern int wine_nx_box64_running( void ) __attribute__((weak));
+static BOOL unix_call_fault_locks_held( void );
 
 /* A memory fault in Wine's Unix side of a call the program made returns the
  * fault's status from the call, as on Linux (handle_syscall_fault), instead of
@@ -20917,6 +20921,12 @@ static BOOL horizon_unix_call_fault( ThreadExceptionDump *ctx, NTSTATUS status )
     if (exception_class != 0x20 && exception_class != 0x21 && exception_class != 0x24 && exception_class != 0x25)
         return FALSE;
     if (!wine_nx_in_runtime_code( code ) || !(frame = wine_nx_unix_call_fault_frame( ctx->sp.x ))) return FALSE;
+    /* Box64's faults are the program's, and its handler below hands them on
+     * (wine_nx_box64_handle_fault): returning from winebox64_run would leave
+     * its engine, lock and context behind. And a call that holds one of our
+     * locks would leave it held for the threads after it: a crash, said as
+     * one, is better than a hang nothing names. */
+    if ((wine_nx_box64_running && wine_nx_box64_running()) || unix_call_fault_locks_held()) return FALSE;
     count = __atomic_add_fetch( &returned, 1, __ATOMIC_RELAXED );
     if (count <= 8 || !(count & (count - 1)))
     {
@@ -23814,6 +23824,13 @@ static BOOL native_reclaim_refused(void)
 {
     return wine_nx_virtmem_depth || mutex_held_here( &file_pages_mutex ) ||
            mutex_held_here( &horizon_trace_mutex );
+}
+
+/* Our locks a fault in a Unix call must not leave held (horizon_unix_call_fault). */
+static BOOL unix_call_fault_locks_held( void )
+{
+    return native_reclaim_refused() || mutex_held_here( &mapping_mutex ) ||
+           mutex_held_here( &horizon_server_objects_mutex ) || mutex_held_here( &horizon_registry_flush_mutex );
 }
 
 /* The locks of this file a thread waits for in a hang, named for the watch

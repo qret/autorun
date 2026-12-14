@@ -103,6 +103,13 @@ static BOOL amd64_stop_address( const struct nx_engine *engine, ULONG_PTR addres
             engine->amd64_host->is_native( engine->opaque, address ));
 }
 
+/* Whether this thread runs a program in Box64 now (horizon.c,
+ * horizon_unix_call_fault). */
+int wine_nx_box64_running( void )
+{
+    return active_engine != NULL;
+}
+
 int wine_nx_box64_translate_allowed( uintptr_t address )
 {
     struct nx_engine *engine = active_engine;

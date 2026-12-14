@@ -174,7 +174,9 @@ int main(void)
     gone( "dxvk-sarek" );
     expect( DXVK_SOURCE_SAREK, 0x014c, "1.13.0-autorun", DXVK_STAND_IN_MISSING, DXVK_SOURCE_SAREK, "1.13.0-autorun" );
     dll( "dxvk/versions/3.1.1-autorun", 0x014c );
-    expect( DXVK_SOURCE_SAREK, 0x014c, "1.13.0-autorun", DXVK_STAND_IN_AUTORUN, DXVK_SOURCE_OFFICIAL, "3.1.1-autorun" );
+    /* A 32-bit game keeps the release it chose, missing: our DXVK is not
+     * tested on 32-bit games. */
+    expect( DXVK_SOURCE_SAREK, 0x014c, "1.13.0-autorun", DXVK_STAND_IN_MISSING, DXVK_SOURCE_SAREK, "1.13.0-autorun" );
     /* Our Official build gone: its release, never another build of ours. */
     gone( "dxvk64/versions/3.1.1-autorun" );
     expect( DXVK_SOURCE_OFFICIAL, 0x8664, "3.1.1-autorun", DXVK_STAND_IN_MISSING, DXVK_SOURCE_OFFICIAL, "3.1.1-autorun" );

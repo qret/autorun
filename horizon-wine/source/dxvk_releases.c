@@ -1181,7 +1181,10 @@ enum dxvk_stand_in dxvk_own_build_stand_in( enum dxvk_source *source, const char
         strcpy( version, release );
         return DXVK_STAND_IN_RELEASE;
     }
-    if (*source != DXVK_SOURCE_OFFICIAL && dxvk_newest_own_build( DXVK_SOURCE_OFFICIAL, runtime_dir, machine, own ))
+    /* Our DXVK stands in for a 64-bit game only: it has run 64-bit games on
+     * the console and no 32-bit one (low_memory.h, low_memory_machine_taken). */
+    if (*source != DXVK_SOURCE_OFFICIAL && machine == 0x8664 &&
+        dxvk_newest_own_build( DXVK_SOURCE_OFFICIAL, runtime_dir, machine, own ))
     {
         *source = DXVK_SOURCE_OFFICIAL;
         strcpy( version, own );

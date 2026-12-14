@@ -576,9 +576,9 @@ mutants = {
         'size < usable ? size : usable );\n            }\n            return result;'),
     'aligned storage refusal said as newlib\'s': ('        note_refusal( size, 1 );', '        note_refusal( size, 0 );'),
     # the aligned storage gave file pages up holding the heap
-    'reclaim under the heap\'s lock': ('        __malloc_unlock( reent );\n        given = file_pages_give( size );\n'
+    'reclaim under the heap\'s lock': ('        __malloc_unlock( reent );\n        file_pages_give( size );\n'
                                        '        __malloc_lock( reent );\n',
-                                       '        given = file_pages_give( size );\n'),
+                                       '        file_pages_give( size );\n'),
 }
 
 

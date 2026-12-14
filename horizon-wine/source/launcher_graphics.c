@@ -458,7 +458,7 @@ static int own_build_gone( struct launcher_graphics *g, unsigned short machine, 
         strcpy( version, release );
         return 1;
     }
-    if (!g->ui->running || *source == DXVK_SOURCE_OFFICIAL ||
+    if (!g->ui->running || *source == DXVK_SOURCE_OFFICIAL || machine != 0x8664 ||
         !dxvk_newest_own_build( DXVK_SOURCE_OFFICIAL, g->root, machine, own )) return 0;
     snprintf( text, sizeof(text), "Autorun's DXVK %s in place of %s %s", own, source_names[*source], version );
     ui_toast( g->ui, text, 3000 );

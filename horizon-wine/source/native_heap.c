@@ -423,14 +423,14 @@ retry:
      * this lock is no one's while they wait, the heap takes no other lock. */
     if (!result && heap.blocks && !allocation_depth)
     {
-        int given;
-
         __malloc_unlock( reent );
-        given = file_pages_give( size );
+        file_pages_give( size );
         __malloc_lock( reent );
-        /* newlib's break may have moved meanwhile. */
+        /* newlib's break may have moved meanwhile, and another thread may have
+         * freed blocks while the lock was let go: tried again whatever the
+         * reclaim gave, before the reserve goes. */
         floor = (uintptr_t)__real__sbrk_r( reent, 0 );
-        if (given) result = backing_alloc( &heap, floor, alignment, size );
+        result = backing_alloc( &heap, floor, alignment, size );
     }
     if (!result && heap.blocks && ballast_give_locked( size )) result = backing_alloc( &heap, floor, alignment, size );
     if (result)

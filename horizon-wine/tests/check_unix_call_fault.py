@@ -129,6 +129,10 @@ static void wine_nx_runtime_trace( const char *msg )
 '''
 
 harness = r'''
+/* horizon.c: a Box64 run on this thread, and our locks held. */
+static int box64_on, locks_on;
+int wine_nx_box64_running( void ) { return box64_on; }
+static BOOL unix_call_fault_locks_held( void ) { return locks_on; }
 extern NTSTATUS __wine_unix_call_dispatcher( unixlib_handle_t handle, unsigned int index, void *args );
 extern NTSTATUS checked_call( unixlib_handle_t handle, unsigned int index, void *args );
 extern NTSTATUS unix_fault( void *args );
@@ -277,6 +281,14 @@ int main(void)
     wine_nx_unix_call_faults_return = 0;
     assert( call_unhandled( FAULT, NULL ) && faults == 4 );
     wine_nx_unix_call_faults_return = 1;
+    /* A Box64 run: its handler hands the fault on. One of our locks held:
+     * a crash said as one, not a hang. */
+    box64_on = 1;
+    assert( call_unhandled( FAULT, NULL ) && faults == 5 );
+    box64_on = 0;
+    locks_on = 1;
+    assert( call_unhandled( FAULT, NULL ) && faults == 6 );
+    locks_on = 0;
     assert( log_count == 6 );  /* six calls left above, none of these */
     status = checked_call( (ULONG_PTR)table, FAULT, NULL );
     assert( status == STATUS_ACCESS_VIOLATION && !check_bits );
@@ -460,6 +472,8 @@ mutants = [
     ('decide', '? ctx->lr.x : ctx->pc.x', '? ctx->pc.x : ctx->pc.x', 'a call through 0 judged by its pc'),
     ('decide', 'if (!wine_nx_in_runtime_code( code ) || ', 'if ((void)code, ', 'code outside the runtime taken'),
     ('decide', '    ctx->cpu_gprs[0].x = status;\n', '', 'no status in x0'),
+    ('decide', '(wine_nx_box64_running && wine_nx_box64_running()) || ', '', 'a Box64 run left'),
+    ('decide', ' || unix_call_fault_locks_held()) return FALSE;', ' || (unix_call_fault_locks_held() && 0)) return FALSE;', 'a call left with our lock held'),
 ]
 
 with tempfile.TemporaryDirectory(prefix='autorun-unix-call-', dir=os.environ.get('TMPDIR')) as tmp:
