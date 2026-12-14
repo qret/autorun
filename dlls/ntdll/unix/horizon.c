@@ -23691,7 +23691,9 @@ static size_t file_pages_reclaim_locked( size_t size, BOOL try_store )
     pthread_mutex_unlock( &file_pages_mutex );
     if (freed)
         __atomic_add_fetch( &file_pages_profile.trimmed, horizon_pages_trim( &backing_pages ), __ATOMIC_RELAXED );
-    else file_pages_profile.last_empty_tick = armGetSystemTick();
+    /* Empty only when the walk saw everything: one stopped by its budget
+     * says nothing of the pages past where it stopped. */
+    else if (!file_pages_expired( &budget )) file_pages_profile.last_empty_tick = armGetSystemTick();
     elapsed = armGetSystemTick() - budget.start;
     __atomic_add_fetch( &file_pages_profile.reclaim_ticks, elapsed, __ATOMIC_RELAXED );
     file_pages_max( &file_pages_profile.max_reclaim_ticks, elapsed );

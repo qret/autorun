@@ -17,6 +17,7 @@
 #include <stdint.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sched.h>
 
 #include "ntstatus.h"
 #define WIN32_NO_STATUS
@@ -118,6 +119,9 @@ struct bink_movie
     uint64_t decode_max_ns;   /* over the movie, for [BINK] bench */
     unsigned int last_frame;
     int failure_said;
+    /* Calls on it now (bink_find .. bink_put): BinkClose waits them out
+     * before it frees the movie, as a game may close on another thread. */
+    unsigned int users;
 };
 
 static pthread_mutex_t bink_movies_lock = PTHREAD_MUTEX_INITIALIZER;
@@ -161,8 +165,14 @@ static struct bink_movie *bink_find( UINT64 handle )
     pthread_mutex_lock( &bink_movies_lock );
     for (i = 0; i < BINK_PLAYERS; i++)
         if (bink_movies[i] && (UINT64)(uintptr_t)bink_movies[i] == handle) movie = bink_movies[i];
+    if (movie) __atomic_add_fetch( &movie->users, 1, __ATOMIC_ACQUIRE );
     pthread_mutex_unlock( &bink_movies_lock );
     return movie;
+}
+
+static void bink_put( struct bink_movie *movie )
+{
+    __atomic_sub_fetch( &movie->users, 1, __ATOMIC_RELEASE );
 }
 
 static NTSTATUS bink_open( void *args )
@@ -317,6 +327,7 @@ static NTSTATUS bink_frame( void *args )
     }
     params->result = bink_give( movie, params->frame, out, &delivered );
     params->delivered = delivered;
+    bink_put( movie );
     return STATUS_SUCCESS;
 }
 
@@ -346,6 +357,7 @@ static NTSTATUS bink_copy_call( void *args )
         if (!(movie->copy_planes = malloc( (size_t)w * h + 2 * (size_t)cw * ch )))
         {
             params->result = BINK_FAILED;
+            bink_put( movie );
             return STATUS_SUCCESS;
         }
         movie->copy.plane[0] = movie->copy_planes;
@@ -370,6 +382,7 @@ static NTSTATUS bink_copy_call( void *args )
                                         (uint8_t *)(uintptr_t)params->dest, params->pitch, params->dest_height,
                                         params->dest_x, params->dest_y, params->flags ))
         params->result = BINK_FAILED;
+    bink_put( movie );
     return STATUS_SUCCESS;
 }
 
@@ -389,6 +402,8 @@ static NTSTATUS bink_close( void *args )
     }
     pthread_mutex_unlock( &bink_movies_lock );
     if (!movie) return STATUS_INVALID_HANDLE;
+    /* Out of the table, so no new call finds it; the ones under way end. */
+    while (__atomic_load_n( &movie->users, __ATOMIC_ACQUIRE )) sched_yield();
     bink_stats_line( movie, 1 );
     bink_player_stop( &movie->player );
     free( movie->copy_planes );

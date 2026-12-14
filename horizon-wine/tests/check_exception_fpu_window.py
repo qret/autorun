@@ -466,8 +466,22 @@ def tally_check():
     check = check[:check.index('\n}\n')]
     assert check.index('    if (ticks > FEX_WINDOW_TICKS)\n    {\n        fex_tally_add( &window_tally, wine_nx_thread_self_tid(), 0, 1 );') >= 0
     assert '    fex_tally_reloads( &window_tally, reloads );\n' \
-           '    if (fex_tally_summary( &window_tally, armGetSystemTick(), window_summary, sizeof(window_summary) ))\n' \
-           '        fex_window_trace( window_summary );' in check
+           '    if ((line = fex_window_claim()))\n' \
+           '        fex_window_leave( line, fex_tally_summary( &window_tally, armGetSystemTick(), line,' in check
+    # The handler says nothing itself: it may hold sd_cache_mutex or
+    # mapping_mutex at the fault, and a line is flushed through the SD cache.
+    # Its lines wait for the flusher, which drains them every pass.
+    for banned in ('wine_nx_runtime_trace', 'fex_window_trace', 'log_line'):
+        assert banned not in check, f'the fault handler says a line itself: {banned}'
+    assert check.count('fex_window_leave( line, 1 );') == 2
+    drain = wiring[wiring.index('void wine_nx_fex_window_drain( void )\n{'):]
+    drain = drain[:drain.index('\n}\n')]
+    assert drain.index('wine_nx_runtime_trace( window_pending[i].line );') < \
+        drain.index('__atomic_store_n( &window_pending[i].state, 0, __ATOMIC_RELEASE );')
+    runtime_c = (horizon_wine / 'source/runtime.c').read_text()
+    flusher = runtime_c[runtime_c.index('static void *log_flusher( void *arg )'):]
+    flusher = flusher[:flusher.index('\n}\n')]
+    assert 'wine_nx_fex_window_drain();' in flusher, 'the handler\'s lines are never said'
     intact = wiring[wiring.index('int wine_nx_fex_exception_dump_intact( const void *dump )\n{'):]
     intact = intact[:intact.index('\n}\n')]
     assert 'fex_tally_resume( &window_tally, wine_nx_thread_self_tid(),' in intact

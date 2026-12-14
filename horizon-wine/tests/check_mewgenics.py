@@ -29,8 +29,11 @@ launcher = (source / 'launcher.c').read_text()
 # game-config=0 in the game's settings or no-game-config.txt in its folder.
 peb = runtime.index('log_line( "[PEB] image=%s nt=\\\\??\\\\%s", dos_path, dos_path );')
 fill = runtime.index('        runtime_registry_fill_prepare( target );\n', peb)
-assert runtime.index('        runtime_mewgenics_settings( target );\n', peb) == \
-    fill + len('        runtime_registry_fill_prepare( target );\n')
+after = fill + len('        runtime_registry_fill_prepare( target );\n')
+# The first run's settings (first_run.h) come between: they too want the fill.
+if runtime.startswith('        runtime_first_run( target );\n', after):
+    after += len('        runtime_first_run( target );\n')
+assert runtime.index('        runtime_mewgenics_settings( target );\n', peb) == after
 assert '#include "games/mewgenics.h"' in runtime
 function = runtime[runtime.index('static void runtime_mewgenics_settings'):]
 function = function[:function.index('\n}\n')]

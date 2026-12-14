@@ -196,19 +196,66 @@ extern void wine_nx_runtime_trace( const char *message );
 extern unsigned int wine_nx_thread_self_tid( void );
 static unsigned int window_switches;
 static uint64_t window_reloads_said;
-/* By thread, said every 10 s when there were any (fex_window_tally.h). The
- * line is built in a static buffer, by the one thread the summary goes to, as
- * the handler's stack is small. */
+/* By thread, said every 10 s when there were any (fex_window_tally.h). */
 static struct fex_window_tally window_tally;
-static char window_summary[512];
 
-static void fex_window_trace( const char *line )
+/* The handler's lines wait here for the log's flusher (runtime.c,
+ * log_flusher, wine_nx_fex_window_drain). The handler looks at the windows on
+ * entry, before the fault itself is understood, so the faulting thread may
+ * hold sd_cache_mutex (copying a game's buffer whose page was compressed, in
+ * sd_cache_write_file) or mapping_mutex; an [EXC] line is flushed at once and
+ * the flush takes sd_cache_mutex, which then waited for itself or for the
+ * thread that waits for this one's mapping_mutex. A slot is claimed by one
+ * writer (0 -> 1), made ready (2) and given back (0) by the flusher; with all
+ * of them taken the line is dropped and counted. */
+#define FEX_WINDOW_PENDING 4
+static struct
 {
-    unsigned char saved[0x100];
+    unsigned int state;
+    char line[512];
+} window_pending[FEX_WINDOW_PENDING];
+static unsigned int window_pending_dropped;
 
-    memcpy( saved, armGetTls(), sizeof(saved) );
-    wine_nx_runtime_trace( line );
-    memcpy( armGetTls(), saved, sizeof(saved) );
+static char *fex_window_claim( void )
+{
+    unsigned int i, free_slot;
+
+    for (i = 0; i < FEX_WINDOW_PENDING; i++)
+    {
+        free_slot = 0;
+        if (__atomic_compare_exchange_n( &window_pending[i].state, &free_slot, 1, 0,
+                                         __ATOMIC_ACQUIRE, __ATOMIC_RELAXED ))
+            return window_pending[i].line;
+    }
+    __atomic_add_fetch( &window_pending_dropped, 1, __ATOMIC_RELAXED );
+    return NULL;
+}
+
+static void fex_window_leave( char *line, int ready )
+{
+    unsigned int i = (unsigned int)(((char *)line - window_pending[0].line) / sizeof(window_pending[0]));
+
+    __atomic_store_n( &window_pending[i].state, ready ? 2 : 0, __ATOMIC_RELEASE );
+}
+
+/* For the log's flusher (runtime.c, log_flusher), every pass: an ordinary
+ * thread that holds no lock of the memory or the SD cache. */
+void wine_nx_fex_window_drain( void )
+{
+    char line[128];
+    unsigned int i, dropped;
+
+    for (i = 0; i < FEX_WINDOW_PENDING; i++)
+    {
+        if (__atomic_load_n( &window_pending[i].state, __ATOMIC_ACQUIRE ) != 2) continue;
+        wine_nx_runtime_trace( window_pending[i].line );
+        __atomic_store_n( &window_pending[i].state, 0, __ATOMIC_RELEASE );
+    }
+    if ((dropped = __atomic_exchange_n( &window_pending_dropped, 0, __ATOMIC_RELAXED )))
+    {
+        snprintf( line, sizeof(line), "[EXC] %u FPU window lines dropped: the flusher was behind", dropped );
+        wine_nx_runtime_trace( line );
+    }
 }
 
 static int fex_window_sampled( uint64_t count )
@@ -221,34 +268,36 @@ static void fex_exception_window_check( const void *dump )
     const uint64_t *words = dump;
     uint64_t ticks = words[35], reloads, said;
     unsigned int count;
-    char line[256];
+    char *line;
 
     if (ticks > FEX_WINDOW_TICKS)
     {
         fex_tally_add( &window_tally, wine_nx_thread_self_tid(), 0, 1 );
         count = __atomic_add_fetch( &window_switches, 1, __ATOMIC_RELAXED );
-        if (fex_window_sampled( count ))
+        if (fex_window_sampled( count ) && (line = fex_window_claim()))
         {
-            snprintf( line, sizeof(line), "[EXC] the fault's entry stopped for %llu.%llu us before its vector registers "
+            snprintf( line, sizeof(window_pending[0].line), "[EXC] the fault's entry stopped for %llu.%llu us before its vector registers "
                       "were saved, pc=0x%llx tid %04x: a switch there on a kernel before Atmosphere 1.12.2 gives "
                       "v0-v7 and v16-v31 back old (%u)",
                       (unsigned long long)(ticks * 100 / 192 / 10), (unsigned long long)(ticks * 100 / 192 % 10),
                       (unsigned long long)words[34], wine_nx_thread_self_tid(), count );
-            fex_window_trace( line );
+            fex_window_leave( line, 1 );
         }
     }
     reloads = __atomic_load_n( &wine_nx_fex_vector_reloads, __ATOMIC_RELAXED );
     said = __atomic_load_n( &window_reloads_said, __ATOMIC_RELAXED );
     if (reloads != said && fex_window_sampled( reloads ) &&
-        __atomic_compare_exchange_n( &window_reloads_said, &said, reloads, 0, __ATOMIC_RELAXED, __ATOMIC_RELAXED ))
+        __atomic_compare_exchange_n( &window_reloads_said, &said, reloads, 0, __ATOMIC_RELAXED, __ATOMIC_RELAXED ) &&
+        (line = fex_window_claim()))
     {
-        snprintf( line, sizeof(line), "[EXC] a resume loaded the vector registers again: stopped while it loaded "
-                  "them (%llu)", (unsigned long long)reloads );
-        fex_window_trace( line );
+        snprintf( line, sizeof(window_pending[0].line), "[EXC] a resume loaded the vector registers again: stopped "
+                  "while it loaded them (%llu)", (unsigned long long)reloads );
+        fex_window_leave( line, 1 );
     }
     fex_tally_reloads( &window_tally, reloads );
-    if (fex_tally_summary( &window_tally, armGetSystemTick(), window_summary, sizeof(window_summary) ))
-        fex_window_trace( window_summary );
+    if ((line = fex_window_claim()))
+        fex_window_leave( line, fex_tally_summary( &window_tally, armGetSystemTick(), line,
+                                                   sizeof(window_pending[0].line) ) );
 }
 
 /* For the fault handler before it resumes the thread or hands the fault on

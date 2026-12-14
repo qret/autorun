@@ -596,6 +596,12 @@ static void *log_flusher( void *arg )
         svcSleepThread( 200000000LL );
         log_flusher_at( WATCH_PHASE_STREAMS );
         runtime_tick_std_streams();
+#ifdef WINE_NX_FEX
+        {
+            extern void wine_nx_fex_window_drain( void );
+            wine_nx_fex_window_drain();
+        }
+#endif
         if (runtime_memory_report_due( armGetSystemTick() ))
         {
             log_flusher_at( WATCH_PHASE_MEMORY );

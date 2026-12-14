@@ -102,9 +102,12 @@ static inline int bink_copy( const struct bink_copy_frame *f, unsigned int sx, u
 
     if (type == BINK_SURFACE_YV12)
     {
-        /* Y, then V and U at half the pitch, each under the one before. */
+        /* Y, then V and U at half the pitch, each under the one before. The
+         * chroma planes hold half the rows, rounded down: a game sizes the
+         * buffer pitch * height * 3 / 2, and an odd height rounded up would
+         * write a row of U past it. */
         size_t cpitch = pitch / 2, cw = (sw + 1) / 2;
-        unsigned int crows = (dest_height + 1) / 2, ch = (sh + 1) / 2;
+        unsigned int crows = dest_height / 2, ch = (sh + 1) / 2;
         uint8_t *vplane = dest + pitch * dest_height, *uplane = vplane + cpitch * crows;
 
         if (cw > cpitch - dx / 2) cw = cpitch > dx / 2 ? cpitch - dx / 2 : 0;

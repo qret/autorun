@@ -212,9 +212,11 @@ def empty_pause_error(horizon):
     if ('return file_pages_profile.last_empty_tick && armTicksToNs( now - file_pages_profile.last_empty_tick ) '
             '< 100000000;') not in function(horizon, 'static BOOL file_pages_empty_lately('):
         return 'no 100 ms pause after an empty reclaim'
-    if 'else file_pages_profile.last_empty_tick = armGetSystemTick();' not in \
+    if 'else if (!file_pages_expired( &budget )) file_pages_profile.last_empty_tick = armGetSystemTick();' not in \
             function(horizon, 'static size_t file_pages_reclaim_locked('):
         return 'an empty reclaim is not remembered'
+    if 'else if (1) file_pages_profile' in function(horizon, 'static size_t file_pages_reclaim_locked('):
+        return 'a walk cut by its budget is taken for empty'
     if 'if (file_pages_empty_lately( now )) return;' not in function(horizon, 'static void file_pages_pressure_locked('):
         return 'pressure asks again at once'
     if ('(!file_pages_empty_lately( armGetSystemTick() ) && file_pages_reclaim_locked( size, FALSE ))'
@@ -228,8 +230,10 @@ for name, old, new in (
         ('pause in the allocation loop', '(!file_pages_empty_lately( armGetSystemTick() ) && file_pages_reclaim_locked',
          '(file_pages_reclaim_locked'),
         ('pause under pressure', 'if (file_pages_empty_lately( now )) return;', ''),
-        ('empty reclaim forgotten', 'else file_pages_profile.last_empty_tick = armGetSystemTick();', ''),
-        ('pause of no time', '< 100000000;\n}', '< 0;\n}')):
+        ('empty reclaim forgotten', 'else if (!file_pages_expired( &budget )) file_pages_profile.last_empty_tick = armGetSystemTick();', ''),
+        ('pause of no time', '< 100000000;\n}', '< 0;\n}'),
+        ('a walk cut by its budget taken for empty', 'else if (!file_pages_expired( &budget )) file_pages_profile',
+         'else if (1) file_pages_profile')):
     assert horizon.count(old) == 1, name
     assert empty_pause_error(horizon.replace(old, new)) is not None, f'mutant survived: {name}'
     print(f'mutant fails as it should: {name}')

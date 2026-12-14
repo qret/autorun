@@ -317,6 +317,13 @@ static void check_slot( const char *how )
     save( dump, 0x324 );
     dump->padding = 200;
     entered( dump, 1 );
+    /* the handler leaves its lines; the log's flusher says them */
+    if (strstr( trace, "[EXC] the fault's entry stopped" ))
+    {
+        printf( "%s: a line said inside the fault handler: \"%s\"\n", how, trace );
+        exit( 1 );
+    }
+    wine_nx_fex_window_drain();
     if (!strstr( trace, "[EXC] the fault's entry stopped for 10.4 us before its vector registers were saved, pc=0x7100001324 tid 0104:" ) ||
         !strstr( trace, "Atmosphere 1.12.2" ) || !resumed( dump ) || parked)
     {
@@ -327,6 +334,7 @@ static void check_slot( const char *how )
     wine_nx_fex_vector_reloads++;
     save( dump, 0x328 );
     entered( dump, 1 );
+    wine_nx_fex_window_drain();
     if (!strstr( trace, "[EXC] a resume loaded the vector registers again" ))
     {
         printf( "%s: a reload not said: \"%s\"\n", how, trace );
