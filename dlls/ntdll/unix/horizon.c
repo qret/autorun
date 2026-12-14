@@ -15709,6 +15709,58 @@ static void horizon_sock_poll_entry_write( unsigned char *dst, unsigned int stri
     memcpy( dst + at + 4, &status, sizeof(status) );
 }
 
+/* afd-poll-timeout-exact in settings.json (runtime.c). AFD_POLL's timeout is
+ * NT time: negative is relative, positive an absolute system time, both in
+ * 100 ns ticks. Before, a relative timeout under 1 ms became 0, so a
+ * select() of a few hundred microseconds in a loop polled without sleeping,
+ * and an absolute one polled once. Now a part of a millisecond waits a whole
+ * one, and an absolute timeout waits until then (from CorkDeck, LGPL-2.1). */
+int wine_nx_afd_poll_timeout_exact = 1;
+
+static int horizon_afd_poll_timeout_ms( long long timeout )
+{
+    unsigned long long ticks, ms;
+
+    if (timeout == 0x7fffffffffffffffLL) return -1;
+    if (!timeout) return 0;
+    /* -(timeout + 1) + 1: the most negative timeout has no positive twin. */
+    ticks = timeout < 0 ? (unsigned long long)(-(timeout + 1)) + 1 : 0;
+    if (!wine_nx_afd_poll_timeout_exact)
+    {
+        if (timeout > 0)
+        {
+            horizon_trace( "[server] AFD_POLL absolute timeout %lld not supported, polling once\n", timeout );
+            return 0;
+        }
+        ms = ticks / 10000;
+    }
+    else
+    {
+        if (timeout > 0)
+        {
+            LARGE_INTEGER now;
+
+            NtQuerySystemTime( &now );
+            if (now.QuadPart >= timeout) return 0;
+            ticks = (unsigned long long)(timeout - now.QuadPart);
+        }
+        ms = ticks / 10000 + (ticks % 10000 != 0);
+        {
+            static int said;
+
+            if ((timeout > 0 || ticks % 10000) && !__atomic_exchange_n( &said, 1, __ATOMIC_RELAXED ))
+            {
+                char line[160];
+
+                snprintf( line, sizeof(line), "[NET] AFD_POLL: a %s timeout of %llu ticks waits %llu ms "
+                          "(afd-poll-timeout-exact)", timeout > 0 ? "absolute" : "relative", ticks, ms );
+                wine_nx_runtime_trace( line );
+            }
+        }
+    }
+    return ms > 0x7fffffff ? 0x7fffffff : (int)ms;
+}
+
 static unsigned int horizon_sock_ioctl_poll( unsigned int handle, const unsigned char *data,
                                              unsigned int data_size, unsigned char *out,
                                              unsigned int out_max, unsigned int *out_size )
@@ -15744,17 +15796,7 @@ static unsigned int horizon_sock_ioctl_poll( unsigned int handle, const unsigned
         if (entry.flags & HORIZON_AFD_POLL_OOB) pfds[i].events |= POLLPRI;
     }
 
-    if (timeout == 0x7fffffffffffffffLL) timeout_ms = -1;
-    else if (timeout <= 0)
-    {
-        long long ms = (-timeout) / 10000;
-        timeout_ms = ms > 0x7fffffff ? 0x7fffffff : (int)ms;
-    }
-    else
-    {
-        horizon_trace( "[server] AFD_POLL absolute timeout %lld not supported, polling once\n", timeout );
-        timeout_ms = 0;
-    }
+    timeout_ms = horizon_afd_poll_timeout_ms( timeout );
 
     while ((ret = poll( pfds, count, timeout_ms )) == -1 && errno == EINTR) {}
     if (ret == -1) return horizon_sock_errno_status( errno );

@@ -1432,6 +1432,8 @@ extern int wine_nx_file_object_names __attribute__((weak));
 extern int wine_nx_file_unix_name __attribute__((weak));
 /* dlls/ntdll/unix/signal_arm64.c: a fault in a unix call returns its status (unix-call-faults-return). */
 extern int wine_nx_unix_call_faults_return __attribute__((weak));
+/* dlls/ntdll/unix/horizon.c: AFD_POLL's timeout rounded up to 1 ms, absolute kept (afd-poll-timeout-exact). */
+extern int wine_nx_afd_poll_timeout_exact __attribute__((weak));
 
 /* Whether the display driver registers its GPU, source and monitor with
  * win32u's device manager, which programs enumerate and wined3d insists on.
@@ -8231,6 +8233,13 @@ int main( int argc, char **argv )
         log_line( "[INIT] a fault in Wine's Unix side of a program's call %s (unix-call-faults-return)",
                   wine_nx_unix_call_faults_return ? "returns its status to the call, as Wine on Linux"
                                                   : "goes to the program as an exception, as before" );
+    }
+    if (&wine_nx_afd_poll_timeout_exact)
+    {
+        wine_nx_afd_poll_timeout_exact = wine_nx_config_bool( &runtime_config, "afd-poll-timeout-exact", 1 );
+        log_line( "[INIT] a socket poll's timeout %s (afd-poll-timeout-exact)",
+                  wine_nx_afd_poll_timeout_exact ? "under 1 ms waits 1 ms, an absolute one waits until then"
+                                                 : "under 1 ms does not wait, an absolute one polls once, as before" );
     }
     runtime_fork_dlls = config_bool( "fork-dlls", 1, "no-fork-dlls.txt", 1 );
     log_line( "[INIT] the fork's own Windows modules and FEX (fork-dlls): %s", runtime_fork_dlls ? "on" : "off" );
