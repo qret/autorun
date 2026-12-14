@@ -1350,6 +1350,7 @@ extern int wine_nx_sleep_without_yield __attribute__((weak));
 extern int wine_nx_affinity_all_cores_free __attribute__((weak));
 /* dlls/ntdll/unix/file.c: a file's NT name from its unix name (file-object-names). */
 extern int wine_nx_file_object_names __attribute__((weak));
+extern int wine_nx_file_unix_name __attribute__((weak));
 /* dlls/ntdll/unix/signal_arm64.c: a fault in a unix call returns its status (unix-call-faults-return). */
 extern int wine_nx_unix_call_faults_return __attribute__((weak));
 
@@ -7838,6 +7839,13 @@ int main( int argc, char **argv )
         log_line( "[INIT] a file's name for GetFinalPathNameByHandle %s (file-object-names)",
                   wine_nx_file_object_names ? "is made from its unix name, C:\\... or Z:\\..."
                                             : "is not known, as before" );
+    }
+    if (&wine_nx_file_unix_name)
+    {
+        wine_nx_file_unix_name = wine_nx_config_bool( &runtime_config, "file-unix-name", 1 );
+        log_line( "[INIT] a file's unix name for wine_get_unix_file_name (the Bink player's movies) %s (file-unix-name)",
+                  wine_nx_file_unix_name ? "comes from the server's get_handle_unix_name"
+                                         : "is not known, as before" );
     }
     if (&wine_nx_unix_call_faults_return)
     {
