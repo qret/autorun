@@ -215,4 +215,25 @@ static inline int horizon_unix_path_equal( const char *a, const char *b )
         b++;
     }
 }
+
+/* 16 bytes from a unix name, alike for the names horizon_unix_path_equal calls
+ * equal: FSCTL_GET_OBJECT_ID's answer for a file the card gives no inode. */
+static inline void horizon_unix_path_hash( const char *path, unsigned char out[16] )
+{
+    unsigned long long h1 = 0xcbf29ce484222325ull, h2 = 0x6a09e667f3bcc909ull;
+
+    for (;;)
+    {
+        unsigned char c;
+
+        while (path[0] == '/' && (path[1] == '/' || !path[1])) path++;
+        if (!(c = *path++)) break;
+        if (c >= 'A' && c <= 'Z') c += 'a' - 'A';
+        h1 = (h1 ^ c) * 0x100000001b3ull;
+        h2 = (h2 + c) * 0x9e3779b97f4a7c15ull;
+        h2 ^= h2 >> 31;
+    }
+    memcpy( out, &h1, sizeof(h1) );
+    memcpy( out + 8, &h2, sizeof(h2) );
+}
 #endif

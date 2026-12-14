@@ -1430,6 +1430,8 @@ extern int wine_nx_affinity_all_cores_free __attribute__((weak));
 /* dlls/ntdll/unix/file.c: a file's NT name from its unix name (file-object-names). */
 extern int wine_nx_file_object_names __attribute__((weak));
 extern int wine_nx_file_unix_name __attribute__((weak));
+/* dlls/ntdll/unix/file.c: a file without an inode gets an object id from its path (object-id-from-path). */
+extern int wine_nx_object_id_from_path __attribute__((weak));
 /* dlls/ntdll/unix/signal_arm64.c: a fault in a unix call returns its status (unix-call-faults-return). */
 extern int wine_nx_unix_call_faults_return __attribute__((weak));
 
@@ -8224,6 +8226,13 @@ int main( int argc, char **argv )
         log_line( "[INIT] a file's unix name for wine_get_unix_file_name (the Bink player's movies) %s (file-unix-name)",
                   wine_nx_file_unix_name ? "comes from the server's get_handle_unix_name"
                                          : "is not known, as before" );
+    }
+    if (&wine_nx_object_id_from_path)
+    {
+        wine_nx_object_id_from_path = wine_nx_config_bool( &runtime_config, "object-id-from-path", 1 );
+        log_line( "[INIT] a file on the card, which has no inode number, %s (object-id-from-path)",
+                  wine_nx_object_id_from_path ? "has an object id made from its path, CopyFile over another file works"
+                                              : "has the object id of every other, as before" );
     }
     if (&wine_nx_unix_call_faults_return)
     {

@@ -62,6 +62,8 @@ job '"${CC:-clang}" $flags "$root/horizon-wine/tests/horizon_cdrom.c" -o "$build
 job 'python3 "$root/horizon-wine/tests/check_cdrom.py"'
 # A file's NT name from its unix name, under kernelbase's GetFinalPathNameByHandleW (PUKEY's USNA), with mutants.
 job 'TMPDIR="$build" python3 "$root/horizon-wine/tests/check_file_object_name.py"'
+# A card file's object id from its path: CopyFile over another file is no sharing violation (Carafe 0141), with mutants.
+job 'TMPDIR="$build" python3 "$root/horizon-wine/tests/check_object_id.py"'
 # opengl32: a sync of 0 goes to the driver as 0, glDeleteSync(0) is ignored (Wolfenstein TNO), with mutants.
 job 'TMPDIR="$build" python3 "$root/horizon-wine/tests/check_gl_sync_null.py"'
 # A fault in a Unix call returns its status, as on Linux: dispatcher and escape under qemu-aarch64, with mutants.

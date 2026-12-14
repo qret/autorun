@@ -2520,6 +2520,44 @@ static unsigned int horizon_unix_name_info( const char *unix_name, void *ptr, UL
     return io->Status = STATUS_SUCCESS;
 }
 
+/* FSCTL_GET_OBJECT_ID of a file on the card. Wine answers it with st_dev and
+ * st_ino, but libnx's sdmc devoptab gives every file 0 for both, so every
+ * file had one id; kernelbase's CopyFileExW asks it of the source and of a
+ * destination that exists, took them for one file and refused to copy over
+ * it with ERROR_SHARING_VIOLATION (a save copied over the last one). Carafe
+ * found it (runtime/patches/autorun/0141, LGPL-2.1) and answers
+ * STATUS_NOT_SUPPORTED there; this answers with the file's unix name hashed
+ * as horizon_unix_path_equal compares names, so a copy onto itself is still
+ * refused as on Windows. A file with an inode keeps Wine's answer.
+ * object-id-from-path=false in settings.json (runtime.c) gives Wine's answer
+ * to all, as before. */
+int wine_nx_object_id_from_path = 1;
+
+static unsigned int horizon_file_object_id( HANDLE handle, int fd, FILE_OBJECTID_BUFFER *info )
+{
+    extern void wine_nx_runtime_trace( const char *msg ) __attribute__((weak));
+    static LONG reported;
+    unsigned int status;
+    struct stat st;
+    char *unix_name;
+
+    if (fstat( fd, &st ) == -1) return errno_to_status( errno );
+    memset( info, 0, sizeof(*info) );
+    if (st.st_ino)
+    {
+        memcpy( info->ObjectId, &st.st_dev, sizeof(st.st_dev) );
+        memcpy( info->ObjectId + 8, &st.st_ino, sizeof(st.st_ino) );
+        return STATUS_SUCCESS;
+    }
+    if ((status = server_get_unix_name( handle, &unix_name ))) return status;
+    horizon_unix_path_hash( unix_name, info->ObjectId );
+    free( unix_name );
+    if (!InterlockedExchange( &reported, 1 ) && &wine_nx_runtime_trace)
+        wine_nx_runtime_trace( "[FILEID] a file without an inode number: its object id (CopyFile's same-file "
+                               "check) is made from its path" );
+    return STATUS_SUCCESS;
+}
+
 /* Where path goes on below root, or NULL, matched as horizon_cdrom_path_on
  * does: the card does not tell case apart, and a name may carry a doubled
  * slash. */
@@ -8121,6 +8159,15 @@ NTSTATUS WINAPI NtFsControlFile( HANDLE handle, HANDLE event, PIO_APC_ROUTINE ap
         {
             status = server_get_unix_fd( handle, 0, &fd, &needs_close, NULL, NULL );
             if (status) break;
+#ifdef __SWITCH__
+            if (wine_nx_object_id_from_path)
+            {
+                status = horizon_file_object_id( handle, fd, info );
+                if (needs_close) close( fd );
+                if (!status) size = sizeof(*info);
+                break;
+            }
+#endif
             fstat( fd, &st );
             if (needs_close) close( fd );
             memset( info, 0, sizeof(*info) );
