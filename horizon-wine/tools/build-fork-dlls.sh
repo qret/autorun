@@ -26,7 +26,10 @@ out="$horizon_wine/build-fork-dlls"
 # Only system32's for now, the 64-bit game it was made for. ntdll.dll (ARM64X,
 # as the DLL repository's) carries the heap traps (dlls/ntdll/heap.c,
 # HEAPTRAP); the runtime maps it for a 64-bit game with
-# fork-ntdll.txt in its folder only (runtime.c, runtime_prepare_arm64ec).
+# fork-ntdll.txt in its folder only (runtime.c, runtime_prepare_arm64ec). No
+# game ran it lately, so it is built only with
+# WINE_NX_FORK_NTDLL=1, for a build that hunts a heap fault again; without
+# it, fork-ntdll.txt gets a line in the log that this build has none.
 # user32.dll, ARM64X for 64-bit games and i386 for 32-bit ones, asks the
 # process's DPI awareness context once instead of before every GetClientRect
 # (dlls/user32/sysparams.c, get_process_dpi_awareness_context), for every
@@ -49,7 +52,6 @@ out="$horizon_wine/build-fork-dlls"
 # (runtime.c, runtime_bink_prepare).
 modules="system32:dlls/wow64/aarch64-windows/wow64.dll:fex
 system32:dlls/combase/aarch64-windows/combase.dll:
-system32:dlls/ntdll/aarch64-windows/ntdll.dll:
 system32:dlls/user32/aarch64-windows/user32.dll:
 syswow64:dlls/user32/i386-windows/user32.dll:
 syswow64:dlls/dinput8/i386-windows/dinput8.dll:
@@ -57,6 +59,10 @@ syswow64:dlls/dinput/i386-windows/dinput.dll:
 syswow64:dlls/kernelbase/i386-windows/kernelbase.dll:
 syswow64:dlls/binkw32/i386-windows/binkw32.dll:
 system32:dlls/binkw64/aarch64-windows/binkw64.dll:"
+if [ "${WINE_NX_FORK_NTDLL:-0}" = 1 ]; then
+    modules="$modules
+system32:dlls/ntdll/aarch64-windows/ntdll.dll:"
+fi
 
 if [ -n "${WINE_NX_LLVM_MINGW:-}" ]; then
     export PATH="$WINE_NX_LLVM_MINGW/bin:$PATH"

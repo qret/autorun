@@ -1151,6 +1151,9 @@ static int runtime_fork_game;
  * fails on Wine's heap (Mewgenics) without anyone else's changing
  * with it. */
 static int runtime_fork_ntdll;
+/* Whether fork-dlls.txt lists that ntdll.dll: 1 yes, -1 no (the
+ * package leaves it out: no game ran it later), 0 the list not read. */
+static int runtime_fork_ntdll_listed;
 /* The registry server fills in a copied game's own keys and values as it asks
  * for them (horizon_registry_fill.h) unless registry-fill=0 in its settings. */
 static int runtime_registry_fill_game = 1;
@@ -4097,6 +4100,9 @@ static void runtime_fork_dlls_prepare( int enabled, int fork_fex, USHORT machine
         log_line( "[FORKDLL] %s cannot be read; none of the fork's modules is used", list_path );
         return;
     }
+    runtime_fork_ntdll_listed = -1;
+    for (i = 0; i < listed.count; i++)
+        if (!strcmp( listed.dlls[i].path, "system32/ntdll.dll" )) runtime_fork_ntdll_listed = 1;
     if (strcmp( listed.commit, AUTORUN_COMMIT ))
     {
         log_line( "[FORKDLL] the modules in fork-dlls are of build %s and this runtime is %s; none is used",
@@ -5514,7 +5520,7 @@ static NTSTATUS runtime_prepare_arm64ec(void)
     /* fork-ntdll.txt: whether this ntdll.dll keeps HEAPTRAP's counts, which
      * [HEAPTRAP] lines say every ten seconds from here and when the program
      * ends (runtime_report_memory, NtTerminateProcess). */
-    if (runtime_fork_ntdll)
+    if (runtime_fork_ntdll && runtime_fork_ntdll_listed > 0)
     {
         extern int horizon_heap_traps_version(void);
         extern int horizon_heap_traps_report( char *line, size_t size );
@@ -8491,8 +8497,13 @@ int main( int argc, char **argv )
                                target_machine );
     runtime_bink_prepare( target, target_machine );
     /* fork-ntdll.txt, and the fork's ntdll.dll is not going to run the game:
-     * the lines above say why (no list, off for it, another build, size). */
-    if (runtime_fork_ntdll && runtime_fork_dll_index( "system32/ntdll.dll" ) < 0)
+     * this build has none (tools/build-fork-dlls.sh leaves it out unless
+     * asked), or the lines above say why (no list, off for it, another build,
+     * size). One line either way. */
+    if (runtime_fork_ntdll && runtime_fork_ntdll_listed < 0)
+        log_line( "[FORKDLL] fork-ntdll.txt is in the game's folder, but this build has no ntdll.dll of the fork's "
+                  "(the heap traps, HEAPTRAP); the DLL repository's runs it" );
+    else if (runtime_fork_ntdll && runtime_fork_dll_index( "system32/ntdll.dll" ) < 0)
         log_line( "[FORKDLL] fork-ntdll.txt is in the game's folder, but the fork's ntdll.dll is not taken for it%s; "
                   "the DLL repository's runs it", target_machine != IMAGE_FILE_MACHINE_AMD64 ? " (64-bit games only)" : "" );
     /* Before any guest code runs or its image is mapped: keep the window's

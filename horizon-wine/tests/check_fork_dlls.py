@@ -15,7 +15,9 @@ the FEX is the fork's (runtime_wow64_suspend_choose). system32's ntdll.dll is
 the fork's for a 64-bit game with fork-ntdll.txt in its folder only, mapped by
 its path in fork-dlls with the DLL repository's in its place when it does not
 load (runtime_prepare_arm64ec); without the marker it is not even looked at,
-and a 32-bit ntdll.dll is never taken.
+and a 32-bit ntdll.dll is never taken. Now the package's list has no
+ntdll.dll (build-fork-dlls.sh builds it only with WINE_NX_FORK_NTDLL=1), and
+a game with fork-ntdll.txt gets one line that this build has none.
 
 Then each of a few mutants of that code must fail the same test."""
 from pathlib import Path
@@ -58,6 +60,17 @@ assert main.index('runtime_fex_fork = runtime_choose_fex_fork( target_machine );
     main.index('runtime_fork_dlls_prepare( runtime_fork_dlls && runtime_fork_game, '
                'runtime_fex_window || runtime_fex_fork,\n                               target_machine );') < \
     main.index('if (runtime_fork_ntdll && runtime_fork_dll_index( "system32/ntdll.dll" ) < 0)')
+# The debugging ntdll.dll is built only when asked, and a game with
+# fork-ntdll.txt gets one line that this build has none, before the other reasons.
+build_fork = (root / 'horizon-wine/tools/build-fork-dlls.sh').read_text()
+default_modules = build_fork[build_fork.index('modules="'):build_fork.index('"\n', build_fork.index('modules="') + 9)]
+assert 'ntdll.dll' not in default_modules, 'build-fork-dlls.sh builds the debugging ntdll.dll by default'
+assert 'if [ "${WINE_NX_FORK_NTDLL:-0}" = 1 ]; then' in build_fork
+assert main.index('if (runtime_fork_ntdll && runtime_fork_ntdll_listed < 0)') < \
+    main.index("but this build has no ntdll.dll of the fork's") < \
+    main.index('else if (runtime_fork_ntdll && runtime_fork_dll_index( "system32/ntdll.dll" ) < 0)')
+assert 'if (runtime_fork_ntdll && runtime_fork_ntdll_listed > 0)' in runtime, \
+    'the [HEAPTRAP] line comes without the module'
 # The marker is read before the list (main parses the game's folder first).
 assert runtime.index('"%.*sfork-ntdll.txt"') < runtime.index('main_image_info.Machine = target_machine;')
 assert 'runtime_fork_ntdll = length > 0 && (size_t)length < sizeof(marker) && !access( marker, F_OK );' in runtime
@@ -187,7 +200,7 @@ struct horizon_fork_dlls horizon_fork_dlls;
 unsigned int horizon_fork_dlls_opened;
 int horizon_wow64_suspend_enabled;
 static int runtime_fex, runtime_fex_window, runtime_fex_fork, runtime_fork_dlls, runtime_fork_game;
-static int runtime_fork_ntdll;
+static int runtime_fork_ntdll, runtime_fork_ntdll_listed;
 
 REDIRECT
 PREPARE
@@ -492,6 +505,11 @@ int main( void )
     runtime_fork_dlls_prepare( 1, 1, IMAGE_FILE_MACHINE_AMD64 );
     assert( horizon_fork_dlls.count == 1 && runtime_fork_dll_index( "system32/wow64.dll" ) == 0 &&
             runtime_fork_dll_index( "system32/ntdll.dll" ) < 0 );
+    assert( runtime_fork_ntdll_listed == 1 );
+    /* The package's list has no ntdll.dll: fork-ntdll.txt gets one line that this build has none. */
+    card_list( "commit 1c8f943f7c\nsystem32/wow64.dll 4096 fex\n" );
+    runtime_fork_dlls_prepare( 1, 1, IMAGE_FILE_MACHINE_AMD64 );
+    assert( horizon_fork_dlls.count == 1 && runtime_fork_ntdll_listed == -1 );
     card_list( "commit 1c8f943f7c\nsystem32/wow64.dll 4096 fex\nsystem32\n" );
     logged[0] = 0;
     runtime_fork_dlls_prepare( 1, 1, IMAGE_FILE_MACHINE_I386 );
@@ -609,6 +627,7 @@ mutants = [
      '&&\n                                    runtime_fork_dll_opened( "system32/wow64.dll" )', ''),
     ("system32's ntdll.dll taken for a 32-bit game", 'PREPARE',
      '!strcmp( dll->path, "system32/ntdll.dll" ) && machine != IMAGE_FILE_MACHINE_AMD64', '0'),
+    ('a list without ntdll.dll not noted', 'PREPARE', '    runtime_fork_ntdll_listed = -1;\n', ''),
     ("system32's ntdll.dll taken without fork-ntdll.txt", 'PREPARE',
      '!strcmp( dll->path, "system32/ntdll.dll" ) && !runtime_fork_ntdll', '0'),
     ('the 32-bit ntdll.dll taken', 'PREPARE',
