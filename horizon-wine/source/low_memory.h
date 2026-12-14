@@ -83,6 +83,15 @@ static inline int low_memory_step( int marked, int enabled, int game_fix, int pr
     return LOW_MEMORY_GO;
 }
 
+/* Only a 64-bit game takes it for now: our DXVK has run 64-bit games
+ * (Replaced, Resident Evil 2) on the console and no 32-bit one, which lives
+ * in a window of 4 GB that a new DXVK may not fit as Sarek does. */
+#define LOW_MEMORY_MACHINE 0x8664  /* IMAGE_FILE_MACHINE_AMD64 */
+static inline int low_memory_machine_taken( unsigned int machine )
+{
+    return machine == LOW_MEMORY_MACHINE;
+}
+
 /* The setting's value: on unless 0 or off. */
 static inline int low_memory_setting( const char *value )
 {

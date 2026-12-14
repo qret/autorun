@@ -71,6 +71,12 @@ def runtime_checks(text, launcher_text):
                       load)
     assert '                    runtime_low_memory = 0;\n' in text[read:read + 200]
     game_fix = text.index('runtime_game_fix = strcmp( fix, "0" ) && strcasecmp( fix, "off" );', load)
+    # A 32-bit game keeps its DXVK, said in the log, before the mark is taken;
+    # the launcher shows it so too.
+    take = block(text, 'static int runtime_low_memory_dxvk(')
+    assert take.index('        !low_memory_machine_taken( machine ))\n') < take.index('    switch (low_memory_step(')
+    assert 'a 32-bit game; DXVK " LOW_MEMORY_DXVK_VERSION " is not' in take
+    assert '    if (!low || !low_memory_machine_taken( p->machine ) ||\n' in launcher_text
     prep = block(text, 'static void runtime_low_memory_prepare(')
     assert '"%.*s" LOW_MEMORY_OFF_FILE' in prep
     assert prep.index('            runtime_low_memory = 0;\n') < prep.index('    runtime_low_memory_mark[0] = 0;\n')
@@ -158,7 +164,8 @@ def runtime_checks(text, launcher_text):
         in over_fn
     assert '"%s" LOW_MEMORY_OFF_FILE' in over_fn
     assert 'if (n > 0 && (size_t)n < sizeof(path) - length && file_exists( path )) low = 0;' in over_fn
-    assert '    if (!low || !low_memory_mark_path( settings, mark, sizeof(mark) ) || !file_exists( mark ) ||\n' \
+    assert '    if (!low || !low_memory_machine_taken( p->machine ) ||\n' \
+           '        !low_memory_mark_path( settings, mark, sizeof(mark) ) || !file_exists( mark ) ||\n' \
            '        !dxvk_release_installed( DXVK_SOURCE_OFFICIAL, runtime_dir, p->machine, LOW_MEMORY_DXVK_VERSION ))\n' \
         in over_fn
     row = launcher_text.index('                int over = dxvk_taken_over( l, p, &over_version );\n')
@@ -208,6 +215,7 @@ mutants = {
     'chunks over a chosen size': (' && !low_memory_conf_sets( conf, LOW_MEMORY_CHUNK_OPTION );', ' && conf != NULL;'),
     'chunks of 64 MB': ('#define LOW_MEMORY_CHUNK_LINE      "dxvk.maxChunkSize = 32\\n"',
                         '#define LOW_MEMORY_CHUNK_LINE      "dxvk.maxChunkSize = 64\\n"'),
+    'a 32-bit game taken': ('    return machine == LOW_MEMORY_MACHINE;\n', '    (void)machine;\n    return 1;\n'),
 }
 for name, (old, new) in mutants.items():
     assert header.count(old) == 1, name
@@ -216,6 +224,9 @@ for name, (old, new) in mutants.items():
     print(f'mutant fails as it should: {name}')
 
 source_mutants = {
+    'the runtime takes a 32-bit game': ('runtime', '        !low_memory_machine_taken( machine ))\n', '        0)\n'),
+    'the launcher shows a 32-bit game taken': ('launcher', '    if (!low || !low_memory_machine_taken( p->machine ) ||\n',
+                                               '    if (!low ||\n'),
     'the mark written from the fault handler': ('runtime',
         '    if (low == STALL_CRASH_MEMORY_OUT) __atomic_store_n( &runtime_low_memory_crash, 1, __ATOMIC_RELEASE );\n',
         '    if (low == STALL_CRASH_MEMORY_OUT) runtime_low_memory_check();\n'),
@@ -241,7 +252,9 @@ source_mutants = {
         '                        log_line( "[DXVK] the low-memory settings exceed the configuration limit" );\n'
         '                        return return_to_launcher();\n'
         '                    }\n'
+        '                    runtime_dxvk_stand_in( machine );\n'
         '                    dxvk_resolve_version( runtime_dxvk_source, RUNTIME_DIR, machine, runtime_dxvk_version, &selected );\n',
+        '                    runtime_dxvk_stand_in( machine );\n'
         '                    dxvk_resolve_version( runtime_dxvk_source, RUNTIME_DIR, machine, runtime_dxvk_version, &selected );\n'
         '                    if (!runtime_low_memory_dxvk( machine, graphics.text, sizeof(graphics.text) ))\n'
         '                    {\n'

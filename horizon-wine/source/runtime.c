@@ -3320,6 +3320,13 @@ static int runtime_low_memory_dxvk( USHORT machine, char *conf, size_t size )
 
     runtime_low_memory_dxvk_on = runtime_profile_dxvk_taken;
     if (!reason[0]) snprintf( reason, sizeof(reason), "no reason written" );
+    if (marked && runtime_low_memory && runtime_game_fix && !runtime_profile_dxvk_taken &&
+        !low_memory_machine_taken( machine ))
+    {
+        log_line( "[LOWMEM] %s from an earlier run (%s): a 32-bit game; DXVK " LOW_MEMORY_DXVK_VERSION " is not "
+                  "tested on 32-bit games yet, the game's DXVK and settings stay as they are", mark, reason );
+        return 1;
+    }
     switch (low_memory_step( marked, runtime_low_memory, runtime_game_fix, runtime_profile_dxvk_taken, installed ))
     {
     case LOW_MEMORY_NONE:

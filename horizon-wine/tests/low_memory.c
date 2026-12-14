@@ -41,6 +41,10 @@ int main( void )
     assert( low_memory_step( 1, 1, 1, 1, 1 ) == LOW_MEMORY_PROFILE );
     assert( low_memory_step( 1, 1, 1, 1, 0 ) == LOW_MEMORY_PROFILE );
     assert( low_memory_step( 1, 1, 1, 0, 0 ) == LOW_MEMORY_NOT_ON_CARD );
+    /* A 64-bit game only (low_memory_machine_taken). */
+    assert( low_memory_machine_taken( 0x8664 ) );
+    assert( !low_memory_machine_taken( 0x14c ) );
+    assert( !low_memory_machine_taken( 0 ) );
     puts( "a mark is taken unless switched off, a profile has it, or our DXVK is not on the card" );
 
     /* The setting: on unless 0 or off. */

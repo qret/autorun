@@ -2499,7 +2499,8 @@ static int dxvk_taken_over( const struct launcher *l, const struct program *p, c
     n = snprintf( path + length, sizeof(path) - length, "%s" LOW_MEMORY_OFF_FILE,
                   length && path[length - 1] == '/' ? "" : "/" );
     if (n > 0 && (size_t)n < sizeof(path) - length && file_exists( path )) low = 0;
-    if (!low || !low_memory_mark_path( settings, mark, sizeof(mark) ) || !file_exists( mark ) ||
+    if (!low || !low_memory_machine_taken( p->machine ) ||
+        !low_memory_mark_path( settings, mark, sizeof(mark) ) || !file_exists( mark ) ||
         !dxvk_release_installed( DXVK_SOURCE_OFFICIAL, runtime_dir, p->machine, LOW_MEMORY_DXVK_VERSION ))
         return DXVK_OVER_NONE;
     *version = LOW_MEMORY_DXVK_VERSION;
