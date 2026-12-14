@@ -14774,6 +14774,8 @@ static int horizon_sock_poll_asyncs_locked( unsigned int handle, struct horizon_
             !horizon_server_find_sock_locked( async->accept_into, &target ))
             pfd.fd = target->file_fd;
         if (pfd.fd == -1) continue;
+        /* Polled a moment ago outside the lock and idle: the next look. */
+        if (horizon_async_probed_idle( &horizon_asyncs, async, pfd.fd )) continue;
         pfd.events = direction == HORIZON_ASYNC_READ ? POLLIN : POLLOUT;
         pfd.revents = 0;
         if (sock->type == HORIZON_SERVER_OBJECT_NAMED_PIPE && async->kind == HORIZON_ASYNC_PIPE_LISTEN)
@@ -14860,6 +14862,321 @@ static void horizon_sync_notify_async_locked(void)
             horizon_sync_notify_locked( waiter );
 }
 
+/* sock-poll-unlocked=0 in the game's settings (WINE_NX_SOCK_POLL_UNLOCKED,
+ * runtime.c): the poller asks the bsd service under the server's lock, as
+ * */
+static int horizon_sock_poll_unlocked(void)
+{
+    static int value = -1;
+
+    if (value < 0)
+    {
+        const char *env = getenv( "WINE_NX_SOCK_POLL_UNLOCKED" );
+
+        value = !env || strcmp( env, "0" );
+    }
+    return value;
+}
+
+struct nx_sock_poll_stats wine_nx_sock_poll_stats;
+
+/* The operations waiting on sockets, the next of each socket in each
+ * direction, as horizon_sock_poll_asyncs_locked would poll them. Pipes are
+ * left out: theirs is no request to another process. */
+static unsigned int horizon_sock_async_probes_locked( struct horizon_async_probe *probes, unsigned int max )
+{
+    struct horizon_server_object *sock, *target;
+    struct horizon_async *async, *next;
+    unsigned int count = 0, i;
+    int direction;
+
+    for (async = horizon_asyncs.head; async && count + 2 <= max; async = async->next)
+    {
+        if (async->state != HORIZON_ASYNC_QUEUED) continue;
+        for (i = 0; i < count; i++) if (probes[i].sock == async->sock) break;
+        if (i < count) continue;
+        if (horizon_server_find_io_object_locked( async->sock, &sock ) || sock->type != HORIZON_SERVER_OBJECT_SOCK ||
+            sock->file_fd == -1)
+            continue;
+        for (direction = HORIZON_ASYNC_READ; direction <= HORIZON_ASYNC_WRITE; direction++)
+        {
+            struct horizon_async_probe *probe = &probes[count];
+
+            if (!(next = horizon_async_next_queued( &horizon_asyncs, async->sock, direction ))) continue;
+            probe->sock = async->sock;
+            probe->id = next->id;
+            probe->direction = direction;
+            probe->fd = sock->file_fd;
+            if (next->kind == HORIZON_ASYNC_ACCEPT_INTO && next->accepted &&
+                !horizon_server_find_sock_locked( next->accept_into, &target ))
+                probe->fd = target->file_fd;
+            if (probe->fd == -1) continue;
+            probe->events = direction == HORIZON_ASYNC_READ ? POLLIN : POLLOUT;
+            probe->ready = 0;
+            count++;
+        }
+    }
+    return count;
+}
+
+/* One socket with a WSAEventSelect mask: what the poller asks the bsd service
+ * about it, and the answers. */
+struct horizon_sock_event_probe
+{
+    unsigned int handle;
+    struct horizon_server_object *object;
+    int fd, mask, probe_connect;
+    int connected, polled, revents, so_error;
+};
+
+static int horizon_sock_event_wanted( const struct horizon_server_object *o )
+{
+    return o->type == HORIZON_SERVER_OBJECT_SOCK && o->file_fd != -1 && o->sock_event_mask;
+}
+
+static int horizon_sock_event_probe_connect( const struct horizon_server_object *o )
+{
+    return (o->sock_event_mask & HORIZON_AFD_POLL_CONNECT) &&
+           !(o->sock_pending_events & (HORIZON_AFD_POLL_CONNECT | HORIZON_AFD_POLL_CONNECT_ERR));
+}
+
+static void horizon_sock_event_probe_init( struct horizon_sock_event_probe *probe, unsigned int handle,
+                                           struct horizon_server_object *o )
+{
+    probe->handle = handle;
+    probe->object = o;
+    probe->fd = o->file_fd;
+    probe->mask = o->sock_event_mask;
+    probe->probe_connect = horizon_sock_event_probe_connect( o );
+}
+
+/* The bsd service's answers, with or without the server's lock. */
+static void horizon_sock_event_query( struct horizon_sock_event_probe *probe )
+{
+    struct pollfd pfd;
+
+    probe->connected = probe->polled = probe->revents = probe->so_error = 0;
+    /* Horizon's poll() does not report POLLOUT when a nonblocking
+     * connect completes, so probe completion directly: getpeername
+     * succeeds once the socket is connected, ENOTCONN before. */
+    if (probe->probe_connect)
+    {
+        struct sockaddr_in peer;
+        socklen_t peer_len = sizeof(peer);
+
+        probe->connected = !getpeername( probe->fd, (struct sockaddr *)&peer, &peer_len );
+    }
+    pfd.fd = probe->fd;
+    pfd.events = 0;
+    pfd.revents = 0;
+    if (probe->mask & (HORIZON_AFD_POLL_READ | HORIZON_AFD_POLL_ACCEPT)) pfd.events |= POLLIN;
+    if (probe->mask & (HORIZON_AFD_POLL_WRITE | HORIZON_AFD_POLL_CONNECT)) pfd.events |= POLLOUT;
+    if (probe->mask & HORIZON_AFD_POLL_OOB) pfd.events |= POLLPRI;
+    if (poll( &pfd, 1, 0 ) <= 0) return;
+    probe->polled = 1;
+    probe->revents = pfd.revents;
+    if (pfd.revents & (POLLHUP | POLLERR))
+    {
+        int err = 0;
+        socklen_t err_len = sizeof(err);
+
+        getsockopt( probe->fd, SOL_SOCKET, SO_ERROR, &err, &err_len );
+        probe->so_error = err;
+    }
+}
+
+/* The answers into the socket's events, and its event set for new ones. */
+static void horizon_sock_event_apply_locked( struct horizon_server_object *o,
+                                             const struct horizon_sock_event_probe *probe )
+{
+    int bits = 0, new_bits;
+
+    if (probe->connected && horizon_sock_event_probe_connect( o ))
+    {
+        bits |= o->sock_event_mask & (HORIZON_AFD_POLL_CONNECT | HORIZON_AFD_POLL_WRITE);
+        o->sock_err_ticks = 0;
+        horizon_trace( "[server] poller fd=%d connect completed (getpeername)\n", o->file_fd );
+    }
+    if (!probe->polled)
+    {
+        int new_connect = bits & ~o->sock_pending_events;
+        if (new_connect)
+        {
+            o->sock_pending_events |= new_connect;
+            if (o->sock_event_handle)
+                horizon_server_signal_object_locked( o->sock_event_handle );
+        }
+        return;
+    }
+
+    if (probe->revents & POLLIN)
+        bits |= o->sock_event_mask & (HORIZON_AFD_POLL_READ | HORIZON_AFD_POLL_ACCEPT);
+    if (probe->revents & POLLOUT)
+        bits |= o->sock_event_mask & (HORIZON_AFD_POLL_WRITE | HORIZON_AFD_POLL_CONNECT);
+    if (probe->revents & POLLPRI)
+        bits |= o->sock_event_mask & HORIZON_AFD_POLL_OOB;
+    if (probe->revents & POLLOUT) o->sock_err_ticks = 0;
+    if (probe->revents & (POLLHUP | POLLERR))
+    {
+        int err = probe->so_error;
+
+        if (err)
+        {
+            /* Horizon's bsd service can report POLLHUP plus a stale
+             * SO_ERROR while a nonblocking connect is still in
+             * flight; require the error to persist a few ticks before
+             * declaring the connect dead so real completions win. */
+            o->sock_err_ticks++;
+            horizon_trace( "[server] poller fd=%d revents=%#x so_error=%d ticks=%d\n",
+                           o->file_fd, probe->revents, err, o->sock_err_ticks );
+            if (o->sock_err_ticks >= 3)
+            {
+                o->sock_connect_status = (int)horizon_sock_errno_status( err );
+                bits |= o->sock_event_mask & (HORIZON_AFD_POLL_CONNECT_ERR | HORIZON_AFD_POLL_RESET);
+            }
+        }
+        else if ((probe->revents & POLLHUP) && !(probe->revents & (POLLIN | POLLOUT)) &&
+                 (o->sock_event_mask & HORIZON_AFD_POLL_CONNECT))
+        {
+            /* Horizon's bsd service reports POLLHUP for sockets that
+             * are merely not connected yet; with no error and no data
+             * this is just an in-flight connect, not a hangup. */
+            o->sock_err_ticks = 0;
+        }
+        else if (probe->revents & POLLHUP)
+            bits |= o->sock_event_mask & (HORIZON_AFD_POLL_HUP | HORIZON_AFD_POLL_CLOSE);
+    }
+
+    new_bits = bits & ~o->sock_pending_events;
+    if (new_bits)
+    {
+        o->sock_pending_events |= new_bits;
+        horizon_trace( "[server] poller fd=%d revents=%#x -> events=%#x (pending=%#x)\n",
+                       o->file_fd, probe->revents, new_bits, o->sock_pending_events );
+        if (o->sock_event_handle)
+            horizon_server_signal_object_locked( o->sock_event_handle );
+    }
+}
+
+/* The sockets with an event mask, to be asked about outside the lock; one
+ * the list cannot grow for is asked here, under it, as before. */
+static struct horizon_sock_event_probe *horizon_sock_event_probes;
+static unsigned int horizon_sock_event_probe_capacity;
+
+static unsigned int horizon_sock_event_probes_locked( int unlocked )
+{
+    struct horizon_server_handle_entry *entry;
+    unsigned int count = 0;
+
+    for (entry = horizon_server_handles; entry; entry = entry->next)
+    {
+        struct horizon_server_object *o = entry->object;
+
+        if (!horizon_sock_event_wanted( o )) continue;
+        if (unlocked && count == horizon_sock_event_probe_capacity)
+        {
+            unsigned int capacity = count ? count * 2 : 16;
+            struct horizon_sock_event_probe *grown = realloc( horizon_sock_event_probes, capacity * sizeof(*grown) );
+
+            if (grown)
+            {
+                horizon_sock_event_probes = grown;
+                horizon_sock_event_probe_capacity = capacity;
+            }
+        }
+        if (unlocked && count < horizon_sock_event_probe_capacity)
+            horizon_sock_event_probe_init( &horizon_sock_event_probes[count++], entry->handle, o );
+        else
+        {
+            struct horizon_sock_event_probe probe;
+
+            horizon_sock_event_probe_init( &probe, entry->handle, o );
+            horizon_sock_event_query( &probe );
+            horizon_sock_event_apply_locked( o, &probe );
+        }
+    }
+    return count;
+}
+
+/* Whether the socket a probe asked about is still as it was asked about:
+ * the same object under the handle, its descriptor and its mask. */
+static struct horizon_server_object *horizon_sock_event_probe_current_locked(
+    const struct horizon_sock_event_probe *probe )
+{
+    struct horizon_server_object *o;
+
+    if (horizon_server_find_io_object_locked( probe->handle, &o ) || o != probe->object ||
+        !horizon_sock_event_wanted( o ) || o->file_fd != probe->fd || o->sock_event_mask != probe->mask)
+        return NULL;
+    return o;
+}
+
+/* One look of the poller: the operations waiting on sockets, and with scan
+ * the WSAEventSelect sockets. Returns whether any operation still waits. */
+static int horizon_sock_poll_round( int scan, int unlocked )
+{
+    static struct horizon_async_probe probes[128];
+    unsigned int probe_count = 0, event_count = 0, i;
+    int changed = 0, busy;
+
+    pthread_mutex_lock( &horizon_server_objects_mutex );
+    /* poll, getpeername and getsockopt are requests to the bsd service,
+     * another process: under the lock, with the cores busy, one look held it
+     * 54-71 ms in DmC, and the audio pump's NtSetEvent and every other server
+     * request waited. So the questions are taken
+     * under the lock, asked without it, and the answers applied under it
+     * again, to sockets and operations still as they were asked about; one
+     * that changed meanwhile waits for the next look. */
+    if (unlocked)
+    {
+        if (horizon_asyncs.head) probe_count = horizon_sock_async_probes_locked( probes, ARRAY_SIZE(probes) );
+        if (scan) event_count = horizon_sock_event_probes_locked( 1 );
+    }
+    if (probe_count || event_count)
+    {
+        unsigned long long start, took;
+
+        pthread_mutex_unlock( &horizon_server_objects_mutex );
+        start = armGetSystemTick();
+        for (i = 0; i < probe_count; i++)
+        {
+            struct pollfd pfd = { probes[i].fd, probes[i].events, 0 };
+
+            probes[i].ready = horizon_poll_one( &pfd, 0 ) > 0 &&
+                              (pfd.revents & (pfd.events | POLLHUP | POLLERR));
+        }
+        for (i = 0; i < event_count; i++) horizon_sock_event_query( &horizon_sock_event_probes[i] );
+        if (probe_count || event_count)
+        {
+            took = armGetSystemTick() - start;
+            nx_sync_lock_add( &wine_nx_sock_poll_stats.rounds, 1 );
+            nx_sync_lock_add( &wine_nx_sock_poll_stats.ticks, took );
+            nx_sync_lock_peak( &wine_nx_sock_poll_stats.max, took );
+        }
+        pthread_mutex_lock( &horizon_server_objects_mutex );
+        for (i = 0; i < event_count; i++)
+        {
+            struct horizon_server_object *o =
+                horizon_sock_event_probe_current_locked( &horizon_sock_event_probes[i] );
+
+            if (o) horizon_sock_event_apply_locked( o, &horizon_sock_event_probes[i] );
+        }
+    }
+    horizon_asyncs.probes = probes;
+    horizon_asyncs.probe_count = probe_count;
+    if (horizon_asyncs.head) changed = horizon_sock_poll_all_asyncs_locked();
+    horizon_asyncs.probes = NULL;
+    horizon_asyncs.probe_count = 0;
+    if (scan && !unlocked) horizon_sock_event_probes_locked( 0 );
+    busy = horizon_async_any_queued( &horizon_asyncs );
+    /* Waiting threads look for what is ready for them, or has waited too
+     * long for its own thread. */
+    if (changed || horizon_async_any_stale( &horizon_asyncs, horizon_async_now(), HORIZON_ASYNC_STALE ))
+        horizon_sync_notify_async_locked();
+    pthread_mutex_unlock( &horizon_server_objects_mutex );
+    return busy;
+}
+
 static void *horizon_sock_poller_thread( void *param )
 {
     int busy = 1, since_scan = 0;
@@ -14874,117 +15191,16 @@ static void *horizon_sock_poller_thread( void *param )
 
             if (&wine_nx_quit_requested && wine_nx_quit_requested && &wine_nx_quit_point) wine_nx_quit_point();
         }
-        struct horizon_server_handle_entry *entry;
-        int changed = 0, tick = busy ? 5000 : 50000;
+        int tick = busy ? 5000 : 50000, scan;
 
         /* Overlapped operations waiting on a socket are looked at every 5 ms,
          * which is what a round trip to the program's own server costs;
          * WSAEventSelect sockets every 50 ms, as before. */
         usleep( tick );
         since_scan += tick;
-        pthread_mutex_lock( &horizon_server_objects_mutex );
-        if (horizon_asyncs.head) changed = horizon_sock_poll_all_asyncs_locked();
-        for (entry = since_scan >= 50000 ? horizon_server_handles : NULL; entry; entry = entry->next)
-        {
-            struct horizon_server_object *o = entry->object;
-            struct pollfd pfd;
-            int bits = 0, new_bits;
-
-            if (o->type != HORIZON_SERVER_OBJECT_SOCK || o->file_fd == -1 || !o->sock_event_mask)
-                continue;
-
-            /* Horizon's poll() does not report POLLOUT when a nonblocking
-             * connect completes, so probe completion directly: getpeername
-             * succeeds once the socket is connected, ENOTCONN before. */
-            if ((o->sock_event_mask & HORIZON_AFD_POLL_CONNECT) &&
-                !(o->sock_pending_events & (HORIZON_AFD_POLL_CONNECT | HORIZON_AFD_POLL_CONNECT_ERR)))
-            {
-                struct sockaddr_in peer;
-                socklen_t peer_len = sizeof(peer);
-
-                if (!getpeername( o->file_fd, (struct sockaddr *)&peer, &peer_len ))
-                {
-                    bits |= o->sock_event_mask & (HORIZON_AFD_POLL_CONNECT | HORIZON_AFD_POLL_WRITE);
-                    o->sock_err_ticks = 0;
-                    horizon_trace( "[server] poller fd=%d connect completed (getpeername)\n", o->file_fd );
-                }
-            }
-
-            pfd.fd = o->file_fd;
-            pfd.events = 0;
-            pfd.revents = 0;
-            if (o->sock_event_mask & (HORIZON_AFD_POLL_READ | HORIZON_AFD_POLL_ACCEPT)) pfd.events |= POLLIN;
-            if (o->sock_event_mask & (HORIZON_AFD_POLL_WRITE | HORIZON_AFD_POLL_CONNECT)) pfd.events |= POLLOUT;
-            if (o->sock_event_mask & HORIZON_AFD_POLL_OOB) pfd.events |= POLLPRI;
-            if (poll( &pfd, 1, 0 ) <= 0)
-            {
-                int new_connect = bits & ~o->sock_pending_events;
-                if (new_connect)
-                {
-                    o->sock_pending_events |= new_connect;
-                    if (o->sock_event_handle)
-                        horizon_server_signal_object_locked( o->sock_event_handle );
-                }
-                continue;
-            }
-
-            if (pfd.revents & POLLIN)
-                bits |= o->sock_event_mask & (HORIZON_AFD_POLL_READ | HORIZON_AFD_POLL_ACCEPT);
-            if (pfd.revents & POLLOUT)
-                bits |= o->sock_event_mask & (HORIZON_AFD_POLL_WRITE | HORIZON_AFD_POLL_CONNECT);
-            if (pfd.revents & POLLPRI)
-                bits |= o->sock_event_mask & HORIZON_AFD_POLL_OOB;
-            if (pfd.revents & POLLOUT) o->sock_err_ticks = 0;
-            if (pfd.revents & (POLLHUP | POLLERR))
-            {
-                int err = 0;
-                socklen_t err_len = sizeof(err);
-
-                getsockopt( o->file_fd, SOL_SOCKET, SO_ERROR, &err, &err_len );
-                if (err)
-                {
-                    /* Horizon's bsd service can report POLLHUP plus a stale
-                     * SO_ERROR while a nonblocking connect is still in
-                     * flight; require the error to persist a few ticks before
-                     * declaring the connect dead so real completions win. */
-                    o->sock_err_ticks++;
-                    horizon_trace( "[server] poller fd=%d revents=%#x so_error=%d ticks=%d\n",
-                                   o->file_fd, pfd.revents, err, o->sock_err_ticks );
-                    if (o->sock_err_ticks >= 3)
-                    {
-                        o->sock_connect_status = (int)horizon_sock_errno_status( err );
-                        bits |= o->sock_event_mask & (HORIZON_AFD_POLL_CONNECT_ERR | HORIZON_AFD_POLL_RESET);
-                    }
-                }
-                else if ((pfd.revents & POLLHUP) && !(pfd.revents & (POLLIN | POLLOUT)) &&
-                         (o->sock_event_mask & HORIZON_AFD_POLL_CONNECT))
-                {
-                    /* Horizon's bsd service reports POLLHUP for sockets that
-                     * are merely not connected yet; with no error and no data
-                     * this is just an in-flight connect, not a hangup. */
-                    o->sock_err_ticks = 0;
-                }
-                else if (pfd.revents & POLLHUP)
-                    bits |= o->sock_event_mask & (HORIZON_AFD_POLL_HUP | HORIZON_AFD_POLL_CLOSE);
-            }
-
-            new_bits = bits & ~o->sock_pending_events;
-            if (new_bits)
-            {
-                o->sock_pending_events |= new_bits;
-                horizon_trace( "[server] poller fd=%d revents=%#x -> events=%#x (pending=%#x)\n",
-                               o->file_fd, pfd.revents, new_bits, o->sock_pending_events );
-                if (o->sock_event_handle)
-                    horizon_server_signal_object_locked( o->sock_event_handle );
-            }
-        }
-        if (since_scan >= 50000) since_scan = 0;
-        busy = horizon_async_any_queued( &horizon_asyncs );
-        /* Waiting threads look for what is ready for them, or has waited too
-         * long for its own thread. */
-        if (changed || horizon_async_any_stale( &horizon_asyncs, horizon_async_now(), HORIZON_ASYNC_STALE ))
-            horizon_sync_notify_async_locked();
-        pthread_mutex_unlock( &horizon_server_objects_mutex );
+        scan = since_scan >= 50000;
+        if (scan) since_scan = 0;
+        busy = horizon_sock_poll_round( scan, horizon_sock_poll_unlocked() );
     }
     return NULL;
 }

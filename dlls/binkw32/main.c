@@ -39,6 +39,7 @@
 #include "winbase.h"
 #include "winnls.h"
 #include "winuser.h"
+#include "winternl.h"
 #include "wine/unixlib.h"
 #include "unixlib.h"
 #include "bink_exports.h"
@@ -138,7 +139,7 @@ static struct bink_hybrid bink_hybrid;
 static void bink_note( const char *format, ... )
 {
     struct bink_note_params params;
-    char text[200];
+    char text[600];
     va_list args;
 
     if (!bink_hybrid.native) return;
@@ -183,16 +184,53 @@ static int bink_call( unsigned int code, void *params )
     return WINE_UNIX_CALL( code, params ) ? -1 : 0;
 }
 
-/* The file's Unix name for the runtime's reader, NULL if there is none. */
-static char *bink_unix_name( const char *name )
+/* Why wine_get_unix_file_name gave no name, for [BINK] fallback: whether the
+ * file opens, and what ntdll answers the question for its unix name, the call
+ * that failed on Horizon before (dlls/ntdll/unix/file.c,
+ * horizon_unix_name_info). */
+static void bink_unix_name_why( const WCHAR *path, char *why, size_t size )
+{
+    NTSTATUS (WINAPI *query)( HANDLE, IO_STATUS_BLOCK *, void *, ULONG, FILE_INFORMATION_CLASS );
+    HANDLE file = CreateFileW( path, GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, NULL,
+                               OPEN_EXISTING, 0, NULL );
+    char info[sizeof(WINE_FILE_UNIX_NAME_INFORMATION) + MAX_PATH * 3];
+    IO_STATUS_BLOCK io;
+    NTSTATUS status;
+
+    if (file == INVALID_HANDLE_VALUE)
+    {
+        snprintf( why, size, " open_error=%lu", GetLastError() );
+        return;
+    }
+    query = (void *)GetProcAddress( GetModuleHandleA( "ntdll.dll" ), "NtQueryInformationFile" );
+    status = query ? query( file, &io, info, sizeof(info), WineFileUnixNameInformation ) : STATUS_PROCEDURE_NOT_FOUND;
+    CloseHandle( file );
+    snprintf( why, size, " unix_name_status=%#lx", (unsigned long)status );
+}
+
+/* The file's Unix name for the runtime's reader, NULL if there is none; then
+ * why, a few words for the log. */
+static char *bink_unix_name( const char *name, char *why, size_t size )
 {
     WCHAR wide[MAX_PATH];
-    char full[MAX_PATH];
+    char full[MAX_PATH], *unix_name;
     DWORD len = GetFullPathNameA( name, sizeof(full), full, NULL );
+    int used;
 
-    if (!len || len >= sizeof(full)) return NULL;
-    if (!MultiByteToWideChar( CP_ACP, 0, full, -1, wide, ARRAY_SIZE(wide) )) return NULL;
-    return wine_get_unix_file_name( wide );
+    if (!len || len >= sizeof(full))
+    {
+        snprintf( why, size, " full_path_error=%lu", len ? (unsigned long)ERROR_FILENAME_EXCED_RANGE : GetLastError() );
+        return NULL;
+    }
+    if (!MultiByteToWideChar( CP_ACP, 0, full, -1, wide, ARRAY_SIZE(wide) ))
+    {
+        snprintf( why, size, " full=%s widen_error=%lu", full, GetLastError() );
+        return NULL;
+    }
+    if ((unix_name = wine_get_unix_file_name( wide ))) return unix_name;
+    used = snprintf( why, size, " full=%s", full );
+    if (used > 0 && (size_t)used < size) bink_unix_name_why( wide, why + used, size - used );
+    return NULL;
 }
 
 static void bink_free_name( char *name )

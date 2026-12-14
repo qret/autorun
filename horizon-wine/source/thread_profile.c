@@ -63,6 +63,7 @@ extern unsigned long long wine_nx_server_ticks[] __attribute__((weak));
 extern const char *wine_nx_server_names[] __attribute__((weak));
 /* dlls/ntdll/unix/horizon.c: the server's object lock and NtGetCurrentProcessorNumber. */
 extern struct nx_sync_lock_stats wine_nx_sync_lock_stats __attribute__((weak));
+extern struct nx_sock_poll_stats wine_nx_sock_poll_stats __attribute__((weak));
 extern unsigned long long wine_nx_processor_number_calls __attribute__((weak));
 /* ... how its waits slept and were woken, and whether targeted wakes are on. */
 extern struct nx_sync_wake_stats wine_nx_sync_wake_stats __attribute__((weak));
@@ -2337,9 +2338,25 @@ static void sync_report( u64 interval )
     /* Where the longest hold took the lock and let it go (horizon.c's
      * function:line): who held up the others. */
     if (lock.held_max && lock.held_max_taken.func)
-        appendf( line, len, " held_max_at=%s:%u held_max_end=%s:%u", lock.held_max_taken.func,
-                 lock.held_max_taken.line, lock.held_max_ended.func ? lock.held_max_ended.func : "-",
-                 lock.held_max_ended.line );
+        len = appendf( line, len, " held_max_at=%s:%u held_max_end=%s:%u", lock.held_max_taken.func,
+                       lock.held_max_taken.line, lock.held_max_ended.func ? lock.held_max_ended.func : "-",
+                       lock.held_max_ended.line );
+    /* The socket poller's bsd requests made outside the lock: the
+     * time that before was a hold (horizon_sock_poller_thread). */
+    if (&wine_nx_sock_poll_stats)
+    {
+        static unsigned long long last_rounds, last_ticks;
+        unsigned long long rounds = __atomic_load_n( &wine_nx_sock_poll_stats.rounds, __ATOMIC_RELAXED );
+        unsigned long long ticks = __atomic_load_n( &wine_nx_sock_poll_stats.ticks, __ATOMIC_RELAXED );
+        unsigned long long max = __atomic_exchange_n( &wine_nx_sock_poll_stats.max, 0, __ATOMIC_RELAXED );
+
+        if (rounds != last_rounds)
+            appendf( line, len, " sock_poll=%llu sock_poll_ms=%llu sock_poll_max_us=%llu", rounds - last_rounds,
+                     (unsigned long long)armTicksToNs( ticks - last_ticks ) / 1000000,
+                     (unsigned long long)armTicksToNs( max ) / 1000 );
+        last_rounds = rounds;
+        last_ticks = ticks;
+    }
     wine_nx_runtime_trace( line );
     wake_report( interval );
 }

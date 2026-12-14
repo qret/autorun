@@ -46,6 +46,7 @@ struct nx_audio_stream
     unsigned int scratch_bytes, ring_channels;
     UINT64 told_ns;  /* when a played buffer was signalled and not yet answered, for [AUDIO] */
     BOOL running, failed, direct_stereo;
+    BOOL signal_wanted;  /* the pump asked the signal thread to set this stream's event */
 };
 /* [AUDIO]: whether a gap in playback was the pump's fault (frames waited in the
  * ring while audout ran dry) or the client's (nothing to play), and how close
@@ -55,6 +56,11 @@ static struct nx_audio_stats
     unsigned int streams, writes, events, released, pump_late, app_late, answers, late_ticks;
     UINT64 written, answer_ns, answer_max_ns, margin_frames, margins, tick_late_max_ns;
     unsigned int margin_min_frames;
+    /* Setting the clients' events: calls, asks folded into one not yet sent,
+     * the longest batch of NtSetEvent calls and the longest wait from the
+     * pump's ask to the event set (signal thread only). */
+    unsigned int signals, signals_merged;
+    UINT64 signal_max_ns, signal_wait_max_ns;
 } audio_stats, audio_reported;
 static BOOL output_dry, release_unsignalled;
 static UINT64 nx_now_ns(void) { return armTicksToNs(armGetSystemTick()); }
@@ -66,6 +72,28 @@ static unsigned int output_frames[NX_BUFFERS];
 static HANDLE audio_thread;
 static BOOL audio_quit, audio_closing, output_running;
 static BOOL initialized;
+/* The signal thread. NtSetEvent is a request to the program's server and waits
+ * for the server's object lock (dlls/ntdll/unix/horizon.c), which another
+ * thread can hold for tens of milliseconds: DmC's socket poller held it 54 and
+ * 71 ms, and the pump, setting the events under audio_lock, missed its next
+ * look, audout ran dry with frames waiting in the ring, and the clients
+ * waiting for audio_lock stood too. So
+ * the pump only marks the streams whose event is due and wakes this thread,
+ * which sets them outside audio_lock. An event is a state, not a count: an ask
+ * that comes while the last one is not yet sent is folded into it, as the set
+ * it would make is the same. A stream is never signalled after nx_stop or
+ * nx_release_stream returns: they wait for a batch being sent, as the client
+ * may close its event right after. WINE_NX_AUDIO_SIGNAL_THREAD=0 (the game's
+ * audio-signal-thread=0, runtime.c) sets the events from the pump, as before. */
+#define NX_SIGNAL_BATCH 16
+static pthread_cond_t signal_cond = PTHREAD_COND_INITIALIZER, signal_done_cond = PTHREAD_COND_INITIALIZER;
+static HANDLE signal_thread;
+static BOOL signal_pending, signal_busy, signal_quit;
+static UINT64 signal_asked_ns;
+/* Batches begun and ended, for nx_signal_wait_locked. */
+static unsigned int signal_batches_begun, signal_batches_ended;
+/* For [AUDIO]: "thread", "pump" (switched off) or "pump-no-thread". */
+static const char *signal_mode = "pump";
 static struct nx_audio_stream *nx_stream(stream_handle handle) { return (void *)(UINT_PTR)handle; }
 
 extern void wine_nx_runtime_trace(const char *message) __attribute__((weak));
@@ -446,6 +474,124 @@ static void nx_pump(void)
     nx_fill(TRUE);
 }
 
+static BOOL nx_signal_thread_wanted(void)
+{
+    const char *value = getenv("WINE_NX_AUDIO_SIGNAL_THREAD");
+    return !value || strcmp(value, "0");
+}
+
+static void nx_note_signal(UINT64 took_ns)
+{
+    audio_stats.signals++;
+    if (took_ns > audio_stats.signal_max_ns) audio_stats.signal_max_ns = took_ns;
+}
+
+/* A stream's event is due, audio_lock held: asked of the signal thread, or set
+ * here when there is none (switched off, or it could not be made). */
+static void nx_signal(struct nx_audio_stream *s, UINT64 now_ns)
+{
+    UINT64 start;
+    if (signal_thread && !signal_quit)
+    {
+        if (s->signal_wanted) audio_stats.signals_merged++;
+        s->signal_wanted = TRUE;
+        if (!signal_pending)
+        {
+            signal_pending = TRUE;
+            signal_asked_ns = now_ns;
+        }
+        return;
+    }
+    start = nx_now_ns();
+    NtSetEvent(s->event, NULL);
+    nx_note_signal(nx_now_ns() - start);
+}
+
+/* One batch of the signal thread, audio_lock held and dropped while the events
+ * are set: every stream asked for, as the pump asks again for the ones it set
+ * while a slow batch goes, and a batch of a fixed size would take the same
+ * first streams of the list each time. Streams stopped since the ask are left
+ * out. Only without memory for the list does the rest wait for the next. */
+static HANDLE *signal_events;
+static unsigned int signal_capacity;
+
+static void nx_signal_batch_locked(void)
+{
+    HANDLE fallback[NX_SIGNAL_BATCH], *events = fallback;
+    UINT64 asked = signal_asked_ns, done, took_max = 0;
+    struct nx_audio_stream *s;
+    unsigned int count = 0, wanted = 0, capacity = NX_SIGNAL_BATCH, i;
+
+    for (s = active; s; s = s->next) if (s->signal_wanted) wanted++;
+    if (wanted > NX_SIGNAL_BATCH && wanted > signal_capacity)
+    {
+        HANDLE *grown = realloc(signal_events, wanted * sizeof(*grown));
+        if (grown)
+        {
+            signal_events = grown;
+            signal_capacity = wanted;
+        }
+    }
+    if (signal_capacity > NX_SIGNAL_BATCH)
+    {
+        events = signal_events;
+        capacity = signal_capacity;
+    }
+    signal_pending = FALSE;
+    for (s = active; s; s = s->next) if (s->signal_wanted)
+    {
+        if (count == capacity) { signal_pending = TRUE; break; }
+        s->signal_wanted = FALSE;
+        if (s->running && s->event) events[count++] = s->event;
+    }
+    if (!count) return;
+    signal_busy = TRUE;
+    signal_batches_begun++;
+    pthread_mutex_unlock(&audio_lock);
+    for (i = 0; i < count; i++)
+    {
+        UINT64 start = nx_now_ns(), took;
+        NtSetEvent(events[i], NULL);
+        took = nx_now_ns() - start;
+        if (took > took_max) took_max = took;
+    }
+    done = nx_now_ns();
+    pthread_mutex_lock(&audio_lock);
+    signal_busy = FALSE;
+    signal_batches_ended = signal_batches_begun;
+    audio_stats.signals += count;
+    if (took_max > audio_stats.signal_max_ns) audio_stats.signal_max_ns = took_max;
+    if (done > asked && done - asked > audio_stats.signal_wait_max_ns) audio_stats.signal_wait_max_ns = done - asked;
+    pthread_cond_broadcast(&signal_done_cond);
+}
+
+/* No event of a stream is set after this returns, audio_lock held and the
+ * stream already out of the list or stopped: only the batch being sent can
+ * hold its event. That one, not the next: the signal thread may begin another
+ * before this thread gets the lock back, and waiting for it to be idle could
+ * wait for good. */
+static void nx_signal_wait_locked(void)
+{
+    unsigned int batch = signal_batches_begun;
+    if (!signal_busy) return;
+    while ((int)(signal_batches_ended - batch) < 0) pthread_cond_wait(&signal_done_cond, &audio_lock);
+}
+
+static void nx_signal_loop(void *args)
+{
+    (void)args;
+    /* The pump's priority: an event set late is a client woken late. */
+    svcSetThreadPriority(CUR_THREAD_HANDLE, 0x38);
+    pthread_mutex_lock(&audio_lock);
+    for (;;)
+    {
+        while (!signal_pending && !signal_quit) pthread_cond_wait(&signal_cond, &audio_lock);
+        if (signal_quit) break;
+        nx_signal_batch_locked();
+    }
+    pthread_mutex_unlock(&audio_lock);
+}
+
 /* One look of the pump at now_ns, audio_lock held; returns when to look next.
  * Every round signals the clients as before; a played buffer seen between
  * rounds signals them at once, so the time to answer starts when it is played. */
@@ -467,10 +613,11 @@ static UINT64 nx_timer_step(UINT64 now_ns)
             for (s = active; s; s = s->next) if (s->running && s->event)
             {
                 if (release_unsignalled && !s->told_ns) s->told_ns = now_ns;
-                NtSetEvent(s->event, NULL);
+                nx_signal(s, now_ns);
                 audio_stats.events++;
             }
             release_unsignalled = FALSE;
+            if (signal_pending) pthread_cond_signal(&signal_cond);
         }
     }
     return now_ns + NX_TICK_NS < next_round ? now_ns + NX_TICK_NS : next_round;
@@ -511,14 +658,17 @@ void wine_nx_audio_report(char *buffer, size_t size)
 {
     struct nx_audio_stats now, last;
     unsigned int gaps, margins;
+    const char *mode;
     pthread_mutex_lock(&audio_lock);
     now = audio_stats;
     last = audio_reported;
     audio_reported = audio_stats;
     audio_stats.answer_max_ns = audio_stats.tick_late_max_ns = 0;
+    audio_stats.signal_max_ns = audio_stats.signal_wait_max_ns = 0;
     audio_stats.margin_min_frames = 0;
     audio_stats.margins = audio_stats.margin_frames = 0;
     audio_reported.margins = audio_reported.margin_frames = 0;
+    mode = signal_mode;
     pthread_mutex_unlock(&audio_lock);
     if (size) buffer[0] = 0;
     gaps = (now.pump_late - last.pump_late) + (now.app_late - last.app_late);
@@ -526,7 +676,8 @@ void wine_nx_audio_report(char *buffer, size_t size)
     margins = (unsigned int)now.margins;
     snprintf(buffer, size, "[AUDIO] 10s: streams=%u writes=%u frames=%llu events=%u released=%u gaps=%u "
              "pump_late=%u app_late=%u margin_min_ms=%.1f margin_avg_ms=%.1f answers=%u answer_avg_us=%llu "
-             "answer_max_us=%llu tick_late_max_us=%llu late_ticks=%u",
+             "answer_max_us=%llu tick_late_max_us=%llu late_ticks=%u "
+             "signal=%s signals=%u merged=%u signal_max_us=%llu signal_wait_max_us=%llu",
              now.streams, now.writes - last.writes, (unsigned long long)(now.written - last.written),
              now.events - last.events, now.released - last.released, gaps,
              now.pump_late - last.pump_late, now.app_late - last.app_late,
@@ -536,7 +687,9 @@ void wine_nx_audio_report(char *buffer, size_t size)
              now.answers > last.answers ?
                  (unsigned long long)((now.answer_ns - last.answer_ns) / (now.answers - last.answers) / 1000) : 0,
              (unsigned long long)(now.answer_max_ns / 1000), (unsigned long long)(now.tick_late_max_ns / 1000),
-             now.late_ticks - last.late_ticks);
+             now.late_ticks - last.late_ticks,
+             mode, now.signals - last.signals, now.signals_merged - last.signals_merged,
+             (unsigned long long)(now.signal_max_ns / 1000), (unsigned long long)(now.signal_wait_max_ns / 1000));
 }
 
 static NTSTATUS nx_release_stream(void *args)
@@ -544,18 +697,24 @@ static NTSTATUS nx_release_stream(void *args)
     struct release_stream_params *p = args;
     struct nx_audio_stream *s = nx_stream(p->stream);
     struct nx_audio_stream **cursor;
-    HANDLE thread = NULL;
+    HANDLE thread = NULL, signaller = NULL;
     unsigned int i;
     BOOL last;
     pthread_mutex_lock(&audio_lock);
     for (cursor = &active; *cursor && *cursor != s; cursor = &(*cursor)->next) {}
     if (*cursor == s) *cursor = s->next;
     s->running = FALSE;
+    s->signal_wanted = FALSE;
+    /* The client may close its event once this returns. */
+    nx_signal_wait_locked();
     last = !active;
     if (last)
     {
         audio_closing = audio_quit = TRUE;
         thread = audio_thread;
+        signal_quit = TRUE;
+        signaller = signal_thread;
+        pthread_cond_broadcast(&signal_cond);
     }
     else
     {
@@ -565,7 +724,10 @@ static NTSTATUS nx_release_stream(void *args)
     pthread_mutex_unlock(&audio_lock);
     if (!last) { p->result = S_OK; return STATUS_SUCCESS; }
     if (thread) { NtWaitForSingleObject(thread, FALSE, NULL); NtClose(thread); }
+    if (signaller) { NtWaitForSingleObject(signaller, FALSE, NULL); NtClose(signaller); }
     pthread_mutex_lock(&audio_lock);
+    signal_thread = NULL;
+    signal_quit = signal_pending = FALSE;
     nx_reopen_output();
     for (i = 0; i < NX_BUFFERS; i++) { free(output[i].buffer); memset(&output[i], 0, sizeof(output[i])); }
     nx_free(s);
@@ -579,6 +741,7 @@ static NTSTATUS nx_release_stream(void *args)
 static NTSTATUS nx_start(void *args)
 {
     static const WCHAR name[] = {'a','u','d','o','u','t',0};
+    static const WCHAR signal_name[] = {'a','u','d','o','u','t','-','s','i','g','n','a','l',0};
     struct start_params *p = args;
     struct nx_audio_stream *s = nx_stream(p->stream);
     pthread_mutex_lock(&audio_lock);
@@ -592,6 +755,17 @@ static NTSTATUS nx_start(void *args)
             p->result = AUDCLNT_E_DEVICE_INVALIDATED;
             pthread_mutex_unlock(&audio_lock);
             return STATUS_SUCCESS;
+        }
+        if (!signal_thread)
+        {
+            /* Without it the pump sets the events itself, as before. */
+            if (!nx_signal_thread_wanted()) signal_mode = "pump";
+            else if (create_unix_thread(&signal_thread, signal_name, nx_signal_loop, NULL))
+            {
+                signal_thread = NULL;
+                signal_mode = "pump-no-thread";
+            }
+            else signal_mode = "thread";
         }
         s->running = TRUE;
         nx_pump();
@@ -613,6 +787,8 @@ static NTSTATUS nx_stop(void *args)
     pthread_mutex_lock(&audio_lock);
     p->result = s->running ? S_OK : S_FALSE;
     s->running = FALSE;
+    s->signal_wanted = FALSE;
+    nx_signal_wait_locked();
     if (!nx_any_running() && output_running) nx_reopen_output();
     pthread_mutex_unlock(&audio_lock);
     return STATUS_SUCCESS;
