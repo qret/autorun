@@ -38,6 +38,7 @@
 #define WATCH_FLUSH_LATE_S   5u    /* log_flusher has not had log_mutex for longer: said once */
 #define WATCH_STUCK_S        10u   /* log_flusher silent, or log_mutex held, for longer: the report */
 #define WATCH_REPORT_AGAIN_S 60u   /* ... again while it lasts, at most this often */
+#define WATCH_PHASE_STUCK_S  5u    /* log_flusher in one step this long: the report before [STALL]'s */
 /* libnx's Mutex (and so newlib's pthread mutex, its `normal` word) holds the
  * handle of the thread that has it, with this bit set once another waits:
  * mutexLock in libnx.a, read from its code. 0 is free. */
@@ -166,6 +167,7 @@ struct watch_state
 {
     int late, stuck;
     unsigned long long reported_s;
+    unsigned int waited[WATCH_LOCKS];   /* each lock's holder at the last look, when others waited */
 };
 
 static inline unsigned int watch_step( struct watch_state *s, unsigned long long now_s, unsigned int flusher_s,
@@ -190,6 +192,30 @@ static inline unsigned int watch_step( struct watch_state *s, unsigned long long
     }
     else s->stuck = 0;
     return say;
+}
+
+/* Whether the report of where the threads stand goes into the file before
+ * the [STALL] report of the log, which waits for locks of its own (it names
+ * addresses and asks the server for its waiters). In a QueensDomain run
+ * had the watch go into that report at t=13 and write nothing more: its last
+ * record had mapping_mutex held by the main thread with others waiting and
+ * the flusher 4.7 s into its 10 s work, both short of WATCH_STUCK_S, so the
+ * report that reads lock words without taking them was never written
+ * At each look: a lock held, with others waiting,
+ * by the thread that held it so at the look before; or the flusher in one
+ * step for WATCH_PHASE_STUCK_S. `waited` is each lock's holder when others
+ * wait for it, 0 otherwise. */
+static inline int watch_standing( struct watch_state *s, const unsigned int waited[WATCH_LOCKS], int flusher,
+                                  unsigned int phase_s )
+{
+    int i, standing = flusher && phase_s >= WATCH_PHASE_STUCK_S;
+
+    for (i = 0; i < WATCH_LOCKS; i++)
+    {
+        if (waited[i] && waited[i] == s->waited[i]) standing = 1;
+        s->waited[i] = waited[i];
+    }
+    return standing;
 }
 
 /* A lock as a record says it: "free", or who has it and for how long --

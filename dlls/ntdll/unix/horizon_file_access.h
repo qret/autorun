@@ -103,6 +103,15 @@ static inline unsigned int horizon_security_set_access( unsigned int security_in
     return access;
 }
 
+/* The rights a handle needs to read the parts of a security descriptor
+ * security_info names, as wineserver's get_security_object asks for them:
+ * READ_CONTROL always, ACCESS_SYSTEM_SECURITY besides for the SACL. */
+static inline unsigned int horizon_security_get_access( unsigned int security_info )
+{
+    /* READ_CONTROL; SACL -> ACCESS_SYSTEM_SECURITY */
+    return 0x00020000u | (security_info & 0x8u ? 0x01000000u : 0);
+}
+
 /* Status for opening an existing directory without FILE_DIRECTORY_FILE, as
  * wineserver's open_fd decides: CreateFileW with backup semantics may open a
  * directory, FILE_NON_DIRECTORY_FILE refuses one, and a disposition that would

@@ -2081,6 +2081,38 @@ BOOL wine_nx_image_at( const void *addr, void **base, char *name, size_t size )
     server_leave_uninterrupted_section( &virtual_mutex, &sigset );
     return ret;
 }
+
+/* As wine_nx_image_at, for the reports of where threads stand
+ * (thread_profile.c, name_address): virtual_mutex only if it is free, -1
+ * when it is not, and the caller writes the bare address. The stall watch
+ * names the addresses of every thread, and the thread that holds
+ * virtual_mutex may be the very one that stopped: a QueensDomain run
+ * had the watch wait here for good inside its [STALL] report, and neither
+ * the log nor the watch file said another word. */
+int wine_nx_image_at_try( const void *addr, void **base, char *name, size_t size )
+{
+    sigset_t sigset;
+    struct file_view *view;
+    const char *export;
+    int ret = 0;
+
+    wine_pthread_sigmask( SIG_BLOCK, &server_block_set, &sigset );
+    if (process_exiting || pthread_mutex_trylock( &virtual_mutex ))
+    {
+        wine_pthread_sigmask( SIG_SETMASK, &sigset, NULL );
+        return -1;
+    }
+    if ((view = find_view( addr, 0 )) && (view->protect & SEC_IMAGE))
+    {
+        export = wine_nx_module_export_name( view->base );
+        *base = view->base;
+        snprintf( name, size, "%s", export ? export : "" );
+        ret = 1;
+    }
+    pthread_mutex_unlock( &virtual_mutex );
+    wine_pthread_sigmask( SIG_SETMASK, &sigset, NULL );
+    return ret;
+}
 #endif
 
 
