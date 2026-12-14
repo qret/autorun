@@ -2509,7 +2509,10 @@ static int program_d3d12_mark_path( const struct launcher *l, const struct progr
 
 /* Whether the runtime takes DXVK + VKD3D for this game set to DXVK: the mark
  * is there and neither d3d12-mark=0 nor no-d3d12-mark.txt turns it off, as
- * the runtime reads them (runtime_d3d12_mark_take). */
+ * the runtime reads them (runtime_d3d12_mark_take); nor do the game's own
+ * settings choose Direct3D (game_settings_d3d_api), which the runtime takes
+ * over the mark -- VKD3D fetched for such a game would go unused. Only the
+ * few games with a profile for their settings read a file for it. */
 static int program_d3d12_marked( const struct launcher *l, const struct program *p )
 {
     struct launcher_kv kv;
@@ -2519,6 +2522,7 @@ static int program_d3d12_marked( const struct launcher *l, const struct program 
 
     if (!program_d3d12_mark_path( l, p, mark, sizeof(mark) ) || !file_exists( mark ) ||
         !launcher_program_settings_path( l->options->runtime_dir, p->path, settings, sizeof(settings) )) return 0;
+    if (game_settings_d3d_api( l->options->runtime_dir, p->path, p->machine )) return 0;
     if (launcher_kv_load( &kv, settings ) && launcher_kv_get( &kv, D3D12_MARK_SETTING, value, sizeof(value) ) &&
         !d3d12_mark_setting( value )) return 0;
     snprintf( path, sizeof(path), "%s", p->path );

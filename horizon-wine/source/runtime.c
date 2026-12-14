@@ -1372,6 +1372,11 @@ static unsigned int runtime_low_memory_tries;
 static int runtime_d3d12_mark_on = 1;
 static const char *runtime_d3d12_mark_from = "default";
 static char runtime_d3d12_mark[1100];
+/* The game's own settings' Direct3D, 11 or 12 (game_settings_d3d_api), 0 when
+ * they choose none: a choice of theirs takes Direct3D over Wine's settings
+ * (runtime_create_process_params), so the mark neither takes such a game to
+ * DXVK + VKD3D nor is left by it. */
+static int runtime_d3d12_game_api;
 /* Set by wine_nx_native_crash when its [CRASH] line says memory had
  * probably run out; the mark is written elsewhere. */
 static int runtime_low_memory_crash;
@@ -3753,17 +3758,31 @@ static void runtime_d3d12_mark_prepare( const char *target, const char *settings
  * DXVK that pairs with VKD3D, as the settings reader makes it when DXVK +
  * VKD3D is chosen (launcher_settings_read). After the settings are read and
  * before the DXVK block, whose profile and memory mark then leave the
- * paired DXVK alone. */
+ * paired DXVK alone. A game whose own settings choose Direct3D 11 or 12
+ * (game_settings_d3d_api) keeps that: the launcher neither fetches VKD3D
+ * for it (program_d3d12_marked) nor says it will take it. */
+static NTSTATUS runtime_target_machine( const char *path, USHORT *machine );
+
 static void runtime_d3d12_mark_take( const char *target, const char *settings_path )
 {
     char reason[300] = "";
     const char *mark;
+    USHORT machine;
     int marked;
 
     runtime_d3d12_mark_prepare( target, settings_path );
     marked = runtime_d3d12_mark[0] && d3d12_mark_read( runtime_d3d12_mark, reason, sizeof(reason) );
     mark = path_basename( runtime_d3d12_mark );
     if (!reason[0]) snprintf( reason, sizeof(reason), "no reason written" );
+    runtime_d3d12_game_api = runtime_target_machine( target, &machine ) ? 0 :
+                             game_settings_d3d_api( WINE_ROOT, target, machine );
+    if (marked && runtime_d3d12_mark_on && runtime_d3d12_game_api)
+    {
+        log_line( "[D3D12] %s from an earlier run (%s): the game's own settings choose Direct3D %s, which stays",
+                  mark, reason, runtime_d3d12_game_api == 11 ? "11" : runtime_d3d12_game_api == 12 ? "12" :
+                  "(unreadable)" );
+        return;
+    }
     switch (d3d12_mark_step( marked, runtime_d3d12_mark_on, runtime_d3d == LAUNCHER_D3D_DXVK ))
     {
     case D3D12_MARK_NONE:
@@ -3809,6 +3828,7 @@ static RTL_USER_PROCESS_PARAMETERS *runtime_create_process_params( const char *t
     NTSTATUS status;
 
     if (api < 0) return NULL;
+    runtime_d3d12_game_api = api;
     if (api) runtime_d3d = api == 11 ? LAUNCHER_D3D_DXVK : LAUNCHER_D3D_DXVK_VKD3D;
     if (runtime_d3d != LAUNCHER_D3D_WINE)
     {
@@ -6673,9 +6693,12 @@ static void runtime_exit_note( void )
     if (!horizon_exit_note( note, sizeof(note), runtime_program[0] ? path_basename( runtime_program ) : "The game",
                             code, dll, by, refused, runtime_d3d == LAUNCHER_D3D_DXVK ))
         return;
-    /* Direct3D 12 under DXVK: the next start takes DXVK + VKD3D by itself
-     * (d3d12_mark.h), and the note says so. */
-    if (d3d12_mark_wanted( code, refused, runtime_d3d == LAUNCHER_D3D_DXVK, runtime_d3d12_mark_on ) &&
+    /* Direct3D 12 under DXVK, before any frame (wine_nx_frame_mark): the
+     * next start takes DXVK + VKD3D by itself (d3d12_mark.h), and the note
+     * says so. Not when the game's own settings chose Direct3D 11, which
+     * the next start takes as this one did. */
+    if (d3d12_mark_wanted( code, refused, runtime_d3d == LAUNCHER_D3D_DXVK && !runtime_d3d12_game_api,
+                           runtime_d3d12_mark_on, __atomic_load_n( &frame_last_tick, __ATOMIC_RELAXED ) != 0 ) &&
         runtime_d3d12_mark[0] && code != HORIZON_EXIT_DLL_NOT_FOUND)
     {
         char text[300];
@@ -8473,6 +8496,7 @@ int main( int argc, char **argv )
         runtime_d3d12_mark_on = 1;
         runtime_d3d12_mark[0] = 0;
         runtime_d3d12_mark_from = "default";
+        runtime_d3d12_game_api = 0;
         runtime_dxvk_conf_written = 0;
         runtime_profile_dxvk_taken = 0;
         runtime_low_memory = 1;

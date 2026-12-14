@@ -10,7 +10,10 @@ Direct3D DXVK + VKD3D in place of DXVK, said in a [D3D12] line, with the VKD3D
 the settings name or the newest on the card, which the launcher fetches as it
 does for that renderer. d3d12-mark=0 or no-d3d12-mark.txt turns it off,
 choosing the renderer again in Game Settings removes the mark, and the note
-the launcher shows says what the next start does. For every game.
+the launcher shows says what the next start does. For every game. Not left
+by a run that showed a frame or ended on an exception's code (a game that
+only asked for Direct3D 12 and went on with 11, then crashed), nor taken or
+left for a game whose own settings choose Direct3D.
 
 Runs tests/d3d12_mark.c on the header as it is and on mutants of it, and
 reads the runtime's and the launcher's part from the source, with mutants of
@@ -91,8 +94,18 @@ def runtime_checks(text, launcher_text):
     assert fn.index('log_line( "[D3D12] %s from an earlier run (%s): Direct3D DXVK + VKD3D', go)
     # Left when the run closes so, once, with the launcher's note saying it.
     note = block(text, 'static void runtime_exit_note( void )')
-    wanted = note.index('    if (d3d12_mark_wanted( code, refused, runtime_d3d == LAUNCHER_D3D_DXVK, runtime_d3d12_mark_on ) &&\n'
+    wanted = note.index('    if (d3d12_mark_wanted( code, refused, runtime_d3d == LAUNCHER_D3D_DXVK && !runtime_d3d12_game_api,\n'
+                        '                           runtime_d3d12_mark_on, __atomic_load_n( &frame_last_tick, __ATOMIC_RELAXED ) != 0 ) &&\n'
                         '        runtime_d3d12_mark[0] &&')
+    # The game's own Direct3D (game_settings_d3d_api) stays: not taken over
+    # by the mark, nor marked; the launcher fetches no VKD3D for it.
+    own = fn.index('    runtime_d3d12_game_api = runtime_target_machine( target, &machine ) ? 0 :\n'
+                   '                             game_settings_d3d_api( WINE_ROOT, target, machine );\n')
+    kept_own = fn.index('    if (marked && runtime_d3d12_mark_on && runtime_d3d12_game_api)\n    {\n', own)
+    assert fn.index('        return;\n', kept_own) < step
+    params = block(text, 'static RTL_USER_PROCESS_PARAMETERS *runtime_create_process_params(')
+    assert '    if (api < 0) return NULL;\n    runtime_d3d12_game_api = api;\n' in params
+    assert text.index('        runtime_d3d12_game_api = 0;\n', reset) - reset < 200
     made = note.index('horizon_exit_note( note, sizeof(note),')
     assert made < wanted
     written = note.index('write_line( runtime_d3d12_mark, text )', wanted)
@@ -112,6 +125,7 @@ def runtime_checks(text, launcher_text):
                        '    if (!ready) return 0;\n', prepare)
     assert back < start.index('    save_library( l );\n', back)
     marked_fn = block(launcher_text, 'static int program_d3d12_marked( const struct launcher *l, const struct program *p )\n{')
+    assert '    if (game_settings_d3d_api( l->options->runtime_dir, p->path, p->machine )) return 0;\n' in marked_fn
     assert 'file_exists( path )) return 0;\n    return 1;\n' in marked_fn and '!d3d12_mark_setting( value )) return 0;' in marked_fn
     assert 'D3D12_MARK_SETTING' in marked_fn and '"%s" D3D12_MARK_OFF_FILE' in marked_fn and \
         'if (!program_d3d12_mark_path( l, p, mark, sizeof(mark) ) || !file_exists( mark ) ||' in marked_fn
@@ -132,14 +146,20 @@ runtime_checks(runtime, launcher)
 print('the runtime leaves the mark and takes DXVK + VKD3D by it; the launcher fetches it, shows it and forgets it')
 
 mutants = {
-    'a clean quit marked': ('    return enabled && exit_code && wine_adapter_refused && dxvk_only;',
-                            '    (void)exit_code;\n    return enabled && wine_adapter_refused && dxvk_only;'),
-    'marked without the refusal': ('    return enabled && exit_code && wine_adapter_refused && dxvk_only;',
-                                   '    (void)wine_adapter_refused;\n    return enabled && exit_code && dxvk_only;'),
-    'marked under any renderer': ('    return enabled && exit_code && wine_adapter_refused && dxvk_only;',
-                                  '    (void)dxvk_only;\n    return enabled && exit_code && wine_adapter_refused;'),
-    'switch ignored when written': ('    return enabled && exit_code && wine_adapter_refused && dxvk_only;',
-                                    '    (void)enabled;\n    return exit_code && wine_adapter_refused && dxvk_only;'),
+    'a clean quit marked': ('    return enabled && exit_code && exit_code < 0xc0000000u && !framed && wine_adapter_refused && dxvk_only;',
+                            '    (void)exit_code;\n    return enabled && !framed && wine_adapter_refused && dxvk_only;'),
+    'marked without the refusal': ('    return enabled && exit_code && exit_code < 0xc0000000u && !framed && wine_adapter_refused && dxvk_only;',
+                                   '    (void)wine_adapter_refused;\n    return enabled && exit_code && exit_code < 0xc0000000u && !framed && dxvk_only;'),
+    'marked under any renderer': ('    return enabled && exit_code && exit_code < 0xc0000000u && !framed && wine_adapter_refused && dxvk_only;',
+                                  '    (void)dxvk_only;\n    return enabled && exit_code && exit_code < 0xc0000000u && !framed && wine_adapter_refused;'),
+    'switch ignored when written': ('    return enabled && exit_code && exit_code < 0xc0000000u && !framed && wine_adapter_refused && dxvk_only;',
+                                    '    (void)enabled;\n    return exit_code && exit_code < 0xc0000000u && !framed && wine_adapter_refused && dxvk_only;'),
+    # a game that only asked for Direct3D 12, went on with 11 and
+    # drew, then crashed, was marked and took VKD3D from then on
+    'marked after frames': ('    return enabled && exit_code && exit_code < 0xc0000000u && !framed && wine_adapter_refused && dxvk_only;',
+                            '    (void)framed;\n    return enabled && exit_code && exit_code < 0xc0000000u && wine_adapter_refused && dxvk_only;'),
+    'marked on an exception\'s code': ('    return enabled && exit_code && exit_code < 0xc0000000u && !framed && wine_adapter_refused && dxvk_only;',
+                                       '    return enabled && exit_code && !framed && wine_adapter_refused && dxvk_only;'),
     'switch ignored when read': ('    if (!enabled) return D3D12_MARK_OFF;\n', '    (void)enabled;\n'),
     'over the player\'s choice': ('    if (!dxvk_chosen) return D3D12_MARK_CHOSEN;\n', '    (void)dxvk_chosen;\n'),
     'choice before the switch': ('    if (!enabled) return D3D12_MARK_OFF;\n    if (!dxvk_chosen) return D3D12_MARK_CHOSEN;\n',
@@ -168,8 +188,16 @@ source_mutants = {
                              '                    runtime_d3d12_mark_from = "d3d12-mark=0'),
     'Sarek kept under VKD3D': ('runtime', '        runtime_dxvk_source = DXVK_SOURCE_OFFICIAL;\n        runtime_dxvk_version[0] = 0;\n',
                                ''),
-    'never left': ('runtime', '    if (d3d12_mark_wanted( code, refused, runtime_d3d == LAUNCHER_D3D_DXVK, runtime_d3d12_mark_on ) &&\n',
-                   '    if (0 &&\n'),
+    'never left': ('runtime', '    if (d3d12_mark_wanted( code, refused, runtime_d3d == LAUNCHER_D3D_DXVK && !runtime_d3d12_game_api,\n',
+                   '    if (0 && d3d12_mark_wanted( code, refused, 1,\n'),
+    'frames not looked at': ('runtime', 'runtime_d3d12_mark_on, __atomic_load_n( &frame_last_tick, __ATOMIC_RELAXED ) != 0 ) &&',
+                             'runtime_d3d12_mark_on, 0 ) &&'),
+    'marked over the game\'s own Direct3D 11': ('runtime', 'runtime_d3d == LAUNCHER_D3D_DXVK && !runtime_d3d12_game_api,',
+                                                 'runtime_d3d == LAUNCHER_D3D_DXVK,'),
+    'taken over the game\'s own Direct3D': ('runtime', '    if (marked && runtime_d3d12_mark_on && runtime_d3d12_game_api)\n',
+                                             '    if (0)\n'),
+    'the launcher fetches VKD3D over the game\'s own Direct3D': ('launcher',
+        '    if (game_settings_d3d_api( l->options->runtime_dir, p->path, p->machine )) return 0;\n', ''),
     'the old note kept': ('runtime', '            d3d12_mark_note( note, sizeof(note),', '            0 && d3d12_mark_note( note, sizeof(note),'),
     'the launcher fetches DXVK only': ('launcher', '        p->settings.d3d = LAUNCHER_D3D_DXVK_VKD3D;\n', ''),
     'the launcher loses the settings\' DXVK': ('launcher', '        p->settings.dxvk_source = source;\n', ''),

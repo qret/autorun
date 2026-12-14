@@ -15,11 +15,17 @@ int main( void )
     FILE *file;
 
     /* Left: Resident Evil 2 under DXVK closed with 1 after the refusal. */
-    assert( d3d12_mark_wanted( 1, 1, 1, 1 ) );
-    assert( !d3d12_mark_wanted( 0, 1, 1, 1 ) );   /* fell back to Direct3D 11 and was quit with 0 */
-    assert( !d3d12_mark_wanted( 1, 0, 1, 1 ) );   /* closed for something else */
-    assert( !d3d12_mark_wanted( 1, 1, 0, 1 ) );   /* not under Direct3D DXVK */
-    assert( !d3d12_mark_wanted( 1, 1, 1, 0 ) );   /* switched off */
+    assert( d3d12_mark_wanted( 1, 1, 1, 1, 0 ) );
+    assert( d3d12_mark_wanted( 0xbfffffff, 1, 1, 1, 0 ) );
+    assert( !d3d12_mark_wanted( 0, 1, 1, 1, 0 ) );   /* fell back to Direct3D 11 and was quit with 0 */
+    assert( !d3d12_mark_wanted( 1, 0, 1, 1, 0 ) );   /* closed for something else */
+    assert( !d3d12_mark_wanted( 1, 1, 0, 1, 0 ) );   /* not under Direct3D DXVK */
+    assert( !d3d12_mark_wanted( 1, 1, 1, 0, 0 ) );   /* switched off */
+    /* Fell back to Direct3D 11 and drew: whatever closed it, not Direct3D 12. */
+    assert( !d3d12_mark_wanted( 1, 1, 1, 1, 1 ) );
+    /* An exception's code: a crash, not a game that gave up on Direct3D 12. */
+    assert( !d3d12_mark_wanted( 0xc0000005, 1, 1, 1, 0 ) );
+    assert( !d3d12_mark_wanted( 0xc0000000, 1, 1, 1, 0 ) );
     puts( "a run closed after Direct3D 12 met DXVK's dxgi.dll under DXVK leaves the mark" );
 
     /* The next run: the mark, the switch, what the settings chose. */

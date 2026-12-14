@@ -51,12 +51,17 @@ static inline int d3d12_mark_step( int marked, int enabled, int dxvk_chosen )
 
 /* Whether a run that just closed leaves the mark: it closed with an error
  * code of its own after Wine's d3d12.dll met DXVK's dxgi.dll under Direct3D
- * DXVK -- what the launcher's note says (horizon_exit_note) -- and the
- * switch is on. A game that falls back to Direct3D 11 and is quit with 0 is
- * not marked. */
-static inline int d3d12_mark_wanted( unsigned int exit_code, int wine_adapter_refused, int dxvk_only, int enabled )
+ * DXVK -- what the launcher's note says (horizon_exit_note) -- before it
+ * showed a frame, and the switch is on. A game that only asks whether
+ * Direct3D 12 is there and goes on with Direct3D 11 meets DXVK's dxgi.dll as
+ * well: quit with 0, or crashed (an exception's code, 0xc0000000 and up)
+ * after it drew -- out of memory twenty minutes in -- it is not marked, or
+ * its every run would take VKD3D for a crash of its own.
+ * RE2 closed with 1 and no frame. */
+static inline int d3d12_mark_wanted( unsigned int exit_code, int wine_adapter_refused, int dxvk_only, int enabled,
+                                     int framed )
 {
-    return enabled && exit_code && wine_adapter_refused && dxvk_only;
+    return enabled && exit_code && exit_code < 0xc0000000u && !framed && wine_adapter_refused && dxvk_only;
 }
 
 /* The setting's value: on unless 0 or off. */
