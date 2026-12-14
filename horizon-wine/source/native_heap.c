@@ -727,15 +727,22 @@ size_t wine_nx_native_ballast_tick( unsigned int *given, unsigned int *taken, si
     size_t held, wanted;
     int code = WINE_NX_CODE_RESERVE_SIZE && WINE_NX_CODE_RESERVE_SIZE < WINE_NX_BALLAST_SIZE &&
                wine_nx_native_code_reserve;
+    int relaid = 0;
     __malloc_lock( _REENT );
     init_heap();
     /* The split changed -- the reserve was taken while the launcher ran, and
-     * the game is FEX's, or not -- so the blocks are laid out again. */
+     * the game is FEX's, or not -- so the blocks are laid out again. The
+     * game's is taken again without the margin, its room the block just let
+     * go: with it, a game that had the heap down to less than the margin
+     * beside the reserve before this tick would have the 176 MB instead,
+     * until the heap had 304 MB free. FEX's 16 MB need
+     * no such leave: the 192 let go are more than them and the margin. */
     wanted = WINE_NX_BALLAST_SIZE - (code ? WINE_NX_CODE_RESERVE_SIZE : 0);
     if (ballast && ballast_size != wanted)
     {
         backing_free( &heap, ballast );
         ballast = NULL;
+        relaid = 1;
     }
     if (code_reserve && !code)
     {
@@ -747,7 +754,7 @@ size_t wine_nx_native_ballast_tick( unsigned int *given, unsigned int *taken, si
         free_lower_bound_locked() >= WINE_NX_CODE_RESERVE_SIZE + WINE_NX_BALLAST_MARGIN &&
         (code_reserve = backing_alloc( &heap, floor, WINE_NX_CODE_RESERVE_ALIGNMENT, WINE_NX_CODE_RESERVE_SIZE )))
         code_reserve_taken++;
-    if (!ballast && heap.blocks && free_lower_bound_locked() >= wanted + WINE_NX_BALLAST_MARGIN &&
+    if (!ballast && heap.blocks && (relaid || free_lower_bound_locked() >= wanted + WINE_NX_BALLAST_MARGIN) &&
         (ballast = backing_alloc( &heap, floor, BACKING_UNIT, wanted )))
     {
         ballast_size = wanted;

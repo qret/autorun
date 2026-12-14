@@ -12,7 +12,8 @@ The real log_flusher, wine_nx_runtime_trace and the functions between them run
 on the host, a tick at a time (svcSleepThread hands the turn to the test). A
 refusal -- [VAFAIL], [VA] out of address space, [HMAP] ... failed ... errno=12,
 [FEXHEAP] (FEX's heap: a refused 10 MB went by unseen),
-[FEXCODE] refused (FEX's code memory: Mewgenics stopped unseen)
+[FEXCODE] refused (FEX's code memory: Mewgenics stopped unseen;
+not "[FEXCODE] declined", a larger buffer FEX asks for again at half)
 -- has the memory lines written at the next tick, once a second at most while
 refusals go on, and no more once they stop; other lines have none written.
 Each mutant below must fail."""
@@ -159,6 +160,9 @@ int main( void )
     assert( !reports_over( 50, "[LIFECYCLE] exit tid=40 code=00000000" ) );
     assert( !reports_over( 5, "[HMAP] create_backing failed addr=0x43e7060000 size=0xa0000 prot=0x0 errno=16" ) );
     assert( !reports_over( 5, "[EXC] fault 3 to the program: tid=0028 code=0xc0000005" ) );
+    /* A larger code buffer FEX asks for again at half. */
+    assert( !reports_over( 5, "[FEXCODE] declined FEX 32768 KB of code memory (arena of 32768 KB, at backing, "
+                              "result 0x559), FEX asks for half: no shortage yet; code reserve held" ) );
     /* Each kind of refusal: the memory lines at the next tick, after a line
      * that says why they are there. */
     {
@@ -228,6 +232,9 @@ mutants = {
     'FEX heap refusal unseen': ('           !strncmp( line, "[FEXHEAP]", 9 ) ||\n', ''),
     # FEX refused code memory: no memory lines (Mewgenics)
     'FEX code refusal unseen': ('           !strncmp( line, "[FEXCODE] refused", 17 ) ||\n', ''),
+    # a buffer FEX halves and lives on counted a shortage
+    'any FEX code line a refusal': ('           !strncmp( line, "[FEXCODE] refused", 17 ) ||\n',
+                                    '           !strncmp( line, "[FEXCODE]", 9 ) ||\n'),
     # any [HMAP] failure, whatever errno
     'any mapping failure': ('strstr( line, " failed" ) && strstr( line, "errno=12" )', 'strstr( line, " failed" )'),
     # every refusal a report: the card flooded

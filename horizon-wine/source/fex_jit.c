@@ -330,8 +330,8 @@ extern size_t wine_nx_native_heap_largest( void ) __attribute__((weak));
 extern int wine_nx_native_code_reserve_state( size_t *held, unsigned int *given ) __attribute__((weak));
 
 /* A buffer refused, or given FEX's code reserve: said with what the heap has
- * now. The refusal's line counts as one for the memory lines (runtime.c,
- * runtime_line_is_refusal). Not under mapping_lock. */
+ * now. The least buffer's refusal counts as one for the memory lines
+ * (runtime.c, runtime_line_is_refusal). Not under mapping_lock. */
 static void report_arena( size_t size, const struct arena_note *note, int refused )
 {
     unsigned int n = 0, given = 0;
@@ -349,9 +349,18 @@ static void report_arena( size_t size, const struct arena_note *note, int refuse
                   "in the heap (now %zu MB free, %zu MB the largest piece); given %u time(s), taken again when the "
                   "heap has room", size >> 10, free_bytes >> 20, largest >> 20, given );
     else
-        snprintf( line, sizeof(line), "[FEXCODE] refused FEX %zu KB of code memory (arena of %zu KB, at %s, "
-                  "result 0x%x); code reserve %s; heap %zu MB free, %zu MB the largest piece; refusal %u",
+        /* Only the least buffer refused is a shortage: a larger one FEX asks
+         * for again at half, down to 16 MB (SharedCodeBufferManager.cpp,
+         * CodeBuffer), and goes on; 16 MB or the dispatcher's 16 KB refused
+         * stops it. The memory lines count "[FEXCODE] refused" only
+         * (runtime.c, runtime_line_is_refusal): a 32 MB buffer refused was
+         * a [MEMSHORT] and, with Vulkan large, a low-memory mark, for a run
+         * that lived on. */
+        snprintf( line, sizeof(line), "[FEXCODE] %s FEX %zu KB of code memory (arena of %zu KB, at %s, "
+                  "result 0x%x)%s; code reserve %s; heap %zu MB free, %zu MB the largest piece; refusal %u",
+                  size > FEX_ARENA_FIRST_SIZE ? "declined" : "refused",
                   size >> 10, note->capacity >> 10, note->stage ? note->stage : "?", note->result,
+                  size > FEX_ARENA_FIRST_SIZE ? ", FEX asks for half: no shortage yet" : "",
                   note->reserve_given ? "given to it, and still refused" :
                   state == 1 ? "held, for buffers up to 16 MB" :
                   state == 2 ? "given already, not taken again yet" : "off", free_bytes >> 20, largest >> 20, n );

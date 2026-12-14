@@ -16,8 +16,10 @@ reserve given are lines, the refusals counted in [MEMUSE].
    176 + 16, the 16 MB 2 MB aligned; the game fills the heap and has the 176
    but never the 16; FEX's 32 MB buffer refused with the reserve still held,
    its 16 MB buffer given the reserve, the next refused; lines and counts; the
-   first 16 refusals said, then powers of two; the line written with neither
-   mapping_lock nor the heap's lock held; taken again only with the margin;
+   first 16 refusals said, then powers of two; only the 16 MB refusal a
+   "[FEXCODE] refused" (a larger one FEX halves is "declined"); the
+   line written with neither mapping_lock nor the heap's lock held; taken
+   again only with the margin, but laid out again without it;
    FEX's reserve before the game's; a request that could not fit leaves the
    game's reserve. Mutants of both files must fail.
 2. Static: the switch is set from runtime_fex after FEX is chosen, said in
@@ -126,11 +128,13 @@ int main( void )
     assert( !__wrap__memalign_r( _REENT, 4 * mb, 16 * mb ) && code_reserve );
     assert( !wine_nx_native_code_reserve_use( 0 ) && !code_reserve_depth );
 
-    /* FEX: 32 MB refused, the reserve held; 16 MB given it; 16 MB more refused. */
-    assert( fex_create( 32 * mb ) == ENOMEM && fex_refused_lines == 2 );
-    assert( strstr( fex_line, "[FEXCODE] refused FEX 32768 KB of code memory (arena of 32768 KB, at backing" ) == fex_line &&
-            strstr( fex_line, "; code reserve held, for buffers up to 16 MB; heap " ) && strstr( fex_line, "; refusal 2" ) );
-    assert( fex_create( 16 * mb ) == 0 && !code_reserve && code_reserve_given == 1 && fex_refused_lines == 2 );
+    /* FEX: 32 MB refused, the reserve held -- FEX asks for half, so a line
+     * but no shortage; 16 MB given it; 16 MB more refused. */
+    assert( fex_create( 32 * mb ) == ENOMEM && fex_refused_lines == 1 && fex_lines == 2 );
+    assert( strstr( fex_line, "[FEXCODE] declined FEX 32768 KB of code memory (arena of 32768 KB, at backing" ) == fex_line &&
+            strstr( fex_line, "), FEX asks for half: no shortage yet; code reserve held, for buffers up to 16 MB; heap " ) &&
+            strstr( fex_line, "; refusal 2" ) );
+    assert( fex_create( 16 * mb ) == 0 && !code_reserve && code_reserve_given == 1 && fex_refused_lines == 1 );
     assert( strstr( fex_line, "[FEXCODE] code reserve given: FEX's 16384 KB code buffer had no room elsewhere" ) == fex_line &&
             strstr( fex_line, "given 1 time(s)" ) );
     assert( state( &held ) == 2 && !held && !code_reserve_depth );
@@ -138,11 +142,12 @@ int main( void )
     wine_nx_native_code_reserve_use( 1 );
     wine_nx_native_code_reserve_use( 1 );
     assert( !wine_nx_native_code_reserve_use( 0 ) && !wine_nx_native_code_reserve_use( 0 ) );
-    assert( fex_create( 16 * mb ) == ENOMEM && fex_refused_lines == 3 );
-    assert( strstr( fex_line, "; code reserve given already, not taken again yet; heap " ) );
+    assert( fex_create( 16 * mb ) == ENOMEM && fex_refused_lines == 2 );
+    assert( strstr( fex_line, "[FEXCODE] refused FEX 16384 KB" ) == fex_line &&
+            strstr( fex_line, "; code reserve given already, not taken again yet; heap " ) );
     /* Each of the first 16 refusals is a line, then each power of two. */
     for (unsigned int i = 0; i < 17; i++) assert( fex_create( 32 * mb ) == ENOMEM );
-    assert( wine_nx_fex_code_refusals() == 20 && fex_refused_lines == 16 );
+    assert( wine_nx_fex_code_refusals() == 20 && fex_lines == 17 && fex_refused_lines == 2 );
     assert( !wine_nx_fex_jit_release() );
 
     /* Taken again, before the game's, only with the margin beside it (16 MB here). */
@@ -175,6 +180,18 @@ int main( void )
     /* Off again: given up, the game's laid out at 32 MB. */
     wine_nx_native_code_reserve = 0;
     assert( tick() == 32 * mb && !code_reserve && state( &held ) == 0 );
+
+    /* Laid out again with the heap tight, less than the margin free beside
+     * the game's reserve: the 32 MB let go hold both blocks (the
+     * game's was lost until 304 MB were free on the console). */
+    wine_nx_native_ballast_keep( 1 );
+    fill();
+    wine_nx_native_ballast_keep( 0 );
+    assert( ballast && ballast_size == 32 * mb && wine_nx_native_heap_free_lower_bound() < 16 * mb );
+    wine_nx_native_code_reserve = 1;
+    assert( tick() == 16 * mb && ballast && ballast_size == 16 * mb && code_reserve );
+    wine_nx_native_code_reserve = 0;
+    empty( 256 );
     __wrap__free_r( _REENT, top );
     puts( "FEX code reserve: off as before; on, the game never has it, FEX's least buffer does, before the "
           "game's reserve; lines, counts, margin and layout" );
@@ -285,6 +302,9 @@ heap_mutants = {
     '16 MB on top of the 192': ('    wanted = WINE_NX_BALLAST_SIZE - (code ? WINE_NX_CODE_RESERVE_SIZE : 0);',
                                 '    wanted = WINE_NX_BALLAST_SIZE;'),
     'not laid out again': ('    if (ballast && ballast_size != wanted)\n', '    if (0)\n'),
+    # the margin asked for when laid out again, the reserve lost
+    'laid out again with the margin': ('(relaid || free_lower_bound_locked() >= wanted + WINE_NX_BALLAST_MARGIN)',
+                                       '(free_lower_bound_locked() >= wanted + WINE_NX_BALLAST_MARGIN + 0 * relaid)'),
     'kept when off': ('    if (code_reserve && !code)\n', '    if (0)\n'),
     'the game\'s reserve given past what fits': (
         '    if (!ballast || size > free_lower_bound_locked() + ballast_size) return 0;',
@@ -305,6 +325,11 @@ jit_mutants = {
                             '    if (note.tried && (error || note.reserve_given)) report_arena( size, &note, error != 0 );\n'
                             '    pthread_mutex_unlock( &mapping_lock );\n'),
     'no line for the reserve given': ('    if (note.tried && (error || note.reserve_given))', '    if (note.tried && error)'),
+    # a 32 MB buffer refused, which FEX halves, counted a shortage
+    'every buffer refused a shortage': ('                  size > FEX_ARENA_FIRST_SIZE ? "declined" : "refused",',
+                                        '                  size > 2 * FEX_ARENA_FIRST_SIZE ? "declined" : "refused",'),
+    'the least buffer no shortage': ('                  size > FEX_ARENA_FIRST_SIZE ? "declined" : "refused",',
+                                     '                  size >= FEX_ARENA_FIRST_SIZE ? "declined" : "refused",'),
 }
 for name, (old, new) in heap_mutants.items():
     assert heap_source.count(old) == 1, name
