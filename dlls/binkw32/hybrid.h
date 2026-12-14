@@ -108,7 +108,7 @@ struct bink_hybrid
     void (*summary)( void *bink, UINT32 *words );   /* BinkGetSummary into BINK_SUMMARY_WORDS */
     UINT32 (*frame_num)( void *bink );               /* BinkGetRealtime's FrameNum */
     int (*call)( unsigned int code, void *params );
-    char *(*unix_name)( const char *name );
+    char *(*unix_name)( const char *name, char *why, size_t size );  /* NULL: why says, for the log */
     void (*free_name)( char *name );
     void (*lock)( void );
     void (*unlock)( void );
@@ -154,7 +154,7 @@ static void *bink_hybrid_open( struct bink_hybrid *h, const char *name, UINT32 f
     UINT32 summary[BINK_SUMMARY_WORDS];
     struct bink_open_params params;
     struct bink_hybrid_movie *movie = NULL;
-    char *unix_name = NULL;
+    char *unix_name = NULL, why[400];
     unsigned int i;
 
     if (!bink || !h->native || !h->version) return bink;
@@ -172,9 +172,10 @@ static void *bink_hybrid_open( struct bink_hybrid *h, const char *name, UINT32 f
     }
     else
     {
-        if (!(unix_name = h->unix_name( name )))
+        why[0] = 0;
+        if (!(unix_name = h->unix_name( name, why, sizeof(why) )))
         {
-            h->note( "fallback %s reason=path: RAD's decoder shows it", shown );
+            h->note( "fallback %s reason=path%s: RAD's decoder shows it", shown, why );
             return bink;
         }
         params.path = (UINT_PTR)unix_name;

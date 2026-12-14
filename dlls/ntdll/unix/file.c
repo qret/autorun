@@ -2489,6 +2489,37 @@ static void horizon_fork_dll_redirect( char **unix_name, ACCESS_MASK access, ULO
  * settings.json (runtime.c) leaves it to the server, as before. */
 int wine_nx_file_object_names = 1;
 
+/* WineFileUnixNameInformation, which kernel32's wine_get_unix_file_name asks:
+ * wineserver answers it in get_file_info (server/fd.c), the Horizon server
+ * has no get_file_info and answered STATUS_NOT_IMPLEMENTED to every file, so
+ * the fork's Bink player got no path and gave every movie from a file back
+ * to RAD's decoder: [BINK] fallback ... reason=path for all eight of DmC's,
+ * its cutscenes included. It is answered
+ * here from the unix name the server keeps (get_handle_unix_name), sized as
+ * server/fd.c sizes it. file-unix-name=false in settings.json (runtime.c)
+ * leaves it to the server, as before. */
+int wine_nx_file_unix_name = 1;
+
+/* The answer for unix_name into ptr, len bytes; io->Information as the server
+ * sets it: the whole answer, or only its head when the name does not fit. */
+static unsigned int horizon_unix_name_info( const char *unix_name, void *ptr, ULONG len, IO_STATUS_BLOCK *io )
+{
+    WINE_FILE_UNIX_NAME_INFORMATION *info = ptr;
+    ULONG name_len = strlen( unix_name ), need = offsetof( WINE_FILE_UNIX_NAME_INFORMATION, Name[name_len] );
+
+    io->Information = 0;
+    if (len < sizeof(*info)) return io->Status = STATUS_INFO_LENGTH_MISMATCH;
+    info->Length = name_len;
+    if (len < need)
+    {
+        io->Information = sizeof(*info);
+        return io->Status = STATUS_BUFFER_OVERFLOW;
+    }
+    memcpy( info->Name, unix_name, name_len );
+    io->Information = need;
+    return io->Status = STATUS_SUCCESS;
+}
+
 /* Where path goes on below root, or NULL, matched as horizon_cdrom_path_on
  * does: the card does not tell case apart, and a name may carry a doubled
  * slash. */
@@ -6088,7 +6119,20 @@ NTSTATUS WINAPI NtQueryInformationFile( HANDLE handle, IO_STATUS_BLOCK *io,
     io->Information = 0;
 
     if (class == WineFileUnixNameInformation)
+    {
+#ifdef __SWITCH__
+        char *unix_name;
+
+        if (wine_nx_file_unix_name)
+        {
+            if ((status = server_get_unix_name( handle, &unix_name ))) return io->Status = status;
+            status = horizon_unix_name_info( unix_name, ptr, len, io );
+            free( unix_name );
+            return status;
+        }
+#endif
         return server_get_file_info( handle, io, ptr, len, class );
+    }
     if (class <= 0 || class >= FileMaximumInformation)
         return io->Status = STATUS_INVALID_INFO_CLASS;
     if (!info_sizes[class])

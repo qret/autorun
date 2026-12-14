@@ -385,7 +385,7 @@ static struct
     struct bink_open_params open;
     struct bink_frame_params frame;
     struct bink_copy_params copy;
-    char note[200], path[64];
+    char note[400], path[64];
 } rad;
 
 static void *WINAPI rad_open( const char *name, UINT32 flags )
@@ -409,7 +409,20 @@ static void rad_summary( void *bink, UINT32 *words )
 static UINT32 rad_frame_num( void *bink ) { (void)bink; CHECK( !rad.locks ); return rad.realtime; }
 static void lock( void ) { rad.locks++; }
 static void unlock( void ) { rad.locks--; }
-static char *unix_name( const char *name ) { char *s = malloc( strlen( name ) + 6 ); sprintf( s, "unix:%s", name ); return s; }
+/* "nopath:" stands for a file ntdll has no unix name for (older Horizon). */
+static char *unix_name( const char *name, char *why, size_t size )
+{
+    char *s;
+
+    if (!strncmp( name, "nopath:", 7 ))
+    {
+        snprintf( why, size, " full=C:\\%s unix_name_status=0xc0000002", name + 7 );
+        return NULL;
+    }
+    s = malloc( strlen( name ) + 6 );
+    sprintf( s, "unix:%s", name );
+    return s;
+}
 static void free_name( char *name ) { free( name ); }
 static void note( const char *format, ... )
 {
@@ -543,6 +556,12 @@ static void test_hybrid( void )
     CHECK( bink && rad.unix_open == 1 && !rad.video_off && !h.movies[0].bink );
     bink_hybrid_frame( &h, bink );
     CHECK( !rad.unix_frame );
+
+    /* No unix name: RAD's, and the note says the path and why. */
+    hybrid_init( &h, 1 );
+    bink = bink_hybrid_open( &h, "nopath:m.bik", 0x204400 );
+    CHECK( bink && !rad.unix_open && !rad.video_off && !h.movies[0].bink );
+    CHECK( strstr( rad.note, "fallback nopath:m.bik reason=path full=C:\\m.bik unix_name_status=0xc0000002: " ) );
 
     /* Frame buffers: RAD's summary and the Unix name go to the runtime; RAD's
      * video goes off once the game's buffers are there and as bink.h has them. */

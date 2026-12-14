@@ -42,7 +42,7 @@ extern void wine_nx_runtime_trace( const char *msg ) __attribute__((weak));
 static void bink_log( const char *format, ... ) __attribute__((format(printf, 1, 2)));
 static void bink_log( const char *format, ... )
 {
-    char line[400];
+    char line[640];
     va_list args;
 
     if (!BINK_TRACE_AVAILABLE) return;
@@ -419,7 +419,7 @@ static NTSTATUS bink_note( void *args )
 {
     struct bink_note_params *params = args;
     const char *text = (const char *)(uintptr_t)params->text;
-    char line[200];
+    char line[600];  /* a fallback names the path and why (binkw32 main.c) */
     size_t i;
 
     if (!text) return STATUS_INVALID_PARAMETER;
