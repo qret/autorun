@@ -322,8 +322,15 @@ int launcher_graphics_select( struct launcher_graphics *g, const struct ui_list 
     m->source = selected_source;
     m->combined = combined && !vkd3d;
     if (!(m->catalog = open_catalog( g, vkd3d, m->source ))) { free( m ); return 0; }
-    resolve_version( g, machine, vkd3d, m->source,
-                     vkd3d || selected_source == *source ? version : "", &m->selected );
+    {
+        /* Our build of a release the card no longer has shows as the
+         * release, which the list offers to download. */
+        char release[32];
+        const char *current = vkd3d || selected_source == *source ? version : "";
+
+        if (!vkd3d && dxvk_own_build_gone( m->source, g->root, machine, current, release )) current = release;
+        resolve_version( g, machine, vkd3d, m->source, current, &m->selected );
+    }
     chosen = ui_settings_dropdown_live( g->ui, anchor, m->rows, 0, update_menu, m );
     if (chosen >= 0)
     {
@@ -376,12 +383,94 @@ static int use_installed( struct launcher_graphics *g, unsigned short machine, i
     return 1;
 }
 
+/* The release asked for (the newest when version is empty) from its server,
+ * waiting for the list when it is still loading. 1 when installed, with its
+ * version in installed. */
+static int download_release( struct launcher_graphics *g, unsigned short machine, int vkd3d, int combined,
+                             enum dxvk_source source, const char *version, char installed[32] )
+{
+    struct graphics_catalog *c;
+    const struct dxvk_release *release;
+
+    if (!(c = open_catalog( g, vkd3d, source ))) return 0;
+    release = find_release( c, version, combined && !vkd3d );
+    if (c->thread && (!release || !version[0]))
+    {
+        char title[96];
+        snprintf( title, sizeof(title), "Installing %s", backend_name( vkd3d, source ) );
+        ui_progress_begin( g->ui );
+        while (c->thread && g->ui->running)
+        {
+            ui_progress_update( g->ui, title,
+                                !vkd3d && source == DXVK_SOURCE_GPLASYNC ?
+                                "Checking GitLab releases..." : "Checking GitHub releases...", 0, 0 );
+            poll_catalog( c );
+            ui_wait( g->ui );
+        }
+        ui_progress_end( g->ui );
+        if (!g->ui->running) { SDL_AtomicSet( &c->cancel, 1 ); return 0; }
+        release = find_release( c, version, combined && !vkd3d );
+    }
+    if (!release)
+    {
+        char text[384];
+        const char *base = vkd3d ? (machine == 0x014c ? "vkd3d" : "vkd3d64") : launcher_dxvk_directory( machine, source );
+
+        /* Unreachable servers are a fact of some networks: say where a release
+         * copied by hand is found, so the game needs no network at all. */
+        snprintf( text, sizeof(text), "%s\n\nWithout a network, copy a release to the card as "
+                  "switch/wine/drive_c/%s/versions/<version> and choose it again.",
+                  dxvk_result_message( c->result == DXVK_OK ? DXVK_NOT_FOUND : c->result ), base ? base : "dxvk" );
+        ui_message( g->ui, backend_name( vkd3d, source ), text );
+        return 0;
+    }
+    if (!install_release( g, vkd3d, source, release )) return 0;
+    snprintf( installed, 32, "%s", release->version );
+    return 1;
+}
+
+/* A game's settings name our build of a release the card does not have:
+ * Sarek's 1.13.0-autorun and 1.14.1-autorun left the package. The
+ * release it was built from has the same DLLs: taken when on the card, else
+ * offered for download; declined or not reached, our own DXVK the package
+ * brings, as the runtime takes it (dxvk_own_build_stand_in). version and
+ * source are what runs; 0 leaves the choice to ensure_backend. */
+static int own_build_gone( struct launcher_graphics *g, unsigned short machine, int combined,
+                           enum dxvk_source *source, char version[32] )
+{
+    struct dxvk_version selected;
+    char release[32], own[32], text[384], title[64];
+
+    if (!dxvk_own_build_gone( *source, g->root, machine, version, release )) return 0;
+    dxvk_resolve_version( *source, g->root, machine, release, &selected );
+    if (selected.installed)
+    {
+        strcpy( version, release );
+        return 1;
+    }
+    snprintf( title, sizeof(title), "%s %s", source_names[*source], release );
+    snprintf( text, sizeof(text), "%s %s is no longer part of Autorun. The release it was built from, %s %s, "
+              "has the same files.\n\nDownload %s %s now?", source_names[*source], version,
+              source_names[*source], release, source_names[*source], release );
+    if (ui_confirm( g->ui, title, text, "Download" ) &&
+        download_release( g, machine, 0, combined, *source, release, release ))
+    {
+        strcpy( version, release );
+        return 1;
+    }
+    if (!g->ui->running || *source == DXVK_SOURCE_OFFICIAL ||
+        !dxvk_newest_own_build( DXVK_SOURCE_OFFICIAL, g->root, machine, own )) return 0;
+    snprintf( text, sizeof(text), "Autorun's DXVK %s in place of %s %s", own, source_names[*source], version );
+    ui_toast( g->ui, text, 3000 );
+    *source = DXVK_SOURCE_OFFICIAL;
+    strcpy( version, own );
+    return 1;
+}
+
 static int ensure_backend( struct launcher_graphics *g, unsigned short machine, int vkd3d,
                            int combined, enum dxvk_source *source_ptr, char version[32] )
 {
-    struct graphics_catalog *c;
     struct dxvk_version selected;
-    const struct dxvk_release *release;
     enum dxvk_source source = *source_ptr;
 
     if (!vkd3d && combined)
@@ -389,46 +478,18 @@ static int ensure_backend( struct launcher_graphics *g, unsigned short machine, 
         if (source == DXVK_SOURCE_SAREK) source = *source_ptr = DXVK_SOURCE_OFFICIAL;
         if (version[0] && !launcher_dxvk_vkd3d_compatible( source, version )) version[0] = 0;
     }
+    if (!vkd3d && own_build_gone( g, machine, combined, source_ptr, version )) source = *source_ptr;
+    if (!g->ui->running) return 0;
     resolve_version( g, machine, vkd3d, source, version, &selected );
     if (!vkd3d && combined && !launcher_dxvk_vkd3d_compatible( source, selected.version ))
         selected.installed = 0;
     if (!selected.installed && use_installed( g, machine, vkd3d, combined, source_ptr, version )) return 1;
     if (!selected.installed)
     {
-        if (!(c = open_catalog( g, vkd3d, source ))) return 0;
-        release = find_release( c, version, combined && !vkd3d );
-        if (c->thread && (!release || !version[0]))
-        {
-            char title[96];
-            snprintf( title, sizeof(title), "Installing %s", backend_name( vkd3d, source ) );
-            ui_progress_begin( g->ui );
-            while (c->thread && g->ui->running)
-            {
-                ui_progress_update( g->ui, title,
-                                    !vkd3d && source == DXVK_SOURCE_GPLASYNC ?
-                                    "Checking GitLab releases..." : "Checking GitHub releases...", 0, 0 );
-                poll_catalog( c );
-                ui_wait( g->ui );
-            }
-            ui_progress_end( g->ui );
-            if (!g->ui->running) { SDL_AtomicSet( &c->cancel, 1 ); return 0; }
-            release = find_release( c, version, combined && !vkd3d );
-        }
-        if (!release)
-        {
-            char text[384];
-            const char *base = vkd3d ? (machine == 0x014c ? "vkd3d" : "vkd3d64") : launcher_dxvk_directory( machine, source );
+        char installed[32];
 
-            /* Unreachable servers are a fact of some networks: say where a release
-             * copied by hand is found, so the game needs no network at all. */
-            snprintf( text, sizeof(text), "%s\n\nWithout a network, copy a release to the card as "
-                      "switch/wine/drive_c/%s/versions/<version> and choose it again.",
-                      dxvk_result_message( c->result == DXVK_OK ? DXVK_NOT_FOUND : c->result ), base ? base : "dxvk" );
-            ui_message( g->ui, backend_name( vkd3d, source ), text );
-            return 0;
-        }
-        if (!install_release( g, vkd3d, source, release )) return 0;
-        resolve_version( g, machine, vkd3d, source, release->version, &selected );
+        if (!download_release( g, machine, vkd3d, combined, source, version, installed )) return 0;
+        resolve_version( g, machine, vkd3d, source, installed, &selected );
     }
     if (!selected.installed) return 0;
     strcpy( version, selected.version );

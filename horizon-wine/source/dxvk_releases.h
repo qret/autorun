@@ -69,6 +69,29 @@ int dxvk_installed_versions( enum dxvk_source source, const char *runtime_dir, u
  * vkd3d_compatible, only one VKD3D-Proton can run beside. 1 when found. */
 int dxvk_find_installed( const char *runtime_dir, unsigned short machine, enum dxvk_source preferred,
                          int vkd3d_compatible, enum dxvk_source *source, struct dxvk_version *selected );
+/* The newest of Autorun's own builds (LAUNCHER_DXVK_OWN_SUFFIX) of a build on
+ * the card, which no release server lists. 1 when there is one. */
+int dxvk_newest_own_build( enum dxvk_source source, const char *runtime_dir, unsigned short machine,
+                           char version[32] );
+/* A game's settings name one of our builds the card does not have: the
+ * package once brought Sarek's 1.13.0-autorun and 1.14.1-autorun, and
+ * the games that chose one keep its name. release gets the release it was
+ * built from, the same DLLs, which the launcher downloads. 1 when so. */
+int dxvk_own_build_gone( enum dxvk_source source, const char *runtime_dir, unsigned short machine,
+                         const char *version, char release[32] );
+enum dxvk_stand_in
+{
+    DXVK_STAND_IN_NONE,     /* not one of our builds, or on the card */
+    DXVK_STAND_IN_RELEASE,  /* the release it was built from, downloaded */
+    DXVK_STAND_IN_AUTORUN,  /* our Official build, for a Sarek or GPLAsync one */
+    DXVK_STAND_IN_MISSING   /* none of them: Wine's Direct3D */
+};
+/* What runs in place of such a build, in this order: the release, when
+ * downloaded; for a build other than Official, our Official build the
+ * package brings (the newest on the card); else nothing. source and version
+ * are changed to what stands in. */
+enum dxvk_stand_in dxvk_own_build_stand_in( enum dxvk_source *source, const char *runtime_dir,
+                                            unsigned short machine, char version[32] );
 const char *dxvk_result_message( enum dxvk_result result );
 
 enum dxvk_result vkd3d_release_catalog( const char *runtime_dir, struct dxvk_release *releases,

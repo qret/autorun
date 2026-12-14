@@ -3180,6 +3180,51 @@ static int runtime_folder_entries( const char *path )
     return count;
 }
 
+static const char *runtime_dxvk_source_name( enum dxvk_source source )
+{
+    return source == DXVK_SOURCE_SAREK ? "Sarek" : source == DXVK_SOURCE_GPLASYNC ? "GPLAsync" : "DXVK";
+}
+
+/* A game's settings name one of our builds the card does not have: Sarek's
+ * 1.13.0-autorun and 1.14.1-autorun left the package, and games that
+ * chose one keep its name. The release it was built from (the same DLLs),
+ * else our own DXVK the package brings, before Wine's Direct3D
+ * (dxvk_own_build_stand_in); said once. After the game's profile, which only
+ * names a DXVK on the card. */
+static void runtime_dxvk_stand_in( USHORT machine )
+{
+    static int done;
+    enum dxvk_source source = runtime_dxvk_source;
+    const char *name = runtime_dxvk_source_name( source );
+    char version[32], release[32];
+
+    if (done) return;
+    done = 1;
+    memcpy( version, runtime_dxvk_version, sizeof(version) );
+    switch (dxvk_own_build_stand_in( &source, RUNTIME_DIR, machine, version ))
+    {
+    case DXVK_STAND_IN_NONE:
+        return;
+    case DXVK_STAND_IN_RELEASE:
+        log_line( "[DXVK] %s %s is not on the card (Autorun no longer brings it); the release it was built from, "
+                  "%s %s, has the same files and runs the game", name, runtime_dxvk_version, name, version );
+        break;
+    case DXVK_STAND_IN_AUTORUN:
+        launcher_dxvk_own_release( runtime_dxvk_version, release, sizeof(release) );
+        log_line( "[DXVK] %s %s is not on the card (Autorun no longer brings it), nor the release %s %s; "
+                  "Autorun's DXVK %s runs the game instead. To go back, choose %s %s in the game's DXVK version: "
+                  "the launcher downloads it", name, runtime_dxvk_version, name, release, version, name, release );
+        break;
+    case DXVK_STAND_IN_MISSING:
+        launcher_dxvk_own_release( runtime_dxvk_version, release, sizeof(release) );
+        log_line( "[DXVK] %s %s is not on the card (Autorun no longer brings it), nor the release %s %s, "
+                  "nor Autorun's own DXVK", name, runtime_dxvk_version, name, release );
+        return;
+    }
+    runtime_dxvk_source = source;
+    memcpy( runtime_dxvk_version, version, sizeof(runtime_dxvk_version) );
+}
+
 #ifdef WINE_NX_MESA_SWITCH
 /* A game's profile names a DXVK of ours and lines for dxvk.conf
  * (games/profiles.h): the version goes over the one the game's settings
@@ -3358,6 +3403,7 @@ static RTL_USER_PROCESS_PARAMETERS *runtime_create_process_params( const char *t
     if (api) runtime_d3d = api == 11 ? LAUNCHER_D3D_DXVK : LAUNCHER_D3D_DXVK_VKD3D;
     if (runtime_d3d != LAUNCHER_D3D_WINE)
     {
+        runtime_dxvk_stand_in( main_image_info.Machine );
         dxvk_resolve_version( runtime_dxvk_source, RUNTIME_DIR, main_image_info.Machine, runtime_dxvk_version, &dxvk );
         if (runtime_d3d == LAUNCHER_D3D_DXVK_VKD3D)
             vkd3d_resolve_version( RUNTIME_DIR, main_image_info.Machine, runtime_vkd3d_version, &vkd3d );
@@ -3395,7 +3441,8 @@ static RTL_USER_PROCESS_PARAMETERS *runtime_create_process_params( const char *t
         runtime_report_dxvk_state_cache( target );
     }
     else if (runtime_d3d != LAUNCHER_D3D_WINE)
-        log_line( "[DXVK] selected payload is not installed; using Wine Direct3D" );
+        log_line( "[DXVK] selected payload is not installed (%s %s); using Wine Direct3D",
+                  runtime_dxvk_source_name( runtime_dxvk_source ), runtime_dxvk_version[0] ? runtime_dxvk_version : "newest" );
     snprintf( dll_path, sizeof(dll_path), "%s;%sC:\\windows\\system32;C:\\windows;C:\\",
               current_dir, graphics_path );
     /* The current directory ends in a backslash, as RtlSetCurrentDirectory_U
@@ -7932,6 +7979,7 @@ int main( int argc, char **argv )
                         log_line( "[DXVK] the game profile's settings exceed the configuration limit" );
                         return return_to_launcher();
                     }
+                    runtime_dxvk_stand_in( machine );
                     dxvk_resolve_version( runtime_dxvk_source, RUNTIME_DIR, machine, runtime_dxvk_version, &selected );
                     if (selected.installed && !dxvk_options_apply( &kv, runtime_dxvk_source, selected.version,
                                                                   graphics.text, sizeof(graphics.text) ))

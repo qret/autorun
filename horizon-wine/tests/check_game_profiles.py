@@ -240,7 +240,9 @@ source_mutants = {
         '                        log_line( "[DXVK] the game profile\'s settings exceed the configuration limit" );\n'
         '                        return return_to_launcher();\n'
         '                    }\n'
+        '                    runtime_dxvk_stand_in( machine );\n'
         '                    dxvk_resolve_version( runtime_dxvk_source, RUNTIME_DIR, machine, runtime_dxvk_version, &selected );\n',
+        '                    runtime_dxvk_stand_in( machine );\n'
         '                    dxvk_resolve_version( runtime_dxvk_source, RUNTIME_DIR, machine, runtime_dxvk_version, &selected );\n'
         '                    if (!runtime_profile_dxvk( game_profile_find( target ), machine,\n'
         '                                               graphics.text, sizeof(graphics.text) ))\n'

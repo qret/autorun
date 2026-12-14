@@ -1141,3 +1141,51 @@ int dxvk_find_installed( const char *runtime_dir, unsigned short machine, enum d
     memset( selected, 0, sizeof(*selected) );
     return 0;
 }
+
+int dxvk_newest_own_build( enum dxvk_source source, const char *runtime_dir, unsigned short machine,
+                           char version[32] )
+{
+    char versions[DXVK_MAX_RELEASES][32];
+    int count = dxvk_installed_versions( source, runtime_dir, machine, versions, DXVK_MAX_RELEASES ), i;
+
+    for (i = 0; i < count; i++)
+    {
+        if (!launcher_dxvk_own_build( versions[i] )) continue;
+        strcpy( version, versions[i] );
+        return 1;
+    }
+    return 0;
+}
+
+int dxvk_own_build_gone( enum dxvk_source source, const char *runtime_dir, unsigned short machine,
+                         const char *version, char release[32] )
+{
+    struct dxvk_version selected;
+
+    if (!launcher_dxvk_own_release( version, release, 32 )) return 0;
+    dxvk_resolve_version( source, runtime_dir, machine, version, &selected );
+    return !selected.installed;
+}
+
+enum dxvk_stand_in dxvk_own_build_stand_in( enum dxvk_source *source, const char *runtime_dir,
+                                            unsigned short machine, char version[32] )
+{
+    struct dxvk_version selected;
+    char release[32], own[32];
+
+    if (!dxvk_own_build_gone( *source, runtime_dir, machine, version, release )) return DXVK_STAND_IN_NONE;
+    /* The release's own number, or the bundled release it is. */
+    dxvk_resolve_version( *source, runtime_dir, machine, release, &selected );
+    if (selected.installed)
+    {
+        strcpy( version, release );
+        return DXVK_STAND_IN_RELEASE;
+    }
+    if (*source != DXVK_SOURCE_OFFICIAL && dxvk_newest_own_build( DXVK_SOURCE_OFFICIAL, runtime_dir, machine, own ))
+    {
+        *source = DXVK_SOURCE_OFFICIAL;
+        strcpy( version, own );
+        return DXVK_STAND_IN_AUTORUN;
+    }
+    return DXVK_STAND_IN_MISSING;
+}

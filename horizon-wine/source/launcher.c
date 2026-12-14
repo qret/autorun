@@ -2092,7 +2092,9 @@ static int hand_over( struct launcher *l, struct program *p, unsigned long long 
 
 static int prepare_program_graphics( struct launcher *l, struct program *p )
 {
-    char dxvk[32], vkd3d[32];
+    char dxvk[32], vkd3d[32], release[32];
+    enum dxvk_source source = p->settings.dxvk_source;
+    int gone = dxvk_own_build_gone( source, l->options->runtime_dir, p->machine, p->settings.dxvk_version, release );
 
     strcpy( dxvk, p->settings.dxvk_version );
     strcpy( vkd3d, p->settings.vkd3d_version );
@@ -2101,6 +2103,18 @@ static int prepare_program_graphics( struct launcher *l, struct program *p )
                                   &p->settings.dxvk_source, dxvk, vkd3d )) return 0;
     strcpy( p->settings.dxvk_version, dxvk );
     strcpy( p->settings.vkd3d_version, vkd3d );
+    /* Our build of a release the card no longer has (Sarek's, no longer shipped),
+     * and the release itself is there now: the game's settings name the
+     * release from here on, and nothing else of what this start uses. */
+    if (gone && p->settings.dxvk_source == source && !strcmp( dxvk, release ))
+    {
+        struct launcher_settings used = p->settings;
+
+        load_program_settings( l, p );
+        strcpy( p->settings.dxvk_version, release );
+        save_program_settings( l, p );
+        p->settings = used;
+    }
     return 1;
 }
 
@@ -2507,8 +2521,17 @@ static int program_menu_run( struct launcher *l, struct program *p, char *target
                 dxvk_beside |= file_exists( path );
             }
         }
-        dxvk_resolve_version( p->settings.dxvk_source, l->options->runtime_dir, p->machine,
-                              p->settings.dxvk_version, &dxvk );
+        {
+            /* Our build of a release the card no longer has shows as the
+             * release (Sarek's builds were left out of the package later): installed,
+             * or to download on start (launcher_graphics.c, own_build_gone). */
+            char release[32];
+            const char *version = p->settings.dxvk_version;
+
+            if (dxvk_own_build_gone( p->settings.dxvk_source, l->options->runtime_dir, p->machine, version, release ))
+                version = release;
+            dxvk_resolve_version( p->settings.dxvk_source, l->options->runtime_dir, p->machine, version, &dxvk );
+        }
         vkd3d_resolve_version( l->options->runtime_dir, p->machine, p->settings.vkd3d_version, &vkd3d );
         dxvk_ready = dxvk.installed &&
                      (p->settings.d3d != LAUNCHER_D3D_DXVK_VKD3D ||
