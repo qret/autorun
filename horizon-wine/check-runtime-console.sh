@@ -63,6 +63,8 @@ job 'python3 "$root/horizon-wine/tests/check_cdrom.py"'
 job 'TMPDIR="$build" python3 "$root/horizon-wine/tests/check_file_object_name.py"'
 # opengl32: a sync of 0 goes to the driver as 0, glDeleteSync(0) is ignored (Wolfenstein TNO), with mutants.
 job 'TMPDIR="$build" python3 "$root/horizon-wine/tests/check_gl_sync_null.py"'
+# A fault in a Unix call returns its status, as on Linux: dispatcher and escape under qemu-aarch64, with mutants.
+job 'TMPDIR="$build" python3 "$root/horizon-wine/tests/check_unix_call_fault.py"'
 job 'python3 "$root/horizon-wine/tests/check_list_touch.py"'
 job 'TMPDIR="$build" python3 "$root/horizon-wine/tests/check_sdl_hints.py"'
 job 'TMPDIR="$build" python3 "$root/horizon-wine/tests/check_early_log.py"'
