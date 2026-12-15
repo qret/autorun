@@ -1698,6 +1698,13 @@ static VkResult pb_make_library( struct pb_worker *w, uint64_t key, int probe )
     vr = pb_make_pipeline( w, &ctx->recs[at], &w->lib_arena, probe, &library );
     pb_journal_set( ctx, w->index, w->current );
     if (vr != VK_SUCCESS) return vr;
+    /* A library of libraries: its own went into the table, which they may
+     * have filled since the look above (an earlier build wrote past it). */
+    if (w->libs == PB_LIBS_MAX && !pb_libs_evict( w ))
+    {
+        ctx->destroy_pipeline( ctx->device, library, NULL );
+        return PB_LIBS_FULL;
+    }
     w->lib_key[w->libs] = key;
     w->lib[w->libs++] = library;
     return VK_SUCCESS;

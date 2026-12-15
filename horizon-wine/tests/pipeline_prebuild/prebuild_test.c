@@ -330,7 +330,10 @@ static uint64_t w_compute( struct writer *w, uint32_t variant, int flags2, uint6
 /* DXVK's way: four GPL libraries, an LTO link of them, and a fast link
  * (recorded only with NXP_ENCODE_ALL; it compiles nothing). Returns the LTO
  * pipeline's key; libs gets the libraries'. */
-static uint64_t w_gpl( struct writer *w, uint32_t variant, uint64_t libs[4], uint64_t *fast )
+/* nested: the pre-rasterization and fragment shader libraries also put
+ * together into a library of their own, which the link takes first (a
+ * library of libraries). */
+static uint64_t w_gpl_ex( struct writer *w, uint32_t variant, uint64_t libs[4], uint64_t *fast, int nested )
 {
     size_t vs_size, fs_size;
     uint32_t *vs = spirv( 0, variant, &vs_size ), *fs = spirv( 4, variant, &fs_size );
@@ -406,6 +409,25 @@ static uint64_t w_gpl( struct writer *w, uint32_t variant, uint64_t libs[4], uin
     info.pColorBlendState = NULL;
     info.pMultisampleState = NULL;
 
+    if (nested)
+    {
+        VkPipeline pair[2] = { handles[1], handles[2] };
+        VkGraphicsPipelineLibraryCreateInfoEXT none = { VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_LIBRARY_CREATE_INFO_EXT,
+                                                        NULL, 0 };
+        VkPipelineLibraryCreateInfoKHR inner = { VK_STRUCTURE_TYPE_PIPELINE_LIBRARY_CREATE_INFO_KHR, &none, 2, pair };
+
+        info.pNext = &inner;
+        info.layout = (VkPipelineLayout)(uintptr_t)H_LAYOUT;
+        w_object( w, NXP_REC_GFX, &info, H_LIB + variant * 8 + 4 );
+        info.layout = VK_NULL_HANDLE;
+        handles[1] = (VkPipeline)(uintptr_t)(H_LIB + variant * 8 + 4);
+        handles[2] = handles[0];
+        handles[0] = handles[1];
+        handles[1] = handles[2];
+        handles[2] = handles[3];
+        link.libraryCount = 3;
+    }
+
     /* the links: no parts of their own */
     rendering.pNext = NULL;
     info.pNext = &link;
@@ -424,6 +446,11 @@ static uint64_t w_gpl( struct writer *w, uint32_t variant, uint64_t libs[4], uin
     return lto;
 }
 
+static uint64_t w_gpl( struct writer *w, uint32_t variant, uint64_t libs[4], uint64_t *fast )
+{
+    return w_gpl_ex( w, variant, libs, fast, 0 );
+}
+
 struct file_spec
 {
     unsigned compute;        /* compute pipelines, variants 1.. */
@@ -438,6 +465,8 @@ struct file_spec
     unsigned base;           /* compute variants from base + 1: other pipelines, the same length */
     unsigned torn;           /* bytes of a torn record after the last one */
     unsigned samplers;       /* immutable samplers in the set layout */
+    unsigned nested;         /* GPL sets with a library of libraries, variants 300.. */
+    unsigned gpl_base;       /* the GPL sets' variants from 100 + it, the nested ones' from 300 + it */
 };
 
 /* compute_keys: the layer's keys of the compute pipelines (variant_key). */
@@ -471,7 +500,12 @@ static void write_file( const struct file_spec *spec )
     w_device( &w, spec->only_bogus ? 1 : 0 );
     w_layouts( &w, spec->samplers );
     CHECK( spec->gpl <= 64 );
-    for (i = 0; i < spec->gpl; i++) gpl_lto[i] = w_gpl( &w, 100 + i, gpl_libs[i], NULL );
+    for (i = 0; i < spec->gpl; i++) gpl_lto[i] = w_gpl( &w, 100 + spec->gpl_base + i, gpl_libs[i], NULL );
+    for (i = 0; i < spec->nested; i++)
+    {
+        uint64_t libs[4];
+        w_gpl_ex( &w, 300 + spec->gpl_base + i, libs, NULL, 1 );
+    }
     for (i = 0; i < spec->compute; i++)
     {
         w_compute( &w, spec->base + 1 + i, spec->flags2 && !i, H_LAYOUT );
@@ -505,7 +539,7 @@ static struct { uint64_t key; unsigned compiled, made, stored, busy; } cache[409
 static unsigned ncache, compile_seq;
 static int cache_loaded;
 static struct { uint64_t pipeline, key; } live[4096];
-static unsigned nlive;
+static unsigned nlive, unknown_destroys;
 static struct { uint64_t key; unsigned seq; int lto; } order[4096];
 static unsigned norder;
 static unsigned compile_jitter_us;
@@ -855,6 +889,7 @@ static VkResult VKAPI_CALL my_create_graphics( VkDevice device, VkPipelineCache 
 static void VKAPI_CALL my_destroy_pipeline( VkDevice device, VkPipeline pipeline, const VkAllocationCallbacks *a )
 {
     unsigned i;
+    int known = 0;
 
     if (__atomic_load_n( &crashed_now, __ATOMIC_ACQUIRE )) __atomic_add_fetch( &after_crash_destroys, 1, __ATOMIC_RELAXED );
     pthread_mutex_lock( &cache_lock );
@@ -862,9 +897,12 @@ static void VKAPI_CALL my_destroy_pipeline( VkDevice device, VkPipeline pipeline
         if (live[i].pipeline == (uint64_t)(uintptr_t)pipeline)
         {
             live[i] = live[--nlive];
+            known = 1;
             break;
         }
+    if (!known && pipeline) unknown_destroys++;   /* not one the driver made: not handed on */
     pthread_mutex_unlock( &cache_lock );
+    if (!known && pipeline) return;
     real_destroy_pipeline( device, pipeline, a );
 }
 
@@ -2313,6 +2351,33 @@ static void scenario_samplers( void )
     CHECK_EQ( r.failed, 0 );
 }
 
+/* Libraries of libraries: the libraries a library is made of
+ * are kept too, and filled the worker's table of 64 after the check made
+ * before them. On one worker a link's own libraries go into a table emptied
+ * at the phase: the first set's 4, then 2 for each plain set (the vertex
+ * input and output libraries are the same for all) and 3 for each nested
+ * one -- so a nested set's library comes with the table at 62, its two
+ * libraries fill it, and an earlier build wrote the library past its end. */
+static void scenario_nested( void )
+{
+    static const unsigned combos[][3] = { { 30, 1, 0 }, { 27, 3, 40 }, { 24, 5, 80 } };
+    unsigned c;
+
+    options.threads = 1;
+    for (c = 0; c < sizeof(combos) / sizeof(combos[0]); c++)
+    {
+        struct file_spec spec = { .gpl = combos[c][0], .nested = combos[c][1], .gpl_base = combos[c][2] };
+        struct nxp_prebuild_result r;
+
+        write_file( &spec );
+        unknown_destroys = 0;
+        CHECK_EQ( run( &r ), PREBUILD_START );
+        CHECK_EQ( unknown_destroys, 0 );
+        CHECK_EQ( r.failed, 0 );
+        CHECK_EQ( r.skipped_incomplete, 0 );
+    }
+}
+
 /* Few cold ones: built without the screen. */
 static void scenario_quiet( void )
 {
@@ -2399,6 +2464,7 @@ int main( int argc, char **argv )
     else if (!strcmp( name, "memory" )) scenario_memory();
     else if (!strcmp( name, "quiet" )) scenario_quiet();
     else if (!strcmp( name, "samplers" )) scenario_samplers();
+    else if (!strcmp( name, "nested" )) scenario_nested();
     else if (!strcmp( name, "stalled" )) scenario_stalled();
     else
     {

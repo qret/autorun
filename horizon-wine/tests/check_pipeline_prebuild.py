@@ -53,7 +53,7 @@ ENV = dict(os.environ, VK_ICD_FILENAMES=str(icd), ASAN_OPTIONS='detect_leaks=0',
 # Each scenario, and the second run of those a restart separates.
 SCENARIOS = ['layout', 'cold', 'passes', 'many', 'libs', 'warm', 'tail', 'flags2', 'skips', 'devices', 'identifier', 'oom', 'cancel', ['crash'], ['crash-at'],
              ['hang'], 'slow', ['cancel-hang'], ['crash-innocent'], 'crash-wait', ['device-crash'], ['object-crash'], ['close-crash'], 'attempts', 'clean', 'clean-first', 'clean-unseen', 'clean-b', 'restarted', 'torn', 'nothing', 'foreign', 'backpressure', 'boost-on', 'boost-high', 'boost-lower',
-             'boost-refused', 'boost-off', 'boost-home', 'boost-cancel', 'memory', 'quiet', 'samplers', 'stalled', 'close-slow']
+             'boost-refused', 'boost-off', 'boost-home', 'boost-cancel', 'memory', 'quiet', 'samplers', 'stalled', 'close-slow', 'nested']
 
 
 def compile_object(directory, src, name, flags, werror=True):
@@ -210,6 +210,10 @@ MUTANTS = {
                                                    '__ATOMIC_RELAXED ), ctx->cold_total,\n',
                                                    '            if (0) ctx->ui->progress( ctx->ui->user, __atomic_load_n( '
                                                    '&ctx->build_done, __ATOMIC_RELAXED ), ctx->cold_total,\n'),
+    'a library past a table its own filled': ('    if (w->libs == PB_LIBS_MAX && !pb_libs_evict( w ))\n    {\n'
+                                                       '        ctx->destroy_pipeline( ctx->device, library, NULL );\n',
+                                                       '    if (0)\n    {\n'
+                                                       '        ctx->destroy_pipeline( ctx->device, library, NULL );\n'),
 }
 
 
