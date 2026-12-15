@@ -21,7 +21,7 @@ in the game's folder) keeps every page trapped.
    only it makes a page hot, another page in the slot starts it again, a
    freed range starts again, a range at the top of the address space ends.
    Mutants must fail.
-3. With FEX's source (WINE_NX_FEX_DIR; said and skipped without it): this
+3. With FEX's source (WINE_NX_FEX_DIR; fails without it): this
    patch and the thread mutex patch apply in the fork's and the window's
    lists, as tools/build-fex-window.sh applies them, and the natively written
    pages are what QueryExecutableRange leaves untracked there."""
@@ -203,7 +203,7 @@ else:
 
 # 3. Both lists the build applies.
 if not (fex / '.git').exists() or not shutil.which('git'):
-    print(f'FEX\'s source is not at {fex} (WINE_NX_FEX_DIR): the patches not applied to it')
+    raise SystemExit(f'FAIL: FEX\'s source is not at {fex} (WINE_NX_FEX_DIR): the patches not applied to it')
 else:
     revision = re.search(r'^revision=([0-9a-f]{40})$', build, re.M).group(1)
     fixes = re.findall(r'\$horizon_wine/fex/([\w-]+)\.patch', build.split('if [ "$fork" = 1 ]', 1)[0])

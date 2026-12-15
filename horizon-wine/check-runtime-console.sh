@@ -191,12 +191,14 @@ job 'TMPDIR="$build" python3 "$root/horizon-wine/tests/check_native_heap.py"'
 job 'TMPDIR="$build" python3 "$root/horizon-wine/tests/check_heap_traps.py"'
 job 'TMPDIR="$build" python3 "$root/horizon-wine/tests/check_fex_code_memory.py"'
 job 'TMPDIR="$build" python3 "$root/horizon-wine/tests/check_fex_code_reserve.py"'
+# The FEX tests below need FEX's source: this tree's toolchains/fex-2611-fork, or the build
+# stand's by WINE_NX_FEX_DIR (scripts/vchk.sh gives ~/autorun's); without it they fail, not skip.
 # FEX's errors to the log (fex/errors-to-the-runtime-log.patch), LogMan run on the host
-job 'WINE_NX_FEX_DIR="$root/horizon-wine/toolchains/fex-2611-fork" TMPDIR="$build" python3 "$root/horizon-wine/tests/check_fex_errors.py"'
+job 'WINE_NX_FEX_DIR="${WINE_NX_FEX_DIR:-$root/horizon-wine/toolchains/fex-2611-fork}" TMPDIR="$build" python3 "$root/horizon-wine/tests/check_fex_errors.py"'
 # FEX's ThreadCreationMutex taken again by its holder (fex/thread-mutex-taken-again.patch), the mutex run on the host
-job 'WINE_NX_FEX_DIR="$root/horizon-wine/toolchains/fex-2611-fork" TMPDIR="$build" python3 "$root/horizon-wine/tests/check_fex_thread_mutex.py"'
+job 'WINE_NX_FEX_DIR="${WINE_NX_FEX_DIR:-$root/horizon-wine/toolchains/fex-2611-fork}" TMPDIR="$build" python3 "$root/horizon-wine/tests/check_fex_thread_mutex.py"'
 # FEX's hot code pages check themselves (fex/hot-code-pages-check-themselves.patch), the counter run on the host
-job 'WINE_NX_FEX_DIR="$root/horizon-wine/toolchains/fex-2611-fork" TMPDIR="$build" python3 "$root/horizon-wine/tests/check_fex_hot_code_pages.py"'
+job 'WINE_NX_FEX_DIR="${WINE_NX_FEX_DIR:-$root/horizon-wine/toolchains/fex-2611-fork}" TMPDIR="$build" python3 "$root/horizon-wine/tests/check_fex_hot_code_pages.py"'
 job 'python3 "$root/horizon-wine/tests/check_user_profile.py"'
 job 'python3 "$root/horizon-wine/tests/check_sims2_setup.py"'
 job 'python3 "$root/horizon-wine/tests/check_sims2_layout.py"'
@@ -209,9 +211,9 @@ job 'TMPDIR="$build" python3 "$root/horizon-wine/tests/check_refill_retry.py"'
 job 'TMPDIR="$build" python3 "$root/horizon-wine/tests/check_fex_state_kept.py"'
 job 'TMPDIR="$build" python3 "$root/horizon-wine/tests/check_fex_block_list.py"'
 # FEX's heap bridge (fex_unix.c) and HorizonHeap.h as the shipped FEX-2611 has them
-job 'WINE_NX_FEX_DIR="$root/horizon-wine/toolchains/fex-2611-fork" TMPDIR="$build" python3 "$root/horizon-wine/tests/check_fex_heap.py"'
+job 'WINE_NX_FEX_DIR="${WINE_NX_FEX_DIR:-$root/horizon-wine/toolchains/fex-2611-fork}" TMPDIR="$build" python3 "$root/horizon-wine/tests/check_fex_heap.py"'
 # FEX's per-thread counters to the runtime and the [FEXSTAT] line (fex/thread-stats-to-the-runtime.patch)
-job 'WINE_NX_FEX_DIR="$root/horizon-wine/toolchains/fex-2611-fork" TMPDIR="$build" python3 "$root/horizon-wine/tests/check_fex_stats.py"'
+job 'WINE_NX_FEX_DIR="${WINE_NX_FEX_DIR:-$root/horizon-wine/toolchains/fex-2611-fork}" TMPDIR="$build" python3 "$root/horizon-wine/tests/check_fex_stats.py"'
 # Our FEX-2611 builds: no preserve_all, no 3DNow! in CPUID, as FEX-2609
 job 'TMPDIR="$build" python3 "$root/horizon-wine/tests/check_fex_build_options.py"'
 job 'TMPDIR="$build" python3 "$root/horizon-wine/tests/check_memory_report.py"'
@@ -251,7 +253,9 @@ job 'TMPDIR="$build" python3 "$root/horizon-wine/tests/check_dxvk_shader_default
 job 'TMPDIR="$build" python3 "$root/horizon-wine/tests/check_dxvk_stats.py"'
 # Recorded pipelines: the codec of create-infos, round trips, fuzzing, mutants.
 job 'TMPDIR="$build" python3 "$root/horizon-wine/tests/check_pipeline_codec.py"'
-job 'if [ -f "$root/horizon-wine/vendor/dxvk/src/dxvk/dxvk_device_info.cpp" ]; then python3 "$root/horizon-wine/tests/check_dxvk_requirements.py"; fi'
+# The native probe asks what the DXVK source requires: vendor/dxvk, or WINE_NX_DXVK_SOURCE
+# (scripts/vchk.sh: the stand's toolchains/dxvk-3.1.1); without it the check fails, not skips.
+job 'python3 "$root/horizon-wine/tests/check_dxvk_requirements.py"'
 # The recorder of pipelines: its file, timed batches among them,
 # so alone; and its hooks in win32u's Vulkan and the runtime.
 alone 'TMPDIR="$build" python3 "$root/horizon-wine/tests/check_pipeline_store.py"'

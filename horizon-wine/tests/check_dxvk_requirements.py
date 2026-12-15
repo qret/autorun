@@ -1,13 +1,17 @@
 #!/usr/bin/env python3
 """Keep the native capability probe aligned with the pinned DXVK source."""
 from pathlib import Path
+import os
 import re
 
 horizon_wine = Path(__file__).resolve().parents[1]
 header = (horizon_wine / 'source/dxvk_requirements.h').read_text().replace('\\\n', '')
-source = horizon_wine / 'vendor/dxvk/src/dxvk/dxvk_device_info.cpp'
+# The DXVK tree (WINE_NX_DXVK_SOURCE; the build stand's is horizon-wine/vendor/dxvk). Without
+# it the check fails: the suite once skipped it in silence and called that a pass.
+dxvk = Path(os.environ.get('WINE_NX_DXVK_SOURCE', horizon_wine / 'vendor/dxvk'))
+source = dxvk / 'src/dxvk/dxvk_device_info.cpp'
 if not source.is_file():
-    raise SystemExit('Fetch the pinned source with horizon-dlls/tools/build-dxvk.py before this check')
+    raise SystemExit(f'FAIL: no {source} (WINE_NX_DXVK_SOURCE): fetch the pinned source with horizon-dlls/tools/build-dxvk.py')
 features = source.read_text()
 for version, prefix in (('10', 'core.features'), ('11', 'vk11'), ('12', 'vk12'), ('13', 'vk13')):
     required = set(re.findall(r'ENABLE_FEATURE\(' + re.escape(prefix) + r', (\w+), true\)', features))
