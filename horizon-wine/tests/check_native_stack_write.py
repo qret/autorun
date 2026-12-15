@@ -2,6 +2,8 @@
 """Check writes to libnx stacks without weakening Wine view protections."""
 from pathlib import Path
 import os
+import platform
+import shutil
 import subprocess
 import tempfile
 
@@ -17,6 +19,20 @@ def extract(path, signature):
         depth += (source[end] == '{') - (source[end] == '}')
         end += 1
     return source[start:end] + '\n'
+
+
+def aarch64_build():
+    """The code is aarch64's: built for the host on an aarch64 one, under ASan
+    and UBSan; on another (the x86_64 stand) by clang for aarch64, static, run
+    under qemu-aarch64, with UBSan's checks as traps: ASan's shadow does not
+    map under qemu's user mode, and there is no aarch64 sanitizer runtime."""
+    host_cc = os.environ.get('WINE_NX_HOST_CC', '/usr/bin/clang')
+    if platform.machine() in ('aarch64', 'arm64'):
+        return [host_cc, '-fsanitize=address,undefined'], []
+    qemu = shutil.which('qemu-aarch64-static') or shutil.which('qemu-aarch64')
+    if not (qemu and shutil.which('aarch64-linux-gnu-ld')):
+        raise SystemExit('FAIL: no aarch64 host, nor aarch64 binutils and qemu-aarch64 to build and run on')
+    return [host_cc, '--target=aarch64-linux-gnu', '-static', '-fsanitize=undefined', '-fsanitize-trap=all'], [qemu]
 
 
 fixture = r'''
@@ -83,6 +99,15 @@ static void *pKiUserExceptionDispatcher = (void *)0x100000;
 static NTSTATUS signal_set_full_context(CONTEXT *context) {
     continued = *context;
     return STATUS_UNSUCCESSFUL;
+}
+/* [XMMGUARD] (horizon.c): told where the frame went, before the continue */
+static const CONTEXT *delivered;
+static ULONG_PTR delivered_frame, delivered_size;
+static void horizon_xmmguard_deliver(const CONTEXT *context, ULONG_PTR frame, ULONG_PTR size) {
+    assert(!continued.Sp);
+    delivered = context;
+    delivered_frame = frame;
+    delivered_size = size;
 }
 NTSTATUS WINAPI NtWriteVirtualMemory(HANDLE process, void *addr, const void *buffer, SIZE_T size, SIZE_T *written) {
     NTSTATUS status;
@@ -158,11 +183,12 @@ int main(void) {
     exception.ExceptionInformation[1] = 0x7ac0fd00;
     assert(call_user_exception_dispatcher(NULL, &exception, &context) == STATUS_INVALID_PARAMETER);
     assert(call_user_exception_dispatcher(&thread_data, &exception, &context) == STATUS_INVALID_PARAMETER);
-    assert(!continued.Sp);
+    assert(!continued.Sp && !delivered);
     thread_data.teb = &teb;
     assert(call_user_exception_dispatcher(&thread_data, &exception, &context) == STATUS_UNSUCCESSFUL);
     assert(continued.Sp == context.Sp - 0x470 && continued.Pc == (ULONG_PTR)pKiUserExceptionDispatcher);
     assert(continued.X18 == (ULONG_PTR)&teb);
+    assert(delivered == &context && delivered_frame == continued.Sp && delivered_size == 0x470);
     assert(!memcmp((void *)continued.Sp, &context, sizeof(context)));
     assert(!memcmp((void *)(continued.Sp + 0x3b0), &exception, sizeof(exception)));
     free(view);
@@ -170,12 +196,13 @@ int main(void) {
     puts("Native stack writes: exception frames, bounds, overflow, view permissions and write watches passed");
 }
 '''
+# horizon.c, virtual.c and signal_arm64.c's code is aarch64's.
+cc, run = aarch64_build()
 with tempfile.TemporaryDirectory(prefix='native-stack-write-') as directory:
     build = Path(directory)
     path = build / 'stack.c'
     path.write_text(fixture + functions + dispatcher_fixture + dispatcher + tests)
-    subprocess.run([os.environ.get('WINE_NX_HOST_CC', '/usr/bin/clang'), '-std=gnu11',
-                    '-Wall', '-Wextra', '-Werror', '-fsanitize=address,undefined', '-pthread',
+    subprocess.run(cc + ['-std=gnu11', '-Wall', '-Wextra', '-Werror', '-fno-sanitize-recover=all', '-pthread',
                     '-D__SWITCH__', '-D__WINESRC__', '-D_WIN64', '-fms-extensions',
                     '-I' + str(root / 'include'), str(path), '-o', str(build / 'stack')], check=True)
-    subprocess.run([str(build / 'stack')], check=True)
+    subprocess.run(run + [str(build / 'stack')], check=True, timeout=120)
