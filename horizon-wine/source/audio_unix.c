@@ -43,6 +43,9 @@ struct nx_audio_stream
     HANDLE event;
     DWORD flags;
     unsigned int source_rate, source_channels, source_bits, source_tag, source_frame_bytes;
+    /* The last source frame of the last write, decoded: a rate other than
+     * 48 kHz is resampled between it and the next (nx_release_render_buffer). */
+    short last[NX_MAX_CHANNELS];
     unsigned int scratch_bytes, ring_channels;
     UINT64 told_ns;  /* when a played buffer was signalled and not yet answered, for [AUDIO] */
     BOOL running, failed, direct_stereo;
@@ -97,6 +100,8 @@ static const char *signal_mode = "pump";
 static struct nx_audio_stream *nx_stream(stream_handle handle) { return (void *)(UINT_PTR)handle; }
 
 extern void wine_nx_runtime_trace(const char *message) __attribute__((weak));
+/* thread_profile.c: the calling thread writes to the device ([THREADS] ~audio). */
+extern void wine_nx_thread_note_audio(void) __attribute__((weak));
 static unsigned int nx_source_capacity(const struct nx_audio_stream *s);
 
 static NTSTATUS nx_not_implemented(void *args) { (void)args; return STATUS_NOT_IMPLEMENTED; }
@@ -808,6 +813,7 @@ static NTSTATUS nx_reset(void *args)
             s->told_ns = 0;
             memset(s->frames, 0, sizeof(s->frames));
             s->played = s->written = s->converted = 0;
+            memset(s->last, 0, sizeof(s->last));
             p->result = initialized ? S_OK : AUDCLNT_E_DEVICE_INVALIDATED;
         }
     }
@@ -850,6 +856,22 @@ static NTSTATUS nx_get_render_buffer(void *args)
     pthread_mutex_unlock(&audio_lock);
     return STATUS_SUCCESS;
 }
+/* One sample of a source frame, as 16 bits. */
+static int nx_source_sample(const struct nx_audio_stream *s, const BYTE *src, unsigned int c)
+{
+    if (s->source_tag == WAVE_FORMAT_IEEE_FLOAT)
+    {
+        float value; memcpy(&value, src + c * (s->source_bits / 8), sizeof(value));
+        if (value != value) value = 0;
+        if (value > 1.0f) value = 1.0f;
+        if (value < -1.0f) value = -1.0f;
+        return (int)(value * 32767.0f);
+    }
+    if (s->source_bits == 8) return ((int)src[c] - 128) * 256;
+    if (s->source_bits == 16) { short value; memcpy(&value, src + c * 2, 2); return value; }
+    if (s->source_bits == 24) return (short)(src[c*3+1] | (src[c*3+2] << 8));
+    { int value; memcpy(&value, src + c * 4, 4); return value >> 16; }
+}
 static NTSTATUS nx_release_render_buffer(void *args)
 {
     struct release_render_buffer_params *p = args;
@@ -889,34 +911,41 @@ static NTSTATUS nx_release_render_buffer(void *args)
             p->result = AUDCLNT_E_BUFFER_TOO_LARGE;
             goto release_done;
         }
+        /* Another rate than 48 kHz: linear between the source frame before
+         * the output frame's place and the one at it -- a frame late, so the
+         * next write's first frame is never needed -- the one before the
+         * first written kept from the last write. 44.1 kHz picked to the
+         * nearest earlier frame repeated one frame in twelve: distortion
+         * on high tones. 48 kHz is copied as it was. */
         for (i = 0; i < out_frames; i++)
         {
             short *dst = (short *)s->ring + ((s->read + s->held + i) % s->capacity) * s->ring_channels;
-            unsigned int src_frame = (s->converted + i) * s->source_rate / NX_RATE - s->written;
+            UINT64 place = (s->converted + i) * s->source_rate;
+            unsigned int src_frame = place / NX_RATE - s->written, frac = place % NX_RATE;
             const BYTE *src = s->scratch + src_frame * s->source_frame_bytes;
             unsigned int c;
             if (!(p->flags & AUDCLNT_BUFFERFLAGS_SILENT))
             {
                 for (c = 0; c < s->source_channels; c++)
                 {
-                    int sample;
-                    if (s->source_tag == WAVE_FORMAT_IEEE_FLOAT)
+                    int sample = nx_source_sample(s, src, c);
+                    if (s->source_rate != NX_RATE)
                     {
-                        float value; memcpy(&value, src + c * (s->source_bits / 8), sizeof(value));
-                        if (value != value) value = 0;
-                        if (value > 1.0f) value = 1.0f;
-                        if (value < -1.0f) value = -1.0f;
-                        sample = (int)(value * 32767.0f);
+                        int before = src_frame ? nx_source_sample(s, src - s->source_frame_bytes, c) : s->last[c];
+                        sample = before + (int)((INT64)(sample - before) * frac / NX_RATE);
                     }
-                    else if (s->source_bits == 8) sample = ((int)src[c] - 128) * 256;
-                    else if (s->source_bits == 16) { short value; memcpy(&value, src + c * 2, 2); sample = value; }
-                    else if (s->source_bits == 24) { sample = (short)(src[c*3+1] | (src[c*3+2] << 8)); }
-                    else { int value; memcpy(&value, src + c * 4, 4); sample = value >> 16; }
                     dst[c] = sample;
                 }
                 if (s->source_channels == 1) dst[1] = dst[0];
             }
             else memset(dst, 0, s->ring_channels * sizeof(*dst));
+        }
+        if (p->written_frames)
+        {
+            unsigned int c;
+            const BYTE *src = s->scratch + (p->written_frames - 1) * s->source_frame_bytes;
+            for (c = 0; c < s->source_channels; c++)
+                s->last[c] = p->flags & AUDCLNT_BUFFERFLAGS_SILENT ? 0 : nx_source_sample(s, src, c);
         }
         s->held += out_frames;
         s->written += p->written_frames;
@@ -925,6 +954,7 @@ static NTSTATUS nx_release_render_buffer(void *args)
         p->result = S_OK;
         if (p->written_frames)
         {
+            if (wine_nx_thread_note_audio) wine_nx_thread_note_audio();
             audio_stats.writes++;
             audio_stats.written += p->written_frames;
         }

@@ -55,6 +55,7 @@
 
 #include <stddef.h>
 #include <stdio.h>
+#include <string.h>
 
 #define NX_SPREAD_CORES      4    /* cores 0-2 the program's, 3 the system's and graphics workers' */
 #define NX_SPREAD_CORE3      3
@@ -71,6 +72,22 @@
 #define NX_SPREAD_PEAK_KEEP  4    /* a core's peak keeps 3/4 of itself a round: half of it is left after ~5 s */
 #define NX_SPREAD_SATURATED  850  /* each of cores 0-2 this busy: a busy thread may spill onto core 3 */
 #define NX_SPREAD_SPILL_MIN  200  /* ... a thread from this load: less frees too little to be worth core 3 */
+/* The game's sound thread first: Mafia II's FMOD
+ * mixer, 17-73% of a core, shared full cores 0-2 with the renderer while
+ * core 3 kept 30-60% idle. It goes to core 3 already while cores 0-2 are
+ * NX_SPREAD_AUDIO_BUSY busy on average, from NX_SPREAD_AUDIO_MIN, before any
+ * other spill, and comes back as any spilled thread does when it starves --
+ * or when playback gaps (wine_nx_audio_underruns) grow by
+ * NX_SPREAD_AUDIO_GAPS over NX_SPREAD_AUDIO_SPAN rounds against the same
+ * rounds before it went (nx_spread_audio_round): none goes again for
+ * NX_SPREAD_AUDIO_HOLD rounds, and after NX_SPREAD_AUDIO_STRIKES such
+ * returns none this run. */
+#define NX_SPREAD_AUDIO_BUSY    800
+#define NX_SPREAD_AUDIO_MIN     100
+#define NX_SPREAD_AUDIO_SPAN    5   /* rounds of gaps compared: 10 s */
+#define NX_SPREAD_AUDIO_GAPS    2   /* gaps more than before over as long: back */
+#define NX_SPREAD_AUDIO_HOLD    30  /* rounds none goes to core 3 after: 60 s */
+#define NX_SPREAD_AUDIO_STRIKES 2   /* returns before none goes this run */
 
 struct nx_spread_core
 {
@@ -92,6 +109,8 @@ struct nx_spread_thread
     int fixed;          /* its cores chosen by the program, or a shader worker's */
     int main;           /* the game's main thread, the first Wine thread */
     unsigned int hold;  /* rounds before it may move again */
+    int audio;          /* the game's sound thread (thread_profile.h, NX_AUDIO_*): spilled first */
+    int stay;           /* a sound thread the gap guard brought back: never spilled for now */
 };
 
 enum nx_spread_kind
@@ -295,16 +314,30 @@ static inline enum nx_spread_kind nx_spread_want_shared( const struct nx_spread_
     /* 2b. Every one of cores 0-2 full and room on core 3: the heaviest busy
      * thread that fits there spills onto it -- not the main thread, not a
      * graphics worker (rules 1 and 2 are theirs: it would be wanted straight
-     * back off core 3), not one the program pinned. */
+     * back off core 3), not one the program pinned. The game's sound thread
+     * first, already while cores 0-2 are NX_SPREAD_AUDIO_BUSY on average. */
     if (four && cores[NX_SPREAD_CORE3].known)
     {
-        for (c = 0; c < NX_SPREAD_CORE3; c++)
-            if (!cores[c].known || cores[c].busy < NX_SPREAD_SATURATED) break;
-        for (i = 0; c == NX_SPREAD_CORE3 && i < count; i++)
+        unsigned int all = 0;
+
+        for (c = 0; c < NX_SPREAD_CORE3 && cores[c].known; c++) all += cores[c].busy;
+        for (i = 0; c == NX_SPREAD_CORE3 && all >= NX_SPREAD_AUDIO_BUSY * NX_SPREAD_CORE3 && i < count; i++)
         {
             const struct nx_spread_thread *t = &threads[i];
 
-            if (t->main || t->graphics || t->helper || !nx_spread_movable( t ) || t->core < 0 ||
+            if (!t->audio || t->stay || t->main || t->graphics || t->helper || !nx_spread_movable( t ) ||
+                t->core < 0 || t->core >= NX_SPREAD_CORE3 || t->load < NX_SPREAD_AUDIO_MIN ||
+                nx_spread_room( &cores[NX_SPREAD_CORE3] ) < t->load + NX_SPREAD_ROOM) continue;
+            if (pick < 0 || t->load > threads[pick].load) pick = (int)i;
+        }
+        if (pick < 0)
+            for (c = 0; c < NX_SPREAD_CORE3; c++)
+                if (!cores[c].known || cores[c].busy < NX_SPREAD_SATURATED) break;
+        for (i = 0; pick < 0 && c == NX_SPREAD_CORE3 && i < count; i++)
+        {
+            const struct nx_spread_thread *t = &threads[i];
+
+            if (t->main || t->graphics || t->helper || t->stay || !nx_spread_movable( t ) || t->core < 0 ||
                 t->core >= NX_SPREAD_CORE3 || t->load < NX_SPREAD_SPILL_MIN ||
                 nx_spread_room( &cores[NX_SPREAD_CORE3] ) < t->load + NX_SPREAD_ROOM) continue;
             if (pick < 0 || t->load > threads[pick].load) pick = (int)i;
@@ -452,9 +485,11 @@ static inline int nx_spread_describe( char *line, size_t size, const struct nx_s
                          thread->load % 10, move->crowd, move->from, move->to, nx_spread_room( to ) / 10,
                          nx_spread_room( to ) % 10, number );
     case NX_SPREAD_SPILL:
-        return snprintf( line, size, "[BALANCE] spill %uw%s%s %d->3 %u.%u%%: cores 0-2 %u.%u%% %u.%u%% %u.%u%% "
+        return snprintf( line, size, "[BALANCE] spill %uw%s%s %d->3 %u.%u%%: %scores 0-2 %u.%u%% %u.%u%% %u.%u%% "
                          "busy, core 3 %u.%u%% free, priority 63 (#%u)", thread->id, sep, name, move->from,
-                         thread->load / 10, thread->load % 10, cores[0].busy / 10, cores[0].busy % 10,
+                         thread->load / 10, thread->load % 10,
+                         thread->audio ? "the game's sound thread, audio-core3=0 keeps it; " : "",
+                         cores[0].busy / 10, cores[0].busy % 10,
                          cores[1].busy / 10, cores[1].busy % 10, cores[2].busy / 10, cores[2].busy % 10,
                          nx_spread_room( to ) / 10, nx_spread_room( to ) % 10, number );
     default:
@@ -565,6 +600,139 @@ static inline int nx_spread_other_line( char *line, size_t size, int len, const 
     }
     if (fps_tenths >= 0 && (size_t)len < size)
         len += snprintf( line + len, size - len, "; fps=%ld.%ld", fps_tenths / 10, fps_tenths % 10 );
+    return len;
+}
+
+/* The gap guard of a sound thread on core 3 (NX_SPREAD_AUDIO_*). */
+struct nx_spread_audio
+{
+    int off;                                /* audio-core3=0, or struck out */
+    int read;                               /* a gap count read before */
+    int on;                                 /* a sound thread was on core 3 last round */
+    unsigned int last;                      /* the gap count read last round */
+    unsigned int ring[NX_SPREAD_AUDIO_SPAN];  /* gaps a round, the last rounds with none on core 3 */
+    unsigned int at;
+    unsigned int before;                    /* their sum when it went */
+    unsigned int during, rounds;            /* gaps and rounds on core 3 in the window */
+    unsigned int told;                      /* the gaps of the window that brought it back */
+    unsigned int hold, strikes;
+};
+
+enum nx_spread_audio_event
+{
+    NX_SPREAD_AUDIO_NONE,
+    NX_SPREAD_AUDIO_BACK,  /* more gaps: the sound thread back, none for NX_SPREAD_AUDIO_HOLD rounds */
+    NX_SPREAD_AUDIO_OFF,   /* ... and the last strike: none this run */
+};
+
+/* One round: gaps, wine_nx_audio_underruns now; spilled, a sound thread is
+ * on core 3 by a spill. */
+static inline enum nx_spread_audio_event nx_spread_audio_round( struct nx_spread_audio *a, unsigned int gaps,
+                                                               int spilled )
+{
+    unsigned int added = a->read && gaps >= a->last ? gaps - a->last : 0, i, sum = 0;
+
+    a->read = 1;
+    a->last = gaps;
+    if (a->hold) a->hold--;
+    if (!spilled)
+    {
+        a->ring[a->at++ % NX_SPREAD_AUDIO_SPAN] = added;
+        a->on = 0;
+        return NX_SPREAD_AUDIO_NONE;
+    }
+    /* Its first round there: the rounds before are what it is held to. */
+    if (!a->on)
+    {
+        for (i = 0; i < NX_SPREAD_AUDIO_SPAN; i++) sum += a->ring[i];
+        a->before = sum;
+        a->during = a->rounds = 0;
+        a->on = 1;
+    }
+    a->during += added;
+    if (a->during < a->before + NX_SPREAD_AUDIO_GAPS)
+    {
+        /* A window without: the next one from nothing. */
+        if (++a->rounds >= NX_SPREAD_AUDIO_SPAN) a->during = a->rounds = 0;
+        return NX_SPREAD_AUDIO_NONE;
+    }
+    a->on = 0;
+    a->told = a->during;
+    memset( a->ring, 0, sizeof(a->ring) );
+    a->hold = NX_SPREAD_AUDIO_HOLD;
+    if (++a->strikes < NX_SPREAD_AUDIO_STRIKES) return NX_SPREAD_AUDIO_BACK;
+    a->off = 1;
+    return NX_SPREAD_AUDIO_OFF;
+}
+
+/* A sound thread may go to core 3 now. */
+static inline int nx_spread_audio_allowed( const struct nx_spread_audio *a )
+{
+    return !a->off && !a->hold;
+}
+
+/* A second [CORES] line: what of "other" was the runtime's own threads that
+ * are not in the thread list -- the log's flusher, the socket poller, the
+ * compression worker and its helper, the card's read-ahead, the watches
+ * (thread_profile.c, wine_nx_thread_name_self) -- and what is left: the
+ * system's, the GPU driver's. Mafia II's core 3 was 64-93% busy with 34-43%
+ * of it "other": whose, nothing said. A thread free on
+ * several cores is named but put on none. Only diagnostics. */
+#define NX_SPREAD_NATIVES 24
+
+struct nx_spread_native
+{
+    char name[16];
+    unsigned long long ticks;  /* over the window */
+    unsigned long long mask;   /* the cores it may run on */
+};
+
+static inline int nx_spread_native_line( char *line, size_t size, const struct nx_spread_native *natives,
+                                         unsigned int n, const struct nx_spread_core *shown,
+                                         const unsigned long long *span, const struct nx_spread_ours *ours,
+                                         unsigned int count, unsigned long long window, unsigned int seconds )
+{
+    unsigned long long on[NX_SPREAD_CORES] = {0}, mine;
+    unsigned int i, c, share, left;
+    int len, named = 0;
+
+    if (!size) return 0;
+    line[0] = 0;
+    if (!window) return 0;
+    len = snprintf( line, size, "[CORES] runtime threads over %u s:", seconds );
+    for (i = 0; i < n && len >= 0 && (size_t)len < size; i++)
+    {
+        const struct nx_spread_native *t = &natives[i];
+        unsigned long long cores = t->mask & ((1ull << NX_SPREAD_CORES) - 1);
+        char where[16];
+        int w = 0;
+
+        if (cores && !(cores & (cores - 1))) on[__builtin_ctzll( cores )] += t->ticks;
+        share = (unsigned int)(t->ticks * 1000 / window);
+        if (!share) continue;
+        for (c = 0; c < NX_SPREAD_CORES; c++)
+            if (cores & (1ull << c)) w += snprintf( where + w, sizeof(where) - w, "%s%u", w ? "+" : "", c );
+        if (!cores) snprintf( where, sizeof(where), "?" );
+        len += snprintf( line + len, size - len, " %s@%s %u.%u%%", t->name, where, share / 10, share % 10 );
+        named++;
+    }
+    if (!named || len < 0 || (size_t)len >= size)
+    {
+        line[0] = 0;
+        return 0;
+    }
+    len += snprintf( line + len, size - len, "; system" );
+    for (c = 0; c < count && (size_t)len < size; c++)
+    {
+        if (!shown[c].known || !span[c])
+        {
+            len += snprintf( line + len, size - len, " %u ?", c );
+            continue;
+        }
+        mine = (ours->ticks[c] + on[c]) * 1000 / span[c];
+        left = mine >= shown[c].busy ? 0 : shown[c].busy - (unsigned int)mine;
+        len += snprintf( line + len, size - len, " %u %u.%u%%", c, left / 10, left % 10 );
+    }
     return len;
 }
 

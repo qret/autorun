@@ -169,6 +169,48 @@ int main(void)
         assert( threads[0].new_core == 1 && threads[1].new_core == 0 && threads[2].new_core == -1 );
     }
 
-    puts( "thread profiler: svc decoding, classification, buckets, top, core shares and core balancing passed" );
+    /* The program's sound threads: by name, by module, and
+     * the device writer's siblings at its entry when few share it. */
+    {
+        static const uint64_t starts[] = { 0x776d06, 0x776d06, 0x401000, 0x776d06, 0 };
+        unsigned int marks[] = { NX_AUDIO_WRITER, 0, 0, 0, 0 };
+        uint64_t crt[8];
+        unsigned int crt_marks[8] = { NX_AUDIO_WRITER };
+
+        assert( nx_thread_audio_name( "AudioMixerRenderThread" ) && nx_thread_audio_name( "AK::EventManager" ) );
+        assert( nx_thread_audio_name( "FAudio_AudioClientThread" ) && nx_thread_audio_name( "wine_dsound_mixer" ) );
+        assert( nx_thread_audio_name( "FMOD mixer thread" ) && nx_thread_audio_name( "SoundThread" ) );
+        assert( !nx_thread_audio_name( "audout" ) && !nx_thread_audio_name( "audout-signal" ) );
+        assert( !nx_thread_audio_name( "RenderingThread" ) && !nx_thread_audio_name( "dxvk-cs" ) );
+        assert( !nx_thread_audio_name( "" ) && !nx_thread_audio_name( NULL ) );
+        assert( nx_thread_audio_module( "fmodex.dll" ) && nx_thread_audio_module( "XAudio2_9.dll" ) );
+        assert( nx_thread_audio_module( "AkSoundEngine.dll" ) && nx_thread_audio_module( "mss32.dll" ) );
+        assert( !nx_thread_audio_module( "mafia2.exe" ) && !nx_thread_audio_module( "PhysXCore.dll" ) );
+        assert( !nx_thread_audio_module( "" ) && !nx_thread_audio_module( NULL ) );
+        /* Mafia II: FMOD's feeder writes, its mixer shares the entry. */
+        nx_thread_audio_siblings( starts, marks, 5 );
+        assert( marks[0] == NX_AUDIO_WRITER && marks[1] == NX_AUDIO_SIBLING && !marks[2] &&
+                marks[3] == NX_AUDIO_SIBLING && !marks[4] );
+        /* A writer whose entry is not known: none are its siblings. */
+        {
+            static const uint64_t unknown[] = { 0, 0, 0 };
+            unsigned int unknown_marks[] = { NX_AUDIO_WRITER, 0, 0 };
+
+            nx_thread_audio_siblings( unknown, unknown_marks, 3 );
+            assert( !unknown_marks[1] && !unknown_marks[2] );
+        }
+        /* One entry for every thread of a C runtime: no siblings. */
+        for (i = 0; i < 8; i++) crt[i] = 0x401234;
+        nx_thread_audio_siblings( crt, crt_marks, 6 );
+        for (i = 1; i < 6; i++) assert( crt_marks[i] == NX_AUDIO_SIBLING );
+        for (i = 1; i < 8; i++) crt_marks[i] = 0;
+        nx_thread_audio_siblings( crt, crt_marks, 7 );
+        for (i = 1; i < 7; i++) assert( !crt_marks[i] );
+        assert( !strcmp( nx_thread_audio_why( NX_AUDIO_SIBLING | NX_AUDIO_MODULE ), "starts in a sound library" ) );
+        assert( !strcmp( nx_thread_audio_why( NX_AUDIO_SIBLING ), "starts where the device's writer does" ) );
+    }
+
+    puts( "thread profiler: svc decoding, classification, buckets, top, core shares, core balancing and sound threads "
+          "passed" );
     return 0;
 }

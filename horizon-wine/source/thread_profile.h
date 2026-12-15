@@ -16,6 +16,12 @@ void wine_nx_thread_configure_cores( int enabled );
 void wine_nx_thread_configure_spread( int enabled );
 /* After it: shared cores on or off (core_place.h), from shared-cores. */
 void wine_nx_thread_configure_shared( int enabled );
+/* After it and the lock boost's: an idle own core opened to the others or
+ * not (core_place.h, nx_place_open_round), from own-core-open. */
+void wine_nx_thread_configure_open( int enabled );
+/* The game's sound thread to core 3 first or not (core_spread.h,
+ * NX_SPREAD_AUDIO_*), from audio-core3. */
+void wine_nx_thread_configure_audio_core3( int enabled );
 unsigned int wine_nx_thread_shared_cores( void );
 /* The lock boost on or off (horizon_sync_lock.h), from lock-boost in the game's settings. */
 void wine_nx_lock_boost_configure( int enabled );
@@ -125,6 +131,86 @@ static inline int nx_prof_physx_line( char *line, size_t size, const struct nx_p
     return len;
 }
 
+/* The game's sound threads, marked ~audio in [THREADS] and taken first onto
+ * core 3 by the spread's spill (core_spread.h). A program's own mixer is
+ * dear under FEX -- Mafia II's FMOD 17-73% of a core, DmC's Wwise 67-72%,
+ * Queen's Domain's Unreal mixer 15-36% -- and our part,
+ * the device and its pump, is not: so the marks look for the program's.
+ * Four ways, kept once found: it writes to the audio device (audio_unix.c,
+ * nx_release_render_buffer: XAudio2's, DirectSound's and FMOD's feeder
+ * threads); its name says sound (AudioMixerRenderThread, AK::EventManager,
+ * FAudio_AudioClientThread, wine_dsound_mixer); it starts in a sound library
+ * (fmodex.dll, xaudio2_9.dll); or it starts where a writer starts and few
+ * threads do -- Mafia II's FMOD is in its exe, unnamed, and its mixer and
+ * feeder share one entry (0x776d06), while a C runtime's one entry for every
+ * thread of a program is shared by many. Our own audout threads, the device's
+ * pump, match none of the words. */
+#define NX_AUDIO_WRITER       1u
+#define NX_AUDIO_NAMED        2u
+#define NX_AUDIO_MODULE       4u
+#define NX_AUDIO_SIBLING      8u
+#define NX_AUDIO_SIBLINGS_MAX 6   /* threads at one entry, the writer's among them, at most */
+#define NX_AUDIO_CACHE        32  /* entry points whose module was looked at */
+
+static inline int nx_prof_has_word( const char *text, const char *const *words )
+{
+    char low[64];
+    size_t i;
+
+    for (i = 0; text[i] && i < sizeof(low) - 1; i++)
+        low[i] = text[i] >= 'A' && text[i] <= 'Z' ? (char)(text[i] - 'A' + 'a') : text[i];
+    low[i] = 0;
+    for (i = 0; words[i]; i++)
+        if (strstr( low, words[i] )) return 1;
+    return 0;
+}
+
+static inline int nx_thread_audio_name( const char *name )
+{
+    static const char *const words[] = { "audio", "sound", "fmod", "mixer", "wwise", "ak::", "xaudio", "faudio",
+                                         "dsound", "openal", NULL };
+
+    if (!name || !name[0]) return 0;
+    return nx_prof_has_word( name, words );
+}
+
+static inline int nx_thread_audio_module( const char *module )
+{
+    static const char *const words[] = { "fmod", "xaudio", "x3daudio", "dsound", "wwise", "aksound", "mss32",
+                                         "mss64", "openal", "soft_oal", NULL };
+
+    return module && module[0] && nx_prof_has_word( module, words );
+}
+
+/* The writers' siblings: each thread whose entry is a writer's, when at most
+ * NX_AUDIO_SIBLINGS_MAX threads have that entry. starts: 0 for unknown. */
+static inline void nx_thread_audio_siblings( const uint64_t *starts, unsigned int *marks, unsigned int count )
+{
+    unsigned int i, j, n;
+
+    for (i = 0; i < count; i++)
+    {
+        if (!(marks[i] & NX_AUDIO_WRITER) || !starts[i]) continue;
+        for (j = n = 0; j < count; j++) n += starts[j] == starts[i];
+        if (n > NX_AUDIO_SIBLINGS_MAX) continue;
+        for (j = 0; j < count; j++)
+            if (j != i && starts[j] == starts[i]) marks[j] |= NX_AUDIO_SIBLING;
+    }
+}
+
+/* Why a thread is the program's sound, for its [AUDIO] line. */
+static inline const char *nx_thread_audio_why( unsigned int marks )
+{
+    if (marks & NX_AUDIO_WRITER) return "writes to the audio device";
+    if (marks & NX_AUDIO_NAMED) return "its name";
+    if (marks & NX_AUDIO_MODULE) return "starts in a sound library";
+    if (marks & NX_AUDIO_SIBLING) return "starts where the device's writer does";
+    return "";
+}
+
+/* audio_unix.c: the calling thread writes to the audio device. */
+void wine_nx_thread_note_audio( void );
+
 /* Called by a thread as it starts and ends; kind is 'w' for Wine threads and
  * 's' for server connection threads (tid is then their client's). teb is a
  * Wine thread's own TEB, through which the sampler finds its x86 context. */
@@ -168,6 +254,10 @@ int wine_nx_thread_where_brief( unsigned int handle, char *buf, size_t size );
  * (wine_nx_thread_describe), as it starts; those named, for the report. */
 void wine_nx_thread_name_self( const char *name );
 unsigned int wine_nx_threads_named_list( unsigned int *handles, unsigned int max );
+/* Their ticks since the last call, for the second [CORES] line (core_spread.h,
+ * nx_spread_native_line). */
+struct nx_spread_native;
+unsigned int wine_nx_threads_named_ticks( struct nx_spread_native *out, unsigned int max );
 /* A lock the watch file's report names when a thread waits for it: the
  * address of its word (pthread_mutex_t's .normal, a libnx Mutex). */
 void wine_nx_lock_note( const void *word, const char *name );

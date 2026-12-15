@@ -90,6 +90,24 @@ with tempfile.TemporaryDirectory() as tmp:
         assert not (built and passed), f'mutant passes: {name}'
         print(f'mutant fails as it should: {name}')
 
+    # The resampler: linear between frames, a frame late, across writes.
+    backend_mutants = [
+        ('nearest frame again', '                    if (s->source_rate != NX_RATE)\n',
+         '                    if (0)\n'),
+        ('the frame before forgotten across writes',
+         'int before = src_frame ? nx_source_sample(s, src - s->source_frame_bytes, c) : s->last[c];',
+         'int before = src_frame ? nx_source_sample(s, src - s->source_frame_bytes, c) : 0;'),
+        ('a silent write remembered', 's->last[c] = p->flags & AUDCLNT_BUFFERFLAGS_SILENT ? 0 : nx_source_sample(s, src, c);',
+         's->last[c] = nx_source_sample(s, src, c);'),
+        ('kept past a reset', '            memset(s->last, 0, sizeof(s->last));\n', ''),
+        ('the weight the wrong way', '(INT64)(sample - before) * frac / NX_RATE', '(INT64)(sample - before) * (NX_RATE - frac) / NX_RATE'),
+    ]
+    for name, old, new in backend_mutants:
+        assert source.count(old) == 1, name
+        built, passed, output = build_run(tmp, 'audio_backend.c', source.replace(old, new), 'mutant')
+        assert not (built and passed), f'mutant passes: {name}'
+        print(f'mutant fails as it should: backend, {name}')
+
 # The setting: read, reset per game, handed over before Wine starts.
 assert 'static int runtime_audio_signal_thread = 1;' in runtime
 assert 'launcher_kv_get( &kv, "audio-signal-thread", value, sizeof(value) )' in runtime

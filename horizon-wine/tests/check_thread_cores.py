@@ -94,6 +94,16 @@ for name, (old, new) in {
                                  '    return (mask & (mask - 1)) != 0 || (outside && 0);\n'),
     'no question mark': ("    if (!total) buf[n++] = '?';\n", ''),
     'a core off the mask dropped under a fifth': ('&& (mask & (UINT64_C(1) << best))) continue;', ') continue;'),
+    # The program's sound threads.
+    'sound names in one case only': ("text[i] >= 'A' && text[i] <= 'Z' ? (char)(text[i] - 'A' + 'a') : text[i];",
+                                     'text[i];'),
+    'Wwise\'s thread not named': ('"wwise", "ak::", "xaudio"', '"wwise", "xaudio"'),
+    'FMOD\'s library not known': ('{ "fmod", "xaudio", "x3daudio"', '{ "xaudio", "x3daudio"'),
+    'siblings of a C runtime\'s entry': ('        if (n > NX_AUDIO_SIBLINGS_MAX) continue;\n', ''),
+    'siblings without a writer': ('        if (!(marks[i] & NX_AUDIO_WRITER) || !starts[i]) continue;\n',
+                                  '        if (!starts[i]) continue;\n'),
+    'unknown entries taken for one': ('        if (!(marks[i] & NX_AUDIO_WRITER) || !starts[i]) continue;\n',
+                                      '        if (!(marks[i] & NX_AUDIO_WRITER)) continue;\n'),
 }.items():
     must_fail('header, ' + name, lambda: unit_run(re.sub(r'\W+', '-', name), mutate(header, name, old, new)))
 
@@ -200,7 +210,7 @@ int main(int argc, char **argv)
     registry[0] = (struct nx_prof_thread){ .handle = 100, .tid = 4, .kind = 'w', .start = 0x140001000 };
     h_core[0] = -1; h_mask[0] = 7;
     registry[1] = (struct nx_prof_thread){ .handle = 101, .tid = 68, .kind = 'w', .name = "RenderingThread",
-                                           .start = 0x10000100 };
+                                           .start = 0x140002000 };
     h_core[1] = 2; h_mask[1] = 4;
     registry[2] = (struct nx_prof_thread){ .handle = 102, .tid = 4, .kind = 's' };
     h_core[2] = -1; h_mask[2] = 7;
@@ -222,11 +232,15 @@ int main(int argc, char **argv)
     registry[3].syscalls += 640;
     interval(start, loads);
     wine_nx_thread_report();
-    assert(nlines == 2);
-    assert(!strcmp(lines[0], "[THREADS] 4 threads use 1.25 cores: 4w:<exe+1000>@-1[0+2] 80.0% "
-                             "68w:RenderingThread@2 30.0% sc=12.5k 4s@-1 10.0% 9w:<fmodex.dll+2a0>@0[3] 5.0%"));
-    if (by_core) assert(!strcmp(lines[1], "[CORES] thread ticks by core: 153600000 of 153600000 on 4 cores read"));
-    else assert(!strcmp(lines[1], "[CORES] thread ticks by core: 0 of 153600000 on 4 cores read (not kept by this "
+    /* 9w starts in fmodex.dll: the program's sound, said once and kept. */
+    assert(nlines == 3);
+    assert(!strcmp(lines[0], "[AUDIO] the game's sound thread: 9w (starts in a sound library), 5.0% of a core; "
+                             "~audio in [THREADS]"));
+    assert(registry[3].audio == NX_AUDIO_MODULE && registry[3].audio_said && !registry[0].audio && !registry[1].audio);
+    assert(!strcmp(lines[1], "[THREADS] 4 threads use 1.25 cores: 4w:<exe+1000>@-1[0+2] 80.0% "
+                             "68w:RenderingThread@2 30.0% sc=12.5k 4s@-1 10.0% 9w:<fmodex.dll+2a0>~audio@0[3] 5.0%"));
+    if (by_core) assert(!strcmp(lines[2], "[CORES] thread ticks by core: 153600000 of 153600000 on 4 cores read"));
+    else assert(!strcmp(lines[2], "[CORES] thread ticks by core: 0 of 153600000 on 4 cores read (not kept by this "
                                   "kernel); [THREADS] [n] is where a thread was seen at its system calls"));
 
     /* An interval without a look: [?] for the free one, nothing for 9w; the
@@ -234,10 +248,33 @@ int main(int argc, char **argv)
     start = now_tick;
     interval(start, loads);
     wine_nx_thread_report();
-    assert(nlines == 3);
-    assert(!strcmp(lines[2], "[THREADS] 4 threads use 1.25 cores: 4w:<exe+1000>@-1[?] 80.0% "
-                             "68w:RenderingThread@2 30.0% 4s@-1 10.0% 9w:<fmodex.dll+2a0>@0 5.0%"));
+    assert(nlines == 4);
+    assert(!strcmp(lines[3], "[THREADS] 4 threads use 1.25 cores: 4w:<exe+1000>@-1[?] 80.0% "
+                             "68w:RenderingThread@2 30.0% 4s@-1 10.0% 9w:<fmodex.dll+2a0>~audio@0 5.0%"));
     assert(probes == 4);
+
+    /* The main thread writes to the device, as a program mixing on it would;
+     * RenderingThread named for sound: both said, each once. */
+    wine_nx_thread_note_audio();
+    snprintf(registry[1].name, sizeof(registry[1].name), "%s", "SoundRenderThread");
+    /* And a new thread at 9w's entry: its module from the cache. */
+    registry[4] = (struct nx_prof_thread){ .handle = 104, .tid = 12, .kind = 'w', .start = 0x100002a0 };
+    h_core[4] = 1; h_mask[4] = 2;
+    start = now_tick;
+    interval(start, loads);
+    wine_nx_thread_report();
+    assert(nlines == 8);
+    assert(!strcmp(lines[4], "[AUDIO] the game's sound thread: 4w (writes to the audio device), 80.0% of a core; "
+                             "~audio in [THREADS]"));
+    assert(!strcmp(lines[5], "[AUDIO] the game's sound thread: 68w:SoundRenderThread (its name), 30.0% of a core; "
+                             "~audio in [THREADS]"));
+    assert(!strcmp(lines[6], "[AUDIO] the game's sound thread: 12w (starts in a sound library), 0.0% of a core; "
+                             "~audio in [THREADS]"));
+    assert(strstr(lines[7], " 4w:<exe+1000>~audio@-1[?] 80.0% 68w:SoundRenderThread~audio@2 30.0% "));
+    assert(registry[0].audio == NX_AUDIO_WRITER && registry[1].audio == NX_AUDIO_NAMED &&
+           registry[4].audio == NX_AUDIO_MODULE);
+    /* A server connection thread is never one. */
+    assert(!registry[2].audio);
     puts(by_core ? "thread cores: a kernel that keeps ticks by core said so" :
                    "thread cores: looks once a millisecond by core, [THREADS] @ideal[seen] for free threads and "
                    "threads seen off their core, [?] without a look, Mesosphere's 0 by core said once");
@@ -260,7 +297,9 @@ def runtime_run(name, text):
     # [PHYSX] runs in tests/check_physx_threads.py.
     part += ('static void physx_report(const struct nx_prof_row *rows, unsigned int count) '
              '{ (void)rows; (void)count; }\n')
-    part += ''.join(function(text, f) for f in ('core_note', 'core_ticks_told', 'wine_nx_thread_report'))
+    part += 'static __thread struct nx_prof_thread *self_thread = &registry[0];\n'
+    part += ''.join(function(text, f) for f in ('core_note', 'core_ticks_told', 'wine_nx_thread_note_audio',
+                                                 'audio_marks', 'wine_nx_thread_report'))
     return compile_run('runtime-' + name, {'source/thread_profile.h': header, 'test.c': part + tests},
                        ('mesosphere', 'debug-kernel'), ['-pthread'])
 
@@ -284,6 +323,14 @@ for name, (old, new) in {
     'module shown over a name': ('if (!rows[i].name[0] && rows[i].start && image_at(', 'if (rows[i].start && image_at('),
     'offset not from the image base': ('(unsigned long long)(rows[i].start - (uintptr_t)base) );',
                                        '(unsigned long long)rows[i].start );'),
+    'sound marks not shown': ('                       rows[i].audio ? "~audio" : "", (int)rows[i].core,',
+                              '                       "", (int)rows[i].core,'),
+    'sound marks not kept': ('            __atomic_fetch_or( &thread->audio, marks[i] & ~NX_AUDIO_WRITER, __ATOMIC_RELAXED );\n', ''),
+    'sound line said every report': ('                thread->audio_said = 1;\n', ''),
+    'writer not noted': ('        __atomic_fetch_or( &thread->audio, NX_AUDIO_WRITER, __ATOMIC_RELAXED );\n', '        ;\n'),
+    'names not looked at': ('        if (nx_thread_audio_name( rows[i].name )) marks[i] |= NX_AUDIO_NAMED;\n', ''),
+    'modules not looked at': ('            if (audio) marks[i] |= NX_AUDIO_MODULE;\n', ''),
+    'cached module forgotten': ('        else if (cache[c].audio) marks[i] |= NX_AUDIO_MODULE;\n', ''),
     'kernel\'s count by core taken for kept': (
         'sum ? "" : " (not kept by this kernel); [THREADS] [n] is where a thread was seen at its system calls"',
         '""'),

@@ -122,6 +122,14 @@ struct nx_prof_thread
      * core plus one, 0 for none. */
     unsigned int place_smooth, place_high, place_low, place_hold;
     int place_own;
+    /* Its own core opened to the others (nx_place_open_round), and whether
+     * the placement raised it to 58 for that and owes it its 59 back. */
+    int place_open, place_raised;
+    /* The program's sound (thread_profile.h, NX_AUDIO_*): NX_AUDIO_WRITER
+     * set by the thread itself, the rest by the report; never cleared. And
+     * whether its [AUDIO] line was said. */
+    unsigned int audio;
+    int audio_said;
 };
 
 /* horizon.c: a moved Wine thread's server connection thread follows it. */
@@ -146,6 +154,7 @@ struct nx_prof_row
     u64 mask;
     unsigned int seen[NX_PROF_CORES];  /* looks by core over the interval (core_note) */
     unsigned int syscalls;             /* its system calls over the interval, sampled */
+    unsigned int audio;                /* the program's sound (NX_AUDIO_*) */
     char name[32];
     uint64_t start;
     uint64_t teb;
@@ -632,6 +641,16 @@ void wine_nx_thread_register( char kind, unsigned int tid, void *teb )
 void wine_nx_thread_note_start( const void *start )
 {
     if (self_thread) __atomic_store_n( &self_thread->start, (uintptr_t)start, __ATOMIC_RELAXED );
+}
+
+/* audio_unix.c, under its lock, for every buffer written: no lock here, and
+ * the store only once. */
+void wine_nx_thread_note_audio( void )
+{
+    struct nx_prof_thread *thread = self_thread;
+
+    if (thread && !(__atomic_load_n( &thread->audio, __ATOMIC_RELAXED ) & NX_AUDIO_WRITER))
+        __atomic_fetch_or( &thread->audio, NX_AUDIO_WRITER, __ATOMIC_RELAXED );
 }
 
 unsigned int wine_nx_threads_wake( void )
@@ -1254,6 +1273,7 @@ static void sampler( void *arg )
     int translated, way;
 
     (void)arg;
+    wine_nx_thread_name_self( "sampler" );
     for (;;)
     {
         svcSleepThread( NX_PROF_PERIOD_NS );
@@ -1905,6 +1925,39 @@ static const char *thread_named( Handle handle )
     return NULL;
 }
 
+/* spread_measure's second [CORES] line (core_spread.h, nx_spread_native_line):
+ * each named thread's ticks since the last call and its cores now, at most
+ * max. A slot whose handle changed starts over; one whose thread is gone
+ * (its tick count refused) is left out. Only the flusher calls this. */
+unsigned int wine_nx_threads_named_ticks( struct nx_spread_native *out, unsigned int max )
+{
+    static Handle handles[NX_NAMED_THREADS];
+    static uint64_t last[NX_NAMED_THREADS];
+    unsigned int i, n = 0;
+    uint64_t ticks;
+    u64 mask;
+    s32 core;
+
+    for (i = 0; i < NX_NAMED_THREADS && n < max; i++)
+    {
+        Handle handle = __atomic_load_n( &named_threads[i].handle, __ATOMIC_ACQUIRE );
+
+        if (!handle || !(ticks = thread_ticks( handle ))) continue;
+        if (handles[i] != handle)
+        {
+            handles[i] = handle;
+            last[i] = ticks;
+        }
+        if (R_FAILED( svcGetThreadCoreMask( &core, &mask, handle ) )) mask = 0;
+        snprintf( out[n].name, sizeof(out[n].name), "%s", named_threads[i].name );
+        out[n].ticks = ticks > last[i] ? ticks - last[i] : 0;
+        out[n].mask = mask;
+        last[i] = ticks;
+        n++;
+    }
+    return n;
+}
+
 /* The runtime's own threads that named themselves, at most max. */
 unsigned int wine_nx_threads_named_list( unsigned int *handles, unsigned int max )
 {
@@ -2476,6 +2529,72 @@ static void physx_report( const struct nx_prof_row *rows, unsigned int count )
     wine_nx_runtime_trace( line );
 }
 
+/* The program's sound threads among the rows (thread_profile.h, NX_AUDIO_*):
+ * a name or a module that says so, the writers' siblings; the marks kept in
+ * the registry for the spread's spill, and an [AUDIO] line for each thread
+ * the first time. A module is named once by entry point, outside the
+ * registry's lock (it takes Wine's virtual_mutex), as for [PHYSX]. */
+static void audio_marks( struct nx_prof_row *rows, unsigned int count )
+{
+    static struct { uint64_t start; int audio; } cache[NX_AUDIO_CACHE];
+    static unsigned int cached;
+    static uint64_t starts[NX_PROF_MAX_THREADS];
+    static unsigned int marks[NX_PROF_MAX_THREADS];
+    char lines[4][160], name[48];
+    unsigned int i, c, said = 0;
+    void *base;
+
+    for (i = 0; i < count; i++)
+    {
+        starts[i] = rows[i].kind == 'w' ? rows[i].start : 0;
+        marks[i] = rows[i].kind == 'w' ? rows[i].audio : 0;
+        if (rows[i].kind != 'w') continue;
+        if (nx_thread_audio_name( rows[i].name )) marks[i] |= NX_AUDIO_NAMED;
+        if (!rows[i].start || (marks[i] & NX_AUDIO_MODULE)) continue;
+        for (c = 0; c < cached; c++)
+            if (cache[c].start == rows[i].start) break;
+        if (c == cached)
+        {
+            int audio;
+
+            name[0] = 0;
+            audio = image_at( rows[i].start, &base, name, sizeof(name) ) && nx_thread_audio_module( name );
+            if (audio) marks[i] |= NX_AUDIO_MODULE;
+            if (cached == NX_AUDIO_CACHE) continue;
+            cache[c].start = rows[i].start;
+            cache[c].audio = audio;
+            cached++;
+        }
+        else if (cache[c].audio) marks[i] |= NX_AUDIO_MODULE;
+    }
+    nx_thread_audio_siblings( starts, marks, count );
+    pthread_mutex_lock( &registry_mutex );
+    for (i = 0; i < count; i++)
+    {
+        unsigned int j;
+
+        rows[i].audio = marks[i];
+        if (!marks[i]) continue;
+        for (j = 0; j < NX_PROF_MAX_THREADS; j++)
+        {
+            struct nx_prof_thread *thread = &registry[j];
+
+            if (thread->handle != rows[i].handle || thread->tid != rows[i].tid) continue;
+            __atomic_fetch_or( &thread->audio, marks[i] & ~NX_AUDIO_WRITER, __ATOMIC_RELAXED );
+            if (!thread->audio_said && said < 4)
+            {
+                thread->audio_said = 1;
+                snprintf( lines[said++], sizeof(lines[0]), "[AUDIO] the game's sound thread: %uw%s%s (%s), "
+                          "%u.%u%% of a core; ~audio in [THREADS]", rows[i].tid, rows[i].name[0] ? ":" : "",
+                          rows[i].name, nx_thread_audio_why( marks[i] ), rows[i].permille / 10, rows[i].permille % 10 );
+            }
+            break;
+        }
+    }
+    pthread_mutex_unlock( &registry_mutex );
+    for (i = 0; i < said; i++) wine_nx_runtime_trace( lines[i] );
+}
+
 void wine_nx_thread_report( void )
 {
     static u64 last;
@@ -2500,6 +2619,7 @@ void wine_nx_thread_report( void )
         row.kind = thread->kind;
         memcpy( row.name, thread->name, sizeof(row.name) );
         row.start = __atomic_load_n( &thread->start, __ATOMIC_RELAXED );
+        row.audio = __atomic_load_n( &thread->audio, __ATOMIC_RELAXED );
         row.teb = thread->teb;
         row.permille = nx_prof_permille( ticks, thread->last_ticks, interval );
         if (R_FAILED( svcGetThreadCoreMask( &row.core, &row.mask, thread->handle ) ))
@@ -2539,6 +2659,7 @@ void wine_nx_thread_report( void )
      * system calls a second, in thousands, from 100 a second: sc=12.5k
      * (which thread makes them, and so what a cheaper call or a
      * call fewer would give it). */
+    audio_marks( rows, count );
     len = appendf( line, 0, "[THREADS] %u threads use %u.%02u cores:", count, total / 1000, total % 1000 / 10 );
     for (i = 0; i < count && i < 12 && rows[i].permille >= 5; i++)
     {
@@ -2552,8 +2673,9 @@ void wine_nx_thread_report( void )
             snprintf( module, sizeof(module), "<%s+%llx>", export[0] ? export : "exe",
                       (unsigned long long)(rows[i].start - (uintptr_t)base) );
         if (rate >= 100) snprintf( calls, sizeof(calls), " sc=%llu.%lluk", rate / 1000, rate % 1000 / 100 );
-        len = appendf( line, len, " %u%c%s%s%s@%d%s%s%s %u.%u%%%s", rows[i].tid, rows[i].kind,
-                       rows[i].name[0] || module[0] ? ":" : "", rows[i].name, module, (int)rows[i].core,
+        len = appendf( line, len, " %u%c%s%s%s%s@%d%s%s%s %u.%u%%%s", rows[i].tid, rows[i].kind,
+                       rows[i].name[0] || module[0] ? ":" : "", rows[i].name, module,
+                       rows[i].audio ? "~audio" : "", (int)rows[i].core,
                        shown ? "[" : "",
                        shown ? seen : "", shown ? "]" : "", rows[i].permille / 10, rows[i].permille % 10, calls );
     }
@@ -2613,6 +2735,12 @@ void wine_nx_thread_affinity_fixed( void )
 static struct nx_spread_core spread_cores[NX_SPREAD_CORES];
 static struct nx_spread_state spread_state;
 static unsigned int spread_moves[NX_SPREAD_KINDS];
+/* The game's sound thread to core 3 first (core_spread.h, NX_SPREAD_AUDIO_*):
+ * on unless audio-core3=0, and its gap guard. */
+static int spread_audio_enabled = 1;
+static struct nx_spread_audio spread_audio;
+/* audio_unix.c: playback gaps so far. */
+extern unsigned int wine_nx_audio_underruns __attribute__((weak));
 
 /* Shared cores (core_place.h): the guard's mode, under the registry's lock;
  * the shared cores while the program's threads share them, 0 while pinned,
@@ -2620,6 +2748,10 @@ static unsigned int spread_moves[NX_SPREAD_KINDS];
  * round's frames and ticks (spread_measure). OFF until the game is
  * configured (wine_nx_thread_configure_shared): the launcher stays pinned. */
 static struct nx_place_state place_state;
+/* An idle own core opened to the others (core_place.h): its state and
+ * guard, under the registry's lock; OFF until configured
+ * (wine_nx_thread_configure_open). */
+static struct nx_place_open place_open_state;
 static unsigned int place_shared_mask, place_owned_mask;
 static unsigned int place_frames;
 static u64 place_ticks;
@@ -2769,12 +2901,58 @@ static void spread_measure( void )
                          mode, __atomic_load_n( &place_shared_mask, __ATOMIC_RELAXED ),
                          __atomic_load_n( &place_owned_mask, __ATOMIC_RELAXED ) );
     wine_nx_runtime_trace( line );
+    {
+        struct nx_spread_native natives[NX_SPREAD_NATIVES];
+        unsigned int n = wine_nx_threads_named_ticks( natives, NX_SPREAD_NATIVES );
+
+        if (nx_spread_native_line( line, sizeof(line), natives, n, shown, sum_span, &ours, count, window,
+                                   NX_SPREAD_LOG_ROUNDS * 2 ) > 0)
+            wine_nx_runtime_trace( line );
+    }
     memset( &ours, 0, sizeof(ours) );
     for (c = 0; c < NX_SPREAD_CORES; c++) sum_idle[c] = sum_span[c] = 0;
 }
 
 /* One round of the rules, with the loads the balancer has just measured, by
  * registry slot. Writes the [BALANCE] line of a move made, or nothing. */
+/* The gap guard of the game's sound thread on core 3, every round: more
+ * playback gaps since it went, and it comes back to cores 0-2, none going for
+ * a minute, none this run after the second time. Marks the sound threads
+ * that must stay. 1 if it moved one. */
+static int spread_audio_guard_locked( struct nx_spread_thread *threads, const unsigned int *owner,
+                                      unsigned int count, char *line, size_t size )
+{
+    unsigned int gaps = &wine_nx_audio_underruns ? __atomic_load_n( &wine_nx_audio_underruns, __ATOMIC_RELAXED ) : 0;
+    unsigned int i, led;
+    enum nx_spread_audio_event event;
+    int on = 0, moved = 0, to;
+
+    for (i = 0; i < count; i++)
+        if (threads[i].audio && threads[i].spilled && threads[i].helper) on = 1;
+    event = nx_spread_audio_round( &spread_audio, gaps, on );
+    for (i = 0; i < count; i++) threads[i].stay = threads[i].audio && !nx_spread_audio_allowed( &spread_audio );
+    if (event == NX_SPREAD_AUDIO_NONE) return 0;
+    led = spread_state.shared ? 7u & ~spread_state.shared : nx_spread_led( threads, count );
+    for (i = 0; i < count; i++)
+    {
+        struct nx_prof_thread *thread = &registry[owner[i]];
+
+        if (!threads[i].audio || !threads[i].spilled || !threads[i].helper) continue;
+        if ((to = nx_spread_least( spread_cores, led )) < 0) to = 0;
+        if (!restore_thread_locked( thread, to, spread_state.shared ? spread_state.shared : 1u << to )) continue;
+        thread->spread = 1;
+        thread->spilled = 0;
+        thread->spread_hold = NX_SPREAD_HOLD;
+        snprintf( line, size, "[BALANCE] spread %uw%s%s 3->%d: the game's sound thread back, %u playback gaps on "
+                  "core 3 against %u in the 10 s before; %s", thread->tid, thread->name[0] ? ":" : "", thread->name,
+                  to, spread_audio.told, spread_audio.before,
+                  event == NX_SPREAD_AUDIO_OFF ? "no sound thread goes to core 3 again this run"
+                                               : "none goes there for a minute" );
+        moved = 1;
+    }
+    return moved;
+}
+
 static void spread_round_locked( const unsigned int *loads, char *line, size_t size )
 {
     /* Off the flusher's stack, which the balancer already fills: the
@@ -2808,6 +2986,7 @@ static void spread_round_locked( const unsigned int *loads, char *line, size_t s
         t->fixed = thread->fixed || thread->migratable;
         t->main = thread->main;
         t->hold = thread->spread_hold;
+        t->audio = spread_audio_enabled && thread->audio;
         if (R_SUCCEEDED( svcGetThreadCoreMask( &core, &mask, thread->handle ) ) && mask && !(mask & (mask - 1)))
             t->core = __builtin_ctzll( mask );
         /* Free on the shared cores: where it was seen most. */
@@ -2817,6 +2996,7 @@ static void spread_round_locked( const unsigned int *loads, char *line, size_t s
             if (registry[j].handle && registry[j].kind == 's' && registry[j].tid == thread->tid) t->load += loads[j];
         owner[count++] = i;
     }
+    if (spread_audio_enabled && spread_audio_guard_locked( threads, owner, count, line, size )) return;
     if (nx_spread_step( &spread_state, spread_cores, four_cores_enabled, threads, count, &move ) == NX_SPREAD_NONE)
         return;
     thread = &registry[owner[move.thread]];
@@ -2860,6 +3040,22 @@ static void spread_round_locked( const unsigned int *loads, char *line, size_t s
                         spread_moves[move.kind] );
 }
 
+/* audio-core3=0 in a game's settings: the game's sound thread is spilled
+ * onto core 3 only as any other thread (core_spread.h, NX_SPREAD_AUDIO_*). */
+void wine_nx_thread_configure_audio_core3( int enabled )
+{
+    char line[320];
+
+    pthread_mutex_lock( &registry_mutex );
+    spread_audio_enabled = enabled;
+    memset( &spread_audio, 0, sizeof(spread_audio) );
+    pthread_mutex_unlock( &registry_mutex );
+    if (!enabled) snprintf( line, sizeof(line), "[CORES] the game's sound thread to core 3 first: off (audio-core3=0)" );
+    else snprintf( line, sizeof(line), "[CORES] the game's sound thread to core 3 first: on, while cores 0-2 are 80%% "
+                   "busy and core 3 has room; back on more playback gaps (audio-core3=0 turns it off)" );
+    wine_nx_runtime_trace( line );
+}
+
 /* Shared cores (core_place.h). After wine_nx_thread_configure_spread: they
  * go with thread spreading and the balancer's rounds, which measure for them. */
 void wine_nx_thread_configure_shared( int enabled )
@@ -2879,6 +3075,56 @@ void wine_nx_thread_configure_shared( int enabled )
                    "0-2 and one 75%%+ busy gets a core of its own; a frame guard pins them again if that draws "
                    "fewer frames (shared-cores=0 turns it off)" );
     wine_nx_runtime_trace( line );
+}
+
+/* own-core-open=0 in a game's settings: an own core is never opened to the
+ * other threads (core_place.h, nx_place_open_round). After
+ * wine_nx_thread_configure_shared and the lock boost's: it needs shared
+ * cores and priority 58. */
+void wine_nx_thread_configure_open( int enabled )
+{
+    const char *off = !enabled ? "own-core-open=0" : place_state.mode == NX_PLACE_OFF ? "shared cores are off" : NULL;
+    u64 priorities = 0;
+    char line[320];
+
+    if (!off && (R_FAILED( svcGetInfo( &priorities, InfoType_PriorityMask, CUR_PROCESS_HANDLE, 0 ) ) ||
+                 !(priorities & (1ull << NX_PLACE_OPEN_PRIORITY))))
+        off = "this process may not use priority 58";
+    pthread_mutex_lock( &registry_mutex );
+    nx_place_open_reset( &place_open_state, !off );
+    pthread_mutex_unlock( &registry_mutex );
+    if (off) snprintf( line, sizeof(line), "[CORES] own core opening off (%s)", off );
+    else snprintf( line, sizeof(line), "[CORES] own core opening on: an own core under 70%% busy while the shared "
+                   "cores are 90%% busy is opened to the other threads, its owner first at priority 58; a frame "
+                   "guard closes it again if that draws fewer frames (own-core-open=0 turns it off)" );
+    wine_nx_runtime_trace( line );
+}
+
+/* The owner of an open core at 58, or back at 59 (core_place.h). Not while
+ * it waits for a lock at 58 (the lock boost): the next round. Raised only
+ * from 59, and lowered only from 58: a priority the program or core 3 gave
+ * it meanwhile is theirs. 1 if it is where it should be. */
+static int place_priority_locked( struct nx_prof_thread *thread, int raise )
+{
+    s32 priority;
+    int done = 0;
+
+    if (!nx_lock_boost_claim( &thread->boost, NX_LOCK_BOOST_SETTING )) return 0;
+    if (R_SUCCEEDED( svcGetThreadPriority( &priority, thread->handle ) ))
+    {
+        if (!raise)
+        {
+            if (priority == NX_PLACE_OPEN_PRIORITY && !thread->helper)
+                svcSetThreadPriority( thread->handle, NX_LOCK_BOOST_FROM );
+            thread->place_raised = 0;
+            done = 1;
+        }
+        else if (priority == NX_LOCK_BOOST_FROM && !thread->helper &&
+                 R_SUCCEEDED( svcSetThreadPriority( thread->handle, NX_PLACE_OPEN_PRIORITY ) ))
+            done = thread->place_raised = 1;
+    }
+    nx_lock_boost_release( &thread->boost );
+    return done;
 }
 
 /* horizon_pin_current_thread: the cores a new thread of the program shares,
@@ -2920,20 +3166,21 @@ static int place_set_locked( struct nx_prof_thread *thread, u32 want, s32 ideal 
  * back, and every movable thread's cores made what the placement says. On
  * the way back to pinned each thread shared goes to one core. Writes the
  * [PLACE] lines of what happened into line and own. */
-static void place_round_locked( const unsigned int *loads, char *line, char *own, size_t size )
+static void place_round_locked( const unsigned int *loads, char *line, char *own, char *opening, size_t size )
 {
     /* Off the flusher's stack: the registry's lock guards them. */
     static struct nx_place_thread threads[NX_PROF_MAX_THREADS];
     static unsigned int owner[NX_PROF_MAX_THREADS];
     static u64 masks[NX_PROF_MAX_THREADS];
     static s32 ideals[NX_PROF_MAX_THREADS];
-    unsigned int count = 0, allowed, owned, shared, i, j;
+    unsigned int count = 0, allowed, owned, shared, opened, i, j;
     struct nx_place_change change;
     enum nx_place_event event;
+    enum nx_place_open_event open_event;
     u64 process_mask;
     int now;
 
-    line[0] = own[0] = 0;
+    line[0] = own[0] = opening[0] = 0;
     if (place_state.mode == NX_PLACE_OFF ||
         R_FAILED( svcGetInfo( &process_mask, InfoType_CoreMask, CUR_PROCESS_HANDLE, 0 ) ) ||
         !(allowed = (unsigned int)process_mask & 7)) return;
@@ -2953,6 +3200,7 @@ static void place_round_locked( const unsigned int *loads, char *line, char *own
         t->low = thread->place_low;
         t->hold = thread->place_hold;
         t->own = thread->place_own - 1;
+        t->open = thread->place_open;
         t->core = ideals[count] = -1;
         if (R_FAILED( svcGetThreadCoreMask( &ideals[count], &masks[count], thread->handle ) )) masks[count] = 0;
         if (masks[count] && !(masks[count] & (masks[count] - 1))) t->core = __builtin_ctzll( masks[count] );
@@ -2982,9 +3230,31 @@ static void place_round_locked( const unsigned int *loads, char *line, char *own
         nx_place_change_line( own, size, &change, t, registry[owner[change.thread]].name,
                               allowed & ~nx_place_owned( threads, count ) );
     }
+    /* An idle own core opened, or closed; its owner at 58 for it, or back at
+     * 59. One whose priority could not be raised is not opened: closed the
+     * next round, and none opened for a minute. */
+    open_event = nx_place_open_round( &place_open_state, now, spread_cores, allowed, place_frames, place_ticks,
+                                      threads, count );
+    for (i = 0; i < count; i++)
+    {
+        struct nx_prof_thread *thread = &registry[owner[i]];
+
+        if (threads[i].open != thread->place_raised && !place_priority_locked( thread, threads[i].open ) &&
+            threads[i].open)
+        {
+            threads[i].open = 0;
+            place_open_state.since = 0;
+        }
+        if (open_event != NX_PLACE_OPEN_NONE && threads[i].id == place_open_state.id)
+            nx_place_open_line( opening, size, open_event, &place_open_state, thread->name );
+    }
+    /* Its owner gone: the line without its name. */
+    if (open_event != NX_PLACE_OPEN_NONE && !opening[0])
+        nx_place_open_line( opening, size, open_event, &place_open_state, "" );
     /* Pinned, an own core means nothing: the balancer may move any thread. */
     for (i = 0; !now && i < count; i++) threads[i].own = -1;
     owned = nx_place_owned( threads, count );
+    opened = now ? nx_place_open_cores( threads, count ) : 0;
     shared = now ? allowed & ~owned : 0;
     for (i = 0; i < count; i++)
     {
@@ -2992,7 +3262,7 @@ static void place_round_locked( const unsigned int *loads, char *line, char *own
         struct nx_place_thread *t = &threads[i];
         u32 want = 0;
 
-        if (t->movable && now) want = t->own >= 0 ? 1u << t->own : shared;
+        if (t->movable && now) want = t->own >= 0 ? 1u << t->own : shared | opened;
         /* Pinned: one core each, a shader worker's all of 0-2 as
          * migrate_shader_locked gives them. Every round, not only the one
          * leaving shared: a thread starting as the guard pins again, or out
@@ -3006,8 +3276,9 @@ static void place_round_locked( const unsigned int *loads, char *line, char *own
         thread->place_low = t->low;
         thread->place_hold = t->hold;
         thread->place_own = t->own + 1;
+        thread->place_open = t->open;
     }
-    __atomic_store_n( &place_shared_mask, shared, __ATOMIC_RELAXED );
+    __atomic_store_n( &place_shared_mask, shared | opened, __ATOMIC_RELAXED );
     __atomic_store_n( &place_owned_mask, now ? owned : 0, __ATOMIC_RELAXED );
 }
 
@@ -3023,7 +3294,7 @@ void wine_nx_thread_balance( void )
 {
     static u64 last;
     /* Only the flusher calls this: the [PLACE] lines off its stack. */
-    static char place_line[320], own_line[320];
+    static char place_line[320], own_line[320], open_line[320];
     struct nx_balance_thread balance[NX_PROF_MAX_THREADS];
     unsigned int loads[NX_PROF_MAX_THREADS], owner[NX_PROF_MAX_THREADS], core_ids[NX_BALANCE_MAX_CORES];
     unsigned int cores = 0, count = 0, before = 0, after = 0, i, j;
@@ -3032,7 +3303,7 @@ void wine_nx_thread_balance( void )
     int len, urgent = 0, moved = 0, sharing;
 
     last = now;
-    spread_line[0] = place_line[0] = own_line[0] = 0;
+    spread_line[0] = place_line[0] = own_line[0] = open_line[0] = 0;
     /* Outside the registry's lock: the thread visits every core. */
     spread_measure();
     if (!wine_nx_balance_enabled || R_FAILED( svcGetInfo( &process_mask, InfoType_CoreMask, CUR_PROCESS_HANDLE, 0 ) ))
@@ -3054,7 +3325,7 @@ void wine_nx_thread_balance( void )
     }
     /* Shared cores first: while the threads share cores the kernel lays them
      * out, and the balancer, which would pin every busy one, stays out. */
-    if (interval) place_round_locked( loads, place_line, own_line, sizeof(place_line) );
+    if (interval) place_round_locked( loads, place_line, own_line, open_line, sizeof(place_line) );
     sharing = __atomic_load_n( &place_shared_mask, __ATOMIC_RELAXED ) != 0;
     for (i = 0; interval && cores > 1 && !sharing && i < NX_PROF_MAX_THREADS; i++)
     {
@@ -3084,6 +3355,7 @@ void wine_nx_thread_balance( void )
         pthread_mutex_unlock( &registry_mutex );
         if (place_line[0]) wine_nx_runtime_trace( place_line );
         if (own_line[0]) wine_nx_runtime_trace( own_line );
+        if (open_line[0]) wine_nx_runtime_trace( open_line );
         if (spread_line[0]) wine_nx_runtime_trace( spread_line );
         return;
     }
@@ -3109,5 +3381,6 @@ void wine_nx_thread_balance( void )
     pthread_mutex_unlock( &registry_mutex );
     if (place_line[0]) wine_nx_runtime_trace( place_line );
     if (own_line[0]) wine_nx_runtime_trace( own_line );
+    if (open_line[0]) wine_nx_runtime_trace( open_line );
     wine_nx_runtime_trace( line );
 }

@@ -243,6 +243,7 @@ job 'TMPDIR="$build" python3 "$root/horizon-wine/tests/check_dxvk_downscale.py"'
 job 'TMPDIR="$build" python3 "$root/horizon-wine/tests/check_dxvk_shader_cache_keep.py"'
 # Our DXVK 3.x build's shader options: pipeline libraries only, the cache's switch.
 job 'TMPDIR="$build" python3 "$root/horizon-wine/tests/check_dxvk_shader_defaults.py"'
+job 'TMPDIR="$build" python3 "$root/horizon-wine/tests/check_dxvk_stats.py"'
 job 'if [ -f "$root/horizon-wine/vendor/dxvk/src/dxvk/dxvk_device_info.cpp" ]; then python3 "$root/horizon-wine/tests/check_dxvk_requirements.py"; fi'
 
 export root build flags

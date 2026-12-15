@@ -76,6 +76,16 @@ static const struct game_profile game_profiles[] =
     { "Resident Evil 2", "re2.exe", "", "", 0, NULL, NULL,
       "its textures and DXVK's memory chunks did not fit the console's memory",
       "3.1.1-autorun", "d3d11.downscaleTextures = 512\nd3d11.downscaleLevels = 2\ndxvk.maxChunkSize = 32\n" },
+    /* FEX_X87REDUCEDPRECISION=1, every game's default, does x87 in doubles
+     * instead of 80 bits. GTA San Andreas's intro cutscene then never ends
+     * and its barber's animation stops halfway, on FEX itself: one of its
+     * sums needs the 80 bits (FEX-Emu/FEX issue 6180, 1.0 and Steam's exe).
+     * gta_sa.exe and the Steam release's gta-sa.exe, beside the models
+     * folder in the game's own. */
+    { "GTA San Andreas", "gta_sa.exe", "", "models", 0, "FEX_X87REDUCEDPRECISION", "0",
+      "its intro hangs with x87 in 64-bit precision (FEX issue 6180)", NULL, NULL },
+    { "GTA San Andreas", "gta-sa.exe", "", "models", 0, "FEX_X87REDUCEDPRECISION", "0",
+      "its intro hangs with x87 in 64-bit precision (FEX issue 6180)", NULL, NULL },
     /* Any Unity game whose scripts Mono compiles as it runs: with page
      * tracking FEX ran BALDI at 42-52 FPS instead of 3-7 and CloverPit at 28
      * instead of 1. Last, so a game's own profile wins. */

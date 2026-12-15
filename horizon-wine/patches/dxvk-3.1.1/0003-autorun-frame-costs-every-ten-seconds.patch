@@ -1,0 +1,111 @@
+Autorun: what the frames cost, every ten seconds
+
+One info line every ten seconds, from the device's own counters, as the
+HUD has them: frames and fps; draws, CS chunks and submits a frame; how
+many times and how long the game's thread waited on the CS thread; the
+GPU's idle share. Beside the runtime's [THREADS] and [CORES] it says
+whether a slow scene is the game's draws, the CS thread or the GPU
+DXVK_AUTORUN_STATS=0 turns it off. Zlib, as the files
+it changes.
+
+diff --git a/src/dxvk/dxvk_device.cpp b/src/dxvk/dxvk_device.cpp
+index 0221825..d888dfd 100644
+--- a/src/dxvk/dxvk_device.cpp
++++ b/src/dxvk/dxvk_device.cpp
+@@ -601,6 +601,55 @@ namespace dxvk {
+   }
+ 
+ 
++  void DxvkDevice::autorunReportStats() {
++    // Autorun: every ten seconds one line of what the frames cost the
++    // game's threads -- draws, CS chunks and submits a frame, the waits of
++    // the game's thread on the CS thread, the GPU's idle share -- beside
++    // [THREADS] and [CORES], which say whose threads were busy.
++    // DXVK_AUTORUN_STATS=0 turns it off.
++    std::unique_lock<sync::Spinlock> lock(m_autorunStatLock, std::try_to_lock);
++
++    if (!lock || m_autorunStatOff)
++      return;
++
++    auto now = dxvk::high_resolution_clock::now();
++
++    if (!m_autorunStatStarted) {
++      m_autorunStatStarted = true;
++      m_autorunStatOff = env::getEnvVar("DXVK_AUTORUN_STATS") == "0";
++      m_autorunStatTime = now;
++      m_autorunStatLast = getStatCounters();
++      return;
++    }
++
++    uint64_t us = std::chrono::duration_cast<std::chrono::microseconds>(now - m_autorunStatTime).count();
++
++    if (us < 10000000ull)
++      return;
++
++    DxvkStatCounters counters = getStatCounters();
++    DxvkStatCounters diff = counters.diff(m_autorunStatLast);
++    m_autorunStatLast = counters;
++    m_autorunStatTime = now;
++
++    uint64_t frames = diff.getCtr(DxvkStatCounter::QueuePresentCount);
++    uint64_t per = frames ? frames : 1u;
++    uint64_t draws = diff.getCtr(DxvkStatCounter::CmdDrawCalls);
++    uint64_t chunks10 = diff.getCtr(DxvkStatCounter::CsChunkCount) * 10u / per;
++    uint64_t submits10 = diff.getCtr(DxvkStatCounter::QueueSubmitCount) * 10u / per;
++    uint64_t syncs = diff.getCtr(DxvkStatCounter::CsSyncCount);
++    uint64_t sync100 = diff.getCtr(DxvkStatCounter::CsSyncTicks) / 100u;
++    uint64_t idle = diff.getCtr(DxvkStatCounter::GpuIdleTicks);
++    uint64_t fps10 = frames * 10000000ull / us;
++
++    Logger::info(str::format("[DXVK] over ", us / 1000000u, ".", us / 100000u % 10u, " s: ",
++      frames, " frames (", fps10 / 10u, ".", fps10 % 10u, " fps); a frame: ", draws / per, " draws, ",
++      chunks10 / 10u, ".", chunks10 % 10u, " CS chunks, ", submits10 / 10u, ".", submits10 % 10u,
++      " submits; the game waited on the CS thread ", syncs, " times, ", sync100 / 10u, ".", sync100 % 10u,
++      " ms; GPU idle ", std::min<uint64_t>(idle * 100u / us, 100u), "%"));
++  }
++
++
+   void DxvkDevice::presentImage(
+     const Rc<Presenter>&            presenter,
+     const Rc<DxvkLatencyTracker>&   tracker,
+@@ -608,6 +657,8 @@ namespace dxvk {
+           uint32_t                  rectCount,
+     const VkRectLayerKHR*           rects,
+           DxvkSubmitStatus*         status) {
++    autorunReportStats();
++
+     DxvkPresentInfo presentInfo = { };
+     presentInfo.presenter = presenter;
+     presentInfo.frameId = frameId;
+diff --git a/src/dxvk/dxvk_device.h b/src/dxvk/dxvk_device.h
+index 7fb070d..e3e4c0f 100644
+--- a/src/dxvk/dxvk_device.h
++++ b/src/dxvk/dxvk_device.h
+@@ -661,6 +661,14 @@ namespace dxvk {
+             uint32_t                  rectCount,
+       const VkRectLayerKHR*           rects,
+             DxvkSubmitStatus*         status);
++
++    /**
++     * \brief Autorun: the frames' costs every ten seconds
++     *
++     * Called with every present; logs one line
++     * when ten seconds have passed since the last.
++     */
++    void autorunReportStats();
+     
+     /**
+      * \brief Submits a command list
+@@ -772,6 +780,12 @@ namespace dxvk {
+     sync::Spinlock              m_statLock;
+     DxvkStatCounters            m_statCounters;
+ 
++    sync::Spinlock              m_autorunStatLock;
++    bool                        m_autorunStatStarted = false;
++    bool                        m_autorunStatOff = false;
++    high_resolution_clock::time_point m_autorunStatTime;
++    DxvkStatCounters            m_autorunStatLast;
++
+     DxvkRecycler<DxvkCommandList, 16> m_recycledCommandLists;
+ 
+     DxvkSubmissionQueue         m_submissionQueue;
