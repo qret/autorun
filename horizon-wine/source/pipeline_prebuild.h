@@ -110,6 +110,12 @@ void pipeline_prebuild_crash_park( void );
  * exit (pipeline_prebuild_run notes them too; the runtime calls this when the
  * game has no records yet and so no prebuild). */
 void pipeline_prebuild_note_start( const char *game );
+/* The same unless this start of game was noted already (by the launcher's
+ * prebuild, which knows a torn tail): the runtime calls it as it sets the
+ * recorder's tag, so a game started without the launcher -- from HOME's
+ * restart, run-next.txt, a restart into the game, the prebuild off -- has
+ * its records marked at the clean exit too. */
+void pipeline_prebuild_note_start_once( const char *game );
 
 /* The game ended by itself and Mesa wrote out its queue: what the game wrote
  * to the record file this run is in Mesa's cache. When the mark covered the

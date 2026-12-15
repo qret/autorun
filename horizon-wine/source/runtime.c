@@ -4205,6 +4205,8 @@ static void runtime_prebuild_note_tag( const char *game, const char *tag )
     write_line( path, tag );
 }
 
+extern void pipeline_prebuild_note_start_once( const char *game ) __attribute__((weak));
+
 static void runtime_pipeline_tag( const char *target, int graphics, int vkd3d, const char *dxvk_version,
                                   const char *vkd3d_version )
 {
@@ -4221,6 +4223,10 @@ static void runtime_pipeline_tag( const char *target, int graphics, int vkd3d, c
     nxp_game_dir( game, runtime_chain_owner_or( target ) );
     memcpy( wine_nx_pipeline_game, game, sizeof(game) );
     memcpy( wine_nx_pipeline_tag, tag, sizeof(tag) );
+    /* The record files' sizes as the game starts, for the clean exit's mark,
+     * when the launcher's prebuild did not note them: started from HOME's
+     * restart, run-next.txt, a restart into the game, the prebuild off. */
+    if (&pipeline_prebuild_note_start_once) pipeline_prebuild_note_start_once( game );
     runtime_prebuild_note_tag( game, tag );
     log_line( "[PIPEREC] tag %s, game %s: the Vulkan pipelines the game makes are recorded to %s/%s "
               "(pipeline-record)", tag, game, NXP_PIPELINES_DIR, game );

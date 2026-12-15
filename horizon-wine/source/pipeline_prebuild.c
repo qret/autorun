@@ -963,6 +963,12 @@ void pipeline_prebuild_note_start( const char *game )
     closedir( d );
 }
 
+void pipeline_prebuild_note_start_once( const char *game )
+{
+    if (pb_start.known && game && !strcmp( pb_start.game, game )) return;
+    pipeline_prebuild_note_start( game );
+}
+
 /* The size of game's tag_file when it started: 1 = known (0 = there was none). */
 static int pb_start_size( const char *game, const char *tag_file, uint64_t *size )
 {

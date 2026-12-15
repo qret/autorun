@@ -118,7 +118,8 @@ def check(vulkan, runtime):
     tag = function(runtime, 'runtime_pipeline_tag')
     if not order(tag, 'wine_nx_pipeline_tag[0] = wine_nx_pipeline_game[0] = 0;',
                  'if (!runtime_pipeline_record || !graphics) return;', 'pipeline_tag_make(',
-                 'nxp_game_dir( game, runtime_chain_owner_or( target ) );', 'memcpy( wine_nx_pipeline_tag, tag'):
+                 'nxp_game_dir( game, runtime_chain_owner_or( target ) );', 'memcpy( wine_nx_pipeline_tag, tag',
+                 'if (&pipeline_prebuild_note_start_once) pipeline_prebuild_note_start_once( game );'):
         return 'the tag is not cleared first and set only with the switch and DXVK in place'
     params = function(runtime, 'runtime_create_process_params')
     if not order(params, 'dxvk_resolve_version(',
@@ -173,6 +174,8 @@ def main():
         'the child program as the game': ('r', 'nxp_game_dir( game, runtime_chain_owner_or( target ) );',
                                           'nxp_game_dir( game, target );'),
         'never finished': ('r', '        if (&wine_nx_pipeline_record_finish) wine_nx_pipeline_record_finish();\n', ''),
+        'start not noted without the launcher': ('r', '    if (&pipeline_prebuild_note_start_once) '
+                                                 'pipeline_prebuild_note_start_once( game );\n', ''),
     }
     for name, (which, old, new) in mutants.items():
         v, r = vulkan, runtime

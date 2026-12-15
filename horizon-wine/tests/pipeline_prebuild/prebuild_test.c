@@ -66,6 +66,8 @@ static void log_clear( void )
 unsigned int wine_nx_mesa_cache_puts, wine_nx_mesa_cache_done;
 static unsigned fake_queued;
 static int queue_full_seen;                  /* a worker found it past the limit */
+static int crash_wait_armed;                 /* crash-wait: full for a worker that made a link */
+static __thread unsigned links_made;
 static unsigned long long first_queued_us;   /* the first look at the queue: a build began */
 static unsigned long long real_us( void );
 unsigned int wine_nx_mesa_cache_queued( void )
@@ -73,6 +75,7 @@ unsigned int wine_nx_mesa_cache_queued( void )
     unsigned long long zero = 0, now = real_us();
     unsigned queued = __atomic_load_n( &fake_queued, __ATOMIC_ACQUIRE );
 
+    if (__atomic_load_n( &crash_wait_armed, __ATOMIC_ACQUIRE ) && links_made) queued = 1000;
     __atomic_compare_exchange_n( &first_queued_us, &zero, now, 0, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE );
     if (queued > PREBUILD_QUEUE_JOBS) __atomic_store_n( &queue_full_seen, 1, __ATOMIC_RELEASE );
     return queued;
@@ -493,8 +496,9 @@ static PFN_vkCreateDevice real_create_device;
 /* What the scenario does to the Nth compile (1-based); 0 = nothing. */
 static unsigned crash_compile, hang_compile, oom_compile, fail_compile, hang_ms = 10000;
 static int hang_started;
-/* The first LTO link fills Mesa's queue, lets the other worker come to wait on
- * it, then crashes; what the driver is asked for after that is counted. */
+/* The first LTO link to compile waits until the other worker, past a link of
+ * its own, waits on Mesa's queue, then crashes; what the driver is asked
+ * for after that is counted. */
 static int crash_wait_lto, crash_wait_taken;
 static int crashed_now;
 static unsigned after_crash_calls, after_crash_destroys;
@@ -672,19 +676,12 @@ static VkResult cache_call( uint64_t key, uint64_t flags, int lto, VkResult (*ma
     {
         if (crash_wait_lto && lto && !__atomic_exchange_n( &crash_wait_taken, 1, __ATOMIC_ACQ_REL ))
         {
-            unsigned long long until = real_us() + 3000000;
-            unsigned done = 0;
+            unsigned long long until = real_us() + 5000000;
 
-            /* the other worker's link ends (its libraries kept), it takes the
-             * next one and waits on the full queue; then the crash */
-            while (done < seq && real_us() < until)
-            {
-                usleep( 1000 );
-                pthread_mutex_lock( &cache_lock );
-                done = norder;
-                pthread_mutex_unlock( &cache_lock );
-            }
-            __atomic_store_n( &fake_queued, 1000, __ATOMIC_RELEASE );
+            /* the other worker ends a link (its libraries kept), takes the
+             * next one and waits on the queue, full for a worker that made a
+             * link (wine_nx_mesa_cache_queued); then the crash */
+            __atomic_store_n( &crash_wait_armed, 1, __ATOMIC_RELEASE );
             while (!__atomic_load_n( &queue_full_seen, __ATOMIC_ACQUIRE ) && real_us() < until) usleep( 1000 );
             usleep( 50000 );
             __atomic_store_n( &crashed_now, 1, __ATOMIC_RELEASE );
@@ -712,6 +709,7 @@ static VkResult cache_call( uint64_t key, uint64_t flags, int lto, VkResult (*ma
         }
         return injected ? (VkResult)injected : vr;
     }
+    if (lto) links_made++;
     pthread_mutex_lock( &cache_lock );
     if (seq)
     {
@@ -1650,9 +1648,8 @@ static void scenario_crash_innocent( int second )
 /* A crash while the other worker waits on Mesa's queue with the libraries of
  * its last link kept: it makes no pipeline after the wait and destroys none
  * of them -- nothing of Vulkan after a crash. Four GPL sets on two
- * workers: the libraries are warm from the first pass; the first LTO link
- * fills the queue, waits for the other one's link to end and that worker to
- * wait on the queue for its next, then crashes. */
+ * workers: the first LTO link to compile waits until the other worker has
+ * ended a link and waits on the queue for its next, then crashes. */
 static void scenario_crash_wait( void )
 {
     struct file_spec spec = { .gpl = 4 };
@@ -1909,6 +1906,42 @@ static void scenario_clean( void )
     CHECK( mark_length() < records_size() );
     CHECK_EQ( run( &r ), PREBUILD_START );
     CHECK_EQ( r.built + r.warm, 2 );
+}
+
+/* Started without the launcher (HOME's restart, run-next.txt, the prebuild
+ * off): the runtime notes the start as it sets the recorder's tag, and what
+ * the game recorded is marked at its clean exit; a start the
+ * launcher noted keeps its own, which knows the torn tail. */
+static void scenario_clean_unseen( void )
+{
+    struct file_spec spec = plain, more = plain;
+    struct nxp_prebuild_result r;
+
+    write_file( &plain );
+    CHECK_EQ( run( &r ), PREBUILD_START );
+    pipeline_prebuild_mark_clean_exit( game, tag );
+    CHECK_EQ( mark_length(), records_size() );
+    /* the next start, without the launcher */
+    pipeline_prebuild_note_start_once( game );
+    more.compute = 15;
+    write_file( &more );
+    log_clear();
+    pipeline_prebuild_mark_clean_exit( game, tag );
+    CHECK( log_find( "the game ended cleanly and Mesa wrote its queue out" ) );
+    CHECK_EQ( mark_length(), records_size() );
+    /* with the launcher, a torn tail: its start stays */
+    spec.compute = 15;
+    spec.torn = 10;
+    write_file( &spec );
+    CHECK_EQ( run( &r ), PREBUILD_START );
+    CHECK_EQ( mark_length() + 10, records_size() );
+    pipeline_prebuild_note_start_once( game );
+    more.compute = 18;
+    write_file( &more );
+    log_clear();
+    pipeline_prebuild_mark_clean_exit( game, tag );
+    CHECK( log_find( "the game ended cleanly and Mesa wrote its queue out" ) );
+    CHECK_EQ( mark_length(), records_size() );
 }
 
 /* Nothing recorded when the game started: all it records is built. */
@@ -2212,6 +2245,7 @@ int main( int argc, char **argv )
     else if (!strcmp( name, "foreign" )) scenario_foreign();
     else if (!strcmp( name, "clean" )) scenario_clean();
     else if (!strcmp( name, "clean-first" )) scenario_clean_first();
+    else if (!strcmp( name, "clean-unseen" )) scenario_clean_unseen();
     else if (!strcmp( name, "clean-b" )) scenario_clean_b();
     else if (!strcmp( name, "restarted" )) scenario_restarted();
     else if (!strcmp( name, "torn" )) scenario_torn();
