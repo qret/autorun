@@ -107,6 +107,10 @@ void nxp_rec_finish( void );
 struct nxp_rec_stats
 {
     unsigned int pipelines, modules;            /* added to the file this run */
+    /* Of the pipelines, made by module identifier: a record of its own beside
+     * the same pipeline made with code (the driver's key differs), so the
+     * file may hold a pipeline twice. */
+    unsigned int by_identifier;
     unsigned int incomplete, no_code, unknown_handle, unsupported, fast_linked, failed;
     unsigned int incomplete_stypes[4], incomplete_stype_count;
     unsigned long long rec_ns;                  /* on the game's threads */

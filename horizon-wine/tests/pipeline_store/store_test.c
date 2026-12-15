@@ -720,7 +720,7 @@ static int scenario_rec_pipelines( int argc, char **argv )
     CHECK( stats.fast_linked == 1 && stats.incomplete == 1 && stats.unknown_handle == 1 && stats.no_code == 0 );
     CHECK( stats.incomplete_stype_count == 1 && stats.incomplete_stypes[0] == 1000123 );
     CHECK( was_logged( "[PIPEREC] a graphics pipeline not recorded: sType 1000123 in the chain of sType 28" ) );
-    CHECK( was_logged( "[PIPEREC] this run: +4 pipelines, +2 modules, incomplete 1 (sType 1000123), no_code 0, "
+    CHECK( was_logged( "[PIPEREC] this run: +4 pipelines (0 by module identifier), +2 modules, incomplete 1 (sType 1000123), no_code 0, "
                        "rec_us " ) );
     /* Nothing after the exit. */
     CHECK( !nxp_rec_active() );
@@ -765,7 +765,8 @@ static int scenario_rec_ident2( int argc, char **argv )
     nxp_rec_pipeline( 1, NXP_REC_GFX, 0x72, &by_id3 );
     nxp_rec_finish();
     nxp_rec_stats( &stats );
-    CHECK( stats.pipelines == 2 && stats.no_code == 1 );
+    CHECK( stats.pipelines == 2 && stats.no_code == 1 && stats.by_identifier == 2 );
+    CHECK( was_logged( "+2 pipelines (2 by module identifier)" ) );
     return 0;
 }
 

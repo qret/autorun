@@ -325,6 +325,7 @@ struct rec_encode
 {
     struct rec_module modules[16];
     unsigned int count;
+    int by_identifier;     /* a stage named its module by identifier */
 };
 
 static uint64_t rec_handle_key( void *user, uint32_t type, uint64_t handle )
@@ -337,9 +338,10 @@ static uint64_t rec_handle_key( void *user, uint32_t type, uint64_t handle )
 
 static uint64_t rec_identifier_key( void *user, const uint8_t *identifier, uint32_t size )
 {
+    struct rec_encode *encode = user;
     uint64_t key;
 
-    (void)user;
+    encode->by_identifier = 1;
     if (!size || size > NXP_IDENTIFIER_MAX) return 0;
     if ((key = rec_ident_get( nxp_idmap_key( identifier, size ) ))) return key;
     /* An earlier run's: VKD3D-Proton's pipelines from its own cache name
@@ -429,7 +431,9 @@ static uint64_t rec_encode( uint32_t type, const void *create_info )
                                     encode.modules[i].size, rec_pack_module );
             encode.modules[i].code = NULL;
         }
-        nxp_store_add( rec_store, type, key, buf.data, buf.size );
+        if (nxp_store_add( rec_store, type, key, buf.data, buf.size ) == NXP_OK && encode.by_identifier &&
+            (type == NXP_REC_GFX || type == NXP_REC_COMPUTE))
+            rec_stats.by_identifier++;
     }
     else rec_count( status, type, &result );
     for (i = 0; i < encode.count; i++) free( encode.modules[i].code );
@@ -675,9 +679,11 @@ void nxp_rec_finish( void )
         len += snprintf( stypes + len, sizeof(stypes) - len, "%s%u", i ? ", " : " (sType ",
                          stats.incomplete_stypes[i] );
     if (stats.incomplete_stype_count && len >= 0 && len < (int)sizeof(stypes) - 1) strcat( stypes, ")" );
-    rec_log( "[PIPEREC] this run: +%u pipelines, +%u modules, incomplete %u%s, no_code %u, rec_us %llu; "
-             "unknown handles %u, unsupported %u, fast-linked %u, failed %u, dropped %u (pipeline-record)",
-             stats.pipelines, stats.modules, stats.incomplete, stypes, stats.no_code, stats.rec_ns / 1000,
+    rec_log( "[PIPEREC] this run: +%u pipelines (%u by module identifier), +%u modules, incomplete %u%s, "
+             "no_code %u, rec_us %llu; unknown handles %u, unsupported %u, fast-linked %u, failed %u, dropped %u "
+             "(pipeline-record)",
+             stats.pipelines, stats.by_identifier, stats.modules, stats.incomplete, stypes, stats.no_code,
+             stats.rec_ns / 1000,
              stats.unknown_handle, stats.unsupported, stats.fast_linked, stats.failed, rec_store_last.dropped );
 }
 

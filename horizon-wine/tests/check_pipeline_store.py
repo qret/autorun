@@ -153,6 +153,33 @@ def build(where, changes, cache_root):
     return where / 'store_test'
 
 
+def build_real(where, changes, cache_root):
+    """The recorder with the real codec and Wine's headers."""
+    (where / 'win32u').mkdir(parents=True)
+    for name in ('nx_pipeline.h', 'nx_pipeline_store.h', 'nx_pipeline_structs.h', 'nx_pipeline_codec.c') + SOURCES:
+        text = (win32u / name).read_text(encoding='utf-8')
+        for old, new in changes.get(name, ()):
+            assert text.count(old) == 1, (name, old)
+            text = text.replace(old, new)
+        (where / 'win32u' / name).write_text(text, encoding='utf-8')
+    built = subprocess.run([cc, *FLAGS, *(MUTANT_FLAGS if changes else []), '-Wno-missing-field-initializers',
+                            '-D__SWITCH__', '-D_WIN64', '-DWINE_UNIX_LIB', '-D__WINESRC__', f'-DNXP_CACHE_ROOT="{cache_root}"',
+                            '-I' + str(where / 'win32u'), '-I' + str(root / 'include'),
+                            *[str(where / 'win32u' / s) for s in SOURCES + ('nx_pipeline_codec.c',)],
+                            str(tests / 'codec_rec_test.c'), '-lzstd', '-o', str(where / 'codec_rec_test')],
+                           capture_output=True, text=True)
+    assert built.returncode == 0, built.stderr
+    return where / 'codec_rec_test'
+
+
+def check_real(binary, cache_root):
+    """Two runs of a game; the file read back as the prebuild will."""
+    shutil.rmtree(cache_root, ignore_errors=True)
+    path = store_file(cache_root, '3.1.1-autorun')
+    must(binary, 'one', path)
+    must(binary, 'two', path)
+
+
 def run(binary, *args, timeout=300):
     result = subprocess.run([str(binary), *map(str, args)], capture_output=True, text=True, timeout=timeout,
                             env=dict(os.environ, ASAN_OPTIONS='detect_leaks=1'))
@@ -305,18 +332,22 @@ MUTANTS = {
                                              'else if (!unlink( path ))')]},
     'recording after the exit': {RECORD: [('__atomic_store_n( &rec_state, -1, __ATOMIC_RELEASE );',
                                            '__atomic_store_n( &rec_state, 0, __ATOMIC_RELEASE );')]},
+    'pipelines by identifier not counted': {RECORD: [('    encode->by_identifier = 1;\n', '')]},
     'time not counted': {RECORD: [('    __atomic_add_fetch( &wine_nx_vk_record_ns, rec_now_ns() - start, __ATOMIC_RELAXED );',
                                    '    (void)start;')]},
     'modules after their pipeline': {RECORD: [
         ('        /* The modules first: the prebuild reads in order. */\n        for (i = 0; i < encode.count; i++)\n'
          '        {\n            nxp_store_add_deferred( rec_store, NXP_REC_MODULE, encode.modules[i].key, encode.modules[i].code,\n'
          '                                    encode.modules[i].size, rec_pack_module );\n            encode.modules[i].code = NULL;\n'
-         '        }\n        nxp_store_add( rec_store, type, key, buf.data, buf.size );',
-         '        nxp_store_add( rec_store, type, key, buf.data, buf.size );\n        for (i = 0; i < encode.count; i++)\n'
+         '        }\n        if (nxp_store_add( rec_store, type, key, buf.data, buf.size ) == NXP_OK',
+         '        int added = nxp_store_add( rec_store, type, key, buf.data, buf.size );\n        for (i = 0; i < encode.count; i++)\n'
          '        {\n            nxp_store_add_deferred( rec_store, NXP_REC_MODULE, encode.modules[i].key, encode.modules[i].code,\n'
          '                                    encode.modules[i].size, rec_pack_module );\n            encode.modules[i].code = NULL;\n'
-         '        }')]},
+         '        }\n        if (added == NXP_OK')]},
 }
+
+# The ones the real codec's records must catch too.
+REAL_MUTANTS = ('modules after their pipeline', 'earlier identifiers not looked up', 'libraries not in the table')
 
 
 def main():
@@ -330,6 +361,23 @@ def main():
         print('pipeline store: torn at every byte of the last three records, crc, sequence, version, tag, '
               'threads, limits, failed writes, batches; recorder: handles, devices, libraries, identifiers, tags')
         failed = []
+        real_root = work / 'real-codec' / 'cache'
+        check_real(build_real(work / 'real-codec', {}, real_root), real_root)
+        print('pipeline store with the real codec: two runs, every record decoded from the ones above it and '
+              'encoded back the same')
+        for i, name in enumerate(REAL_MUTANTS):
+            where = work / f'real-mutant{i}'
+            try:
+                mutant = build_real(where, MUTANTS[name], where / 'cache')
+            except AssertionError as error:
+                failed.append(f'{name}: does not build with the real codec: {str(error)[:300]}')
+                continue
+            try:
+                check_real(mutant, where / 'cache')
+            except (AssertionError, subprocess.TimeoutExpired):
+                print(f'mutant fails as it should: {name} (real codec)')
+                continue
+            failed.append(f'mutant survived the real codec: {name}')
         for i, (name, changes) in enumerate(MUTANTS.items()):
             where = work / f'mutant{i}'
             mutant_root = where / 'cache'
@@ -351,7 +399,7 @@ def main():
             return 1
     finally:
         shutil.rmtree(work, ignore_errors=True)
-    print('check_pipeline_store: ok (%d mutants caught)' % len(MUTANTS))
+    print('check_pipeline_store: ok (%d mutants caught)' % (len(MUTANTS) + len(REAL_MUTANTS)))
     return 0
 
 
