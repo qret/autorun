@@ -261,6 +261,8 @@ job 'python3 "$root/horizon-wine/tests/check_pipeline_record_hooks.py"'
 alone 'TMPDIR="$build" python3 "$root/horizon-wine/tests/check_pipeline_prebuild.py"'
 # Its clean exit by the program's exit code: an exception is none.
 job 'TMPDIR="$build" python3 "$root/horizon-wine/tests/check_prebuild_clean_exit.py"'
+# The settings that were files: an empty no-*.txt turns its thing off.
+job 'TMPDIR="$build" python3 "$root/horizon-wine/tests/check_config_markers.py"'
 
 export root build flags
 [ -z "${CC:-}" ] || export CC

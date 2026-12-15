@@ -3005,10 +3005,13 @@ static int runtime_loader_anyway, runtime_reopen_launcher, runtime_dxvk_on_add;
  * what it said is written into the settings file and the file itself taken
  * away: a card is moved over once and is tidy afterwards. A name here says
  * what it turns on, where half the files said what they turned off, so `flip`
- * marks the ones whose answer is the other way round. */
+ * marks the ones whose answer is the other way round. Such a file left empty
+ * -- touch no-pipeline-prebuild.txt -- turns its thing off, as its presence
+ * was the answer; it took an empty one for "0" and so turned it on.
+ * A file that turns something on still has to say so. */
 static int config_bool( const char *key, int fallback, const char *was, int flip )
 {
-    char path[512];
+    char path[512], line[32];
 
     if (wine_nx_config_find( &runtime_config, key ) >= 0)
         return wine_nx_config_bool( &runtime_config, key, fallback );
@@ -3017,7 +3020,7 @@ static int config_bool( const char *key, int fallback, const char *was, int flip
     {
         int value = read_bool_file( path );
 
-        if (flip) value = !value;
+        if (flip) value = read_first_line( path, line, sizeof(line) ) ? !value : 0;
         wine_nx_config_set_bool( &runtime_config, key, value );
         runtime_config_moved = 1;
         remove( path );
