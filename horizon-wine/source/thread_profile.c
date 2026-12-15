@@ -122,6 +122,11 @@ struct nx_prof_thread
      * core plus one, 0 for none. */
     unsigned int place_smooth, place_high, place_low, place_hold;
     int place_own;
+    /* The program's sound (thread_profile.h, NX_AUDIO_*): NX_AUDIO_WRITER
+     * set by the thread itself, the rest by the report; never cleared. And
+     * whether its [AUDIO] line was said. */
+    unsigned int audio;
+    int audio_said;
 };
 
 /* horizon.c: a moved Wine thread's server connection thread follows it. */
@@ -146,6 +151,7 @@ struct nx_prof_row
     u64 mask;
     unsigned int seen[NX_PROF_CORES];  /* looks by core over the interval (core_note) */
     unsigned int syscalls;             /* its system calls over the interval, sampled */
+    unsigned int audio;                /* the program's sound (NX_AUDIO_*) */
     char name[32];
     uint64_t start;
     uint64_t teb;
@@ -632,6 +638,16 @@ void wine_nx_thread_register( char kind, unsigned int tid, void *teb )
 void wine_nx_thread_note_start( const void *start )
 {
     if (self_thread) __atomic_store_n( &self_thread->start, (uintptr_t)start, __ATOMIC_RELAXED );
+}
+
+/* audio_unix.c, under its lock, for every buffer written: no lock here, and
+ * the store only once. */
+void wine_nx_thread_note_audio( void )
+{
+    struct nx_prof_thread *thread = self_thread;
+
+    if (thread && !(__atomic_load_n( &thread->audio, __ATOMIC_RELAXED ) & NX_AUDIO_WRITER))
+        __atomic_fetch_or( &thread->audio, NX_AUDIO_WRITER, __ATOMIC_RELAXED );
 }
 
 unsigned int wine_nx_threads_wake( void )
@@ -2476,6 +2492,72 @@ static void physx_report( const struct nx_prof_row *rows, unsigned int count )
     wine_nx_runtime_trace( line );
 }
 
+/* The program's sound threads among the rows (thread_profile.h, NX_AUDIO_*):
+ * a name or a module that says so, the writers' siblings; the marks kept in
+ * the registry for the spread's spill, and an [AUDIO] line for each thread
+ * the first time. A module is named once by entry point, outside the
+ * registry's lock (it takes Wine's virtual_mutex), as for [PHYSX]. */
+static void audio_marks( struct nx_prof_row *rows, unsigned int count )
+{
+    static struct { uint64_t start; int audio; } cache[NX_AUDIO_CACHE];
+    static unsigned int cached;
+    static uint64_t starts[NX_PROF_MAX_THREADS];
+    static unsigned int marks[NX_PROF_MAX_THREADS];
+    char lines[4][160], name[48];
+    unsigned int i, c, said = 0;
+    void *base;
+
+    for (i = 0; i < count; i++)
+    {
+        starts[i] = rows[i].kind == 'w' ? rows[i].start : 0;
+        marks[i] = rows[i].kind == 'w' ? rows[i].audio : 0;
+        if (rows[i].kind != 'w') continue;
+        if (nx_thread_audio_name( rows[i].name )) marks[i] |= NX_AUDIO_NAMED;
+        if (!rows[i].start || (marks[i] & NX_AUDIO_MODULE)) continue;
+        for (c = 0; c < cached; c++)
+            if (cache[c].start == rows[i].start) break;
+        if (c == cached)
+        {
+            int audio;
+
+            name[0] = 0;
+            audio = image_at( rows[i].start, &base, name, sizeof(name) ) && nx_thread_audio_module( name );
+            if (audio) marks[i] |= NX_AUDIO_MODULE;
+            if (cached == NX_AUDIO_CACHE) continue;
+            cache[c].start = rows[i].start;
+            cache[c].audio = audio;
+            cached++;
+        }
+        else if (cache[c].audio) marks[i] |= NX_AUDIO_MODULE;
+    }
+    nx_thread_audio_siblings( starts, marks, count );
+    pthread_mutex_lock( &registry_mutex );
+    for (i = 0; i < count; i++)
+    {
+        unsigned int j;
+
+        rows[i].audio = marks[i];
+        if (!marks[i]) continue;
+        for (j = 0; j < NX_PROF_MAX_THREADS; j++)
+        {
+            struct nx_prof_thread *thread = &registry[j];
+
+            if (thread->handle != rows[i].handle || thread->tid != rows[i].tid) continue;
+            __atomic_fetch_or( &thread->audio, marks[i] & ~NX_AUDIO_WRITER, __ATOMIC_RELAXED );
+            if (!thread->audio_said && said < 4)
+            {
+                thread->audio_said = 1;
+                snprintf( lines[said++], sizeof(lines[0]), "[AUDIO] the game's sound thread: %uw%s%s (%s), "
+                          "%u.%u%% of a core; ~audio in [THREADS]", rows[i].tid, rows[i].name[0] ? ":" : "",
+                          rows[i].name, nx_thread_audio_why( marks[i] ), rows[i].permille / 10, rows[i].permille % 10 );
+            }
+            break;
+        }
+    }
+    pthread_mutex_unlock( &registry_mutex );
+    for (i = 0; i < said; i++) wine_nx_runtime_trace( lines[i] );
+}
+
 void wine_nx_thread_report( void )
 {
     static u64 last;
@@ -2500,6 +2582,7 @@ void wine_nx_thread_report( void )
         row.kind = thread->kind;
         memcpy( row.name, thread->name, sizeof(row.name) );
         row.start = __atomic_load_n( &thread->start, __ATOMIC_RELAXED );
+        row.audio = __atomic_load_n( &thread->audio, __ATOMIC_RELAXED );
         row.teb = thread->teb;
         row.permille = nx_prof_permille( ticks, thread->last_ticks, interval );
         if (R_FAILED( svcGetThreadCoreMask( &row.core, &row.mask, thread->handle ) ))
@@ -2539,6 +2622,7 @@ void wine_nx_thread_report( void )
      * system calls a second, in thousands, from 100 a second: sc=12.5k
      * (which thread makes them, and so what a cheaper call or a
      * call fewer would give it). */
+    audio_marks( rows, count );
     len = appendf( line, 0, "[THREADS] %u threads use %u.%02u cores:", count, total / 1000, total % 1000 / 10 );
     for (i = 0; i < count && i < 12 && rows[i].permille >= 5; i++)
     {
@@ -2552,8 +2636,9 @@ void wine_nx_thread_report( void )
             snprintf( module, sizeof(module), "<%s+%llx>", export[0] ? export : "exe",
                       (unsigned long long)(rows[i].start - (uintptr_t)base) );
         if (rate >= 100) snprintf( calls, sizeof(calls), " sc=%llu.%lluk", rate / 1000, rate % 1000 / 100 );
-        len = appendf( line, len, " %u%c%s%s%s@%d%s%s%s %u.%u%%%s", rows[i].tid, rows[i].kind,
-                       rows[i].name[0] || module[0] ? ":" : "", rows[i].name, module, (int)rows[i].core,
+        len = appendf( line, len, " %u%c%s%s%s%s@%d%s%s%s %u.%u%%%s", rows[i].tid, rows[i].kind,
+                       rows[i].name[0] || module[0] ? ":" : "", rows[i].name, module,
+                       rows[i].audio ? "~audio" : "", (int)rows[i].core,
                        shown ? "[" : "",
                        shown ? seen : "", shown ? "]" : "", rows[i].permille / 10, rows[i].permille % 10, calls );
     }

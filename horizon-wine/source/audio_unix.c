@@ -97,6 +97,8 @@ static const char *signal_mode = "pump";
 static struct nx_audio_stream *nx_stream(stream_handle handle) { return (void *)(UINT_PTR)handle; }
 
 extern void wine_nx_runtime_trace(const char *message) __attribute__((weak));
+/* thread_profile.c: the calling thread writes to the device ([THREADS] ~audio). */
+extern void wine_nx_thread_note_audio(void) __attribute__((weak));
 static unsigned int nx_source_capacity(const struct nx_audio_stream *s);
 
 static NTSTATUS nx_not_implemented(void *args) { (void)args; return STATUS_NOT_IMPLEMENTED; }
@@ -925,6 +927,7 @@ static NTSTATUS nx_release_render_buffer(void *args)
         p->result = S_OK;
         if (p->written_frames)
         {
+            if (wine_nx_thread_note_audio) wine_nx_thread_note_audio();
             audio_stats.writes++;
             audio_stats.written += p->written_frames;
         }
