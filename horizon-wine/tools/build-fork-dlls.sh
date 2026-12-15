@@ -41,9 +41,11 @@ out="$horizon_wine/build-fork-dlls"
 # The 32-bit kernelbase.dll answers GetOsSafeBootMode (dlls/kernelbase/memory.c,
 # autorunhq/autorun PR #116): the DLL repository's has it as a stub, and a
 # 32-bit game that imports it from api-ms-win-core-sysinfo-l1-2-0 is stopped
-# there (Shaun White Snowboarding, autorunhq/autorun issue #95). Only syswow64's:
-# no 64-bit game has been seen to ask, and every 64-bit game keeps the DLL
-# repository's kernelbase.dll. The source is the DLL repository's otherwise.
+# there (Shaun White Snowboarding, autorunhq/autorun issue #95). Both builds
+# read QueryPerformanceCounter without the system call (dlls/kernelbase/sync.c,
+# fast-qpc), so system32's (ARM64X) is the fork's too; before that
+# Every 64-bit game once kept the DLL repository's. The source is the DLL
+# repository's otherwise: the authors have not changed kernelbase since.
 # binkw32.dll (i386) and binkw64.dll (ARM64X), the fork's own, are the Bink
 # player: RAD's DLL keeps the file, the sound and the clock, FFmpeg in the
 # runtime decodes the pictures ahead on a core of their own
@@ -57,6 +59,7 @@ syswow64:dlls/user32/i386-windows/user32.dll:
 syswow64:dlls/dinput8/i386-windows/dinput8.dll:
 syswow64:dlls/dinput/i386-windows/dinput.dll:
 syswow64:dlls/kernelbase/i386-windows/kernelbase.dll:
+system32:dlls/kernelbase/aarch64-windows/kernelbase.dll:
 syswow64:dlls/binkw32/i386-windows/binkw32.dll:
 system32:dlls/binkw64/aarch64-windows/binkw64.dll:"
 if [ "${WINE_NX_FORK_NTDLL:-0}" = 1 ]; then

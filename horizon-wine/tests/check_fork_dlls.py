@@ -116,9 +116,10 @@ build_script = (root / 'horizon-wine/tools/build-fork-dlls.sh').read_text()
 assert 'system32:dlls/user32/aarch64-windows/user32.dll:\n' in build_script
 assert 'syswow64:dlls/user32/i386-windows/user32.dll:\n' in build_script
 # The 32-bit kernelbase.dll with GetOsSafeBootMode (autorunhq/autorun PR #116),
-# and no 64-bit one; the export is the function, not a stub.
-assert 'syswow64:dlls/kernelbase/i386-windows/kernelbase.dll:' in build_script
-assert 'system32:dlls/kernelbase/' not in build_script
+# and the 64-bit one too, for QueryPerformanceCounter without the
+# system call (fast-qpc); the export is the function, not a stub.
+assert 'syswow64:dlls/kernelbase/i386-windows/kernelbase.dll:\n' in build_script
+assert 'system32:dlls/kernelbase/aarch64-windows/kernelbase.dll:\n' in build_script
 kernelbase_spec = (root / 'dlls/kernelbase/kernelbase.spec').read_text()
 assert '\n@ stdcall GetOsSafeBootMode(ptr)\n' in kernelbase_spec and '@ stub GetOsSafeBootMode' not in kernelbase_spec
 safe_boot = function((root / 'dlls/kernelbase/memory.c').read_text(), 'BOOL WINAPI GetOsSafeBootMode( DWORD *flags )')
