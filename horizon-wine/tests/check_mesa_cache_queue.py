@@ -6,7 +6,8 @@ mesa_cache_queue.c is built on the host with a stand-in for Mesa's cache:
 disk_cache_put queues a job, a worker thread takes the jobs and calls
 foz_write_entry through the wrap, as Mesa's disk$ worker does. The counts,
 the wait (done, cut short at its limit, not done with the setting off), the
-[PROGRESS] field, and write_out_mesa_cache taken from runtime.c with its log
+bytes held, by key (out of order, past the table's limit, never below
+zero), the [PROGRESS] field, and write_out_mesa_cache taken from runtime.c with its log
 lines; then mutants of both, each of which must fail. The runtime's and the
 build's text is checked as well: the wraps, the setting, the call before the
 workers end."""
@@ -84,8 +85,10 @@ struct cache_item_metadata;
 struct foz_db { int unused; };
 
 extern unsigned int wine_nx_mesa_cache_puts, wine_nx_mesa_cache_done, wine_nx_mesa_cache_failed;
+extern unsigned int wine_nx_mesa_cache_untracked;
 extern int wine_nx_mesa_cache_write_out;
 unsigned int wine_nx_mesa_cache_queued( void );
+unsigned long long wine_nx_mesa_cache_queued_bytes( void );
 unsigned int wine_nx_mesa_cache_drain( unsigned int limit_ms, unsigned int *waited_ms );
 int wine_nx_mesa_cache_progress( char *buffer, size_t size );
 void __wrap_disk_cache_put( struct disk_cache *, const uint8_t *, const void *, size_t, struct cache_item_metadata * );
@@ -94,17 +97,18 @@ bool __wrap_foz_write_entry( struct foz_db *, const uint8_t *, const void *, siz
 /* Mesa's cache, as far as these two calls go: a queue and its worker. */
 static pthread_mutex_t lock = PTHREAD_MUTEX_INITIALIZER;
 static pthread_cond_t cond = PTHREAD_COND_INITIALIZER;
-static uint8_t keys[4096];
-static unsigned int head, tail, seen[256];
+/* Mesa's keys are 20 bytes: key[0] and key[1] tell these apart. */
+static uint8_t keys[4096][20];
+static unsigned int head, tail, seen[65536];
 static struct foz_db db;
-static int stuck;
+static int stuck, slow = 1;
 
 void __real_disk_cache_put( struct disk_cache *cache, const uint8_t *key, const void *data, size_t size,
                             struct cache_item_metadata *metadata )
 {
     (void)cache; (void)data; (void)size; (void)metadata;
     pthread_mutex_lock( &lock );
-    keys[tail++ % 4096] = key[0];
+    memcpy( keys[tail++ % 4096], key, 20 );
     pthread_cond_signal( &cond );
     pthread_mutex_unlock( &lock );
 }
@@ -112,8 +116,8 @@ void __real_disk_cache_put( struct disk_cache *cache, const uint8_t *key, const 
 bool __real_foz_write_entry( struct foz_db *foz, const uint8_t *key, const void *blob, size_t size )
 {
     (void)foz; (void)blob; (void)size;
-    usleep( 2000 );  /* a write to the card */
-    return !seen[key[0]]++;
+    if (slow) usleep( 2000 );  /* a write to the card */
+    return !seen[key[0] | key[1] << 8]++;
 }
 
 static void *worker( void *arg )
@@ -121,25 +125,38 @@ static void *worker( void *arg )
     (void)arg;
     for (;;)
     {
-        uint8_t key;
+        uint8_t key[20];
         pthread_mutex_lock( &lock );
         while (head == tail || stuck) pthread_cond_wait( &cond, &lock );
-        key = keys[head++ % 4096];
+        memcpy( key, keys[head++ % 4096], 20 );
         pthread_mutex_unlock( &lock );
-        __wrap_foz_write_entry( &db, &key, "x", 1 );
+        __wrap_foz_write_entry( &db, key, "x", 1 );
     }
     return NULL;
 }
 
-static void put( unsigned int count, uint8_t first )
+/* Keys first.. of the group, each put of 100 + its key's first byte. */
+static unsigned long long put_in( unsigned int count, unsigned int first, uint8_t group )
 {
     struct disk_cache cache = { 0 };
     uint8_t key[20] = { 0 };
+    unsigned long long bytes = 0;
     for (unsigned int i = 0; i < count; i++)
     {
         key[0] = (uint8_t)(first + i);
-        __wrap_disk_cache_put( &cache, key, "x", 1, NULL );
+        key[1] = (uint8_t)(group + (first + i) / 256);
+        __wrap_disk_cache_put( &cache, key, "x", 100 + key[0], NULL );
+        bytes += 100 + key[0];
     }
+    return bytes;
+}
+static void put( unsigned int count, uint8_t first ) { put_in( count, first, 0 ); }
+
+/* Up to 5 s for the queue to have no bytes. */
+static int bytes_gone( void )
+{
+    for (int i = 0; i < 500 && wine_nx_mesa_cache_queued_bytes(); i++) usleep( 10000 );
+    return !wine_nx_mesa_cache_queued_bytes();
 }
 
 static void unstick( void )
@@ -183,6 +200,7 @@ int main( void )
     pthread_create( &thread, NULL, worker, NULL );
     put( 40, 0 );
     CHECK( "counted", wine_nx_mesa_cache_puts == 40 && wine_nx_mesa_cache_queued() == 40 );
+    CHECK( "bytes", wine_nx_mesa_cache_queued_bytes() == 40 * 100 + 39 * 40 / 2 );
     wine_nx_mesa_cache_progress( line, sizeof(line) );
     CHECK( "progress", !strcmp( line, " mesa_puts=40 mesa_queued=40" ) );
     wine_nx_mesa_cache_progress( line, sizeof(line) );
@@ -209,21 +227,86 @@ int main( void )
     write_out_mesa_cache();
     CHECK( "written out", strstr( lines, "the last of the 40 shader(s) given to it written in " ) );
     CHECK( "nothing left", wine_nx_mesa_cache_queued() == 0 && wine_nx_mesa_cache_done == 40 );
+    CHECK( "no bytes left", wine_nx_mesa_cache_queued_bytes() == 0 );
 
     /* Some already there: done, and counted as not written. */
     put( 10, 35 );
     left = wine_nx_mesa_cache_drain( 2000, &waited );
     CHECK( "duplicates done", !left && wine_nx_mesa_cache_done == 50 && wine_nx_mesa_cache_failed == 5 );
+    CHECK( "duplicates: no bytes left", bytes_gone() );
     lines[0] = 0;
     write_out_mesa_cache();
     CHECK( "all written", strstr( lines, "all 50 shader(s) given to it written before the exit (5 of them there "
                                          "already or refused)" ) );
 
     /* A write Mesa made without a put counted (another way in): never below zero. */
-    __wrap_foz_write_entry( &db, (const uint8_t *)"\x90", "x", 1 );
-    CHECK( "no underflow", wine_nx_mesa_cache_queued() == 0 );
+    {
+        static const uint8_t other[20] = { 0x90, 0x90 };
+        __wrap_foz_write_entry( &db, other, "x", 1 );
+    }
+    CHECK( "no underflow", wine_nx_mesa_cache_queued() == 0 && wine_nx_mesa_cache_queued_bytes() == 0 );
     wine_nx_mesa_cache_progress( line, sizeof(line) );
-    printf( "mesa cache queue: counted, [PROGRESS], off, cut short, written out, duplicates, no underflow\n" );
+
+    /* Out of order, as Mesa's four workers write: the middle one's bytes off,
+     * not the first's. */
+    pthread_mutex_lock( &lock );
+    stuck = 1;
+    pthread_mutex_unlock( &lock );
+    put_in( 3, 10, 7 );
+    {
+        uint8_t middle[20] = { 11, 7 };
+        __wrap_foz_write_entry( &db, middle, "x", 1 );
+    }
+    CHECK( "out of order", wine_nx_mesa_cache_queued_bytes() == 110 + 112 );
+    unstick();
+    CHECK( "out of order: no bytes left", bytes_gone() );
+
+    /* Two keys with one home slot, the second written first: its own bytes
+     * off, not those of the key in the slot. The fold as the module's. */
+    {
+        struct disk_cache cache = { 0 };
+        uint8_t a[20] = { 1, 9 }, b[20] = { 2, 9 };
+        unsigned int slot_a, slot_b;
+        for (unsigned int x = 0;; x++)
+        {
+            uint64_t ha = 0xcbf29ce484222325ull, hb = 0xcbf29ce484222325ull;
+            b[2] = (uint8_t)x;
+            b[3] = (uint8_t)(x >> 8);
+            for (int i = 0; i < 20; i++)
+            {
+                ha = (ha ^ a[i]) * 0x100000001b3ull;
+                hb = (hb ^ b[i]) * 0x100000001b3ull;
+            }
+            slot_a = (unsigned int)ha & 4095;
+            slot_b = (unsigned int)hb & 4095;
+            if (slot_a == slot_b) break;
+            CHECK( "a key of the same slot", x < 65535 );
+        }
+        pthread_mutex_lock( &lock );
+        stuck = 1;
+        pthread_mutex_unlock( &lock );
+        __wrap_disk_cache_put( &cache, a, "x", 101, NULL );
+        __wrap_disk_cache_put( &cache, b, "x", 102, NULL );
+        __wrap_foz_write_entry( &db, b, "x", 1 );
+        CHECK( "same slot", wine_nx_mesa_cache_queued_bytes() == 101 );
+        unstick();
+        CHECK( "same slot: no bytes left", bytes_gone() );
+    }
+
+    /* More than the table keeps: those past it uncounted in bytes, the rest
+     * counted and taken off as they are written. */
+    pthread_mutex_lock( &lock );
+    stuck = 1;
+    pthread_mutex_unlock( &lock );
+    slow = 0;
+    {
+        unsigned long long bytes = put_in( 3100, 0, 20 ), kept = wine_nx_mesa_cache_queued_bytes();
+        CHECK( "past the table", wine_nx_mesa_cache_untracked == 3100 - 3072 && kept > 0 && kept < bytes );
+    }
+    unstick();
+    CHECK( "past the table: no bytes left", bytes_gone() );
+    printf( "mesa cache queue: counted, bytes by key, [PROGRESS], off, cut short, written out, duplicates, "
+            "no underflow, out of order, one slot, past the table\n" );
     return 0;
 }
 '''
@@ -264,6 +347,12 @@ mutants = [
     ('waits with the setting off', M, '&& wine_nx_mesa_cache_write_out && waited', '&& waited'),
     ('[PROGRESS] always', M, 'if ((given || queued) && size)', 'if (size)'),
     ('[PROGRESS] totals, not since the last line', M, '    last_puts = puts;\n', ''),
+    ('bytes not counted', M, '    return __atomic_load_n( &mesa_cache_bytes, __ATOMIC_RELAXED );\n', '    return 0;\n'),
+    ('bytes never taken off', M, '    mesa_cache_untrack( key );\n', ''),
+    ('bytes off by the first slot, not the key', M,
+     'while (mesa_cache_table[i].key && mesa_cache_table[i].key != k) i', 'while (0) i'),
+    ('no entries moved back', M, '            mesa_cache_table[i] = mesa_cache_table[j];\n            i = j;\n', ''),
+    ('no limit on the table', M, 'if (mesa_cache_tracked >= MESA_CACHE_TRACKED_MAX)', 'if (0)'),
     ('cut short said as written', W, '    else if (!left)\n', '    else if (1)\n'),
     ('off said nothing', W, '        if (left)\n            log_flushed', '        if (0)\n            log_flushed'),
 ]

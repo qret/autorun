@@ -21,7 +21,17 @@
  * shader-cache-written-at-exit=false in settings.json leaves the queue as it
  * was before.
  *
+ * The bytes the queue holds -- the copy of the shader each job keeps
+ * (disk_cache.c, create_put_job) -- are counted too, for the shader
+ * prebuild's back pressure (pipeline_prebuild.c, pb_back_pressure). Mesa's
+ * queue has four disk$ workers, so jobs end out of order: each put's size is
+ * kept under its 160-bit cache key, which the job copies and foz_write_entry
+ * gets again (disk_cache_os.c, disk_cache_write_item_to_disk_foz), and taken
+ * off when that key is written. Past MESA_CACHE_TRACKED_MAX puts not written
+ * yet the rest go uncounted in bytes (wine_nx_mesa_cache_untracked).
+ *
  * Mesa's own declarations are not included: only the pointers pass through. */
+#include <pthread.h>
 #include <stdbool.h>
 #include <stddef.h>
 #include <stdint.h>
@@ -39,6 +49,79 @@ struct foz_db;
 unsigned int wine_nx_mesa_cache_puts, wine_nx_mesa_cache_done, wine_nx_mesa_cache_failed;
 /* shader-cache-written-at-exit (runtime.c). */
 int wine_nx_mesa_cache_write_out = 1;
+/* Puts whose bytes were not counted: the table below was full. */
+unsigned int wine_nx_mesa_cache_untracked;
+
+/* The puts not written yet, by key: open addressing, linear probing, a
+ * quarter of it always empty. Mesa's keys are SHA-1s, folded to 64 bits. */
+#define MESA_CACHE_KEY_SIZE     20
+#define MESA_CACHE_TABLE        4096  /* a power of two */
+#define MESA_CACHE_TRACKED_MAX  (MESA_CACHE_TABLE / 4 * 3)
+struct mesa_cache_entry
+{
+    uint64_t key;   /* 0: empty */
+    size_t   size;
+};
+static struct mesa_cache_entry mesa_cache_table[MESA_CACHE_TABLE];
+static unsigned int mesa_cache_tracked;
+static unsigned long long mesa_cache_bytes;
+static pthread_mutex_t mesa_cache_lock = PTHREAD_MUTEX_INITIALIZER;
+
+static uint64_t mesa_cache_key( const uint8_t *key )
+{
+    uint64_t hash = 0xcbf29ce484222325ull;
+    int i;
+
+    for (i = 0; i < MESA_CACHE_KEY_SIZE; i++) hash = (hash ^ key[i]) * 0x100000001b3ull;
+    return hash ? hash : 1;
+}
+
+static void mesa_cache_track( const uint8_t *key, size_t size )
+{
+    uint64_t k = mesa_cache_key( key );
+    unsigned int i = (unsigned int)k & (MESA_CACHE_TABLE - 1);
+
+    pthread_mutex_lock( &mesa_cache_lock );
+    if (mesa_cache_tracked >= MESA_CACHE_TRACKED_MAX)
+        __atomic_add_fetch( &wine_nx_mesa_cache_untracked, 1, __ATOMIC_RELAXED );
+    else
+    {
+        while (mesa_cache_table[i].key) i = (i + 1) & (MESA_CACHE_TABLE - 1);
+        mesa_cache_table[i].key = k;
+        mesa_cache_table[i].size = size;
+        mesa_cache_tracked++;
+        __atomic_store_n( &mesa_cache_bytes, mesa_cache_bytes + size, __ATOMIC_RELAXED );
+    }
+    pthread_mutex_unlock( &mesa_cache_lock );
+}
+
+/* One put of the key written: its bytes off, the entries after it moved back
+ * so that none is past an empty slot from its own. */
+static void mesa_cache_untrack( const uint8_t *key )
+{
+    uint64_t k = mesa_cache_key( key );
+    unsigned int i = (unsigned int)k & (MESA_CACHE_TABLE - 1), j, home;
+
+    pthread_mutex_lock( &mesa_cache_lock );
+    while (mesa_cache_table[i].key && mesa_cache_table[i].key != k) i = (i + 1) & (MESA_CACHE_TABLE - 1);
+    if (mesa_cache_table[i].key)
+    {
+        __atomic_store_n( &mesa_cache_bytes, mesa_cache_bytes - mesa_cache_table[i].size, __ATOMIC_RELAXED );
+        mesa_cache_tracked--;
+        for (j = i;;)
+        {
+            j = (j + 1) & (MESA_CACHE_TABLE - 1);
+            if (!mesa_cache_table[j].key) break;
+            home = (unsigned int)mesa_cache_table[j].key & (MESA_CACHE_TABLE - 1);
+            /* Stays where it is when its home is in (i, j], cyclically. */
+            if (i <= j ? (i < home && home <= j) : (i < home || home <= j)) continue;
+            mesa_cache_table[i] = mesa_cache_table[j];
+            i = j;
+        }
+        mesa_cache_table[i].key = 0;
+    }
+    pthread_mutex_unlock( &mesa_cache_lock );
+}
 
 void __real_disk_cache_put( struct disk_cache *cache, const uint8_t *key, const void *data, size_t size,
                             struct cache_item_metadata *metadata );
@@ -46,6 +129,7 @@ void __wrap_disk_cache_put( struct disk_cache *cache, const uint8_t *key, const 
                             struct cache_item_metadata *metadata )
 {
     /* Counted first: the job may be done before the call returns. */
+    mesa_cache_track( key, size );
     __atomic_add_fetch( &wine_nx_mesa_cache_puts, 1, __ATOMIC_RELAXED );
     __real_disk_cache_put( cache, key, data, size, metadata );
 }
@@ -55,6 +139,7 @@ bool __wrap_foz_write_entry( struct foz_db *db, const uint8_t *key, const void *
 {
     bool written = __real_foz_write_entry( db, key, blob, size );
 
+    mesa_cache_untrack( key );
     /* False also for an entry the file has already. */
     if (!written) __atomic_add_fetch( &wine_nx_mesa_cache_failed, 1, __ATOMIC_RELAXED );
     __atomic_add_fetch( &wine_nx_mesa_cache_done, 1, __ATOMIC_RELEASE );
@@ -68,6 +153,12 @@ unsigned int wine_nx_mesa_cache_queued( void )
     unsigned int puts = __atomic_load_n( &wine_nx_mesa_cache_puts, __ATOMIC_RELAXED );
 
     return puts > done ? puts - done : 0;
+}
+
+/* Bytes the queued jobs hold, of the puts counted in bytes. */
+unsigned long long wine_nx_mesa_cache_queued_bytes( void )
+{
+    return __atomic_load_n( &mesa_cache_bytes, __ATOMIC_RELAXED );
 }
 
 #define MESA_CACHE_DRAIN_STEP_MS 20
