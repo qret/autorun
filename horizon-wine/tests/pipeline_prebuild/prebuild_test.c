@@ -1077,8 +1077,13 @@ static int fake_progress( void *user, unsigned done, unsigned total, unsigned et
     ui_calls++;
     ui_last_done = done;
     ui_last_total = total;
+    /* The device's steps on the helper: counted, the build's text kept. */
+    if (strstr( what, "writing the shaders to the card" ) || strstr( what, "opening the graphics device" ))
+    {
+        ui_writing_seen += !!strstr( what, "writing" );
+        return 0;
+    }
     snprintf( ui_what, sizeof(ui_what), "%s", what );
-    if (strstr( what, "writing the shaders to the card" )) ui_writing_seen++;
     if (ui_cancel_hang && strstr( what, "too long" )) return 1;
     if (ui_cancel_on_hang && __atomic_load_n( &hang_started, __ATOMIC_ACQUIRE )) return 1;
     return strstr( what, "uilding" ) && done >= ui_cancel_at;
