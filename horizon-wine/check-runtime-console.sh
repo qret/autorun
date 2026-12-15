@@ -126,6 +126,8 @@ job '"${CC:-clang}" $flags -pthread -I"$root/horizon-wine/tests/horizon_virtmem"
 # search (horizon_virtmem_remove.c), and their mutants (horizon_virtmem.c)
 job 'TMPDIR="$build" python3 "$root/horizon-wine/tests/check_va_pack.py"'
 job 'python3 "$root/horizon-wine/tests/check_commit_chunks.py"'
+# VirtualQuery never answers an empty region for a SEC_RESERVE view the server does not know (Carafe 0206), with mutants.
+job 'TMPDIR="$build" python3 "$root/horizon-wine/tests/check_reserve_query.py"'
 job 'python3 "$root/horizon-wine/tests/check_waitable_timer.py"'
 job '"${CC:-clang}" $flags -D__WINESRC__ -DWINE_UNIX_LIB -D_WIN64 -I"$root/horizon-wine/tests/xinput-shims" -I"$root/include" "$root/horizon-wine/tests/xinput_nx_pad.c" "$root/horizon-wine/source/input_profile.c" -lm -o "$build/xinput_pad" && "$build/xinput_pad"'
 # The input profiles, key repeat among them; check-launcher-host.sh runs it too,
