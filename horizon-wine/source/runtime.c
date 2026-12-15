@@ -8238,6 +8238,9 @@ static int return_to_launcher( void )
      * their shader cache's queue is written out first. */
     write_out_mesa_cache();
     run_closing_step( stop_mesa_workers, 5, "ending the graphics library's worker threads" );
+    /* What Mesa wrote is held in chunks up to 200 ms: on the card before the
+     * mark that says it is there. */
+    wine_nx_sd_cache_flush();
     runtime_prebuild_clean_exit();
     for (i = 0; i < 200 && wine_nx_threads_other(); i++) svcSleepThread( 10000000LL );
     /* A thread that has unregistered is not finished: it still runs its own

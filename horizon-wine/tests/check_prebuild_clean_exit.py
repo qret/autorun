@@ -38,9 +38,23 @@ def function(text, head):
 
 
 clean_exit = function(runtime, 'static void runtime_prebuild_clean_exit( void )')
-# Called as the program's run ends, after Mesa's queue is written out.
+# Called as the program's run ends, after Mesa's queue is written out and what
+# the card cache holds of it is on the card: the mark says it is there.
 end = function(runtime, 'static int return_to_launcher( void )')
-assert end.index('write_out_mesa_cache();') < end.index('runtime_prebuild_clean_exit();')
+
+
+def in_order(text):
+    at = [text.find(step) for step in ('    write_out_mesa_cache();\n', '    wine_nx_sd_cache_flush();\n',
+                                       '    runtime_prebuild_clean_exit();\n')]
+    return min(at) >= 0 and at == sorted(at)
+
+
+assert in_order(end), 'return_to_launcher: the mark before Mesa\'s cache is on the card'
+for name, text in (('the mark before the card is written', end.replace('    wine_nx_sd_cache_flush();\n', '', 1)),
+                   ('the mark before Mesa\'s queue', end.replace('    write_out_mesa_cache();\n', '', 1).replace(
+                       '    runtime_prebuild_clean_exit();\n', '    runtime_prebuild_clean_exit();\n    write_out_mesa_cache();\n', 1))):
+    assert text != end and not in_order(text), f'mutant survived: {name}'
+    print(f'mutant fails as it should: {name}')
 assert '#include "pipeline_prebuild.h"' in runtime
 
 HARNESS = r'''
