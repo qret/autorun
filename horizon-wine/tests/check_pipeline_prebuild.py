@@ -49,7 +49,7 @@ ENV = dict(os.environ, VK_ICD_FILENAMES=str(icd), ASAN_OPTIONS='detect_leaks=0',
 
 # Each scenario, and the second run of those a restart separates.
 SCENARIOS = ['layout', 'cold', 'passes', 'many', 'warm', 'tail', 'flags2', 'skips', 'devices', 'identifier', 'oom', 'cancel', ['crash'], ['crash-at'],
-             ['hang'], 'attempts', 'clean', 'clean-first', 'clean-b', 'restarted', 'torn', 'nothing', 'backpressure', 'boost-on', 'boost-high', 'boost-lower',
+             ['hang'], 'slow', ['cancel-hang'], ['crash-innocent'], 'attempts', 'clean', 'clean-first', 'clean-b', 'restarted', 'torn', 'nothing', 'backpressure', 'boost-on', 'boost-high', 'boost-lower',
              'boost-refused', 'boost-off', 'boost-home', 'boost-cancel', 'memory', 'quiet']
 
 
@@ -134,8 +134,13 @@ MUTANTS = {
     'boost kept when the clock fell': ('watch->clk_boost[0] < watch->clk_load[0])', '0)'),
     'boost kept at HOME': ('    if (watch->boost == BOOST_ON && !pb_platform->in_focus()) pb_boost_off( ctx, watch, BOOST_UNDONE );\n', ''),
     'boost kept at the end': ('    if (watch.boost == BOOST_ON) pb_platform->set_boost( 0 );\n', ''),
-    'no watch': ('            if (started && now > started && now - started >= watchdog * 1000ull)',
-                 '            if (0)'),
+    'no watch': ('    return started && now > started && now - started >= pb_watchdog_ms( ctx ) * 1000ull;',
+                 '    return 0;'),
+    'hung kept after the pipeline': ('    ctx->hung = hung;\n', '    ctx->hung |= hung;\n'),
+    'no watch after B': ('        if (pb_watch_tick( ctx, now )) return WAIT_RESTART;\n', ''),
+    'no screen after B': ('                               "Starting the game: finishing the shader being made" );',
+                          '                               "" );'),
+    'innocent blamed': ('                pb_journal_acquit( ctx, w->index );\n', ''),
     'crash not noted': ('    __atomic_store_n( &ctx->crashed, 1, __ATOMIC_RELEASE );\n    return 1;', '    return 0;'),
     'crashed worker not ended': ('    pb_platform->thread_exit_self();\n', ''),
     'B ignored': ('                return WAIT_CANCELLED;\n', ''),

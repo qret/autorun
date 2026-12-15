@@ -995,6 +995,7 @@ struct pb_worker
     unsigned libs;
     unsigned long long started_us;   /* of the pipeline it makes now, 0 between */
     uint64_t current;                /* its key */
+    unsigned long long hung_said;    /* started_us of the pipeline the watch has said is long */
     unsigned built, warm;
     unsigned long long build_us, disk_wait_us, cpu_us;
     unsigned seen_generation;
@@ -1023,6 +1024,7 @@ struct pb_ctx
     struct pb_mark mark;
     void *journal;
     pthread_mutex_t journal_lock;
+    unsigned journal_frozen;     /* slots not written any more (pb_journal_acquit) */
     int cold_mesa;               /* no mark or Mesa's index shrank: a new Mesa */
 
     /* The device being built for. */
@@ -1059,6 +1061,7 @@ struct pb_ctx
     unsigned next;
     int stop;                    /* B, a crash or a hang: no new pipeline */
     int crashed;
+    unsigned crashed_worker;     /* the first that crashed, index + 1 */
     unsigned crash_count;        /* prebuild-crash-at */
 
     /* Counts. */
@@ -1066,7 +1069,8 @@ struct pb_ctx
     unsigned build_done, cold_total, probed, ident_cold;
     unsigned long long probe_us, build_wall_us, build_started_us, drain_us;
     unsigned queued_max;
-    int screen, hung;
+    int screen;
+    int hung;                    /* a worker is past the watch now */
     unsigned long long started_us;
 };
 
@@ -1147,7 +1151,22 @@ static void pb_journal_set( struct pb_ctx *ctx, unsigned slot, uint64_t key )
 {
     if (!ctx->journal) return;
     pthread_mutex_lock( &ctx->journal_lock );
-    pb_platform->journal_write( ctx->journal, 8 + slot * 8, &key, 8 );
+    if (!(ctx->journal_frozen & (1u << slot))) pb_platform->journal_write( ctx->journal, 8 + slot * 8, &key, 8 );
+    pthread_mutex_unlock( &ctx->journal_lock );
+}
+
+/* A worker still on a pipeline when another one crashed or hung, itself not
+ * past the watch: its key is not the driver's trouble and does not go into
+ * the black list. The slot is emptied and kept so, whatever the worker
+ * still writes. */
+static void pb_journal_acquit( struct pb_ctx *ctx, unsigned slot )
+{
+    uint64_t zero = 0;
+
+    if (!ctx->journal) return;
+    pthread_mutex_lock( &ctx->journal_lock );
+    ctx->journal_frozen |= 1u << slot;
+    pb_platform->journal_write( ctx->journal, 8 + slot * 8, &zero, 8 );
     pthread_mutex_unlock( &ctx->journal_lock );
 }
 
@@ -1730,6 +1749,43 @@ static void pb_cores_line( struct pb_ctx *ctx, struct pb_watch *watch, int final
 
 enum { WAIT_DONE, WAIT_CANCELLED, WAIT_RESTART };
 
+static unsigned pb_watchdog_ms( const struct pb_ctx *ctx )
+{
+    return ctx->opt.watchdog_ms ? ctx->opt.watchdog_ms : PREBUILD_WATCHDOG_MS;
+}
+
+static int pb_past_watch( const struct pb_ctx *ctx, const struct pb_worker *w, unsigned long long now )
+{
+    unsigned long long started = __atomic_load_n( &w->started_us, __ATOMIC_ACQUIRE );
+
+    return started && now > started && now - started >= pb_watchdog_ms( ctx ) * 1000ull;
+}
+
+/* The 20-s watch, every tick: hung while a worker is on one pipeline that
+ * long, and no longer when that pipeline ends -- a slow one that finished
+ * does not make the next B a restart. Each such pipeline is said once. */
+static int pb_watch_tick( struct pb_ctx *ctx, unsigned long long now )
+{
+    int hung = 0;
+    unsigned i;
+
+    for (i = 0; i < ctx->nworkers; i++)
+    {
+        struct pb_worker *w = &ctx->workers[i];
+        unsigned long long started = __atomic_load_n( &w->started_us, __ATOMIC_ACQUIRE );
+
+        if (!pb_past_watch( ctx, w, now )) continue;
+        hung = 1;
+        if (w->hung_said == started) continue;
+        w->hung_said = started;
+        pb_log( "[PREBUILD] pipeline %016llx has taken %u s on core %u: the driver may hang; B starts the game (the "
+                "pipeline goes to the black list)", (unsigned long long)w->current, pb_watchdog_ms( ctx ) / 1000,
+                w->core );
+    }
+    ctx->hung = hung;
+    return hung;
+}
+
 static int pb_ui( struct pb_ctx *ctx, struct pb_watch *watch, unsigned long long now )
 {
     char what[256];
@@ -1771,22 +1827,10 @@ static int pb_wait_phase( struct pb_ctx *ctx, struct pb_watch *watch )
     for (;;)
     {
         unsigned long long now = pb_platform->now_us();
-        unsigned watchdog = ctx->opt.watchdog_ms ? ctx->opt.watchdog_ms : PREBUILD_WATCHDOG_MS, i;
 
         if (__atomic_load_n( &ctx->crashed, __ATOMIC_ACQUIRE )) return WAIT_RESTART;
         if (!__atomic_load_n( &ctx->running, __ATOMIC_ACQUIRE )) return WAIT_DONE;
-        for (i = 0; i < ctx->nworkers && !ctx->hung; i++)
-        {
-            unsigned long long started = __atomic_load_n( &ctx->workers[i].started_us, __ATOMIC_ACQUIRE );
-
-            if (started && now > started && now - started >= watchdog * 1000ull)
-            {
-                ctx->hung = 1;
-                pb_log( "[PREBUILD] pipeline %016llx has taken %u s on core %u: the driver may hang; B starts the "
-                        "game (the pipeline goes to the black list)", (unsigned long long)ctx->workers[i].current,
-                        watchdog / 1000, ctx->workers[i].core );
-            }
-        }
+        pb_watch_tick( ctx, now );
         pb_boost_tick( ctx, watch, now );
         if (now - watch->last_ui_us >= PB_UI_MS * 1000ull)
         {
@@ -1801,6 +1845,33 @@ static int pb_wait_phase( struct pb_ctx *ctx, struct pb_watch *watch )
         {
             watch->last_line_us = now;
             pb_cores_line( ctx, watch, 0 );
+        }
+        pb_platform->sleep_ms( PB_TICK_MS );
+    }
+}
+
+/* After B: the workers finish the pipeline they are on (a second at most).
+ * The watch goes on -- a pipeline past it now is a hang: restart -- and so
+ * does the screen. */
+static int pb_wait_stop( struct pb_ctx *ctx, struct pb_watch *watch )
+{
+    __atomic_store_n( &ctx->stop, 1, __ATOMIC_RELEASE );
+    for (;;)
+    {
+        unsigned long long now = pb_platform->now_us();
+
+        if (__atomic_load_n( &ctx->crashed, __ATOMIC_ACQUIRE )) return WAIT_RESTART;
+        if (!__atomic_load_n( &ctx->running, __ATOMIC_ACQUIRE )) return WAIT_CANCELLED;
+        if (pb_watch_tick( ctx, now )) return WAIT_RESTART;
+        if (ctx->screen && ctx->ui && ctx->ui->progress && now - watch->last_ui_us >= PB_UI_MS * 1000ull)
+        {
+            int probe = ctx->phase == PHASE_PROBE;
+
+            watch->last_ui_us = now;
+            ctx->ui->progress( ctx->ui->user, probe ? __atomic_load_n( &ctx->done, __ATOMIC_RELAXED )
+                                                    : __atomic_load_n( &ctx->build_done, __ATOMIC_RELAXED ),
+                               probe ? ctx->count : ctx->cold_total, 0,
+                               "Starting the game: finishing the shader being made" );
         }
         pb_platform->sleep_ms( PB_TICK_MS );
     }
@@ -1825,14 +1896,7 @@ static int pb_run_phase( struct pb_ctx *ctx, struct pb_watch *watch, int phase, 
     pthread_cond_broadcast( &ctx->start );
     pthread_mutex_unlock( &ctx->lock );
     result = pb_wait_phase( ctx, watch );
-    if (result == WAIT_CANCELLED)
-    {
-        /* The workers finish the pipeline they are on (a second at most). */
-        __atomic_store_n( &ctx->stop, 1, __ATOMIC_RELEASE );
-        while (__atomic_load_n( &ctx->running, __ATOMIC_ACQUIRE ) && !__atomic_load_n( &ctx->crashed, __ATOMIC_ACQUIRE ))
-            pb_platform->sleep_ms( PB_TICK_MS );
-        if (__atomic_load_n( &ctx->crashed, __ATOMIC_ACQUIRE )) result = WAIT_RESTART;
-    }
+    if (result == WAIT_CANCELLED) result = pb_wait_stop( ctx, watch );
     if (phase == PHASE_PROBE) ctx->probe_us += pb_platform->now_us() - from;
     return result;
 }
@@ -2307,13 +2371,32 @@ int pipeline_prebuild_run( const struct nxp_prebuild_ui *ui, const char *game, c
     {
         /* The driver's locks are in doubt: nothing of Vulkan is touched, the
          * journal keeps the key, the runtime restarts into the game. */
+        unsigned crashed_worker;
+        unsigned long long now;
+
         __atomic_store_n( &ctx->stop, 1, __ATOMIC_RELEASE );
         pb_ended_all = pb_stop_workers( ctx, PB_STOP_WAIT_MS );
+        crashed_worker = __atomic_load_n( &ctx->crashed_worker, __ATOMIC_ACQUIRE );
+        now = pb_platform->now_us();
+        /* Only the one that crashed and those past the watch are blamed; the
+         * others were on their pipelines when it happened. */
         for (i = 0; i < ctx->nworkers; i++)
-            if (ctx->workers[i].current)
-                pb_log( "[PREBUILD] %s tag %s: pipeline %016llx on core %u %s; it goes to the black list",
-                        game, ctx->tag_file, (unsigned long long)ctx->workers[i].current, ctx->workers[i].core,
-                        __atomic_load_n( &ctx->crashed, __ATOMIC_ACQUIRE ) ? "stopped" : "hangs" );
+        {
+            struct pb_worker *w = &ctx->workers[i];
+            uint64_t current = __atomic_load_n( &w->current, __ATOMIC_ACQUIRE );
+
+            if (!current) continue;
+            if (crashed_worker == w->index + 1 || pb_past_watch( ctx, w, now ))
+                pb_log( "[PREBUILD] %s tag %s: pipeline %016llx on core %u %s; it goes to the black list", game,
+                        ctx->tag_file, (unsigned long long)current, w->core,
+                        crashed_worker == w->index + 1 ? "stopped" : "hangs" );
+            else
+            {
+                pb_journal_acquit( ctx, w->index );
+                pb_log( "[PREBUILD] %s tag %s: pipeline %016llx on core %u was being made when another stopped; it "
+                        "is not blamed", game, ctx->tag_file, (unsigned long long)current, w->core );
+            }
+        }
         pb_log( "[PREBUILD] %s tag %s: %s; Autorun starts again straight into the game (%s)", game, ctx->tag_file,
                 __atomic_load_n( &ctx->crashed, __ATOMIC_ACQUIRE ) ? "the graphics driver crashed in a worker"
                                                                     : "the graphics driver hangs in a worker",
@@ -2394,8 +2477,10 @@ int pipeline_prebuild_native_crash( void )
 {
     struct pb_worker *w = pb_self;
     struct pb_ctx *ctx = pb_active;
+    unsigned none = 0;
 
     if (!w || !ctx || w->ctx != ctx) return 0;
+    __atomic_compare_exchange_n( &ctx->crashed_worker, &none, w->index + 1, 0, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE );
     __atomic_store_n( &ctx->stop, 1, __ATOMIC_RELEASE );
     __atomic_store_n( &ctx->crashed, 1, __ATOMIC_RELEASE );
     return 1;

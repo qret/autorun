@@ -487,6 +487,7 @@ static PFN_vkCreateDevice real_create_device;
 
 /* What the scenario does to the Nth compile (1-based); 0 = nothing. */
 static unsigned crash_compile, hang_compile, oom_compile, fail_compile, hang_ms = 10000;
+static int hang_started;
 static unsigned long long first_compile_us;
 
 static PFN_vkGetInstanceProcAddr real_gipa;
@@ -657,6 +658,7 @@ static VkResult cache_call( uint64_t key, uint64_t flags, int lto, VkResult (*ma
         if (seq == crash_compile) crash_now();
         if (seq == hang_compile)
         {
+            __atomic_store_n( &hang_started, 1, __ATOMIC_RELEASE );
             unsigned long long until = real_us() + hang_ms * 1000ull;
             while (real_us() < until) usleep( 10000 );
         }
@@ -947,7 +949,7 @@ static struct prebuild_platform platform;
 /* ---- The screen -------------------------------------------------------------- */
 
 static unsigned ui_calls, ui_last_done, ui_last_total, ui_cancel_at = ~0u;
-static int ui_cancel_hang;
+static int ui_cancel_hang, ui_cancel_on_hang;
 static char ui_what[256];
 
 static int fake_progress( void *user, unsigned done, unsigned total, unsigned eta_s, const char *what )
@@ -958,6 +960,7 @@ static int fake_progress( void *user, unsigned done, unsigned total, unsigned et
     ui_last_total = total;
     snprintf( ui_what, sizeof(ui_what), "%s", what );
     if (ui_cancel_hang && strstr( what, "too long" )) return 1;
+    if (ui_cancel_on_hang && __atomic_load_n( &hang_started, __ATOMIC_ACQUIRE )) return 1;
     return strstr( what, "uilding" ) && done >= ui_cancel_at;
 }
 
@@ -1471,6 +1474,83 @@ static void scenario_hang( int second )
     CHECK_EQ( r.built + r.warm, 11 );
 }
 
+/* One pipeline past the watch that then ends: the screen and B are as
+ * before it, B starts the game without a restart. */
+static void scenario_slow( void )
+{
+    struct file_spec spec = { .compute = 40 };
+    struct nxp_prebuild_result r;
+
+    options.threads = 1;
+    options.watchdog_ms = 300;
+    compile_delay_ms = 20;
+    hang_compile = 3;
+    hang_ms = 800;
+    ui_cancel_at = 10;
+    write_file( &spec );
+    CHECK_EQ( run( &r ), PREBUILD_START );
+    CHECK( log_find( "has taken 0 s on core 0" ) );
+    CHECK( r.cancelled_at >= 10 && r.cancelled_at < 40 );
+    CHECK( !log_find( "hangs" ) );
+    CHECK( !journal_exists() );
+}
+
+/* B, and the pipeline being made then hangs: the watch goes on after B and
+ * restarts into the game; the screen says what it waits for. */
+static void scenario_cancel_hang( int second )
+{
+    struct file_spec spec = { .compute = 12 };
+    struct nxp_prebuild_result r;
+    unsigned long long from;
+
+    if (!second)
+    {
+        options.threads = 1;
+        options.watchdog_ms = 400;
+        hang_compile = 3;
+        hang_ms = 20000;
+        ui_cancel_on_hang = 1;
+        write_file( &spec );
+        from = real_us();
+        CHECK_EQ( run( &r ), PREBUILD_RESTART );
+        CHECK( real_us() - from < 12000000 );   /* the watch and 3 s for the workers, not the hang */
+        CHECK( !pipeline_prebuild_threads_ended() );
+        CHECK( journal_exists() );
+        CHECK( log_find( "the graphics driver hangs in a worker" ) );
+        CHECK( strstr( ui_what, "finishing the shader" ) );
+        return;
+    }
+    write_file( &spec );
+    CHECK_EQ( run( &r ), PREBUILD_START );
+    CHECK_EQ( r.skipped_blacklist, 1 );
+}
+
+/* A crash in one worker while another is on a long pipeline (under the
+ * watch) that outlasts the wait: only the crashed one's key is blamed. */
+static void scenario_crash_innocent( int second )
+{
+    struct file_spec spec = { .compute = 12 };   /* no library: one key, one pipeline */
+    struct nxp_prebuild_result r;
+
+    if (!second)
+    {
+        options.threads = 2;
+        hang_compile = 4;
+        hang_ms = 5000;
+        crash_compile = 5;
+        write_file( &spec );
+        CHECK_EQ( run( &r ), PREBUILD_RESTART );
+        CHECK( !pipeline_prebuild_threads_ended() );
+        CHECK( log_find( "it is not blamed" ) );
+        return;
+    }
+    write_file( &spec );
+    CHECK_EQ( run( &r ), PREBUILD_START );
+    CHECK( log_find( "1 pipeline(s) an earlier prebuild stopped at go to the black list" ) );
+    CHECK_EQ( r.skipped_blacklist, 1 );
+    CHECK_EQ( r.built + r.warm, 11 );
+}
+
 /* Three prebuilds that never ended: none until the game ends cleanly. */
 static void scenario_attempts( void )
 {
@@ -1827,6 +1907,9 @@ int main( int argc, char **argv )
     else if (!strcmp( name, "crash" )) scenario_crash( second, 0 );
     else if (!strcmp( name, "crash-at" )) scenario_crash( second, 1 );
     else if (!strcmp( name, "hang" )) scenario_hang( second );
+    else if (!strcmp( name, "slow" )) scenario_slow();
+    else if (!strcmp( name, "cancel-hang" )) scenario_cancel_hang( second );
+    else if (!strcmp( name, "crash-innocent" )) scenario_crash_innocent( second );
     else if (!strcmp( name, "attempts" )) scenario_attempts();
     else if (!strcmp( name, "clean" )) scenario_clean();
     else if (!strcmp( name, "clean-first" )) scenario_clean_first();
