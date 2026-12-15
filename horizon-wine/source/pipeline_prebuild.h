@@ -119,6 +119,17 @@ void pipeline_prebuild_note_start( const char *game );
  * crashed prebuild left in the journal goes into the black list. */
 void pipeline_prebuild_mark_clean_exit( const char *game, const char *tag );
 
+/* Whether the code the program ended with (NtTerminateProcess) is an
+ * exception's: Wine ends a process on an unhandled exception with its code,
+ * an NTSTATUS of severity error or warning -- 0xc0000005, 0xc0000409,
+ * MSVC's C++ 0xe06d7363, 0x80000003. Such an end is no clean exit: the
+ * journal and the guard of unfinished prebuilds stay. A small negative
+ * return of main (-1 down to -65536) is the game's own code. */
+static inline int pipeline_prebuild_exit_by_exception( unsigned int code )
+{
+    return code >= 0x80000000u && code < 0xffff0000u;
+}
+
 /* ---- The platform (replaced by the host tests) ---------------------------- */
 
 struct prebuild_platform

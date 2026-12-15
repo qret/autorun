@@ -259,6 +259,8 @@ job 'python3 "$root/horizon-wine/tests/check_pipeline_record_hooks.py"'
 # The shader prebuild before a game: the codec's records
 # made again on lavapipe, crash, hang, B, boost, with mutants; timed, so alone.
 alone 'TMPDIR="$build" python3 "$root/horizon-wine/tests/check_pipeline_prebuild.py"'
+# Its clean exit by the program's exit code: an exception is none.
+job 'TMPDIR="$build" python3 "$root/horizon-wine/tests/check_prebuild_clean_exit.py"'
 
 export root build flags
 [ -z "${CC:-}" ] || export CC

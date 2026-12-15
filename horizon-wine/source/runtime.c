@@ -8026,7 +8026,9 @@ static int runtime_prebuild_restart_game( const char *target )
  * its workers ended (mesa_cache_queue.c; without that count nothing is
  * known and nothing is marked): every pipeline of the record file is in
  * Mesa's cache, so the next start needs no probe (level 2).
- * The game and the release are those the recorder wrote under (nx_pipeline.h). */
+ * The game and the release are those the recorder wrote under (nx_pipeline.h).
+ * An end by an unhandled exception is none (pipeline_prebuild_exit_by_exception):
+ * it once removed the journal and let prebuilds start again. */
 static void runtime_prebuild_clean_exit( void )
 {
     extern unsigned int wine_nx_mesa_cache_queued( void ) __attribute__((weak));
@@ -8037,6 +8039,12 @@ static void runtime_prebuild_clean_exit( void )
     if (!&pipeline_prebuild_mark_clean_exit || !tag || !game || !tag[0] || !game[0] ||
         __atomic_load_n( &runtime_crash_pending, __ATOMIC_ACQUIRE ))
         return;
+    if (pipeline_prebuild_exit_by_exception( wine_nx_program_exit_code ))
+    {
+        log_line( "[PREBUILD] %s: the prebuild mark and its journal stay -- the game ended by exception 0x%08x, "
+                  "not cleanly", game, wine_nx_program_exit_code );
+        return;
+    }
     if (!&wine_nx_mesa_cache_queued || wine_nx_mesa_cache_queued())
     {
         log_line( "[PREBUILD] %s: the prebuild mark stays -- Mesa's shader queue %s", game,
