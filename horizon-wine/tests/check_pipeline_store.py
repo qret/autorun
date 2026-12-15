@@ -282,6 +282,7 @@ def check_all(binary, work, cache_root):
     shutil.rmtree(cache_root, ignore_errors=True)
     must(binary, 'rec-ident1')
     must(binary, 'rec-ident2')
+    must(binary, 'rec-ident-wait')
 
     game = Path(cache_root) / 'pipelines' / GAME
     shutil.rmtree(cache_root, ignore_errors=True)
@@ -331,8 +332,15 @@ MUTANTS = {
     'libraries not in the table': {RECORD: [('if (key && type == NXP_REC_GFX) rec_handle_put(', 'if (0) rec_handle_put(')]},
     'stage code dropped': {RECORD: [('    if (!size || nxp_store_has( rec_store, NXP_REC_MODULE, key )) return;',
                                      '    return;')]},
-    'earlier identifiers not looked up': {RECORD: [('    return nxp_store_identifier( rec_store, identifier, size, 1 );',
-                                                    '    return 0;')]},
+    'earlier identifiers not looked up': {RECORD: [('    if (!(key = nxp_store_identifier( rec_store, identifier, size, 0 )) && !ready)',
+                                                    '    if (!(key = 0) && !ready)')]},
+    'identifiers waited for under the lock': {RECORD: [
+        ('    if (!(key = nxp_store_identifier( rec_store, identifier, size, 0 )) && !ready)',
+         '    if (!(key = nxp_store_identifier( rec_store, identifier, size, 1 )) && !ready)')]},
+    'a pipeline by identifier not tried again': {RECORD: [
+        ('            if (rec_store == store) key = rec_encode( type, create_info, NULL );\n', '')]},
+    'an unread identifier taken for no code': {RECORD: [('    else if (status == NXP_NO_CODE && encode.unready && unready) *unready = 1;\n',
+                                                         '')]},
     'older tags kept': {RECORD: [('else if (strcmp( entry->d_name, newest ) && !unlink( path ))', 'else if (0)')]},
     'the tag before removed too': {RECORD: [('else if (strcmp( entry->d_name, newest ) && !unlink( path ))',
                                              'else if (!unlink( path ))')]},

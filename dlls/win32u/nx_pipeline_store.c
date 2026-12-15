@@ -651,6 +651,16 @@ void nxp_store_wait_ready( struct nxp_store *store )
     pthread_mutex_unlock( &store->lock );
 }
 
+int nxp_store_ready( struct nxp_store *store )
+{
+    int ready;
+
+    pthread_mutex_lock( &store->lock );
+    ready = store->ready;
+    pthread_mutex_unlock( &store->lock );
+    return ready;
+}
+
 int nxp_store_has( struct nxp_store *store, uint32_t type, uint64_t key )
 {
     int has;

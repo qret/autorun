@@ -842,6 +842,63 @@ static int scenario_rec_ident2( int argc, char **argv )
     return 0;
 }
 
+/* The recorder's store reads its file after this; rec-ident-wait holds it. */
+static pthread_mutex_t rec_gate_lock = PTHREAD_MUTEX_INITIALIZER;
+static pthread_cond_t rec_gate_cond = PTHREAD_COND_INITIALIZER;
+static int rec_gate_closed;
+
+void wine_nx_pipeline_record_before_read( void )
+{
+    pthread_mutex_lock( &rec_gate_lock );
+    while (rec_gate_closed) pthread_cond_wait( &rec_gate_cond, &rec_gate_lock );
+    pthread_mutex_unlock( &rec_gate_lock );
+}
+
+static int rec_wait_done;
+
+static void *rec_wait_pipeline( void *arg )
+{
+    nxp_rec_pipeline( 1, NXP_REC_GFX, 0x70, arg );
+    __atomic_store_n( &rec_wait_done, 1, __ATOMIC_RELEASE );
+    return NULL;
+}
+
+/* rec-ident-wait, after rec-ident1 and rec-ident2: a pipeline by an earlier run's identifier
+ * while the file is still being read waits for it -- but not under the
+ * recorder's lock: a sampler of another thread is recorded meanwhile
+ * Then the pipeline is recorded, by its identifier. */
+static int scenario_rec_ident_wait( int argc, char **argv )
+{
+    struct stub_object by_id1 = { .name = "pw", .identifier_size = 16 };
+    struct stub_object sampler = { .name = "smp" };
+    struct nxp_rec_stats stats;
+    pthread_t thread;
+
+    CHECK( argc == 0 );
+    (void)argv;
+    memcpy( by_id1.identifier, id1, 16 );
+    rec_gate_closed = 1;
+    set_game( "vkd3d-proton-3.0.1" );
+    CHECK( nxp_rec_active() );
+    CHECK( !pthread_create( &thread, NULL, rec_wait_pipeline, &by_id1 ) );
+    usleep( 200000 );
+    CHECK( !__atomic_load_n( &rec_wait_done, __ATOMIC_ACQUIRE ) );
+    alarm( 5 );   /* a sampler that waits for the file too: killed here */
+    nxp_rec_object( 1, NXP_REC_SAMPLER, 0x90, &sampler );
+    alarm( 0 );
+    CHECK( !__atomic_load_n( &rec_wait_done, __ATOMIC_ACQUIRE ) );
+    pthread_mutex_lock( &rec_gate_lock );
+    rec_gate_closed = 0;
+    pthread_cond_broadcast( &rec_gate_cond );
+    pthread_mutex_unlock( &rec_gate_lock );
+    CHECK( !pthread_join( thread, NULL ) );
+    CHECK( stub_last_keys[0] == nxp_module_key( code_c, sizeof(code_c) ) );
+    nxp_rec_finish();
+    nxp_rec_stats( &stats );
+    CHECK( stats.pipelines == 1 && stats.no_code == 0 && stats.by_identifier == 1 );
+    return 0;
+}
+
 static int scenario_rec_prune( int argc, char **argv )
 {
     CHECK( argc == 0 );
@@ -893,6 +950,7 @@ static const struct { const char *name; int (*run)( int, char ** ); } scenarios[
     { "rec-pipelines", scenario_rec_pipelines },
     { "rec-ident1", scenario_rec_ident1 },
     { "rec-ident2", scenario_rec_ident2 },
+    { "rec-ident-wait", scenario_rec_ident_wait },
     { "rec-prune", scenario_rec_prune },
     { "tag-make", scenario_tag_make },
 };

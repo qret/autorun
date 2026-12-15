@@ -58,6 +58,8 @@ int  nxp_store_add_deferred( struct nxp_store *store, uint32_t type, uint64_t ke
                              nxp_store_encode_fn encode );
 /* Waits until the store's thread has read the file. */
 void nxp_store_wait_ready( struct nxp_store *store );
+/* Whether it has, without a wait: 1 = read. */
+int  nxp_store_ready( struct nxp_store *store );
 /* IDMAP records the file had at open: identifier -> MODULE key, 0 = none.
  * wait: until the file is read, else 0 while it is not. */
 uint64_t nxp_store_identifier( struct nxp_store *store, const uint8_t *identifier, uint32_t size, int wait );

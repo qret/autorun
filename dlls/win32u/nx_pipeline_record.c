@@ -39,6 +39,8 @@
 #include "nx_pipeline_store.h"
 
 extern void wine_nx_runtime_trace( const char *msg ) __attribute__((weak));
+/* Tests: the store's thread calls it before it reads the file. */
+extern void wine_nx_pipeline_record_before_read( void ) __attribute__((weak));
 
 unsigned long long wine_nx_vk_record_ns;
 
@@ -63,6 +65,8 @@ struct rec_ident
 };
 
 static pthread_mutex_t rec_lock = PTHREAD_MUTEX_INITIALIZER;
+static pthread_cond_t rec_waited = PTHREAD_COND_INITIALIZER;
+static unsigned int rec_waiters;   /* pipelines waiting for the file without rec_lock */
 static int rec_state;              /* 0 not opened yet, 1 recording, -1 not this run */
 static struct nxp_store *rec_store;
 static struct rec_handle *rec_handles;
@@ -287,6 +291,7 @@ static void rec_open( void )
     rec_prune( dir, file );
     options.log = rec_store_log;
     options.prefix = prefix;
+    if (&wine_nx_pipeline_record_before_read) options.before_read = wine_nx_pipeline_record_before_read;
     if ((ret = nxp_store_open_ex( &rec_store, path, nxp_tag_hash( tag ), &options )))
     {
         rec_log( "%s%s not opened (%s): nothing recorded this run", prefix, path,
@@ -326,6 +331,7 @@ struct rec_encode
     struct rec_module modules[16];
     unsigned int count;
     int by_identifier;     /* a stage named its module by identifier */
+    int unready;           /* one not known, and the file not read yet */
 };
 
 static uint64_t rec_handle_key( void *user, uint32_t type, uint64_t handle )
@@ -340,14 +346,19 @@ static uint64_t rec_identifier_key( void *user, const uint8_t *identifier, uint3
 {
     struct rec_encode *encode = user;
     uint64_t key;
+    int ready;
 
     encode->by_identifier = 1;
     if (!size || size > NXP_IDENTIFIER_MAX) return 0;
     if ((key = rec_ident_get( nxp_idmap_key( identifier, size ) ))) return key;
     /* An earlier run's: VKD3D-Proton's pipelines from its own cache name
      * their stages by identifier only. The file is read by now but for the
-     * first moments of a run. */
-    return nxp_store_identifier( rec_store, identifier, size, 1 );
+     * first moments of a run; then the pipeline waits for it, without
+     * rec_lock (nxp_rec_pipeline) -- under it every thread's sampler and
+     * pipeline would wait for the card too. */
+    ready = nxp_store_ready( rec_store );
+    if (!(key = nxp_store_identifier( rec_store, identifier, size, 0 )) && !ready) encode->unready = 1;
+    return key;
 }
 
 static void rec_inline_module( void *user, uint64_t key, const uint32_t *code, size_t size )
@@ -404,8 +415,10 @@ static void rec_count( int status, uint32_t type, const struct nxp_encode_result
 }
 
 /* Encodes one object; under rec_lock. Its record and the modules its stages
- * carried go to the store when it encoded whole. Returns its key, 0 = none. */
-static uint64_t rec_encode( uint32_t type, const void *create_info )
+ * carried go to the store when it encoded whole. Returns its key, 0 = none.
+ * unready: set, and nothing counted, when a stage's identifier may be in the
+ * file not read yet; NULL = counted as without code. */
+static uint64_t rec_encode( uint32_t type, const void *create_info, int *unready )
 {
     struct nxp_encode_ctx ctx = {0};
     struct nxp_encode_result result = {0};
@@ -435,6 +448,7 @@ static uint64_t rec_encode( uint32_t type, const void *create_info )
             (type == NXP_REC_GFX || type == NXP_REC_COMPUTE))
             rec_stats.by_identifier++;
     }
+    else if (status == NXP_NO_CODE && encode.unready && unready) *unready = 1;
     else rec_count( status, type, &result );
     for (i = 0; i < encode.count; i++) free( encode.modules[i].code );
     nxp_buf_free( &buf );
@@ -578,7 +592,7 @@ void nxp_rec_object( uint64_t device, uint32_t type, uint64_t handle, const void
     pthread_mutex_lock( &rec_lock );
     if (rec_store)
     {
-        key = rec_encode( type, create_info );
+        key = rec_encode( type, create_info, NULL );
         /* Not encoded: a user of the handle finds none and is not recorded. */
         if (key) rec_handle_put( type, handle, key, device );
     }
@@ -589,13 +603,27 @@ void nxp_rec_object( uint64_t device, uint32_t type, uint64_t handle, const void
 void nxp_rec_pipeline( uint64_t device, uint32_t type, uint64_t pipeline, const void *create_info )
 {
     unsigned long long start = rec_now_ns();
+    int unready = 0;
     uint64_t key;
 
     if (!nxp_rec_active()) return;
     pthread_mutex_lock( &rec_lock );
     if (rec_store)
     {
-        key = rec_encode( type, create_info );
+        key = rec_encode( type, create_info, &unready );
+        if (unready)
+        {
+            /* The file read, then the pipeline once more; nxp_rec_finish
+             * does not close the store while this waits. */
+            struct nxp_store *store = rec_store;
+
+            rec_waiters++;
+            pthread_mutex_unlock( &rec_lock );
+            nxp_store_wait_ready( store );
+            pthread_mutex_lock( &rec_lock );
+            if (!--rec_waiters) pthread_cond_broadcast( &rec_waited );
+            if (rec_store == store) key = rec_encode( type, create_info, NULL );
+        }
         /* A library, for the pipelines linked from it. */
         if (key && type == NXP_REC_GFX) rec_handle_put( NXP_REC_GFX, pipeline, key, device );
     }
@@ -657,6 +685,7 @@ void nxp_rec_finish( void )
     int len = 0;
 
     pthread_mutex_lock( &rec_lock );
+    while (rec_waiters) pthread_cond_wait( &rec_waited, &rec_lock );
     store = rec_store;
     if (store)
     {
