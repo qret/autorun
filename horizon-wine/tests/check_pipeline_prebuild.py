@@ -49,7 +49,7 @@ ENV = dict(os.environ, VK_ICD_FILENAMES=str(icd), ASAN_OPTIONS='detect_leaks=0',
 
 # Each scenario, and the second run of those a restart separates.
 SCENARIOS = ['layout', 'cold', 'passes', 'many', 'libs', 'warm', 'tail', 'flags2', 'skips', 'devices', 'identifier', 'oom', 'cancel', ['crash'], ['crash-at'],
-             ['hang'], 'slow', ['cancel-hang'], ['crash-innocent'], 'attempts', 'clean', 'clean-first', 'clean-b', 'restarted', 'torn', 'nothing', 'backpressure', 'boost-on', 'boost-high', 'boost-lower',
+             ['hang'], 'slow', ['cancel-hang'], ['crash-innocent'], ['device-crash'], ['object-crash'], ['close-crash'], 'attempts', 'clean', 'clean-first', 'clean-b', 'restarted', 'torn', 'nothing', 'backpressure', 'boost-on', 'boost-high', 'boost-lower',
              'boost-refused', 'boost-off', 'boost-home', 'boost-cancel', 'memory', 'quiet']
 
 
@@ -119,7 +119,8 @@ MUTANTS = {
                                  '1)\n            return PREBUILD_START;'),
     'everything probed again': ('    from = ctx->cold_mesa ? 0 : ctx->mark.length;', '    from = 0;'),
     'mark over what is not built': ('        if (!pb_job_done( &ctx->jobs[i] ))\n', '        if (0)\n'),
-    'journal not folded': ('        folded = pb_journal_fold( ctx->journal, &ctx->mark, &attempts );\n', ''),
+    'journal not folded': ('        folded = pb_journal_fold( ctx->journal, &ctx->mark, &attempts, &devices );\n',
+                           '        folded = devices = 0;\n'),
     'no journal slot': ('    pb_journal_set( ctx, w->index, rec->key );\n', ''),
     'attempts not counted': ('    if (attempts >= PREBUILD_ATTEMPTS_MAX)', '    if (0)'),
     'out of memory taken as refused': ('    else if (vr == VK_ERROR_OUT_OF_HOST_MEMORY || vr == VK_ERROR_OUT_OF_DEVICE_MEMORY) '
@@ -133,7 +134,19 @@ MUTANTS = {
                              '        '),
     'boost kept when the clock fell': ('watch->clk_boost[0] < watch->clk_load[0])', '0)'),
     'boost kept at HOME': ('    if (watch->boost == BOOST_ON && !pb_platform->in_focus()) pb_boost_off( ctx, watch, BOOST_UNDONE );\n', ''),
-    'boost kept at the end': ('    if (watch.boost == BOOST_ON) pb_platform->set_boost( 0 );\n', ''),
+    'boost kept at the end': ('    pb_boost_end( watch );\n    if (result != WAIT_RESTART)', '    if (result != WAIT_RESTART)'),
+    'boost off after the close': ('    pb_boost_end( watch );\n    if (result != WAIT_RESTART)\n    {\n'
+                                  '        int closed = pb_on_helper( ctx, pb_helper_close, NULL );\n',
+                                  '    if (result != WAIT_RESTART)\n    {\n'
+                                  '        int closed = pb_on_helper( ctx, pb_helper_close, NULL );\n'
+                                  '        pb_boost_end( watch );\n'),
+    'device made on the launcher thread': ('    if (!(thread = pb_platform->thread_start( h->core,',
+                                           '    if (1 || !(thread = pb_platform->thread_start( h->core,'),
+    'device kept back for good': ('            if (ctx->mark.devblock_left[b] > 0)\n', '            if (1)\n'),
+    'device kept back taken as done': ('ctx->device_later ? JOB_DEVICE_LATER : JOB_DEVICE;', 'JOB_DEVICE;'),
+    'device blamed for its objects': ('            pb_journal_set( ctx, PB_DEVICE_SLOT, 0 );\n            return d;',
+                                      '            return d;'),
+    'device not blamed for its close': ('    pb_journal_set( ctx, PB_DEVICE_SLOT, device_key );\n', ''),
     'no watch': ('    return started && now > started && now - started >= pb_watchdog_ms( ctx ) * 1000ull;',
                  '    return 0;'),
     'hung kept after the pipeline': ('    ctx->hung = hung;\n', '    ctx->hung |= hung;\n'),

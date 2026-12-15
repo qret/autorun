@@ -497,6 +497,10 @@ static PFN_vkCreateGraphicsPipelines real_create_graphics;
 static PFN_vkCreateComputePipelines real_create_compute;
 static PFN_vkDestroyPipeline real_destroy_pipeline;
 static PFN_vkCreateInstance real_create_instance;
+static PFN_vkDestroyInstance real_destroy_instance;
+static PFN_vkCreatePipelineLayout real_create_playout;
+/* The driver crashes in vkCreateDevice, vkCreatePipelineLayout, vkDestroyInstance. */
+static int crash_in_device, crash_in_layout, crash_in_destroy, boosted_at_destroy = -1;
 
 static void cache_path( char *out, size_t size, const char *name )
 {
@@ -813,10 +817,22 @@ static void VKAPI_CALL my_destroy_pipeline( VkDevice device, VkPipeline pipeline
     real_destroy_pipeline( device, pipeline, a );
 }
 
+static VkResult VKAPI_CALL my_create_playout( VkDevice device, const VkPipelineLayoutCreateInfo *info,
+                                              const VkAllocationCallbacks *a, VkPipelineLayout *layout )
+{
+    if (crash_in_layout) crash_now();
+    return real_create_playout( device, info, a, layout );
+}
+
 static PFN_vkVoidFunction VKAPI_CALL my_gdpa( VkDevice device, const char *name )
 {
     PFN_vkVoidFunction fn = real_gdpa( device, name );
 
+    if (!strcmp( name, "vkCreatePipelineLayout" ))
+    {
+        real_create_playout = (PFN_vkCreatePipelineLayout)fn;
+        return (PFN_vkVoidFunction)my_create_playout;
+    }
     if (!strcmp( name, "vkCreateComputePipelines" ))
     {
         real_create_compute = (PFN_vkCreateComputePipelines)fn;
@@ -842,10 +858,22 @@ static VkResult VKAPI_CALL my_create_instance( const VkInstanceCreateInfo *info,
     return real_create_instance( info, a, instance );
 }
 
+static unsigned boosted;
+
+static void VKAPI_CALL my_destroy_instance( VkInstance instance, const VkAllocationCallbacks *a )
+{
+    boosted_at_destroy = (int)boosted;
+    if (crash_in_destroy) crash_now();
+    real_destroy_instance( instance, a );
+}
+
 static VkResult VKAPI_CALL my_create_device( VkPhysicalDevice gpu, const VkDeviceCreateInfo *info,
                                              const VkAllocationCallbacks *a, VkDevice *device )
 {
-    VkResult vr = real_create_device( gpu, info, a, device );
+    VkResult vr;
+
+    if (crash_in_device) crash_now();
+    vr = real_create_device( gpu, info, a, device );
     if (vr == VK_SUCCESS) device_extensions = info->enabledExtensionCount;
     return vr;
 }
@@ -862,6 +890,11 @@ static void *my_gipa( void *instance, const char *name )
     {
         real_create_instance = (PFN_vkCreateInstance)real_gipa( instance, name );
         return (void *)my_create_instance;
+    }
+    if (!strcmp( name, "vkDestroyInstance" ))
+    {
+        real_destroy_instance = (PFN_vkDestroyInstance)real_gipa( instance, name );
+        return (void *)my_destroy_instance;
     }
     if (!strcmp( name, "vkGetDeviceProcAddr" ))
     {
@@ -881,7 +914,7 @@ static unsigned compiled( uint64_t key )
 
 static struct { unsigned core; int priority; size_t stack; } started[8];
 static unsigned nstarted;
-static unsigned cpu_mhz = 1020, boost_mhz = 1785, boosted;
+static unsigned cpu_mhz = 1020, boost_mhz = 1785;
 static int refuse_boost, focus = 1, focus_lost_when_boosted;
 static char boost_calls[64];
 static long free_before = 3000, free_after = 3000, memory_calls;
@@ -1105,12 +1138,13 @@ static void scenario_cold( void )
     }
     CHECK( lto_seq != ~0u && lto_seq > last_first );   /* the second pass after the first */
     CHECK_EQ( norder, 17 );
-    /* the layout: 3 at 59 on 0-2 and core 3 at 63, 8 MB each */
-    CHECK_EQ( nstarted, 4 );
-    for (i = 0; i < 4; i++)
+    /* the layout: 3 at 59 on 0-2 and core 3 at 63, 8 MB each; then the
+     * device's steps, made and closed on a thread on core 0 at 59 */
+    CHECK_EQ( nstarted, 6 );
+    for (i = 0; i < 6; i++)
     {
-        CHECK_EQ( started[i].core, i );
-        CHECK_EQ( started[i].priority, i < 3 ? 59 : 63 );
+        CHECK_EQ( started[i].core, i < 4 ? i : 0 );
+        CHECK_EQ( started[i].priority, i == 3 ? 63 : 59 );
         CHECK_EQ( started[i].stack, 8u << 20 );
     }
     /* the screen: 17 cold, more than 8 */
@@ -1570,6 +1604,95 @@ static void scenario_crash_innocent( int second )
     CHECK_EQ( r.built + r.warm, 11 );
 }
 
+/* The driver crashes in vkCreateDevice: the launcher's thread goes on and
+ * restarts into the game; the device is kept back for 3 starts, then tried
+ * again -- and its pipelines built then. */
+static void scenario_device_crash( int second )
+{
+    struct nxp_prebuild_result r;
+    char mark[2048];
+    unsigned i;
+
+    if (!second)
+    {
+        crash_in_device = 1;
+        write_file( &plain );
+        CHECK_EQ( run( &r ), PREBUILD_RESTART );
+        CHECK( pipeline_prebuild_threads_ended() );
+        CHECK( journal_exists() );
+        CHECK( log_find( "the graphics driver crashed while making the device; the device is kept back for 3 starts" ) );
+        return;
+    }
+    write_file( &plain );
+    for (i = 0; i < 3; i++)
+    {
+        log_clear();
+        CHECK_EQ( run( &r ), PREBUILD_START );
+        CHECK_EQ( r.skipped_device, 17 );
+        CHECK_EQ( r.built, 0 );
+        CHECK( log_find( "not made for " ) );
+        CHECK( mark_length() < records_size() );
+    }
+    CHECK( log_find( "not made for 0 more start(s)" ) );
+    log_clear();
+    CHECK_EQ( run( &r ), PREBUILD_START );
+    CHECK( log_find( "kept back after a crash, tried again" ) );
+    CHECK_EQ( r.built, 17 );
+    mark_text( mark, sizeof(mark) );
+    CHECK( !strstr( mark, "device-block" ) );
+}
+
+/* The driver crashes making a pipeline layout: the layout goes to the black
+ * list, not the device; what needs the layout is skipped. */
+static void scenario_object_crash( int second )
+{
+    struct nxp_prebuild_result r;
+
+    if (!second)
+    {
+        crash_in_layout = 1;
+        write_file( &plain );
+        CHECK_EQ( run( &r ), PREBUILD_RESTART );
+        CHECK( pipeline_prebuild_threads_ended() );
+        CHECK( log_find( "the graphics driver crashed while making the samplers and layouts; the one being made goes "
+                         "to the black list" ) );
+        return;
+    }
+    write_file( &plain );
+    CHECK_EQ( run( &r ), PREBUILD_START );
+    CHECK( log_find( "1 pipeline(s) an earlier prebuild stopped at go to the black list" ) );
+    CHECK( !log_find( "kept back" ) );
+    CHECK_EQ( r.skipped_device, 0 );
+    CHECK_EQ( r.skipped_incomplete, 12 + 3 );   /* the compute ones, two libraries and the link on that layout */
+    CHECK_EQ( r.built, 2 );
+}
+
+/* The driver crashes in vkDestroyInstance (Mesa's queue written out):
+ * FastLoad was already back to Normal; restart into the game. */
+static void scenario_close_crash( int second )
+{
+    struct file_spec spec = { .compute = 120 };
+    struct nxp_prebuild_result r;
+
+    if (!second)
+    {
+        time_scale = 25;
+        compile_delay_ms = 10;
+        options.threads = 2;
+        crash_in_destroy = 1;
+        write_file( &spec );
+        CHECK_EQ( run( &r ), PREBUILD_RESTART );
+        printf( "boost calls: %s, boosted at the close %d\n", boost_calls, boosted_at_destroy );
+        CHECK( !strcmp( boost_calls, "1,0" ) );
+        CHECK_EQ( boosted_at_destroy, 0 );
+        CHECK( log_find( "the graphics driver crashed while closing the device" ) );
+        return;
+    }
+    write_file( &spec );
+    CHECK_EQ( run( &r ), PREBUILD_START );
+    CHECK( log_find( "not made for 2 more start(s)" ) );
+}
+
 /* Three prebuilds that never ended: none until the game ends cleanly. */
 static void scenario_attempts( void )
 {
@@ -1928,6 +2051,9 @@ int main( int argc, char **argv )
     else if (!strcmp( name, "crash-at" )) scenario_crash( second, 1 );
     else if (!strcmp( name, "hang" )) scenario_hang( second );
     else if (!strcmp( name, "slow" )) scenario_slow();
+    else if (!strcmp( name, "device-crash" )) scenario_device_crash( second );
+    else if (!strcmp( name, "object-crash" )) scenario_object_crash( second );
+    else if (!strcmp( name, "close-crash" )) scenario_close_crash( second );
     else if (!strcmp( name, "cancel-hang" )) scenario_cancel_hang( second );
     else if (!strcmp( name, "crash-innocent" )) scenario_crash_innocent( second );
     else if (!strcmp( name, "attempts" )) scenario_attempts();

@@ -52,6 +52,10 @@
 /* Earlier prebuilds of a file that did not finish: past this many it is left
  * alone until the game has run to its end once (the journal goes then). */
 #define PREBUILD_ATTEMPTS_MAX     3
+/* A device the driver crashed on while it was made or closed is not made for
+ * this many starts, then tried again (a pipeline goes to the black list for
+ * good; a device is every pipeline's). */
+#define PREBUILD_DEVICE_SKIPS     3
 /* Memory the prebuild may leave behind before a line says so. */
 #define PREBUILD_MEMORY_DROP_MB   16
 
