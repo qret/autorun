@@ -591,6 +591,40 @@ static int scenario_before_read( int argc, char **argv )
     return 0;
 }
 
+/* A pack as deep as zstd with a reclaim through compression under it: the
+ * store's thread has the stack for it (64 KB was not). */
+static int deep_pack( const void *raw, size_t size, struct nxp_buf *out )
+{
+    volatile unsigned char deep[160 * 1024];
+    size_t i;
+
+    for (i = 0; i < sizeof(deep); i += 512) deep[i] = (unsigned char)i;
+    __atomic_add_fetch( &pack_calls, 1 + deep[sizeof(deep) - 512], __ATOMIC_SEQ_CST );
+    return nxp_encode_module( raw, size, 3, out );
+}
+
+static int scenario_deep_pack( int argc, char **argv )
+{
+    struct nxp_store *store;
+    uint32_t code[16];
+    void *raw;
+    unsigned int i;
+
+    CHECK( argc == 1 );
+    unlink( argv[0] );
+    CHECK( nxp_store_open( &store, argv[0], TAG_A ) == NXP_OK );
+    for (i = 0; i < 16; i++) code[i] = 0x07230203 + i;
+    raw = malloc( sizeof(code) );
+    memcpy( raw, code, sizeof(code) );
+    CHECK( nxp_store_add_deferred( store, NXP_REC_MODULE, nxp_module_key( code, sizeof(code) ), raw, sizeof(code),
+                                   deep_pack ) == NXP_OK );
+    nxp_store_flush( store );
+    nxp_store_close( store );
+    CHECK( file_size( argv[0] ) == (long)(NXP_FILE_HEADER_SIZE + NXP_RECORD_HEADER_SIZE + 2 + sizeof(code)) );
+    CHECK( __atomic_load_n( &pack_calls, __ATOMIC_SEQ_CST ) == 1 );
+    return 0;
+}
+
 /* ---- Recorder scenarios -------------------------------------------------- */
 
 static void set_game( const char *tag )
@@ -814,6 +848,7 @@ static const struct { const char *name; int (*run)( int, char ** ); } scenarios[
     { "write-fail", scenario_write_fail },
     { "batch", scenario_batch },
     { "before-read", scenario_before_read },
+    { "deep-pack", scenario_deep_pack },
     { "rec-off", scenario_rec_off },
     { "rec-handles", scenario_rec_handles },
     { "rec-pipelines", scenario_rec_pipelines },

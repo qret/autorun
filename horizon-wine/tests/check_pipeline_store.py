@@ -253,6 +253,7 @@ def check_all(binary, work, cache_root):
     must(binary, 'write-fail', work / 'half.nxpipe', 1)
     must(binary, 'batch', work / 'batch.nxpipe')
     must(binary, 'before-read', work / 'early.nxpipe')
+    must(binary, 'deep-pack', work / 'deep.nxpipe')
     early, _ = parse((work / 'early.nxpipe').read_bytes(), TAG_A)
     assert len(early) == 31 and early[-1][0] == REC_MODULE and early[-1][2][:2] == b'Z\x03'
     assert early[-1][1] == key_of(REC_MODULE, early[-1][2][2:]), 'a module\'s key is not the hash of its code'
@@ -316,6 +317,7 @@ MUTANTS = {
                                              'store->cut_pending = 1;\n', '')]},
     'writing on after a failure': {STORE: [('        store_stop( store, 1 );\n    }\n    store->batch_size = 0;',
                                             '    }\n    store->batch_size = 0;')]},
+    'a small stack for the store\'s thread': {STORE: [('pthread_attr_setstacksize( &attr, 256 * 1024 );', 'pthread_attr_setstacksize( &attr, 64 * 1024 );')]},
     'identifiers of the file not kept': {STORE: [('                entry->value = map.module_key;', '                ;')]},
     'destroyed handle kept': {RECORD: [('if ((entry = rec_handle_find( type, handle ))) rec_handle_remove( entry );',
                                         'if ((entry = rec_handle_find( type, handle ))) (void)entry;')]},

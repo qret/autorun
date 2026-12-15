@@ -217,6 +217,22 @@ for name, old, new in (
     print(f'mutant fails as it should: {name}')
 
 
+def stacks_checked(text):
+    """Both threads log, and a log line may allocate and so reclaim through
+    zstd on their stack: 256 KB, as the runtime's other such threads."""
+    sizes = re.findall(r'hf_thread_start\( &hf\.\w+, hf_\w+_main, (\w+) \)', text)
+    size = re.search(r'#define HOME_FLUSH_STACK \((\d+) \* 1024\)', text)
+    return sizes == ['HOME_FLUSH_STACK'] * 2 and size is not None and int(size.group(1)) >= 256
+
+
+assert stacks_checked(source), 'the threads of home_flush.c have small stacks'
+for name, text in (('a small watch stack', source.replace('hf_watch_main, HOME_FLUSH_STACK', 'hf_watch_main, 0x8000', 1)),
+                   ('small stacks', source.replace('#define HOME_FLUSH_STACK (256 * 1024)', '#define HOME_FLUSH_STACK (32 * 1024)', 1))):
+    assert text != source, f'mutant did not apply: {name}'
+    assert not stacks_checked(text), f'mutant survived: {name}'
+    print(f'mutant fails as it should: {name}')
+
+
 def text_checks(text, build, tests):
     """The runtime, the build and the suite around the module."""
     main = text[text.index('int main( int argc, char **argv )'):]

@@ -82,6 +82,7 @@
 #define HOME_FLUSH_MESSAGE_FOCUS 15
 #define HOME_FLUSH_IN_FOCUS 1
 #define HOME_FLUSH_FOREVER (~0u)
+#define HOME_FLUSH_STACK (256 * 1024)
 
 /* What is written out, wherever it is linked; weak, for the tests and the
  * runtimes built without them. */
@@ -501,14 +502,18 @@ int wine_nx_home_flush_start( const struct home_flush_hooks *hooks, unsigned int
     hf_event_init( &hf.stop );
     hf_event_init( &hf.go );
     hf_event_init( &hf.done );
-    if (!hf_thread_start( &hf.worker, hf_worker_main, 0x20000 ))
+    /* Both log, and a log line may allocate (the file's buffer), which, refused,
+     * reclaims through compression (zstd) on the same stack: the size the
+     * runtime's other such threads have, not a small one (the
+     * libnx stacks have no guard page). */
+    if (!hf_thread_start( &hf.worker, hf_worker_main, HOME_FLUSH_STACK ))
     {
         hf_log( "[HOME] no thread to write out with: closing from HOME stays as it was" );
         return 0;
     }
     /* Watching before the exit is held, so a request is never missed. */
     __atomic_store_n( &hf.state, HF_WATCHING, __ATOMIC_RELEASE );
-    if (!hf_thread_start( &hf.watch, hf_watch_main, 0x8000 ))
+    if (!hf_thread_start( &hf.watch, hf_watch_main, HOME_FLUSH_STACK ))
     {
         hf_log( "[HOME] no thread to watch with: closing from HOME stays as it was" );
         goto fail;

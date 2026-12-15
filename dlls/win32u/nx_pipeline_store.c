@@ -607,7 +607,10 @@ int nxp_store_open_ex( struct nxp_store **ret, const char *path, uint64_t tag_ha
     pthread_cond_init( &store->wake, NULL );
     pthread_cond_init( &store->done, NULL );
     pthread_attr_init( &attr );
-    pthread_attr_setstacksize( &attr, 64 * 1024 );
+    /* It packs modules (zstd) and allocates, and a refused allocation reclaims
+     * through compression on the same stack: the size the runtime's other
+     * such threads have (libnx stacks have no guard). */
+    pthread_attr_setstacksize( &attr, 256 * 1024 );
     if (pthread_create( &store->thread, &attr, store_thread, store ))
     {
         pthread_attr_destroy( &attr );
