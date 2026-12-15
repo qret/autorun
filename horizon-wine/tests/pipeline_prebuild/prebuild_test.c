@@ -410,6 +410,8 @@ struct file_spec
     int ident;               /* compute variant 1 again, by module identifier */
     int old_device_first;    /* a device as an older run made it before the one of now */
     int only_bogus;          /* the one device cannot be made here */
+    unsigned base;           /* compute variants from base + 1: other pipelines, the same length */
+    unsigned torn;           /* bytes of a torn record after the last one */
 };
 
 /* compute_keys: the layer's keys of the compute pipelines (variant_key). */
@@ -445,8 +447,8 @@ static void write_file( const struct file_spec *spec )
     for (i = 0; i < spec->gpl; i++) gpl_lto[i] = w_gpl( &w, 100 + i, gpl_libs[i], NULL );
     for (i = 0; i < spec->compute; i++)
     {
-        w_compute( &w, 1 + i, spec->flags2 && !i, H_LAYOUT );
-        compute_keys[i] = variant_key( 1 + i );
+        w_compute( &w, spec->base + 1 + i, spec->flags2 && !i, H_LAYOUT );
+        compute_keys[i] = variant_key( spec->base + 1 + i );
     }
     if (spec->ident) w_compute_ex( &w, 1, 0, H_LAYOUT, 1 );
     if (spec->fast)
@@ -465,13 +467,14 @@ static void write_file( const struct file_spec *spec )
         w_device( &w, 1 );
         for (i = 0; i < spec->bogus_device; i++) w_compute( &w, 950 + i, 0, H_LAYOUT );
     }
+    for (i = 0; i < spec->torn; i++) CHECK( fputc( 0x5a, w.file ) != EOF );
     CHECK( !fclose( w.file ) );
 }
 
 /* ---- Mesa's cache, played over lavapipe ------------------------------------- */
 
 static pthread_mutex_t cache_lock = PTHREAD_MUTEX_INITIALIZER;
-static struct { uint64_t key; unsigned compiled, made, stored; } cache[4096];
+static struct { uint64_t key; unsigned compiled, made, stored, busy; } cache[4096];
 static unsigned ncache, compile_seq;
 static int cache_loaded;
 static struct { uint64_t pipeline, key; } live[4096];
@@ -632,8 +635,18 @@ static VkResult cache_call( uint64_t key, uint64_t flags, int lto, VkResult (*ma
         pthread_mutex_unlock( &cache_lock );
         return VK_PIPELINE_COMPILE_REQUIRED;
     }
+    /* Another worker compiles the same key (the two sets' shared libraries):
+     * Mesa's cache has it when that one is done. */
+    while (!hit && cache[at].busy)
+    {
+        pthread_mutex_unlock( &cache_lock );
+        usleep( 1000 );
+        pthread_mutex_lock( &cache_lock );
+        hit = cache[at].stored || cache[at].compiled;
+    }
     if (!hit)
     {
+        cache[at].busy = 1;
         seq = ++compile_seq;
         if (!first_compile_us) first_compile_us = real_us();
     }
@@ -652,11 +665,20 @@ static VkResult cache_call( uint64_t key, uint64_t flags, int lto, VkResult (*ma
         if (compile_delay_ms) usleep( compile_delay_ms * 1000 );
         if (compile_jitter_us) usleep( (seq * 2654435761u >> 8) % compile_jitter_us );   /* a cost of its own */
     }
-    if (injected) return (VkResult)injected;
-    if ((vr = make( arg )) != VK_SUCCESS) return vr;
+    if (injected || (vr = make( arg )) != VK_SUCCESS)
+    {
+        if (seq)
+        {
+            pthread_mutex_lock( &cache_lock );
+            cache[at].busy = 0;
+            pthread_mutex_unlock( &cache_lock );
+        }
+        return injected ? (VkResult)injected : vr;
+    }
     pthread_mutex_lock( &cache_lock );
     if (seq)
     {
+        cache[at].busy = 0;
         cache[at].compiled++;
         cache_store( key );
         CHECK( norder < 4096 );
@@ -1001,6 +1023,26 @@ static void mark_text( char *out, size_t size )
     n = fread( out, 1, size - 1, file );
     out[n] = 0;
     fclose( file );
+}
+
+static unsigned long long mark_length( void )
+{
+    char mark[2048];
+    const char *at;
+    unsigned long long length = 0;
+
+    mark_text( mark, sizeof(mark) );
+    CHECK( (at = strstr( mark, "length " )) && sscanf( at, "length %llu", &length ) == 1 );
+    return length;
+}
+
+static unsigned long long records_size( void )
+{
+    char path[1024];
+    struct stat st;
+
+    CHECK( !stat( records_path( path, sizeof(path) ), &st ) );
+    return (unsigned long long)st.st_size;
 }
 
 static int journal_exists( void )
@@ -1448,14 +1490,144 @@ static void scenario_attempts( void )
     CHECK_EQ( run( &r ), PREBUILD_START );
     CHECK_EQ( instances_made, 0 );
     CHECK( log_find( "3 earlier prebuilds did not finish; none until the game ends cleanly" ) );
-    /* the game ends cleanly: the file is marked built, the journal goes */
+    /* the game ends cleanly: the journal goes, and prebuilds again; the file
+     * is not marked built -- no prebuild built it, and the game made only
+     * what it made */
     pipeline_prebuild_mark_clean_exit( game, tag );
     CHECK( !journal_exists() );
-    CHECK( log_find( "the game ended cleanly and Mesa wrote its queue out" ) );
+    CHECK( log_find( "the mark stays at 0 of " ) );
+    CHECK( log_find( "nothing of it was marked built when the game started" ) );
     log_clear();
+    CHECK_EQ( run( &r ), PREBUILD_START );
+    CHECK_EQ( r.built, 17 );
+}
+
+/* The game's clean exit moves a mark that covered the whole file at the
+ * start over what the game wrote since; with no start seen it stays. */
+static void scenario_clean( void )
+{
+    struct file_spec more = plain;
+    struct nxp_prebuild_result r;
+
+    write_file( &plain );
+    CHECK_EQ( run( &r ), PREBUILD_START );
+    CHECK_EQ( r.built, 17 );
+    more.compute = 15;   /* the game made 3 more */
+    write_file( &more );
+    log_clear();
+    pipeline_prebuild_mark_clean_exit( game, tag );
+    CHECK( log_find( "the game ended cleanly and Mesa wrote its queue out" ) );
+    CHECK_EQ( mark_length(), records_size() );
+    log_clear();
+    instances_made = 0;
     CHECK_EQ( run( &r ), PREBUILD_START );
     CHECK_EQ( instances_made, 0 );
     CHECK( !log_find( "[PREBUILD]" ) );
+    more.compute = 18;
+    write_file( &more );
+    pipeline_prebuild_mark_clean_exit( game, tag );
+    CHECK_EQ( mark_length(), records_size() );
+    /* started without the launcher (a restart into the game): it stays */
+    more.compute = 20;
+    write_file( &more );
+    log_clear();
+    pipeline_prebuild_mark_clean_exit( game, tag );
+    CHECK( log_find( "Autorun did not see the record file when the game started" ) );
+    CHECK( mark_length() < records_size() );
+    CHECK_EQ( run( &r ), PREBUILD_START );
+    CHECK_EQ( r.built + r.warm, 2 );
+}
+
+/* Nothing recorded when the game started: all it records is built. */
+static void scenario_clean_first( void )
+{
+    struct nxp_prebuild_result r;
+
+    CHECK_EQ( run( &r ), PREBUILD_START );
+    CHECK_EQ( r.records, 0 );
+    write_file( &plain );
+    pipeline_prebuild_mark_clean_exit( game, tag );
+    CHECK( log_find( "the game ended cleanly and Mesa wrote its queue out" ) );
+    log_clear();
+    instances_made = 0;
+    CHECK_EQ( run( &r ), PREBUILD_START );
+    CHECK_EQ( instances_made, 0 );
+}
+
+/* B, then the game ends cleanly: the rest is still built by the next prebuild. */
+static void scenario_clean_b( void )
+{
+    struct file_spec spec = { .compute = 40 };
+    struct nxp_prebuild_result r;
+    unsigned first;
+
+    options.threads = 1;
+    compile_delay_ms = 20;
+    ui_cancel_at = 6;
+    write_file( &spec );
+    CHECK_EQ( run( &r ), PREBUILD_START );
+    CHECK( r.cancelled_at >= 6 && r.cancelled_at < 40 );
+    first = r.built;
+    ui_cancel_at = ~0u;
+    compile_delay_ms = 0;
+    log_clear();
+    pipeline_prebuild_mark_clean_exit( game, tag );
+    CHECK( log_find( "the prebuild had not built all of it when the game started" ) );
+    CHECK_EQ( run( &r ), PREBUILD_START );
+    CHECK_EQ( r.built + first, 40 );
+}
+
+/* The store made the file anew -- the same length, other pipelines: the mark
+ * knows it is not its file, at the clean exit and at the next prebuild. */
+static void scenario_restarted( void )
+{
+    struct file_spec other = plain;
+    struct nxp_prebuild_result r;
+    unsigned long long size;
+
+    write_file( &plain );
+    CHECK_EQ( run( &r ), PREBUILD_START );
+    CHECK_EQ( r.built, 17 );
+    size = records_size();
+    other.base = 500;
+    write_file( &other );
+    /* the modules compress to other sizes: a torn tail makes it the same length */
+    CHECK( records_size() <= size );
+    other.torn = (unsigned)(size - records_size());
+    write_file( &other );
+    CHECK_EQ( records_size(), size );
+    log_clear();
+    pipeline_prebuild_mark_clean_exit( game, tag );
+    CHECK( log_find( "the record file is not the one the mark was made on" ) );
+    log_clear();
+    CHECK_EQ( run( &r ), PREBUILD_START );
+    CHECK( log_find( "is not the one the mark was made on (made anew or replaced): all of it is probed" ) );
+    CHECK_EQ( r.built, 12 );
+    CHECK_EQ( r.warm, 5 );
+}
+
+/* A torn record at the end: the mark stops at the sound end, where the store
+ * writes the next records -- they are built, the first ones not probed. */
+static void scenario_torn( void )
+{
+    struct file_spec spec = plain, more = plain;
+    struct nxp_prebuild_result r;
+    unsigned i;
+
+    spec.torn = 10;
+    write_file( &spec );
+    CHECK_EQ( run( &r ), PREBUILD_START );
+    CHECK_EQ( r.built, 17 );
+    CHECK_EQ( mark_length() + 10, records_size() );
+    more.compute = 15;
+    write_file( &more );
+    pthread_mutex_lock( &cache_lock );
+    for (i = 0; i < ncache; i++) cache[i].made = 0;
+    pthread_mutex_unlock( &cache_lock );
+    CHECK_EQ( run( &r ), PREBUILD_START );
+    CHECK_EQ( r.records, 20 );
+    CHECK_EQ( r.built, 3 );
+    for (i = 0; i < 12; i++) CHECK_EQ( cache[cache_find( compute_keys[i] )].made, 0 );
 }
 
 /* Nothing recorded, the switch off, no Mesa folder: nothing at all. */
@@ -1656,6 +1828,11 @@ int main( int argc, char **argv )
     else if (!strcmp( name, "crash-at" )) scenario_crash( second, 1 );
     else if (!strcmp( name, "hang" )) scenario_hang( second );
     else if (!strcmp( name, "attempts" )) scenario_attempts();
+    else if (!strcmp( name, "clean" )) scenario_clean();
+    else if (!strcmp( name, "clean-first" )) scenario_clean_first();
+    else if (!strcmp( name, "clean-b" )) scenario_clean_b();
+    else if (!strcmp( name, "restarted" )) scenario_restarted();
+    else if (!strcmp( name, "torn" )) scenario_torn();
     else if (!strcmp( name, "nothing" )) scenario_nothing();
     else if (!strcmp( name, "backpressure" )) scenario_backpressure();
     else if (!strncmp( name, "boost-", 6 )) scenario_boost( name + 6 );

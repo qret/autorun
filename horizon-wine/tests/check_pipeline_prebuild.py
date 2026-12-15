@@ -49,7 +49,7 @@ ENV = dict(os.environ, VK_ICD_FILENAMES=str(icd), ASAN_OPTIONS='detect_leaks=0',
 
 # Each scenario, and the second run of those a restart separates.
 SCENARIOS = ['layout', 'cold', 'passes', 'many', 'warm', 'tail', 'flags2', 'skips', 'devices', 'identifier', 'oom', 'cancel', ['crash'], ['crash-at'],
-             ['hang'], 'attempts', 'nothing', 'backpressure', 'boost-on', 'boost-high', 'boost-lower',
+             ['hang'], 'attempts', 'clean', 'clean-first', 'clean-b', 'restarted', 'torn', 'nothing', 'backpressure', 'boost-on', 'boost-high', 'boost-lower',
              'boost-refused', 'boost-off', 'boost-home', 'boost-cancel', 'memory', 'quiet']
 
 
@@ -118,7 +118,7 @@ MUTANTS = {
     'Mesa index not looked at': ('index_size >= ctx->mark.mesa_index)\n            return PREBUILD_START;',
                                  '1)\n            return PREBUILD_START;'),
     'everything probed again': ('    from = ctx->cold_mesa ? 0 : ctx->mark.length;', '    from = 0;'),
-    'mark over what is not built': ('        if (!pb_job_done( &ctx->jobs[i] )) return rec->offset;\n', ''),
+    'mark over what is not built': ('        if (!pb_job_done( &ctx->jobs[i] ))\n', '        if (0)\n'),
     'journal not folded': ('        folded = pb_journal_fold( ctx->journal, &ctx->mark, &attempts );\n', ''),
     'no journal slot': ('    pb_journal_set( ctx, w->index, rec->key );\n', ''),
     'attempts not counted': ('    if (attempts >= PREBUILD_ATTEMPTS_MAX)', '    if (0)'),
@@ -149,8 +149,14 @@ MUTANTS = {
     'built by identifier': ('job->ident ? JOB_IDENT : JOB_COLD', 'JOB_COLD'),
     'libraries not kept': ('    w->lib[w->libs++] = library;', '    ctx->destroy_pipeline( ctx->device, library, NULL );'),
     'memory line never': ('    if (watch.memory_known && watch.mem_after >= 0 &&', '    if (0 &&'),
-    'clean exit keeps the journal': ('        pb_platform->journal_close( journal, 1 );\n    }\n    mark.length',
-                                     '        pb_platform->journal_close( journal, 0 );\n    }\n    mark.length'),
+    'mark knows only the length': ('    if (!mark->found || !mark->head_known || mark->length < NXP_FILE_HEADER_SIZE) return 0;\n',
+                                   '    if (mark->found) return 1;\n'),
+    'mark over a torn tail': ('stop < ctx->nrecs ? ctx->recs[stop].offset : ctx->sound,',
+                              'stop < ctx->nrecs ? ctx->recs[stop].offset : ctx->file_size,'),
+    'clean exit over what was not built': ('        else if (mark.length < start_size) why', '        else if (0) why'),
+    'clean exit without the start': ('    if (!known) why = "Autorun did not see', '    if (0) why = "Autorun did not see'),
+    'clean exit keeps the journal': ('        pb_platform->journal_close( journal, 1 );\n    }\n    /* Everything',
+                                     '        pb_platform->journal_close( journal, 0 );\n    }\n    /* Everything'),
 }
 
 

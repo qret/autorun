@@ -601,12 +601,23 @@ static unsigned long long pb_index_size( const char *dir, int depth )
     return total;
 }
 
+/* The mark knows the record file it was made on by more than its length: the
+ * store starts a file anew (another format or release, a broken header) and
+ * cuts a torn tail before it appends, so the same length may be other
+ * records. It keeps the file header's crc and the last record before length
+ * -- where it starts, its number, crc and key; a file that has another one
+ * there is another file. */
 struct pb_mark
 {
     int      found;
-    uint64_t length;        /* of the record file, built up to there */
+    uint64_t length;        /* of the record file, built up to there: a record's start or the sound end */
     uint64_t mesa_index;    /* pb_index_size then */
     uint64_t built;         /* time() of the prebuild */
+    int      head_known;
+    uint32_t head_crc;      /* the file header's crc32c */
+    uint64_t tail_offset;   /* the record that ends at length; 0 = none (length is the header's end) */
+    uint32_t tail_seq, tail_crc;
+    uint64_t tail_key;
     unsigned blacklist_count;
     uint64_t blacklist[PB_BLACKLIST_MAX];
 };
@@ -626,11 +637,24 @@ static void pb_mark_read( const char *path, struct pb_mark *mark )
     mark->found = 1;
     while (fgets( line, sizeof(line), file ))
     {
-        unsigned long long value;
+        unsigned long long value, key;
+        unsigned seq, crc;
 
         if (sscanf( line, "length %llu", &value ) == 1) mark->length = value;
         else if (sscanf( line, "mesa-index %llu", &value ) == 1) mark->mesa_index = value;
         else if (sscanf( line, "built %llu", &value ) == 1) mark->built = value;
+        else if (sscanf( line, "head %x", &crc ) == 1)
+        {
+            mark->head_known = 1;
+            mark->head_crc = crc;
+        }
+        else if (sscanf( line, "tail %llu %u %x %llx", &value, &seq, &crc, &key ) == 4)
+        {
+            mark->tail_offset = value;
+            mark->tail_seq = seq;
+            mark->tail_crc = crc;
+            mark->tail_key = key;
+        }
         else if (sscanf( line, "blacklist %llx", &value ) == 1 && value && mark->blacklist_count < PB_BLACKLIST_MAX)
             mark->blacklist[mark->blacklist_count++] = value;
     }
@@ -654,6 +678,10 @@ static int pb_mark_write( const char *path, const struct pb_mark *mark )
     ok = fprintf( file, "nxpipe-prebuilt 1\nlength %llu\nmesa-index %llu\nbuilt %llu\n",
                   (unsigned long long)mark->length, (unsigned long long)mark->mesa_index,
                   (unsigned long long)mark->built ) > 0;
+    if (mark->head_known)
+        ok &= fprintf( file, "head %08x\ntail %llu %u %08x %016llx\n", mark->head_crc,
+                       (unsigned long long)mark->tail_offset, mark->tail_seq, mark->tail_crc,
+                       (unsigned long long)mark->tail_key ) > 0;
     for (i = 0; i < mark->blacklist_count; i++)
         ok &= fprintf( file, "blacklist %016llx\n", (unsigned long long)mark->blacklist[i] ) > 0;
     return !fclose( file ) && ok;
@@ -672,6 +700,189 @@ static int pb_blacklist_add( struct pb_mark *mark, uint64_t key )
     if (!key || pb_blacklisted( mark, key ) || mark->blacklist_count >= PB_BLACKLIST_MAX) return 0;
     mark->blacklist[mark->blacklist_count++] = key;
     return 1;
+}
+
+static int pb_header_sound( const struct nxp_file_header *header )
+{
+    return !memcmp( header->magic, NXP_MAGIC, 8 ) && header->version == NXP_FORMAT_VERSION &&
+           header->header_size == NXP_FILE_HEADER_SIZE &&
+           header->crc32c == nxp_crc32c( 0, header, offsetof(struct nxp_file_header, crc32c) );
+}
+
+/* The mark at length, on the file in memory: tail is where the record that
+ * ends at length starts, 0 = none. */
+static void pb_mark_place( struct pb_mark *mark, const unsigned char *file, uint64_t length, uint64_t tail )
+{
+    struct nxp_file_header header;
+    struct nxp_record_header rec;
+
+    memcpy( &header, file, sizeof(header) );
+    mark->length = length;
+    mark->head_known = 1;
+    mark->head_crc = header.crc32c;
+    mark->tail_offset = tail;
+    mark->tail_seq = mark->tail_crc = 0;
+    mark->tail_key = 0;
+    if (!tail) return;
+    memcpy( &rec, file + tail, sizeof(rec) );
+    mark->tail_seq = rec.seq;
+    mark->tail_crc = rec.crc32c;
+    mark->tail_key = rec.key;
+}
+
+/* Whether path is still the file the mark was made on (a small read: the
+ * header and the record before length). */
+static int pb_mark_matches( const struct pb_mark *mark, const char *path )
+{
+    struct nxp_file_header header;
+    struct nxp_record_header rec;
+    FILE *file;
+    int ok = 0;
+
+    if (!mark->found || !mark->head_known || mark->length < NXP_FILE_HEADER_SIZE) return 0;
+    if (!(file = fopen( path, "rb" ))) return 0;
+    if (fread( &header, 1, sizeof(header), file ) == sizeof(header) && pb_header_sound( &header ) &&
+        header.crc32c == mark->head_crc)
+    {
+        if (!mark->tail_offset) ok = mark->length == NXP_FILE_HEADER_SIZE;
+        else ok = mark->tail_offset >= NXP_FILE_HEADER_SIZE && !fseek( file, (long)mark->tail_offset, SEEK_SET ) &&
+                  fread( &rec, 1, sizeof(rec), file ) == sizeof(rec) && rec.seq == mark->tail_seq &&
+                  rec.crc32c == mark->tail_crc && rec.key == mark->tail_key &&
+                  mark->tail_offset + NXP_RECORD_HEADER_SIZE + rec.size == mark->length;
+    }
+    fclose( file );
+    return ok;
+}
+
+/* The game's clean exit: the mark moves over the records from offset from on
+ * (seq the number of the first), each whole, with its crc and the next number
+ * -- as nxp_scan takes them; from at the header's end checks the header too.
+ * Only what was written after the game started is read. 0 = not read. */
+static int pb_mark_walk( struct pb_mark *mark, const char *path, uint64_t from, uint32_t seq )
+{
+    struct nxp_file_header header;
+    unsigned char *data = NULL;
+    uint64_t at = 0, size;
+    struct stat st;
+    FILE *file;
+    int ok;
+
+    if (stat( path, &st ) || (uint64_t)st.st_size < from || from < NXP_FILE_HEADER_SIZE ||
+        (size_t)st.st_size > PB_FILE_LIMIT || !(file = fopen( path, "rb" )))
+        return 0;
+    size = (uint64_t)st.st_size - from;
+    ok = fread( &header, 1, sizeof(header), file ) == sizeof(header) && pb_header_sound( &header );
+    if (ok && size && (!(data = malloc( size )) || fseek( file, (long)from, SEEK_SET ) ||
+                       fread( data, 1, size, file ) != size))
+        ok = 0;
+    fclose( file );
+    if (!ok)
+    {
+        free( data );
+        return 0;
+    }
+    if (from == NXP_FILE_HEADER_SIZE)
+    {
+        mark->tail_offset = 0;
+        mark->tail_seq = mark->tail_crc = 0;
+        mark->tail_key = 0;
+    }
+    mark->head_known = 1;
+    mark->head_crc = header.crc32c;
+    mark->length = from;
+    while (size - at >= NXP_RECORD_HEADER_SIZE)
+    {
+        struct nxp_record_header rec;
+
+        memcpy( &rec, data + at, sizeof(rec) );
+        if (rec.size > NXP_RECORD_MAX || rec.size > size - at - NXP_RECORD_HEADER_SIZE || rec.seq != seq ||
+            rec.crc32c != nxp_record_crc( &rec, data + at + NXP_RECORD_HEADER_SIZE ))
+            break;
+        mark->tail_offset = from + at;
+        mark->tail_seq = rec.seq;
+        mark->tail_crc = rec.crc32c;
+        mark->tail_key = rec.key;
+        at += NXP_RECORD_HEADER_SIZE + rec.size;
+        mark->length = from + at;
+        seq++;
+    }
+    free( data );
+    return 1;
+}
+
+/* The record files of the game as they were when it was started (the
+ * launcher, pipeline_prebuild_note_start): the clean exit moves a mark only
+ * when the mark covered the whole file then -- records of earlier runs that
+ * no prebuild built are in Mesa's cache only if the game made them again. */
+#define PB_START_FILES 16
+static struct
+{
+    int known, overflow;
+    char game[NXP_GAME_MAX];
+    unsigned count;
+    struct { char tag_file[NXP_TAG_MAX]; uint64_t size; } files[PB_START_FILES];
+} pb_start;
+
+void pipeline_prebuild_note_start( const char *game )
+{
+    const char *records_dir = pb_options.records_dir ? pb_options.records_dir : NXP_PIPELINES_DIR;
+    const size_t suffix = sizeof(NXP_FILE_SUFFIX) - 1;
+    struct dirent *entry;
+    char dir[640];
+    DIR *d;
+
+    memset( &pb_start, 0, sizeof(pb_start) );
+    if (!game || !game[0]) return;
+    snprintf( pb_start.game, sizeof(pb_start.game), "%s", game );
+    pb_start.known = 1;
+    snprintf( dir, sizeof(dir), "%s/%s", records_dir, game );
+    if (!(d = opendir( dir ))) return;   /* nothing recorded yet */
+    while ((entry = readdir( d )))
+    {
+        size_t len = strlen( entry->d_name );
+        char path[1024];
+        struct stat st;
+
+        if (len <= suffix || len - suffix >= NXP_TAG_MAX || strcmp( entry->d_name + len - suffix, NXP_FILE_SUFFIX ))
+            continue;
+        if ((size_t)snprintf( path, sizeof(path), "%s/%s", dir, entry->d_name ) >= sizeof(path) || stat( path, &st ))
+            continue;
+        if (pb_start.count == PB_START_FILES)
+        {
+            pb_start.overflow = 1;
+            continue;
+        }
+        memcpy( pb_start.files[pb_start.count].tag_file, entry->d_name, len - suffix );
+        pb_start.files[pb_start.count].tag_file[len - suffix] = 0;
+        pb_start.files[pb_start.count++].size = (uint64_t)st.st_size;
+    }
+    closedir( d );
+}
+
+/* The size of game's tag_file when it started: 1 = known (0 = there was none). */
+static int pb_start_size( const char *game, const char *tag_file, uint64_t *size )
+{
+    unsigned i;
+
+    *size = 0;
+    if (!pb_start.known || strcmp( pb_start.game, game )) return 0;
+    for (i = 0; i < pb_start.count; i++)
+        if (!strcmp( pb_start.files[i].tag_file, tag_file ))
+        {
+            *size = pb_start.files[i].size;
+            return 1;
+        }
+    return !pb_start.overflow;
+}
+
+/* The prebuild read the file: what the store goes on from is its sound part. */
+static void pb_start_sound( const char *game, const char *tag_file, uint64_t sound )
+{
+    unsigned i;
+
+    if (!pb_start.known || strcmp( pb_start.game, game )) return;
+    for (i = 0; i < pb_start.count; i++)
+        if (!strcmp( pb_start.files[i].tag_file, tag_file )) pb_start.files[i].size = sound;
 }
 
 /* What an earlier prebuild left in the journal: the slots' keys were being
@@ -1903,20 +2114,25 @@ static int pb_job_done( const struct pb_job *job )
 
 /* The mark moves only over a run of records each done: a B leaves the rest
  * past the first one not built to the next prebuild's probe. */
-static uint64_t pb_built_up_to( const struct pb_ctx *ctx, uint64_t from )
+static void pb_built_up_to( struct pb_ctx *ctx, uint64_t from )
 {
-    unsigned i;
+    unsigned i, stop = ctx->nrecs;
 
     for (i = 0; i < ctx->njobs; i++)
     {
         const struct pb_rec *rec = &ctx->recs[ctx->jobs[i].rec];
 
         if (rec->offset < from) continue;
-        if (!pb_job_done( &ctx->jobs[i] )) return rec->offset;
+        if (!pb_job_done( &ctx->jobs[i] ))
+        {
+            stop = ctx->jobs[i].rec;
+            break;
+        }
     }
-    /* All of it: a torn tail past the sound records holds none, and the
-     * store cuts it before it next writes. */
-    return ctx->file_size;
+    /* All of it: up to the sound end, not the file's -- the store cuts a torn
+     * tail and writes new records from there. */
+    pb_mark_place( &ctx->mark, ctx->file, stop < ctx->nrecs ? ctx->recs[stop].offset : ctx->sound,
+                   stop ? ctx->recs[stop - 1].offset : 0 );
 }
 
 static void pb_free( struct pb_ctx *ctx )
@@ -1952,6 +2168,7 @@ int pipeline_prebuild_run( const struct nxp_prebuild_ui *ui, const char *game, c
     ctx->opt = pb_options;
     ctx->ui = ui;
     ctx->game = game;
+    pipeline_prebuild_note_start( game );
     if (!ctx->opt.enabled || !game || !game[0]) return PREBUILD_START;
     records_dir = ctx->opt.records_dir ? ctx->opt.records_dir : NXP_PIPELINES_DIR;
     if (!(ctx->mesa_dir = pb_mesa_dir( &ctx->opt ))) return PREBUILD_START;
@@ -1981,13 +2198,21 @@ int pipeline_prebuild_run( const struct nxp_prebuild_ui *ui, const char *game, c
                                          ctx->tag_file ))
         return PREBUILD_START;
 
-    /* 1. Two stats: built up to the file's end, Mesa's index not smaller. */
+    /* 1. Two stats: built up to the file's end, Mesa's index not smaller --
+     * and the file the one the mark was made on (a read of its header and
+     * the record before the mark). */
     pb_mark_read( ctx->mark_path, &ctx->mark );
     index_size = pb_index_size( ctx->mesa_dir, 0 );
     {
         struct stat st;
 
         if (stat( ctx->records_path, &st )) return PREBUILD_START;
+        if (ctx->mark.found && !pb_mark_matches( &ctx->mark, ctx->records_path ))
+        {
+            pb_log( "[PREBUILD] %s tag %s: the record file is not the one the mark was made on (made anew or "
+                    "replaced): all of it is probed", game, ctx->tag_file );
+            ctx->mark.length = 0;
+        }
         if (ctx->mark.found && ctx->mark.length == (uint64_t)st.st_size && index_size >= ctx->mark.mesa_index)
             return PREBUILD_START;
     }
@@ -2005,6 +2230,7 @@ int pipeline_prebuild_run( const struct nxp_prebuild_ui *ui, const char *game, c
         pb_free( ctx );
         return PREBUILD_START;
     }
+    pb_start_sound( game, ctx->tag_file, ctx->sound );
 
     /* What an earlier prebuild left: its slots into the black list. */
     {
@@ -2120,7 +2346,7 @@ int pipeline_prebuild_run( const struct nxp_prebuild_ui *ui, const char *game, c
     result->build_ms = (unsigned)(ctx->build_wall_us / 1000);
     result->boost = watch.boost == BOOST_ON || watch.boost == BOOST_UNDONE;
     if (outcome == WAIT_CANCELLED) result->cancelled_at = (int)__atomic_load_n( &ctx->build_done, __ATOMIC_RELAXED );
-    ctx->mark.length = pb_built_up_to( ctx, from );
+    pb_built_up_to( ctx, from );
     ctx->mark.mesa_index = pb_index_size( ctx->mesa_dir, 0 );
     ctx->mark.built = (uint64_t)time( NULL );
     if (!pb_mark_write( ctx->mark_path, &ctx->mark ))
@@ -2188,15 +2414,19 @@ void pipeline_prebuild_mark_clean_exit( const char *game, const char *tag )
     char tag_file[NXP_TAG_MAX], records[1024], mark_path[1024], journal_path[1024];
     const char *records_dir = pb_options.records_dir ? pb_options.records_dir : NXP_PIPELINES_DIR;
     const char *mesa = pb_mesa_dir( &pb_options );
+    const char *why = NULL;
     struct pb_mark mark;
     struct stat st;
-    uint64_t attempts = 0;
+    uint64_t attempts = 0, start_size = 0, index;
     unsigned folded = 0;
+    int known;
     void *journal;
 
     if (!game || !game[0] || !tag || !tag[0] || !mesa) return;
     nxp_tag_file( tag_file, tag );
     snprintf( records, sizeof(records), "%s/%s/%s" NXP_FILE_SUFFIX, records_dir, game, tag_file );
+    known = pb_start_size( game, tag_file, &start_size );
+    pb_start.known = 0;   /* the next start notes its own */
     if (stat( records, &st ) ||
         !pipeline_prebuild_mark_path( mark_path, sizeof(mark_path), mesa, game, tag_file ) ||
         !pipeline_prebuild_journal_path( journal_path, sizeof(journal_path), mesa, game, tag_file ))
@@ -2207,11 +2437,36 @@ void pipeline_prebuild_mark_clean_exit( const char *game, const char *tag )
         folded = pb_journal_fold( journal, &mark, &attempts );
         pb_platform->journal_close( journal, 1 );
     }
-    mark.length = (uint64_t)st.st_size;
-    mark.mesa_index = pb_index_size( mesa, 0 );
+    /* Everything the game wrote this run is in Mesa's cache now; what was in
+     * the file before only when the mark covered it all at the start -- a B,
+     * a prebuild that stopped or none at all leaves the rest to the next
+     * prebuild's probe. */
+    index = pb_index_size( mesa, 0 );
+    if (!known) why = "Autorun did not see the record file when the game started";
+    else if (start_size > NXP_FILE_HEADER_SIZE)
+    {
+        if (!mark.found) why = "nothing of it was marked built when the game started";
+        else if (mark.length < start_size) why = "the prebuild had not built all of it when the game started";
+        else if (!pb_mark_matches( &mark, records )) why = "the record file is not the one the mark was made on";
+        else if (index < mark.mesa_index) why = "Mesa's cache was made anew";
+    }
+    if (!why && !(start_size > NXP_FILE_HEADER_SIZE ? pb_mark_walk( &mark, records, mark.length,
+                                                                    mark.tail_offset ? mark.tail_seq + 1 : 0 )
+                                                      : pb_mark_walk( &mark, records, NXP_FILE_HEADER_SIZE, 0 )))
+        why = "the record file could not be read";
+    if (why)
+    {
+        if (folded) pb_mark_write( mark_path, &mark );
+        pb_log( "[PREBUILD] %s tag %s: the game ended cleanly, the mark stays at %llu of %llu bytes: %s%s", game,
+                tag_file, (unsigned long long)(mark.found ? mark.length : 0), (unsigned long long)st.st_size, why,
+                folded ? "; what a prebuild stopped at went to the black list" : "" );
+        return;
+    }
+    mark.found = 1;
+    mark.mesa_index = index;
     mark.built = (uint64_t)time( NULL );
     if (pb_mark_write( mark_path, &mark ))
         pb_log( "[PREBUILD] %s tag %s: the game ended cleanly and Mesa wrote its queue out, so its %llu KB of records "
-                "are built%s", game, tag_file, (unsigned long long)st.st_size >> 10,
+                "are built%s", game, tag_file, (unsigned long long)mark.length >> 10,
                 folded ? "; what a prebuild stopped at went to the black list" : "" );
 }

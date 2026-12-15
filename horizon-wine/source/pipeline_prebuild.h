@@ -102,9 +102,17 @@ int pipeline_prebuild_native_crash( void );
  * worker ends there (the launcher's thread restarts the process). */
 void pipeline_prebuild_crash_park( void );
 
-/* The game ended by itself and Mesa wrote out its queue: everything in the
- * record file is in Mesa's cache, so the mark moves to the file's end, and
- * what a crashed prebuild left in the journal goes into the black list. */
+/* The launcher picked game: the sizes of its record files now, for the clean
+ * exit (pipeline_prebuild_run notes them too; the runtime calls this when the
+ * game has no records yet and so no prebuild). */
+void pipeline_prebuild_note_start( const char *game );
+
+/* The game ended by itself and Mesa wrote out its queue: what the game wrote
+ * to the record file this run is in Mesa's cache. When the mark covered the
+ * whole file at the start (pipeline_prebuild_note_start) and the file is the
+ * one it was made on, the mark moves over the records written since, to the
+ * sound end; else it stays and the next prebuild probes the rest. What a
+ * crashed prebuild left in the journal goes into the black list. */
 void pipeline_prebuild_mark_clean_exit( const char *game, const char *tag );
 
 /* ---- The platform (replaced by the host tests) ---------------------------- */

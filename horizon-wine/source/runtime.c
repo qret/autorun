@@ -7142,6 +7142,7 @@ extern unsigned pipeline_prebuild_layout( const struct pipeline_prebuild_options
                                           struct prebuild_layout *layout ) __attribute__((weak));
 extern int pipeline_prebuild_threads_ended( void ) __attribute__((weak));
 extern void pipeline_prebuild_mark_clean_exit( const char *game, const char *tag ) __attribute__((weak));
+extern void pipeline_prebuild_note_start( const char *game ) __attribute__((weak));
 /* pipeline-prebuild and what the prebuild asked for: 1 restart straight into
  * the game, 2 the same but a worker is still in the driver, so the process is
  * closed instead of handed back to the loader. */
@@ -7901,7 +7902,11 @@ static void runtime_prebuild( const char *target,
     if (!&pipeline_prebuild_run || !target || !target[0]) return;
     nxp_game_dir( game, target );
     snprintf( dir, sizeof(dir), "%s/%s", NXP_PIPELINES_DIR, game );
-    if (access( dir, F_OK )) return;   /* nothing recorded for it */
+    if (access( dir, F_OK ))   /* nothing recorded for it: its clean exit marks all it records */
+    {
+        if (&pipeline_prebuild_note_start) pipeline_prebuild_note_start( game );
+        return;
+    }
     from = runtime_prebuild_tag( target, game, tag, sizeof(tag) );
     if (tag[0]) log_line( "[PREBUILD] %s: tag %s, by %s", game, tag, from );
     runtime_report_memory( NULL, NULL );
