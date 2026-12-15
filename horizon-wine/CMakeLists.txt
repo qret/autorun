@@ -367,6 +367,12 @@ add_library(wine-win32u-real OBJECT
     ../dlls/win32u/systray.c
     ../dlls/win32u/vertical.c
     ../dlls/win32u/vulkan.c
+    # The Vulkan pipelines a game makes, recorded for the launcher to build
+    # before it: the codec (zstd: SWITCH_ZSTD, linked into the
+    # same executable), the .nxpipe store and the recorder vulkan.c calls.
+    ../dlls/win32u/nx_pipeline_codec.c
+    ../dlls/win32u/nx_pipeline_store.c
+    ../dlls/win32u/nx_pipeline_record.c
     ../dlls/win32u/window.c
     ../dlls/win32u/winstation.c
     ../dlls/win32u/winnx_drv.c
