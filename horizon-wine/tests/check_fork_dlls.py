@@ -119,6 +119,12 @@ assert 'syswow64:dlls/user32/i386-windows/user32.dll:\n' in build_script
 # and the 64-bit one too, for QueryPerformanceCounter without the
 # system call (fast-qpc); the export is the function, not a stub.
 assert 'syswow64:dlls/kernelbase/i386-windows/kernelbase.dll:\n' in build_script
+# and its switch: on by default, the game's settings, then its folder's marker, before the list is read
+main_rt = runtime[runtime.index('int main( int argc, char **argv )'):]
+assert 'static int runtime_fork_kernelbase64 = 1;' in runtime
+assert main_rt.count('runtime_fork_kernelbase64 = 1;') == 1
+assert main_rt.index('runtime_fork_kernelbase64 = settings.fork_kernelbase64;') < \
+    main_rt.index('"%.*sno-fork-kernelbase64.txt"') < main_rt.index('runtime_fork_dlls_prepare( runtime_fork_dlls')
 assert 'system32:dlls/kernelbase/aarch64-windows/kernelbase.dll:\n' in build_script
 kernelbase_spec = (root / 'dlls/kernelbase/kernelbase.spec').read_text()
 assert '\n@ stdcall GetOsSafeBootMode(ptr)\n' in kernelbase_spec and '@ stub GetOsSafeBootMode' not in kernelbase_spec
@@ -202,6 +208,7 @@ unsigned int horizon_fork_dlls_opened;
 int horizon_wow64_suspend_enabled;
 static int runtime_fex, runtime_fex_window, runtime_fex_fork, runtime_fork_dlls, runtime_fork_game;
 static int runtime_fork_ntdll, runtime_fork_ntdll_listed;
+static int runtime_fork_kernelbase64 = 1;
 
 REDIRECT
 PREPARE
@@ -516,6 +523,29 @@ int main( void )
     runtime_fork_dlls_prepare( 1, 1, IMAGE_FILE_MACHINE_I386 );
     assert( !horizon_fork_dlls.count && strstr( logged, "cannot be read" ) );
 
+    /* The 64-bit kernelbase.dll left out alone by fork-kernelbase64=0 or
+     * no-fork-kernelbase64.txt, with a line saying so; the 32-bit one and the
+     * other modules stay the fork's. */
+    put( "fork-dlls/system32/kernelbase.dll", block, 4096 );
+    put( "fork-dlls/syswow64/kernelbase.dll", block, 4096 );
+    card_list( "commit 1c8f943f7c\nsystem32/wow64.dll 4096 fex\nsystem32/kernelbase.dll 4096\n"
+               "syswow64/kernelbase.dll 4096\n" );
+    logged[0] = 0;
+    runtime_fork_dlls_prepare( 1, 1, IMAGE_FILE_MACHINE_AMD64 );
+    assert( horizon_fork_dlls.count == 3 && runtime_fork_dll_index( "system32/kernelbase.dll" ) >= 0 );
+    assert( !strstr( logged, "skipped" ) );
+    runtime_fork_kernelbase64 = 0;
+    logged[0] = 0;
+    runtime_fork_dlls_prepare( 1, 1, IMAGE_FILE_MACHINE_AMD64 );
+    assert( horizon_fork_dlls.count == 2 && runtime_fork_dll_index( "system32/kernelbase.dll" ) < 0 );
+    assert( runtime_fork_dll_index( "syswow64/kernelbase.dll" ) >= 0 && runtime_fork_dll_index( "system32/wow64.dll" ) >= 0 );
+    assert( strstr( logged, "[FORKDLL] system32/kernelbase.dll skipped by fork-kernelbase64=0 in its settings or "
+                            "no-fork-kernelbase64.txt in its folder; the DLL repository's is used" ) );
+    name = open_as( CARD "/drive_c/windows/system32/kernelbase.dll", 0x80100000u, 1, 0x20 );
+    assert( !strcmp( name, CARD "/drive_c/windows/system32/kernelbase.dll" ) );
+    free( name );
+    runtime_fork_kernelbase64 = 1;
+
     /* The fork's FEX for a 32-bit game outside the window. */
     runtime_fex = 1;
     runtime_fex_window = 0;
@@ -631,6 +661,11 @@ mutants = [
     ('a list without ntdll.dll not noted', 'PREPARE', '    runtime_fork_ntdll_listed = -1;\n', ''),
     ("system32's ntdll.dll taken without fork-ntdll.txt", 'PREPARE',
      '!strcmp( dll->path, "system32/ntdll.dll" ) && !runtime_fork_ntdll', '0'),
+    ("the 64-bit kernelbase.dll kept with fork-kernelbase64=0", 'PREPARE',
+     '!strcmp( dll->path, "system32/kernelbase.dll" ) && !runtime_fork_kernelbase64', '0'),
+    ('fork-kernelbase64=0 takes the 32-bit kernelbase.dll too', 'PREPARE',
+     '!strcmp( dll->path, "system32/kernelbase.dll" ) && !runtime_fork_kernelbase64',
+     '!strcmp( strrchr( dll->path, \'/\' ) + 1, "kernelbase.dll" ) && !runtime_fork_kernelbase64'),
     ('the 32-bit ntdll.dll taken', 'PREPARE',
      ' && strcmp( dll->path, "system32/ntdll.dll" ))', ' && 0)'),
     ("the DLL repository's ntdll.dll not mapped when the fork's does not load", 'CHOICE',

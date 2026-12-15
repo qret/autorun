@@ -1257,6 +1257,10 @@ static unsigned int runtime_window_shift, runtime_window_bits;
  * its settings or no-fork-dlls.txt in its folder. */
 static int runtime_fork_dlls = 1;
 static int runtime_fork_game;
+/* The fork's 64-bit kernelbase.dll (QueryPerformanceCounter without
+ * the system call) left out for one game alone, the rest of fork-dlls kept:
+ * fork-kernelbase64=0 in its settings or no-fork-kernelbase64.txt in its folder. */
+static int runtime_fork_kernelbase64 = 1;
 /* The fork's own ntdll.dll (fork-dlls/system32/ntdll.dll, with the heap
  * traps of dlls/ntdll/heap.c, HEAPTRAP) for one 64-bit game: fork-ntdll.txt in
  * its folder. Every other game keeps the DLL repository's, as before: a game
@@ -4855,6 +4859,9 @@ static void runtime_fork_dlls_prepare( int enabled, int fork_fex, USHORT machine
         else if (!strcmp( dll->path, "system32/ntdll.dll" ) && !runtime_fork_ntdll)
             log_line( "[FORKDLL] %s: only for a game with fork-ntdll.txt in its folder; the DLL repository's is used",
                       dll->path );
+        else if (!strcmp( dll->path, "system32/kernelbase.dll" ) && !runtime_fork_kernelbase64)
+            log_line( "[FORKDLL] %s skipped by fork-kernelbase64=0 in its settings or no-fork-kernelbase64.txt "
+                      "in its folder; the DLL repository's is used", dll->path );
         else if (stat( path, &st ) || (unsigned long long)st.st_size != dll->size)
             log_line( "[FORKDLL] %s: %s %llu bytes; the DLL repository's is used", dll->path,
                       access( path, F_OK ) ? "missing, the list has" : "not the size the list has,",
@@ -8856,6 +8863,7 @@ int main( int argc, char **argv )
         runtime_dxvk_source = DXVK_SOURCE_OFFICIAL;
         runtime_dxvk_hud = 0;
         runtime_fork_game = 1;
+        runtime_fork_kernelbase64 = 1;
         runtime_file_pages = 1;
         runtime_compress_memory = 1;
         runtime_registry_fill_game = 1;
@@ -8965,6 +8973,7 @@ int main( int argc, char **argv )
             runtime_file_pages = settings.file_pages;
             runtime_compress_memory = settings.compress_memory;
             runtime_fork_game = settings.fork_dlls;
+            runtime_fork_kernelbase64 = settings.fork_kernelbase64;
             runtime_registry_fill_game = settings.registry_fill;
             runtime_game_config = settings.game_config;
             wine_nx_dialog_answer = settings.dialog_ok;
@@ -9197,6 +9206,16 @@ int main( int argc, char **argv )
                                        (int)(slash + 1 - target), target ) : -1;
 
         if (length > 0 && (size_t)length < sizeof(marker) && !access( marker, F_OK )) runtime_fork_game = 0;
+    }
+    /* The fork's 64-bit kernelbase.dll alone left out: no-fork-kernelbase64.txt in its folder. */
+    if (runtime_fork_kernelbase64)
+    {
+        char marker[520];
+        const char *slash = strrchr( target, '/' );
+        int length = slash ? snprintf( marker, sizeof(marker), "%.*sno-fork-kernelbase64.txt",
+                                       (int)(slash + 1 - target), target ) : -1;
+
+        if (length > 0 && (size_t)length < sizeof(marker) && !access( marker, F_OK )) runtime_fork_kernelbase64 = 0;
     }
     /* The game's own settings file left alone: no-game-config.txt in its folder. */
     if (runtime_game_config)
