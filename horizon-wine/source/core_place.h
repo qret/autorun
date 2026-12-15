@@ -327,6 +327,7 @@ struct nx_place_thread
     int paused;          /* compiling a pipeline on all cores for a moment: its own core kept */
     int candidate;        /* ... and may have a core of its own: not a graphics or shader worker */
     int main;             /* the game's main thread: first among equals */
+    int open;             /* kept: its own core opened to the others (nx_place_open_round) */
 };
 
 /* Every round, in every mode: the smoothed loads and their runs. */
@@ -462,6 +463,264 @@ static inline enum nx_place_kind nx_place_choose( struct nx_place_state *state, 
     change->core = at;
     change->why = NX_PLACE_BUSY;
     return change->kind = NX_PLACE_GIVE;
+}
+
+/* An own core left idle. In Mafia II's heavy scenes
+ * the render thread kept core 1 for itself and ran 57.5% of it, the
+ * core 59.9% busy, while the main thread, FMOD's mixer and the workers
+ * shared cores 0 and 2 at 90.8% and 90.2%: 40% of a core idle, the frame
+ * waiting on threads that had none. So an owner smoothed under
+ * NX_PLACE_OPEN_LOAD while the shared cores are NX_PLACE_OPEN_BUSY busy on
+ * average NX_PLACE_OPEN_ROUNDS rounds running has its core opened: the
+ * shared threads' masks get it, and the owner, still on it alone, runs at
+ * priority 58 above their 59 -- the kernel gives it the core the moment it
+ * is ready, the others what it leaves. One core open at a time. Closed when
+ * the others' work, the open core's busy less its owner's share counted
+ * with the shared cores', would fit the shared cores under
+ * NX_PLACE_OPEN_CALM for NX_PLACE_FREE_ROUNDS rounds; when the owner itself
+ * reaches NX_PLACE_OPEN_FULL; when its own core is taken back; and when the
+ * placement pins.
+ *
+ * Its own frame guard: the frames a second of the last 10 s closed against
+ * the first 10 s open, after a round to settle. Open under
+ * NX_PLACE_OPEN_WORSE of closed closes it again, none opened for
+ * NX_PLACE_GAP rounds, and after NX_PLACE_OPEN_FAILS such closes none this
+ * run. Rounds without frames restart the window. */
+#define NX_PLACE_OPEN_LOAD     700  /* an owner under this (thousandths, smoothed) ... */
+#define NX_PLACE_OPEN_BUSY     900  /* ... the shared cores this busy on average ... */
+#define NX_PLACE_OPEN_ROUNDS   2    /* ... this many rounds running: its core opened */
+#define NX_PLACE_OPEN_CALM     700  /* the others' work a shared core under this: closed after NX_PLACE_FREE_ROUNDS */
+#define NX_PLACE_OPEN_FULL     900  /* the owner this busy: closed at once */
+#define NX_PLACE_OPEN_WORSE    900  /* open under this much of closed: closed again */
+#define NX_PLACE_OPEN_FAILS    2    /* closes by the guard before none is opened this run */
+#define NX_PLACE_OPEN_PRIORITY 58   /* the owner of an open core: one step above the program's 59 */
+
+enum nx_place_open_mode
+{
+    NX_PLACE_OPEN_OFF,    /* own-core-open=0, no priority 58, or the guard's closes used up */
+    NX_PLACE_OPEN_SHUT,   /* none open: the guard measures the frames closed */
+    NX_PLACE_OPEN_TRIAL,  /* one open, the guard measuring it */
+    NX_PLACE_OPEN_KEPT,   /* one open, the guard done */
+};
+
+enum nx_place_open_event
+{
+    NX_PLACE_OPEN_NONE,
+    NX_PLACE_OPEN_OPENED,  /* a core opened */
+    NX_PLACE_OPEN_HELD,    /* the guard found open no worse: kept */
+    NX_PLACE_OPEN_GUARD,   /* the guard found open worse: closed */
+    NX_PLACE_OPEN_CALMED,  /* the others' work fits the shared cores again: closed */
+    NX_PLACE_OPEN_OWNED,   /* the owner busy enough for the whole core: closed */
+    NX_PLACE_OPEN_GONE,    /* the owner lost its core, or the placement pins: closed */
+};
+
+struct nx_place_open
+{
+    enum nx_place_open_mode mode;
+    unsigned int settle, rounds, idle;  /* the guard's window */
+    unsigned long long frames, ticks;
+    unsigned int closed, age;           /* frames a second, tenths, of the last window closed; rounds since */
+    unsigned int open;                  /* ... of the window open */
+    unsigned int fails, since;          /* closes by the guard; rounds since the last */
+    unsigned int busy, calm;            /* rounds running the shared cores were busy, the others calm */
+    unsigned int others;                /* the others' work a shared core this round, thousandths */
+    int core, was;                      /* the core open or -1; the one last closed */
+    unsigned int id, load;              /* its owner's id and smoothed load at the event */
+};
+
+static inline void nx_place_open_reset( struct nx_place_open *o, int enabled )
+{
+    memset( o, 0, sizeof(*o) );
+    o->mode = enabled ? NX_PLACE_OPEN_SHUT : NX_PLACE_OPEN_OFF;
+    o->since = NX_PLACE_GAP;
+    o->core = o->was = -1;
+}
+
+static inline void nx_place_open_window( struct nx_place_open *o )
+{
+    o->rounds = o->idle = 0;
+    o->frames = o->ticks = 0;
+}
+
+/* Closed, every thread's open with it; the guard measures closed again. */
+static inline void nx_place_open_shut( struct nx_place_open *o, struct nx_place_thread *threads, unsigned int count )
+{
+    unsigned int i;
+
+    for (i = 0; i < count; i++) threads[i].open = 0;
+    o->was = o->core;
+    o->core = -1;
+    o->busy = o->calm = 0;
+    o->closed = 0;
+    nx_place_open_window( o );
+    o->settle = NX_PLACE_SETTLE;
+    if (o->mode != NX_PLACE_OPEN_OFF) o->mode = NX_PLACE_OPEN_SHUT;
+}
+
+/* One round, after nx_place_choose's change is made: sharing, the
+ * placement shares cores; cores, each core's busy share; allowed, the
+ * process's cores of 0-2; frames and ticks of the round. Sets the threads'
+ * open. */
+static inline enum nx_place_open_event nx_place_open_round( struct nx_place_open *o, int sharing,
+                                                            const struct nx_spread_core *cores, unsigned int allowed,
+                                                            unsigned long long frames, unsigned long long ticks,
+                                                            struct nx_place_thread *threads, unsigned int count )
+{
+    unsigned int owned = nx_place_owned( threads, count ), shared = allowed & ~owned, busy = 0, n = 0, i;
+    int c, known = 1, owner = -1, pick = -1;
+
+    /* One open at most, and none the state does not know of. */
+    for (i = 0; i < count; i++)
+        if (threads[i].open && owner < 0 && o->core >= 0) owner = (int)i;
+        else threads[i].open = 0;
+    if (owner >= 0)
+    {
+        o->id = threads[owner].id;
+        o->load = threads[owner].smooth;
+    }
+    if (o->mode == NX_PLACE_OPEN_OFF) return NX_PLACE_OPEN_NONE;
+    if (o->since < NX_PLACE_GAP) o->since++;
+    if (o->age <= NX_PLACE_SPAN) o->age++;
+    /* Pinned again, its owner gave its core back, or went to compile. */
+    if (o->core >= 0 && (owner < 0 || !sharing || threads[owner].own != o->core || threads[owner].paused))
+    {
+        nx_place_open_shut( o, threads, count );
+        return NX_PLACE_OPEN_GONE;
+    }
+    if (!sharing) return NX_PLACE_OPEN_NONE;
+
+    /* The others' work over the shared cores: theirs, and the open core's
+     * less its owner's share. */
+    for (c = 0; c < NX_PLACE_CORES; c++)
+    {
+        int open = c == o->core;
+
+        if (!(shared & (1u << c)) && !open) continue;
+        if (!cores[c].known) known = 0;
+        else if (!open) busy += cores[c].busy;
+        else if (cores[c].busy > threads[owner].smooth) busy += cores[c].busy - threads[owner].smooth;
+        if (!open) n++;
+    }
+    o->others = n ? busy / n : 0;
+
+    /* The guard. */
+    if (o->settle) o->settle--;
+    else if (nx_place_fps( frames, ticks ) < NX_PLACE_FLOW)
+    {
+        if (++o->idle >= NX_PLACE_IDLE || o->mode == NX_PLACE_OPEN_SHUT) nx_place_open_window( o );
+    }
+    else if (o->mode == NX_PLACE_OPEN_SHUT || o->mode == NX_PLACE_OPEN_TRIAL)
+    {
+        o->idle = 0;
+        o->frames += frames;
+        o->ticks += ticks;
+        if (++o->rounds >= NX_PLACE_SPAN)
+        {
+            unsigned int fps = nx_place_fps( o->frames, o->ticks );
+
+            nx_place_open_window( o );
+            if (o->mode == NX_PLACE_OPEN_SHUT)
+            {
+                o->closed = fps;
+                o->age = 0;
+            }
+            else if (nx_place_under( o->open = fps, o->closed, NX_PLACE_OPEN_WORSE ))
+            {
+                o->since = 0;
+                nx_place_open_shut( o, threads, count );
+                if (++o->fails >= NX_PLACE_OPEN_FAILS) o->mode = NX_PLACE_OPEN_OFF;
+                return NX_PLACE_OPEN_GUARD;
+            }
+            else
+            {
+                o->mode = NX_PLACE_OPEN_KEPT;
+                return NX_PLACE_OPEN_HELD;
+            }
+        }
+    }
+    if (!known || !n) return NX_PLACE_OPEN_NONE;
+
+    if (o->core >= 0)
+    {
+        if (threads[owner].smooth >= NX_PLACE_OPEN_FULL)
+        {
+            nx_place_open_shut( o, threads, count );
+            return NX_PLACE_OPEN_OWNED;
+        }
+        o->calm = o->others < NX_PLACE_OPEN_CALM ? o->calm + 1 : 0;
+        if (o->calm < NX_PLACE_FREE_ROUNDS) return NX_PLACE_OPEN_NONE;
+        nx_place_open_shut( o, threads, count );
+        return NX_PLACE_OPEN_CALMED;
+    }
+
+    /* Closed: the least busy owner under NX_PLACE_OPEN_LOAD, the shared
+     * cores busy long enough, the frames closed just measured. */
+    o->busy = o->others >= NX_PLACE_OPEN_BUSY ? o->busy + 1 : 0;
+    if (o->busy < NX_PLACE_OPEN_ROUNDS || !o->closed || o->age > NX_PLACE_SPAN || o->since < NX_PLACE_GAP)
+        return NX_PLACE_OPEN_NONE;
+    for (i = 0; i < count; i++)
+    {
+        const struct nx_place_thread *t = &threads[i];
+
+        if (t->own < 0 || t->own >= NX_PLACE_CORES || t->paused || t->smooth >= NX_PLACE_OPEN_LOAD) continue;
+        if (pick < 0 || t->smooth < threads[pick].smooth) pick = (int)i;
+    }
+    if (pick < 0) return NX_PLACE_OPEN_NONE;
+    threads[pick].open = 1;
+    o->core = threads[pick].own;
+    o->id = threads[pick].id;
+    o->load = threads[pick].smooth;
+    o->mode = NX_PLACE_OPEN_TRIAL;
+    o->settle = NX_PLACE_SETTLE;
+    o->busy = o->calm = 0;
+    nx_place_open_window( o );
+    return NX_PLACE_OPEN_OPENED;
+}
+
+/* The open core, as a mask: the shared threads' masks get it. */
+static inline unsigned int nx_place_open_cores( const struct nx_place_thread *threads, unsigned int count )
+{
+    unsigned int i;
+
+    for (i = 0; i < count; i++)
+        if (threads[i].open && threads[i].own >= 0 && threads[i].own < NX_PLACE_CORES) return 1u << threads[i].own;
+    return 0;
+}
+
+/* The [PLACE] line of an event; name: the owner's, "" none. */
+static inline int nx_place_open_line( char *line, size_t size, enum nx_place_open_event event,
+                                      const struct nx_place_open *o, const char *name )
+{
+    const char *sep = name && name[0] ? ":" : "";
+
+    if (!name) name = "";
+    if (size) line[0] = 0;
+    switch (event)
+    {
+    case NX_PLACE_OPEN_OPENED:
+        return snprintf( line, size, "[PLACE] own core %d of %uw%s%s opened to the other threads: it ran %u.%u%%, "
+                         "the shared cores %u.%u%% busy; it runs first there at priority 58 (%u.%u fps before; "
+                         "own-core-open=0 turns it off)", o->core, o->id, sep, name, o->load / 10, o->load % 10,
+                         o->others / 10, o->others % 10, o->closed / 10, o->closed % 10 );
+    case NX_PLACE_OPEN_HELD:
+        return snprintf( line, size, "[PLACE] guard: own core %d open %u.%u fps against %u.%u closed: kept open",
+                         o->core, o->open / 10, o->open % 10, o->closed / 10, o->closed % 10 );
+    case NX_PLACE_OPEN_GUARD:
+        return snprintf( line, size, "[PLACE] guard: own core %d open %u.%u fps, under 90%% of closed: closed again "
+                         "(%u of %u; after the last none is opened)", o->was, o->open / 10, o->open % 10, o->fails,
+                         NX_PLACE_OPEN_FAILS );
+    case NX_PLACE_OPEN_CALMED:
+        return snprintf( line, size, "[PLACE] own core %d of %uw%s%s closed: the others' work fits the shared cores "
+                         "(%u.%u%% each)", o->was, o->id, sep, name, o->others / 10, o->others % 10 );
+    case NX_PLACE_OPEN_OWNED:
+        return snprintf( line, size, "[PLACE] own core %d of %uw%s%s closed: it runs %u.%u%% of it", o->was, o->id,
+                         sep, name, o->load / 10, o->load % 10 );
+    case NX_PLACE_OPEN_GONE:
+        return snprintf( line, size, "[PLACE] own core %d of %uw%s%s closed: taken back, pinned, or not at 59 to "
+                         "raise", o->was, o->id, sep, name );
+    default:
+        return 0;
+    }
 }
 
 /* "0+1+2" for a mask of cores. */

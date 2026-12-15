@@ -1344,6 +1344,10 @@ static int runtime_sock_poll_unlocked = 1;
  * (dlls/ntdll/unix/horizon_sync_fast.h, horizon_sync_fast_enabled). On by
  * default. */
 static int runtime_fast_waits = 1;
+/* own-core-open=0 in the game's settings: an own core under 70% busy is not
+ * opened to the other threads while the shared cores are full
+ * (core_place.h, nx_place_open_round). On by default. */
+static int runtime_own_core_open = 1;
 /* allow-1080p=1 in the game's settings, or allow-1080p.txt in its folder:
  * display modes wider than 1280 or larger than 1280x720 are listed to the game
  * (win32u sysparams.c, horizon-wine/source/display_modes.h). Off by default:
@@ -8886,6 +8890,7 @@ int main( int argc, char **argv )
         runtime_audio_signal_thread = 1;
         runtime_sock_poll_unlocked = 1;
         runtime_fast_waits = 1;
+        runtime_own_core_open = 1;
         runtime_allow_1080p = 0;
         runtime_allow_1080p_from = "default";
         runtime_first_run_low = 1;
@@ -9012,6 +9017,8 @@ int main( int argc, char **argv )
                     runtime_sock_poll_unlocked = strcmp( value, "0" ) && strcasecmp( value, "off" );
                 if (launcher_kv_get( &kv, "fast-waits", value, sizeof(value) ))
                     runtime_fast_waits = strcmp( value, "0" ) && strcasecmp( value, "off" );
+                if (launcher_kv_get( &kv, "own-core-open", value, sizeof(value) ))
+                    runtime_own_core_open = strcmp( value, "0" ) && strcasecmp( value, "off" );
             }
             {
                 char allow[8];
@@ -9487,6 +9494,7 @@ int main( int argc, char **argv )
     wine_nx_thread_configure_spread( runtime_thread_spread );
     wine_nx_thread_configure_shared( runtime_shared_cores_all && runtime_shared_cores );
     wine_nx_lock_boost_configure( runtime_lock_boost );
+    wine_nx_thread_configure_open( runtime_own_core_open );
     /* Only now, for the game: the launcher and anything run before it waited
      * with every change waking every waiter, as they always did. */
     horizon_sync_targeted_wakes = runtime_targeted_wakes;

@@ -162,6 +162,42 @@ place_mutants = {
     'not where it was seen': ('    else if (threads[pick].seen >= 0', '    else if (0 && threads[pick].seen >= 0'),
     'a compiling thread\'s own core taken': ('if (t->own < 0 || t->paused) continue;', 'if (t->own < 0) continue;'),
     'the main thread not first among equals': ('(t->smooth == threads[pick].smooth && t->main)', '0'),
+    # An idle own core opened.
+    'opened at 70%': ('t->paused || t->smooth >= NX_PLACE_OPEN_LOAD) continue;', 't->paused || t->smooth > NX_PLACE_OPEN_LOAD) continue;'),
+    'opened with the shared cores under 90%': ('o->busy = o->others >= NX_PLACE_OPEN_BUSY ? o->busy + 1 : 0;',
+                                               'o->busy = o->others + 2 >= NX_PLACE_OPEN_BUSY ? o->busy + 1 : 0;'),
+    'opened on one busy round': ('if (o->busy < NX_PLACE_OPEN_ROUNDS || !o->closed', 'if (o->busy < 1 || !o->closed'),
+    'opened before the frames closed are known': ('if (o->busy < NX_PLACE_OPEN_ROUNDS || !o->closed || ',
+                                                  'if (o->busy < NX_PLACE_OPEN_ROUNDS || '),
+    'opened again within a minute of the guard': (' || o->since < NX_PLACE_GAP)\n        return NX_PLACE_OPEN_NONE;',
+                                                  ')\n        return NX_PLACE_OPEN_NONE;'),
+    'opened with a core unread': ('    if (!known || !n) return NX_PLACE_OPEN_NONE;', '    if (!n) return NX_PLACE_OPEN_NONE;'),
+    'the busier owner opened': ('if (pick < 0 || t->smooth < threads[pick].smooth) pick = (int)i;\n    }\n    if (pick < 0) return NX_PLACE_OPEN_NONE;',
+                                'if (pick < 0 || t->smooth > threads[pick].smooth) pick = (int)i;\n    }\n    if (pick < 0) return NX_PLACE_OPEN_NONE;'),
+    'a compiling owner opened': ('if (t->own < 0 || t->own >= NX_PLACE_CORES || t->paused ||', 'if (t->own < 0 || t->own >= NX_PLACE_CORES ||'),
+    'the owner\'s share counted as the others\'': ('else if (cores[c].busy > threads[owner].smooth) busy += cores[c].busy - threads[owner].smooth;',
+                                                  'else busy += cores[c].busy;'),
+    'the open core counted as a shared one': ('        if (!open) n++;\n', '        n++;\n'),
+    'closed on one calm round': ('if (o->calm < NX_PLACE_FREE_ROUNDS) return NX_PLACE_OPEN_NONE;', 'if (o->calm < 1) return NX_PLACE_OPEN_NONE;'),
+    'never closed when calm': ('o->calm = o->others < NX_PLACE_OPEN_CALM ? o->calm + 1 : 0;', 'o->calm = 0;'),
+    'kept with its owner filling it': ('        if (threads[owner].smooth >= NX_PLACE_OPEN_FULL)', '        if (0)'),
+    'kept with the owner\'s core gone': ('threads[owner].own != o->core || threads[owner].paused))',
+                                         'threads[owner].paused))'),
+    'kept pinned': ('(owner < 0 || !sharing || threads[owner].own', '(owner < 0 || threads[owner].own'),
+    'kept with its owner gone': ('if (o->core >= 0 && (owner < 0 || !sharing ||', 'if (o->core >= 0 && owner >= 0 && (!sharing ||'),
+    'the guard never closes': ('            else if (nx_place_under( o->open = fps, o->closed, NX_PLACE_OPEN_WORSE ))',
+                               '            else if (0 && (o->open = fps))'),
+    'the guard at 80%': ('nx_place_under( o->open = fps, o->closed, NX_PLACE_OPEN_WORSE )', 'nx_place_under( o->open = fps, o->closed, 800 )'),
+    'the guard never gives up': ('if (++o->fails >= NX_PLACE_OPEN_FAILS) o->mode = NX_PLACE_OPEN_OFF;', '++o->fails;'),
+    'the guard waits no minute': ('                o->since = 0;\n', ''),
+    'no settling after a change': ('    o->settle = NX_PLACE_SETTLE;\n    if (o->mode != NX_PLACE_OPEN_OFF)', '    if (o->mode != NX_PLACE_OPEN_OFF)'),
+    'frameless rounds measured': ('if (++o->idle >= NX_PLACE_IDLE || o->mode == NX_PLACE_OPEN_SHUT) nx_place_open_window( o );',
+                                  '{ o->frames += frames; o->ticks += ticks; o->rounds++; }'),
+    'frames closed kept past a close': ('    o->busy = o->calm = 0;\n    o->closed = 0;\n', '    o->busy = o->calm = 0;\n'),
+    'two open': ('if (threads[i].open && owner < 0 && o->core >= 0) owner = (int)i;', 'if (threads[i].open && o->core >= 0) owner = (int)i;'),
+    'an unknown open kept': ('if (threads[i].open && owner < 0 && o->core >= 0) owner = (int)i;', 'if (threads[i].open && owner < 0) owner = (int)i;'),
+    'the open core not shared': ('if (threads[i].open && threads[i].own >= 0 && threads[i].own < NX_PLACE_CORES) return 1u << threads[i].own;',
+                                 'if (0) return 1;'),
 }
 spread_mutants = {
     'shared: moved over anyway': ('            if (shared) continue;  /* the kernel takes it there */\n', ''),
@@ -190,6 +226,11 @@ def quoted(name):
 
 
 fixture, globals_ = quoted('fixture'), quoted('globals_')
+# open-no58: a process whose main.npdm does not allow priority 58.
+fixture = mutate(fixture, 'static Result svcGetInfo(', 'static int no_58;\nstatic Result svcGetInfo(', 'no_58')
+fixture = mutate(fixture, 'if (type == InfoType_PriorityMask) { *out = UINT64_MAX; return 0; }',
+                 'if (type == InfoType_PriorityMask) { *out = no_58 ? UINT64_MAX & ~(1ull << 58) : UINT64_MAX; return 0; }',
+                 'no_58')
 scenarios = r'''
 static unsigned int frames, follows;
 static unsigned int followed[NX_PROF_MAX_THREADS];
@@ -367,6 +408,65 @@ int main(int argc, char **argv)
         round_of(30, 950, 600, 300, 400);
         assert(one_core(h_mask[8]));
     }
+    else if (!strcmp(scenario, "open") || !strcmp(scenario, "open-off") || !strcmp(scenario, "open-no58"))
+    {
+        /* Mafia II: the main thread owns core 0 and eases to 60%, the
+         * rest fill cores 1 and 2: core 0 opened to them, 4w at 58. */
+        if (!strcmp(scenario, "open-no58")) no_58 = 1;
+        snprintf(registry[0].name, sizeof(registry[0].name), "%s", "GameMain");
+        wine_nx_thread_configure_shared(1);
+        wine_nx_thread_configure_open(!!strcmp(scenario, "open-off"));
+        wine_nx_thread_balance();
+        until_shared(30);
+        assert(logged("[PLACE] own core 0 for 4w") && h_mask[0] == 1);
+        load[0] = 600;
+        for (r = 0; r < 40 && !logged("opened to the other threads: it ran"); r++) round_of(30, 650, 920, 920, 300);
+        if (strcmp(scenario, "open"))
+        {
+            assert(!logged("opened to the other threads: it ran") && h_prio[0] == 59 && h_mask[1] == 6);
+            assert(logged(!strcmp(scenario, "open-off") ? "[CORES] own core opening off (own-core-open=0)"
+                                                         : "[CORES] own core opening off (this process may not use "
+                                                           "priority 58)"));
+            puts(scenario);
+            return 0;
+        }
+        assert(logged("[CORES] own core opening on: an own core under 70%"));
+        assert(logged("[PLACE] own core 0 of 4w:GameMain opened to the other threads: it ran 6"));
+        assert(h_prio[0] == 58 && h_mask[0] == 1 && registry[0].place_open && registry[0].place_raised);
+        assert(h_mask[1] == 7 && h_mask[2] == 7 && h_mask[5] == 7 && h_mask[7] == 7 && followed[1] == 7);
+        assert(wine_nx_thread_shared_cores() == 7);
+        /* Not the program's pinned thread, nor core 3's. */
+        assert(h_mask[4] == 2 && h_prio[4] == 59 && h_mask[3] == 8);
+        /* 26 frames a second open against 30 closed: closed again. The
+         * program gave 4w 57 meanwhile: kept. */
+        round_of(26, 900, 920, 920, 300);
+        h_prio[0] = 57;
+        for (r = 0; r < 10 && !logged("closed again"); r++) round_of(26, 900, 920, 920, 300);
+        assert(logged("[PLACE] guard: own core 0 open 26.0 fps, under 90% of closed: closed again (1 of 2"));
+        assert(h_prio[0] == 57 && h_mask[1] == 6 && h_mask[2] == 6 && !registry[0].place_open);
+        assert(!registry[0].place_raised && wine_nx_thread_shared_cores() == 6);
+        /* Its priority set by the program meanwhile: opened, not raised,
+         * closed the next round, and a minute before the next try. */
+        h_prio[0] = 60;
+        for (r = 0; r < 60 && !logged("of 4w:GameMain closed: taken back"); r++) round_of(30, 650, 920, 920, 300);
+        assert(counted("opened to the other threads: it ran") == 2 && logged("of 4w:GameMain closed: taken back, pinned, or not at 59"));
+        assert(h_prio[0] == 60 && h_mask[1] == 6 && !registry[0].place_open && !registry[0].place_raised);
+        for (r = 0; r < 20; r++) round_of(30, 650, 920, 920, 300);
+        assert(counted("opened to the other threads: it ran") == 2);
+        /* At 59 again: opened. Filled by its owner while it waits for a lock
+         * at 58: closed, its 59 given back the round after the wait. */
+        h_prio[0] = 59;
+        for (r = 0; r < 60 && counted("opened to the other threads: it ran") < 3; r++) round_of(30, 650, 920, 920, 300);
+        assert(h_prio[0] == 58 && h_mask[1] == 7);
+        registry[0].boost = NX_LOCK_BOOST_WAITING;
+        load[0] = 950;
+        for (r = 0; r < 5 && !logged("of 4w:GameMain closed: it runs"); r++) round_of(30, 950, 920, 920, 300);
+        assert(logged("of 4w:GameMain closed: it runs") && h_prio[0] == 58 && registry[0].place_raised);
+        assert(h_mask[1] == 6);
+        registry[0].boost = 0;
+        round_of(30, 950, 920, 920, 300);
+        assert(h_prio[0] == 59 && !registry[0].place_raised);
+    }
     else if (!strcmp(scenario, "balance-off"))
     {
         wine_nx_balance_enabled = 0;
@@ -377,6 +477,8 @@ int main(int argc, char **argv)
     {
         wine_nx_thread_configure_shared(0);
         assert(logged("[CORES] shared cores off (shared-cores=0)"));
+        wine_nx_thread_configure_open(1);
+        assert(logged("[CORES] own core opening off (shared cores are off)"));
         wine_nx_thread_balance();
         for (r = 0; r < 20; r++) round_of(30, 950, 600, 300, 400);
         assert(!wine_nx_thread_shared_cores() && !logged("[PLACE]") && one_core(h_mask[1]));
@@ -432,7 +534,8 @@ def runtime_part(name, source):
     text += definition(source, 'wine_nx_thread_balance') + scenarios
     exe = build('runtime-' + name, {'test.c': text}, ['-pthread', f'-I{root / "dlls/ntdll/unix"}'])
     failed = []
-    for scenario in ('shared', 'back', 'tie', 'pinned-again', 'balance-off', 'off', 'spread-off', 'no-frames'):
+    for scenario in ('shared', 'back', 'tie', 'pinned-again', 'balance-off', 'off', 'spread-off', 'no-frames', 'open',
+                     'open-off', 'open-no58'):
         result = subprocess.run([str(exe), scenario], capture_output=True, text=True, timeout=60)
         if result.returncode:
             failed.append((scenario, result.stderr.strip().splitlines()[-1:] if result.stderr else ''))
@@ -451,7 +554,7 @@ profile_mutants = {
     'connection threads not told': ('    if (thread->teb && &horizon_follow_thread_cores)\n'
                                     '        horizon_follow_thread_cores( (void *)(uintptr_t)thread->teb, want );\n',
                                     ''),
-    'the shared cores not published': ('__atomic_store_n( &place_shared_mask, shared, __ATOMIC_RELAXED );',
+    'the shared cores not published': ('__atomic_store_n( &place_shared_mask, shared | opened, __ATOMIC_RELAXED );',
                                        '__atomic_store_n( &place_shared_mask, 0, __ATOMIC_RELAXED );'),
     'a pinned thread moved': ('t->movable = masks[count] && !thread->fixed && !thread->helper &&',
                               't->movable = masks[count] && !thread->helper &&'),
@@ -473,11 +576,37 @@ profile_mutants = {
     'the spread not told': ('    spread_state.shared = place_shared_mask;\n', ''),
     'a worker off core 3 onto one core while shared': (
         'spread_state.shared ? spread_state.shared : 1u << move.to )))', '1u << move.to )))'),
-    'the guard never run': ('    if (interval) place_round_locked( loads, place_line, own_line, sizeof(place_line) );\n',
+    'the guard never run': ('    if (interval) place_round_locked( loads, place_line, own_line, open_line, sizeof(place_line) );\n',
                             ''),
     'the [PLACE] lines not written': ('        if (place_line[0]) wine_nx_runtime_trace( place_line );\n'
                                       '        if (own_line[0]) wine_nx_runtime_trace( own_line );\n'
+                                      '        if (open_line[0]) wine_nx_runtime_trace( open_line );\n'
                                       '        if (spread_line[0])', '        if (spread_line[0])'),
+    # An idle own core opened.
+    'open: never round': ('    open_event = nx_place_open_round( &place_open_state, now,',
+                          '    open_event = NX_PLACE_OPEN_NONE * nx_place_open_round( &place_open_state, 0 * now,'),
+    'open: the others not given it': ('want = t->own >= 0 ? 1u << t->own : shared | opened;',
+                                      'want = t->own >= 0 ? 1u << t->own : shared;'),
+    'open: new threads not given it': ('__atomic_store_n( &place_shared_mask, shared | opened, __ATOMIC_RELAXED );',
+                                       '__atomic_store_n( &place_shared_mask, shared, __ATOMIC_RELAXED );'),
+    'open: the owner not raised': ('svcSetThreadPriority( thread->handle, NX_PLACE_OPEN_PRIORITY )', 'svcSetThreadPriority( thread->handle, 59 )'),
+    'open: the owner not lowered': ('                svcSetThreadPriority( thread->handle, NX_LOCK_BOOST_FROM );\n', ''),
+    'open: raised past the lock boost': ('    if (!nx_lock_boost_claim( &thread->boost, NX_LOCK_BOOST_SETTING )) return 0;\n    if (R_SUCCEEDED( svcGetThreadPriority( &priority, thread->handle ) ))\n    {\n        if (!raise)',
+                                         '    if (R_SUCCEEDED( svcGetThreadPriority( &priority, thread->handle ) ))\n    {\n        if (!raise)'),
+    'open: raised from another priority': ('else if (priority == NX_LOCK_BOOST_FROM && !thread->helper &&', 'else if (!thread->helper &&'),
+    'open: lowered from another priority': ('if (priority == NX_PLACE_OPEN_PRIORITY && !thread->helper)\n', 'if (!thread->helper)\n'),
+    'open: kept open unraised': ('            threads[i].open = 0;\n            place_open_state.since = 0;\n',
+                                 '            place_open_state.since = 0;\n'),
+    'open: tried again at once': ('            threads[i].open = 0;\n            place_open_state.since = 0;\n',
+                                  '            threads[i].open = 0;\n'),
+    'open: not kept': ('        thread->place_open = t->open;\n', ''),
+    'open: not read': ('        t->open = thread->place_open;\n', ''),
+    'open: no line': ('            nx_place_open_line( opening, size, open_event, &place_open_state, thread->name );\n', '            ;\n'),
+    'open: line not written': ('        if (open_line[0]) wine_nx_runtime_trace( open_line );\n        if (spread_line[0])',
+                               '        if (spread_line[0])'),
+    'open: on with the setting off': ('const char *off = !enabled ? "own-core-open=0"', 'const char *off = 0 ? "own-core-open=0"'),
+    'open: on without shared cores': (': place_state.mode == NX_PLACE_OFF ? "shared cores are off" : NULL;', ': NULL;'),
+    'open: on without 58': ('!(priorities & (1ull << NX_PLACE_OPEN_PRIORITY))))', '0))'),
     'the placement not in [CORES]': ('                         mode, __atomic_load_n( &place_shared_mask',
                                      '                         NX_PLACE_OFF, __atomic_load_n( &place_shared_mask'),
 }
@@ -640,6 +769,14 @@ def setting_checks(runtime, launcher):
     assert 'ADD_ROW( ROW_SHARED_CORES, SECTION_EMULATION, "Shared cores",' in launcher
     assert 'p->settings.shared_cores = action == UI_ACTION_RESET ? 1 : !p->settings.shared_cores;' in launcher
     assert '    p->settings.shared_cores = 1;' in launcher
+    # own-core-open: on unless 0 or off in the game's settings, handed over after the lock boost.
+    assert 'static int runtime_own_core_open = 1;' in runtime
+    reset = runtime.index('        runtime_own_core_open = 1;\n')
+    read = runtime.index('                if (launcher_kv_get( &kv, "own-core-open", value, sizeof(value) ))\n'
+                         '                    runtime_own_core_open = strcmp( value, "0" ) && strcasecmp( value, "off" );\n')
+    boost = runtime.index('    wine_nx_lock_boost_configure( runtime_lock_boost );\n')
+    opened = runtime.index('    wine_nx_thread_configure_open( runtime_own_core_open );\n')
+    assert reset < read < shared < boost < opened
 
 
 assert settings_test('original', settings_h) == 0, 'the settings host test fails'
@@ -667,6 +804,15 @@ runtime_mutants = {
     'off by default': ('        runtime_shared_cores = 1;\n', '        runtime_shared_cores = 0;\n'),
     'settings.json not read': ('    runtime_shared_cores_all = wine_nx_config_bool( &runtime_config, "shared-cores", 1 );\n',
                                ''),
+    'own-core-open off by default': ('static int runtime_own_core_open = 1;', 'static int runtime_own_core_open = 0;'),
+    'own-core-open not reset': ('        runtime_own_core_open = 1;\n', ''),
+    'own-core-open not read': ('if (launcher_kv_get( &kv, "own-core-open", value, sizeof(value) ))', 'if (0)'),
+    'own-core-open off taken for on': ('runtime_own_core_open = strcmp( value, "0" ) && strcasecmp( value, "off" );',
+                                       'runtime_own_core_open = 1;'),
+    'own-core-open never handed over': ('    wine_nx_thread_configure_open( runtime_own_core_open );\n', ''),
+    'own-core-open before the shared cores': (
+        '    wine_nx_thread_configure_shared( runtime_shared_cores_all && runtime_shared_cores );\n    wine_nx_lock_boost_configure( runtime_lock_boost );\n    wine_nx_thread_configure_open( runtime_own_core_open );\n',
+        '    wine_nx_thread_configure_open( runtime_own_core_open );\n    wine_nx_thread_configure_shared( runtime_shared_cores_all && runtime_shared_cores );\n    wine_nx_lock_boost_configure( runtime_lock_boost );\n'),
 }
 for name, (old, new) in runtime_mutants.items():
     try:

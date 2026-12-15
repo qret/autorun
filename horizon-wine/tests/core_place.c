@@ -585,16 +585,225 @@ static void lines( void )
     assert( !strcmp( line, "[CORES] x; placement pinned (the guard)" ) );
 }
 
+/* An idle own core opened: Mafia II's heavy
+ * scenes, the renderer 108w at 57.5% on its own core 1, the shared cores 0
+ * and 2 at 90.8% and 90.2%. One round at fps frames a second. */
+static struct nx_spread_core open_cores_busy[4];
+
+static enum nx_place_open_event open_at( struct nx_place_open *o, int sharing, unsigned int b0, unsigned int b1,
+                                         unsigned int b2, unsigned int fps, struct nx_place_thread *threads,
+                                         unsigned int count )
+{
+    busy_cores( open_cores_busy, b0, b1, b2, 300 );
+    return nx_place_open_round( o, sharing, open_cores_busy, 7, 2ull * fps, ROUND, threads, count );
+}
+
+/* Rounds until want, 0 if not within limit; another event fails. */
+static unsigned int open_until( struct nx_place_open *o, enum nx_place_open_event want, unsigned int b0,
+                                unsigned int b1, unsigned int b2, unsigned int fps, struct nx_place_thread *threads,
+                                unsigned int count, unsigned int limit )
+{
+    unsigned int r;
+
+    for (r = 1; r <= limit; r++)
+    {
+        enum nx_place_open_event event = open_at( o, 1, b0, b1, b2, fps, threads, count );
+
+        if (event == want) return r;
+        assert( event == NX_PLACE_OPEN_NONE );
+    }
+    return 0;
+}
+
+static void mafia( struct nx_place_thread *threads, unsigned int *count )
+{
+    *count = 0;
+    add( threads, count, 4, -1, 908 )->smooth = 908;
+    add( threads, count, 108, 1, 575 )->smooth = 575;
+    threads[1].own = 1;
+    add( threads, count, 20, -1, 430 )->smooth = 430;  /* FMOD's mixer */
+}
+
+static void open_line_is( enum nx_place_open_event event, const struct nx_place_open *o, const char *name,
+                          const char *want )
+{
+    char line[400];
+
+    nx_place_open_line( line, sizeof(line), event, o, name );
+    line_is( line, want );
+}
+
+static void open_own( void )
+{
+    struct nx_place_thread threads[8];
+    struct nx_place_open o;
+    unsigned int count, r;
+
+    /* Opened once the frames closed are measured, 10 s: round 5. */
+    mafia( threads, &count );
+    nx_place_open_reset( &o, 1 );
+    assert( open_until( &o, NX_PLACE_OPEN_OPENED, 908, 599, 902, 30, threads, count, 20 ) == 5 );
+    assert( threads[1].open && !threads[0].open && !threads[2].open && o.core == 1 && o.mode == NX_PLACE_OPEN_TRIAL );
+    assert( nx_place_open_cores( threads, count ) == 2 );
+    open_line_is( NX_PLACE_OPEN_OPENED, &o, "RenderThread",
+                  "[PLACE] own core 1 of 108w:RenderThread opened to the other threads: it ran 57.5%, the shared "
+                  "cores 90.5% busy; it runs first there at priority 58 (30.0 fps before; own-core-open=0 turns it "
+                  "off)" );
+    /* Open, the others spread over three cores: their work is what the
+     * shared two would carry, (850 + 850 + 950 - 575) / 2. Not calm. The
+     * guard: a round to settle, then 10 s at 33 fps: kept. */
+    assert( open_until( &o, NX_PLACE_OPEN_HELD, 850, 950, 850, 33, threads, count, 20 ) == 6 );
+    assert( o.others == 1037 && o.mode == NX_PLACE_OPEN_KEPT && threads[1].open );
+    open_line_is( NX_PLACE_OPEN_HELD, &o, "", "[PLACE] guard: own core 1 open 33.0 fps against 30.0 closed: kept open" );
+    /* Kept while the others are busy, 30 rounds. */
+    assert( !open_until( &o, NX_PLACE_OPEN_CALMED, 850, 950, 850, 33, threads, count, 30 ) );
+    /* A core not read: not taken for calm. */
+    for (r = 0; r < 10; r++)
+    {
+        busy_cores( open_cores_busy, 850, 950, 850, 300 );
+        open_cores_busy[0].known = 0;
+        assert( nx_place_open_round( &o, 1, open_cores_busy, 7, 66, ROUND, threads, count ) == NX_PLACE_OPEN_NONE );
+    }
+    /* A lighter scene: their work 56.2% of a shared core, five rounds. */
+    assert( open_until( &o, NX_PLACE_OPEN_CALMED, 500, 700, 500, 33, threads, count, 20 ) == 5 );
+    assert( !threads[1].open && o.core < 0 && o.was == 1 && o.mode == NX_PLACE_OPEN_SHUT );
+    assert( !nx_place_open_cores( threads, count ) );
+    open_line_is( NX_PLACE_OPEN_CALMED, &o, "RenderThread",
+                  "[PLACE] own core 1 of 108w:RenderThread closed: the others' work fits the shared cores (56.2% "
+                  "each)" );
+    /* Heavy again: opened again once 10 s closed are measured. */
+    assert( open_until( &o, NX_PLACE_OPEN_OPENED, 908, 599, 902, 30, threads, count, 20 ) == 6 );
+
+    /* The guard: fewer frames open. Closed, none opened for 60 s, then once
+     * more, and after the second close none this run. */
+    mafia( threads, &count );
+    nx_place_open_reset( &o, 1 );
+    assert( open_until( &o, NX_PLACE_OPEN_OPENED, 908, 599, 902, 30, threads, count, 20 ) == 5 );
+    assert( open_until( &o, NX_PLACE_OPEN_GUARD, 850, 950, 850, 26, threads, count, 20 ) == 6 );
+    assert( !threads[1].open && o.fails == 1 && o.mode == NX_PLACE_OPEN_SHUT );
+    open_line_is( NX_PLACE_OPEN_GUARD, &o, "",
+                  "[PLACE] guard: own core 1 open 26.0 fps, under 90% of closed: closed again (1 of 2; after the "
+                  "last none is opened)" );
+    assert( open_until( &o, NX_PLACE_OPEN_OPENED, 908, 599, 902, 30, threads, count, 40 ) == NX_PLACE_GAP );
+    /* 27 of 30: not under 90%. */
+    {
+        struct nx_place_open copy = o;
+        struct nx_place_thread kept[8];
+
+        memcpy( kept, threads, sizeof(kept) );
+        assert( open_until( &copy, NX_PLACE_OPEN_HELD, 850, 950, 850, 27, kept, count, 20 ) == 6 );
+    }
+    assert( open_until( &o, NX_PLACE_OPEN_GUARD, 850, 950, 850, 26, threads, count, 20 ) == 6 );
+    assert( o.fails == 2 && o.mode == NX_PLACE_OPEN_OFF );
+    assert( !open_until( &o, NX_PLACE_OPEN_OPENED, 908, 599, 902, 30, threads, count, 100 ) );
+    /* Rounds without frames while open restart the guard's window. */
+    mafia( threads, &count );
+    nx_place_open_reset( &o, 1 );
+    assert( open_until( &o, NX_PLACE_OPEN_OPENED, 908, 599, 902, 30, threads, count, 20 ) == 5 );
+    assert( open_until( &o, NX_PLACE_OPEN_NONE, 850, 950, 850, 33, threads, count, 4 ) == 1 );
+    for (r = 0; r < 3; r++) assert( open_at( &o, 1, 850, 950, 850, 33, threads, count ) == NX_PLACE_OPEN_NONE );
+    assert( open_at( &o, 1, 850, 950, 850, 0, threads, count ) == NX_PLACE_OPEN_NONE );
+    assert( open_at( &o, 1, 850, 950, 850, 0, threads, count ) == NX_PLACE_OPEN_NONE );
+    assert( open_until( &o, NX_PLACE_OPEN_HELD, 850, 950, 850, 33, threads, count, 20 ) == 5 );
+
+    /* The owner busy enough for its whole core: closed at once. */
+    mafia( threads, &count );
+    nx_place_open_reset( &o, 1 );
+    assert( open_until( &o, NX_PLACE_OPEN_OPENED, 908, 599, 902, 30, threads, count, 20 ) == 5 );
+    /* A second open mark (none should be): cleared, the first kept. */
+    threads[2].open = 1;
+    assert( open_at( &o, 1, 850, 950, 850, 30, threads, count ) == NX_PLACE_OPEN_NONE );
+    assert( threads[1].open && !threads[2].open );
+    threads[1].smooth = 920;
+    assert( open_at( &o, 1, 850, 999, 850, 30, threads, count ) == NX_PLACE_OPEN_OWNED && !threads[1].open );
+    open_line_is( NX_PLACE_OPEN_OWNED, &o, "RenderThread",
+                  "[PLACE] own core 1 of 108w:RenderThread closed: it runs 92.0% of it" );
+    /* Idle again: not before 10 s closed are measured anew. */
+    threads[1].smooth = 575;
+    assert( open_until( &o, NX_PLACE_OPEN_OPENED, 908, 599, 902, 30, threads, count, 20 ) == 6 );
+    /* Its core taken back, compiling, or the placement pinned: closed. */
+    mafia( threads, &count );
+    nx_place_open_reset( &o, 1 );
+    assert( open_until( &o, NX_PLACE_OPEN_OPENED, 908, 599, 902, 30, threads, count, 20 ) == 5 );
+    threads[1].own = -1;
+    assert( open_at( &o, 1, 850, 950, 850, 30, threads, count ) == NX_PLACE_OPEN_GONE && !threads[1].open );
+    open_line_is( NX_PLACE_OPEN_GONE, &o, "", "[PLACE] own core 1 of 108w closed: taken back, pinned, or not at 59 to raise" );
+    mafia( threads, &count );
+    nx_place_open_reset( &o, 1 );
+    assert( open_until( &o, NX_PLACE_OPEN_OPENED, 908, 599, 902, 30, threads, count, 20 ) == 5 );
+    threads[1].paused = 1;
+    assert( open_at( &o, 1, 850, 950, 850, 30, threads, count ) == NX_PLACE_OPEN_GONE && !threads[1].open );
+    mafia( threads, &count );
+    nx_place_open_reset( &o, 1 );
+    assert( open_until( &o, NX_PLACE_OPEN_OPENED, 908, 599, 902, 30, threads, count, 20 ) == 5 );
+    assert( open_at( &o, 0, 850, 950, 850, 30, threads, count ) == NX_PLACE_OPEN_GONE && !threads[1].open );
+    assert( open_at( &o, 0, 908, 599, 902, 30, threads, count ) == NX_PLACE_OPEN_NONE );
+    /* The thread that held it gone: closed. */
+    mafia( threads, &count );
+    nx_place_open_reset( &o, 1 );
+    assert( open_until( &o, NX_PLACE_OPEN_OPENED, 908, 599, 902, 30, threads, count, 20 ) == 5 );
+    threads[1] = threads[2];
+    count = 2;
+    assert( open_at( &o, 1, 850, 950, 850, 30, threads, count ) == NX_PLACE_OPEN_GONE );
+
+    /* Not opened: the owner at 70%; the shared cores at 89.9% on average;
+     * a core not read; no frames (never measured closed); off. */
+    mafia( threads, &count );
+    threads[1].smooth = 700;
+    nx_place_open_reset( &o, 1 );
+    assert( !open_until( &o, NX_PLACE_OPEN_OPENED, 908, 599, 902, 30, threads, count, 40 ) );
+    mafia( threads, &count );
+    nx_place_open_reset( &o, 1 );
+    assert( !open_until( &o, NX_PLACE_OPEN_OPENED, 900, 599, 898, 30, threads, count, 40 ) );
+    nx_place_open_reset( &o, 1 );
+    for (r = 0; r < 40; r++)
+    {
+        busy_cores( open_cores_busy, 908, 599, 902, 300 );
+        open_cores_busy[2].known = 0;
+        assert( nx_place_open_round( &o, 1, open_cores_busy, 7, 60, ROUND, threads, count ) == NX_PLACE_OPEN_NONE );
+    }
+    nx_place_open_reset( &o, 1 );
+    assert( !open_until( &o, NX_PLACE_OPEN_OPENED, 908, 599, 902, 0, threads, count, 40 ) );
+    nx_place_open_reset( &o, 0 );
+    assert( !open_until( &o, NX_PLACE_OPEN_OPENED, 908, 599, 902, 30, threads, count, 40 ) );
+    /* Busy one round in two: never two running. */
+    nx_place_open_reset( &o, 1 );
+    for (r = 0; r < 40; r++)
+        assert( open_at( &o, 1, r % 2 ? 908 : 700, 599, 902, 30, threads, count ) == NX_PLACE_OPEN_NONE );
+    /* Two own cores: the less busy one opened. Core 2 the only one shared. */
+    mafia( threads, &count );
+    threads[0].own = 0;
+    threads[0].smooth = 650;
+    nx_place_open_reset( &o, 1 );
+    assert( open_until( &o, NX_PLACE_OPEN_OPENED, 650, 599, 950, 30, threads, count, 20 ) == 5 );
+    assert( o.core == 1 && threads[1].open && !threads[0].open && o.others == 950 );
+    /* ... unless it compiles a pipeline on all cores: the other one. */
+    mafia( threads, &count );
+    threads[0].own = 0;
+    threads[0].smooth = 650;
+    threads[1].paused = 1;
+    nx_place_open_reset( &o, 1 );
+    assert( open_until( &o, NX_PLACE_OPEN_OPENED, 650, 599, 950, 30, threads, count, 20 ) == 5 );
+    assert( o.core == 0 && threads[0].open && !threads[1].open );
+    /* An open mark the state does not know of (a reset since): cleared. */
+    mafia( threads, &count );
+    threads[1].open = 1;
+    nx_place_open_reset( &o, 1 );
+    assert( open_at( &o, 1, 600, 599, 600, 30, threads, count ) == NX_PLACE_OPEN_NONE && !threads[1].open );
+}
+
 int main( void )
 {
     guard();
     own_cores();
     spread_shared();
     lines();
+    open_own();
     puts( "shared cores: pinned until frames flow, then shared; the guard pins again only when pinned beats shared "
           "on both sides, six checks a run at most; an own core for CloverPit's main thread, none without frames "
           "(DmC's black screen), for a thread the program pinned, for Mafia II's renderer while the rest would not "
           "fit, for Megabonk's 68-80% main thread; two at most, given back when eased or crowded; the spread "
-          "leaves over and apart to the kernel and keeps own cores free" );
+          "leaves over and apart to the kernel and keeps own cores free; Mafia II's idle own core opened to the others, "
+          "closed by its frame guard, when calm, when its owner fills it or loses it" );
     return 0;
 }

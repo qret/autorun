@@ -16,6 +16,9 @@ void wine_nx_thread_configure_cores( int enabled );
 void wine_nx_thread_configure_spread( int enabled );
 /* After it: shared cores on or off (core_place.h), from shared-cores. */
 void wine_nx_thread_configure_shared( int enabled );
+/* After it and the lock boost's: an idle own core opened to the others or
+ * not (core_place.h, nx_place_open_round), from own-core-open. */
+void wine_nx_thread_configure_open( int enabled );
 unsigned int wine_nx_thread_shared_cores( void );
 /* The lock boost on or off (horizon_sync_lock.h), from lock-boost in the game's settings. */
 void wine_nx_lock_boost_configure( int enabled );
