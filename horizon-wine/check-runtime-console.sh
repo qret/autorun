@@ -235,6 +235,8 @@ job 'python3 "$root/horizon-wine/tests/check_dxvk_sarek_package.py"'
 job 'TMPDIR="$build" python3 "$root/horizon-wine/tests/check_dxvk_downscale.py"'
 # Our DXVK with Carafe's patches: build, profile, switch, log lines, with mutants.
 job 'TMPDIR="$build" python3 "$root/horizon-wine/tests/check_carafe_dxvk.py"'
+# Recorded pipelines: the codec of create-infos, round trips, fuzzing, mutants.
+job 'TMPDIR="$build" python3 "$root/horizon-wine/tests/check_pipeline_codec.py"'
 job 'if [ -f "$root/horizon-wine/vendor/dxvk/src/dxvk/dxvk_device_info.cpp" ]; then python3 "$root/horizon-wine/tests/check_dxvk_requirements.py"; fi'
 # The recorder of pipelines: its file, timed batches among them,
 # so alone; and its hooks in win32u's Vulkan and the runtime.
