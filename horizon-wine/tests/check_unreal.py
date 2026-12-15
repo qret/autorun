@@ -61,7 +61,9 @@ def runtime_checks(text):
     assert there < named < kept < swap.index('snprintf( target, size, "%s", shipping );')
     assert '[UNREAL] %s is Unreal\'s bootstrapper, which checks' in swap and 'unreal-shipping=0' in swap
     # Before the settings are read, which are the chosen program's.
-    start = text.index('        snprintf( runtime_settings_target, sizeof(runtime_settings_target), "%s", target );\n')
+    # (a step of a launch chain takes the settings of the program that asked for it, runtime_chain_owner_or)
+    start = text.index('        snprintf( runtime_settings_target, sizeof(runtime_settings_target), "%s", '
+                       'runtime_chain_owner_or( target ) );\n')
     call = text.index('            runtime_unreal_bootstrapper( target, sizeof(target), enabled );\n', start)
     assert text.index('launcher_kv_get( &kv, "unreal-shipping", keep, sizeof(keep) )', start) < call
     assert 'enabled = strcmp( keep, "0" ) && strcasecmp( keep, "off" );' in text[start:call]

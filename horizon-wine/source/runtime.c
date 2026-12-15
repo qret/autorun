@@ -3038,8 +3038,10 @@ static unsigned int runtime_chain_own_frames( void )
     extern unsigned int wine_nx_gl_swaps __attribute__((weak));
     extern unsigned int wine_nx_vk_presents __attribute__((weak));
 
-    return (&wine_nx_gl_swaps ? __atomic_load_n( &wine_nx_gl_swaps, __ATOMIC_RELAXED ) : 0) +
-           (&wine_nx_vk_presents ? __atomic_load_n( &wine_nx_vk_presents, __ATOMIC_RELAXED ) : 0);
+    unsigned int gl = &wine_nx_gl_swaps ? __atomic_load_n( &wine_nx_gl_swaps, __ATOMIC_RELAXED ) : 0;
+    unsigned int vk = &wine_nx_vk_presents ? __atomic_load_n( &wine_nx_vk_presents, __ATOMIC_RELAXED ) : 0;
+
+    return gl + vk;
 }
 
 int wine_nx_note_child_program( const char *unix_name, const char *args, int args_kept )
