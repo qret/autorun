@@ -1457,6 +1457,11 @@ extern int wine_nx_nouveau_skip_clean __attribute__((weak));
 extern int wine_nx_sleep_without_yield __attribute__((weak));
 /* dlls/ntdll/unix/horizon.c: a thread given every core is the core placement's. */
 extern int wine_nx_affinity_all_cores_free __attribute__((weak));
+/* dlls/ntdll/unix/virtual.c, usd_init_qpc: QueryPerformanceCounter without a
+ * system call (fast-qpc); a 32-bit game's only with FEX's RDTSC; what it did. */
+extern int wine_nx_fast_qpc __attribute__((weak));
+extern int wine_nx_fast_qpc_x86 __attribute__((weak));
+extern char wine_nx_fast_qpc_note[] __attribute__((weak));
 /* dlls/ntdll/unix/file.c: a file's NT name from its unix name (file-object-names). */
 extern int wine_nx_file_object_names __attribute__((weak));
 extern int wine_nx_file_unix_name __attribute__((weak));
@@ -8558,6 +8563,7 @@ int main( int argc, char **argv )
                   wine_nx_affinity_all_cores_free ? "stays the core placement's"
                                                   : "is pinned there at core 0, as before" );
     }
+    if (&wine_nx_fast_qpc) wine_nx_fast_qpc = wine_nx_config_bool( &runtime_config, "fast-qpc", 1 );
     /* native_heap.c: newlib's free room for an aligned block the aligned
      * storage has none for, before the reserve. */
     wine_nx_native_aligned_small = wine_nx_config_bool( &runtime_config, "heap-aligned-in-small", 1 );
@@ -9908,8 +9914,12 @@ int main( int argc, char **argv )
                   total >> 20, used >> 20 );
         if (runtime_video_capture_note[0]) log_line( "[FORWARDER] %s", runtime_video_capture_note );
     }
+    /* Box64's RDTSC is not the system counter shifted as FEX's is. */
+    if (&wine_nx_fast_qpc_x86) wine_nx_fast_qpc_x86 = target_machine != IMAGE_FILE_MACHINE_I386 || runtime_fex;
     wine_nx_start_user_shared_data_clock();
     log_line( "[INIT] shared data clock initialized" );
+    if (wine_nx_fast_qpc_note && wine_nx_fast_qpc_note[0])
+        log_line( "[INIT] QueryPerformanceCounter %s (fast-qpc)", wine_nx_fast_qpc_note );
 
 #ifdef WINE_NX_AMD64
     if (target_machine != IMAGE_FILE_MACHINE_AMD64)

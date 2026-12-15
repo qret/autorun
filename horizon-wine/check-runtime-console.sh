@@ -220,6 +220,9 @@ job 'TMPDIR="$build" python3 "$root/horizon-wine/tests/check_find_file_in_dir.py
 job 'python3 "$root/horizon-wine/tests/check_horizon_sock_bind.py"'
 job 'python3 "$root/horizon-wine/tests/check_afd_layouts.py"'
 job 'python3 "$root/horizon-wine/tests/check_afd_poll_timeout.py"'
+# QueryPerformanceCounter read by kernelbase without the system call (fast-qpc): values as the
+# unix side's, FEX's TSC scale, Box64 and the switch, both multiplies, with mutants.
+job 'TMPDIR="$build" python3 "$root/horizon-wine/tests/check_fast_qpc.py"'
 job 'python3 "$root/horizon-wine/tests/check_tcp_keepalive_tolerant.py"'
 job 'python3 "$root/horizon-wine/tests/check_xinput_rumble.py"'
 job 'python3 "$root/horizon-wine/tests/check_launch_chain.py"'
