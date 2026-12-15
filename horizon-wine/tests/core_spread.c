@@ -686,6 +686,126 @@ static void spill( void )
     assert( round_of( &w, &state, &move ) == NX_SPREAD_BACK_CORE3 && move.thread == 2 );
 }
 
+/* The game's sound thread first: FMOD's mixer
+ * marked ~audio. */
+static void audio_spill( void )
+{
+    struct world w;
+    struct nx_spread_state state;
+    struct nx_spread_move move;
+    struct nx_spread_core cores[NX_SPREAD_CORES];
+    struct nx_spread_audio a;
+    char line[300];
+    unsigned int r;
+
+    /* Cores 0-2 94.5%, 65.0%, 92.0%: not all full, but 83.8% on average:
+     * the mixer goes to core 3 -- the old rule would wait. */
+    mafia2( &w, 400 );
+    w.threads[1].audio = 1;
+    w.extra[1] = 0;
+    memset( &state, 0, sizeof(state) );
+    assert( round_of( &w, &state, &move ) == NX_SPREAD_NONE );
+    assert( round_of( &w, &state, &move ) == NX_SPREAD_SPILL && move.thread == 1 && move.to == 3 );
+    mafia2( &w, 400 );
+    w.threads[1].audio = 1;
+    w.extra[1] = 0;
+    cores_of( &w, cores );
+    nx_spread_describe( line, sizeof(line), &move, &w.threads[1], w.names[1], cores, 1 );
+    assert( !strcmp( line, "[BALANCE] spill 144w 0->3 40.0%: the game's sound thread, audio-core3=0 keeps it; "
+                           "cores 0-2 94.5% 65.0% 92.0% busy, core 3 81.6% free, priority 63 (#1)" ) );
+    /* A core not read: nothing. */
+    memset( &state, 0, sizeof(state) );
+    for (r = 0; r < 4; r++)
+    {
+        cores_of( &w, cores );
+        cores[1].known = 0;
+        assert( round_with( &w, &state, &move, cores ) == NX_SPREAD_NONE );
+    }
+    w.extra[1] = 700 - 382 - 106 - 77 - 54 - 31;
+    /* Under 80% on average, 78.0% (the renderer at 44.3%, core 2 69.5%): it
+     * stays. */
+    w.threads[7].load = 443;
+    no_moves_for( &w, &state, 6 );
+    /* Lighter than NX_SPREAD_AUDIO_MIN, the main thread, a thread the gap
+     * guard keeps, or too heavy for core 3's room: it stays. */
+    mafia2( &w, 90 );
+    w.threads[1].audio = 1;
+    w.extra[1] = 700 - 382 - 106 - 77 - 54 - 31;
+    no_moves_for( &w, &state, 6 );
+    mafia2( &w, 400 );
+    w.threads[1].audio = 1;
+    w.threads[1].main = 1;
+    w.extra[1] = 700 - 382 - 106 - 77 - 54 - 31;
+    no_moves_for( &w, &state, 6 );
+    mafia2( &w, 400 );
+    w.threads[1].audio = w.threads[1].stay = 1;
+    w.extra[1] = 700 - 382 - 106 - 77 - 54 - 31;
+    no_moves_for( &w, &state, 6 );
+    mafia2( &w, 400 );
+    w.threads[1].audio = 1;
+    w.extra[1] = 700 - 382 - 106 - 77 - 54 - 31;
+    w.extra[3] = 450;  /* 55% free: 40% + 20% does not fit */
+    no_moves_for( &w, &state, 6 );
+    /* Kept by the guard with every core full: no other rule spills it. */
+    mafia2( &w, 400 );
+    w.threads[1].audio = w.threads[1].stay = 1;
+    no_moves_for( &w, &state, 6 );
+    /* Every core full: the sound thread before a heavier one. Worker#1 at
+     * 35% would spill by the old rule; the mixer at 15% goes. Not marked,
+     * Worker#1 it is. */
+    mafia2( &w, 150 );
+    w.threads[1].audio = 1;
+    w.threads[3].load = 350;
+    w.extra[1] = 0;
+    memset( &state, 0, sizeof(state) );
+    assert( round_of( &w, &state, &move ) == NX_SPREAD_NONE );
+    assert( round_of( &w, &state, &move ) == NX_SPREAD_SPILL && move.thread == 1 );
+    mafia2( &w, 150 );
+    w.threads[3].load = 350;
+    w.extra[1] = 0;
+    memset( &state, 0, sizeof(state) );
+    assert( round_of( &w, &state, &move ) == NX_SPREAD_NONE );
+    assert( round_of( &w, &state, &move ) == NX_SPREAD_SPILL && move.thread == 3 );
+    /* Of two sound threads the heavier. */
+    mafia2( &w, 300 );
+    w.threads[1].audio = w.threads[8].audio = 1;
+    w.extra[1] = 700 - 382 - 106 - 77 - 54 - 31;
+    memset( &state, 0, sizeof(state) );
+    assert( round_of( &w, &state, &move ) == NX_SPREAD_NONE );
+    assert( round_of( &w, &state, &move ) == NX_SPREAD_SPILL && move.thread == 1 );
+
+    /* The gap guard: 2 gaps over the 5 rounds before; on core 3 a window
+     * with 3 is no worse than 2 + NX_SPREAD_AUDIO_GAPS, 4 brings it back. */
+    memset( &a, 0, sizeof(a) );
+    assert( nx_spread_audio_allowed( &a ) );
+    {
+        static const unsigned int before[] = { 10, 10, 11, 11, 12 }, first[] = { 12, 13, 14, 14, 15 },
+                                  second[] = { 16, 17, 18 };
+
+        /* The first count read is no gap: 10 so far is from before. */
+        for (r = 0; r < 5; r++) assert( nx_spread_audio_round( &a, before[r], 0 ) == NX_SPREAD_AUDIO_NONE );
+        for (r = 0; r < 5; r++) assert( nx_spread_audio_round( &a, first[r], 1 ) == NX_SPREAD_AUDIO_NONE );
+        assert( a.before == 2 && nx_spread_audio_allowed( &a ) );
+        for (r = 0; r < 2; r++) assert( nx_spread_audio_round( &a, second[r], 1 ) == NX_SPREAD_AUDIO_NONE );
+        assert( nx_spread_audio_round( &a, second[2], 1 ) == NX_SPREAD_AUDIO_NONE );
+        assert( nx_spread_audio_round( &a, 19, 1 ) == NX_SPREAD_AUDIO_BACK );
+        assert( a.told == 4 && a.before == 2 && !nx_spread_audio_allowed( &a ) );
+    }
+    /* A minute without; then the count read back to 0 (a new stream) is no gap. */
+    for (r = 0; r < NX_SPREAD_AUDIO_HOLD - 1; r++)
+    {
+        assert( nx_spread_audio_round( &a, 19, 0 ) == NX_SPREAD_AUDIO_NONE );
+        assert( !nx_spread_audio_allowed( &a ) );
+    }
+    assert( nx_spread_audio_round( &a, 0, 0 ) == NX_SPREAD_AUDIO_NONE && nx_spread_audio_allowed( &a ) );
+    /* None before (the count read back to 0 among them): 2 gaps on core 3
+     * bring it back; the second time, none this run. */
+    assert( nx_spread_audio_round( &a, 1, 1 ) == NX_SPREAD_AUDIO_NONE );
+    assert( nx_spread_audio_round( &a, 2, 1 ) == NX_SPREAD_AUDIO_OFF && a.off );
+    for (r = 0; r < 100; r++) nx_spread_audio_round( &a, 2, 0 );
+    assert( !nx_spread_audio_allowed( &a ) );
+}
+
 int main(void)
 {
     struct world w;
@@ -934,8 +1054,10 @@ int main(void)
     old_logs();
     diagnostics();
     spill();
+    audio_spill();
 
-    puts( "thread spread: TDU's and The Forest's graphics workers off core 3, back when cores 0-2 fill, "
+    puts( "thread spread: the game's sound thread to core 3 first and back on more gaps; "
+          "TDU's and The Forest's graphics workers off core 3, back when cores 0-2 fill, "
           "CloverPit's workers apart, the main thread never moved, no move before it is confirmed or while held; "
           "nothing to move in DmC's black screen, no worker sent to the main thread's core; "
           "[CORES] other, unplaced and fps from DmC's lines and made-up ones; Mafia II's FMOD mixer spills onto "

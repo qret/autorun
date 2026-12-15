@@ -1348,6 +1348,10 @@ static int runtime_fast_waits = 1;
  * opened to the other threads while the shared cores are full
  * (core_place.h, nx_place_open_round). On by default. */
 static int runtime_own_core_open = 1;
+/* audio-core3=0 in the game's settings: the game's sound thread is not sent
+ * to core 3 ahead of the others (core_spread.h, NX_SPREAD_AUDIO_*). On by
+ * default. */
+static int runtime_audio_core3 = 1;
 /* allow-1080p=1 in the game's settings, or allow-1080p.txt in its folder:
  * display modes wider than 1280 or larger than 1280x720 are listed to the game
  * (win32u sysparams.c, horizon-wine/source/display_modes.h). Off by default:
@@ -8891,6 +8895,7 @@ int main( int argc, char **argv )
         runtime_sock_poll_unlocked = 1;
         runtime_fast_waits = 1;
         runtime_own_core_open = 1;
+        runtime_audio_core3 = 1;
         runtime_allow_1080p = 0;
         runtime_allow_1080p_from = "default";
         runtime_first_run_low = 1;
@@ -9019,6 +9024,8 @@ int main( int argc, char **argv )
                     runtime_fast_waits = strcmp( value, "0" ) && strcasecmp( value, "off" );
                 if (launcher_kv_get( &kv, "own-core-open", value, sizeof(value) ))
                     runtime_own_core_open = strcmp( value, "0" ) && strcasecmp( value, "off" );
+                if (launcher_kv_get( &kv, "audio-core3", value, sizeof(value) ))
+                    runtime_audio_core3 = strcmp( value, "0" ) && strcasecmp( value, "off" );
             }
             {
                 char allow[8];
@@ -9492,6 +9499,7 @@ int main( int argc, char **argv )
                   "Standard", runtime_sync_auto_unreal3 );
     wine_nx_thread_configure_cores( runtime_four_cores );
     wine_nx_thread_configure_spread( runtime_thread_spread );
+    wine_nx_thread_configure_audio_core3( runtime_audio_core3 );
     wine_nx_thread_configure_shared( runtime_shared_cores_all && runtime_shared_cores );
     wine_nx_lock_boost_configure( runtime_lock_boost );
     wine_nx_thread_configure_open( runtime_own_core_open );

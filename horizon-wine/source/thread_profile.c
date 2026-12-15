@@ -2735,6 +2735,12 @@ void wine_nx_thread_affinity_fixed( void )
 static struct nx_spread_core spread_cores[NX_SPREAD_CORES];
 static struct nx_spread_state spread_state;
 static unsigned int spread_moves[NX_SPREAD_KINDS];
+/* The game's sound thread to core 3 first (core_spread.h, NX_SPREAD_AUDIO_*):
+ * on unless audio-core3=0, and its gap guard. */
+static int spread_audio_enabled = 1;
+static struct nx_spread_audio spread_audio;
+/* audio_unix.c: playback gaps so far. */
+extern unsigned int wine_nx_audio_underruns __attribute__((weak));
 
 /* Shared cores (core_place.h): the guard's mode, under the registry's lock;
  * the shared cores while the program's threads share them, 0 while pinned,
@@ -2909,6 +2915,44 @@ static void spread_measure( void )
 
 /* One round of the rules, with the loads the balancer has just measured, by
  * registry slot. Writes the [BALANCE] line of a move made, or nothing. */
+/* The gap guard of the game's sound thread on core 3, every round: more
+ * playback gaps since it went, and it comes back to cores 0-2, none going for
+ * a minute, none this run after the second time. Marks the sound threads
+ * that must stay. 1 if it moved one. */
+static int spread_audio_guard_locked( struct nx_spread_thread *threads, const unsigned int *owner,
+                                      unsigned int count, char *line, size_t size )
+{
+    unsigned int gaps = &wine_nx_audio_underruns ? __atomic_load_n( &wine_nx_audio_underruns, __ATOMIC_RELAXED ) : 0;
+    unsigned int i, led;
+    enum nx_spread_audio_event event;
+    int on = 0, moved = 0, to;
+
+    for (i = 0; i < count; i++)
+        if (threads[i].audio && threads[i].spilled && threads[i].helper) on = 1;
+    event = nx_spread_audio_round( &spread_audio, gaps, on );
+    for (i = 0; i < count; i++) threads[i].stay = threads[i].audio && !nx_spread_audio_allowed( &spread_audio );
+    if (event == NX_SPREAD_AUDIO_NONE) return 0;
+    led = spread_state.shared ? 7u & ~spread_state.shared : nx_spread_led( threads, count );
+    for (i = 0; i < count; i++)
+    {
+        struct nx_prof_thread *thread = &registry[owner[i]];
+
+        if (!threads[i].audio || !threads[i].spilled || !threads[i].helper) continue;
+        if ((to = nx_spread_least( spread_cores, led )) < 0) to = 0;
+        if (!restore_thread_locked( thread, to, spread_state.shared ? spread_state.shared : 1u << to )) continue;
+        thread->spread = 1;
+        thread->spilled = 0;
+        thread->spread_hold = NX_SPREAD_HOLD;
+        snprintf( line, size, "[BALANCE] spread %uw%s%s 3->%d: the game's sound thread back, %u playback gaps on "
+                  "core 3 against %u in the 10 s before; %s", thread->tid, thread->name[0] ? ":" : "", thread->name,
+                  to, spread_audio.told, spread_audio.before,
+                  event == NX_SPREAD_AUDIO_OFF ? "no sound thread goes to core 3 again this run"
+                                               : "none goes there for a minute" );
+        moved = 1;
+    }
+    return moved;
+}
+
 static void spread_round_locked( const unsigned int *loads, char *line, size_t size )
 {
     /* Off the flusher's stack, which the balancer already fills: the
@@ -2942,6 +2986,7 @@ static void spread_round_locked( const unsigned int *loads, char *line, size_t s
         t->fixed = thread->fixed || thread->migratable;
         t->main = thread->main;
         t->hold = thread->spread_hold;
+        t->audio = spread_audio_enabled && thread->audio;
         if (R_SUCCEEDED( svcGetThreadCoreMask( &core, &mask, thread->handle ) ) && mask && !(mask & (mask - 1)))
             t->core = __builtin_ctzll( mask );
         /* Free on the shared cores: where it was seen most. */
@@ -2951,6 +2996,7 @@ static void spread_round_locked( const unsigned int *loads, char *line, size_t s
             if (registry[j].handle && registry[j].kind == 's' && registry[j].tid == thread->tid) t->load += loads[j];
         owner[count++] = i;
     }
+    if (spread_audio_enabled && spread_audio_guard_locked( threads, owner, count, line, size )) return;
     if (nx_spread_step( &spread_state, spread_cores, four_cores_enabled, threads, count, &move ) == NX_SPREAD_NONE)
         return;
     thread = &registry[owner[move.thread]];
@@ -2992,6 +3038,22 @@ static void spread_round_locked( const unsigned int *loads, char *line, size_t s
     spread_moves[move.kind]++;
     nx_spread_describe( line, size, &move, &threads[move.thread], thread->name, spread_cores,
                         spread_moves[move.kind] );
+}
+
+/* audio-core3=0 in a game's settings: the game's sound thread is spilled
+ * onto core 3 only as any other thread (core_spread.h, NX_SPREAD_AUDIO_*). */
+void wine_nx_thread_configure_audio_core3( int enabled )
+{
+    char line[320];
+
+    pthread_mutex_lock( &registry_mutex );
+    spread_audio_enabled = enabled;
+    memset( &spread_audio, 0, sizeof(spread_audio) );
+    pthread_mutex_unlock( &registry_mutex );
+    if (!enabled) snprintf( line, sizeof(line), "[CORES] the game's sound thread to core 3 first: off (audio-core3=0)" );
+    else snprintf( line, sizeof(line), "[CORES] the game's sound thread to core 3 first: on, while cores 0-2 are 80%% "
+                   "busy and core 3 has room; back on more playback gaps (audio-core3=0 turns it off)" );
+    wine_nx_runtime_trace( line );
 }
 
 /* Shared cores (core_place.h). After wine_nx_thread_configure_spread: they

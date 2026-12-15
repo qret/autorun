@@ -86,8 +86,8 @@ header_mutants = {
     'a graphics worker spilled': ('if (t->main || t->graphics || t->helper ||', 'if (t->main || t->helper ||'),
     'spilled with a core 0-2 not full': ('if (!cores[c].known || cores[c].busy < NX_SPREAD_SATURATED) break;',
                                          'if (!cores[c].known) break;'),
-    'spilled without room kept on core 3': ('nx_spread_room( &cores[NX_SPREAD_CORE3] ) < t->load + NX_SPREAD_ROOM',
-                                            'nx_spread_room( &cores[NX_SPREAD_CORE3] ) < t->load'),
+    'spilled without room kept on core 3': ('t->load < NX_SPREAD_SPILL_MIN ||\n                nx_spread_room( &cores[NX_SPREAD_CORE3] ) < t->load + NX_SPREAD_ROOM',
+                                            't->load < NX_SPREAD_SPILL_MIN ||\n                nx_spread_room( &cores[NX_SPREAD_CORE3] ) < t->load'),
     'a light thread spilled': ('t->load < NX_SPREAD_SPILL_MIN', 't->load < NX_SPREAD_LIGHT'),
     'spilled without four-cores': ('    if (four && cores[NX_SPREAD_CORE3].known)\n', '    if (cores[NX_SPREAD_CORE3].known)\n'),
     'a spilled thread never comes back': ('        if (!t->helper || t->core != NX_SPREAD_CORE3 ||',
@@ -127,6 +127,28 @@ header_mutants = {
                                       'if (0 && threads[i].main && threads[i].core >= 0'),
     'apart to the main thread\'s core': ('if (c == from || (led & (1u << c)) || !cores[c].known ||',
                                          'if (c == from || !cores[c].known ||'),
+    # The game's sound thread first.
+    'sound first at 75%': ('all >= NX_SPREAD_AUDIO_BUSY * NX_SPREAD_CORE3', 'all >= 750 * NX_SPREAD_CORE3'),
+    'sound first only when full': ('all >= NX_SPREAD_AUDIO_BUSY * NX_SPREAD_CORE3', 'all >= NX_SPREAD_SATURATED * NX_SPREAD_CORE3'),
+    'sound not first': ('if (!t->audio || t->stay || t->main', 'if (1 || t->stay || t->main'),
+    'sound first though kept': ('if (!t->audio || t->stay || t->main', 'if (!t->audio || t->main'),
+    'sound kept spilled by the old rule': ('if (t->main || t->graphics || t->helper || t->stay ||', 'if (t->main || t->graphics || t->helper ||'),
+    'the main thread first as sound': ('if (!t->audio || t->stay || t->main || t->graphics', 'if (!t->audio || t->stay || t->graphics'),
+    'light sound sent': ('t->load < NX_SPREAD_AUDIO_MIN ||', 't->load < 50 ||'),
+    'sound without room': ('t->core < 0 || t->core >= NX_SPREAD_CORE3 || t->load < NX_SPREAD_AUDIO_MIN ||\n                nx_spread_room( &cores[NX_SPREAD_CORE3] ) < t->load + NX_SPREAD_ROOM) continue;',
+                           't->core < 0 || t->core >= NX_SPREAD_CORE3 || t->load < NX_SPREAD_AUDIO_MIN) continue;'),
+    'sound and an unread core': ('for (c = 0; c < NX_SPREAD_CORE3 && cores[c].known; c++) all += cores[c].busy;',
+                                 'for (c = 0; c < NX_SPREAD_CORE3; c++) all += cores[c].busy;'),
+    'the sound line unsaid': ('thread->audio ? "the game\'s sound thread, audio-core3=0 keeps it; " : ""', '""'),
+    'gaps before not the baseline': ('        a->before = sum;\n', '        a->before = sum * 0;\n'),
+    'one gap more brings it back': ('if (a->during < a->before + NX_SPREAD_AUDIO_GAPS)', 'if (a->during < a->before + 1)'),
+    'windows run on': ('if (++a->rounds >= NX_SPREAD_AUDIO_SPAN) a->during = a->rounds = 0;', '++a->rounds;'),
+    'no hold after': ('    a->hold = NX_SPREAD_AUDIO_HOLD;\n', ''),
+    'never struck out': ('if (++a->strikes < NX_SPREAD_AUDIO_STRIKES) return NX_SPREAD_AUDIO_BACK;', 'return NX_SPREAD_AUDIO_BACK;'),
+    'a reset count read as gaps': ('a->read && gaps >= a->last ? gaps - a->last : 0', 'a->read ? gaps - a->last : 0'),
+    'the first count read as gaps': ('a->read && gaps >= a->last ? gaps - a->last : 0', 'gaps >= a->last ? gaps - a->last : 0'),
+    'gaps on core 3 as the baseline': ('        a->ring[a->at++ % NX_SPREAD_AUDIO_SPAN] = added;\n', ''),
+    'allowed while held': ('return !a->off && !a->hold;', 'return !a->off;'),
     # [CORES] runtime threads: diagnostics only.
     'runtime threads not less from system': ('mine = (ours->ticks[c] + on[c]) * 1000 / span[c];',
                                              'mine = ours->ticks[c] * 1000 / span[c];'),
@@ -312,6 +334,8 @@ unsigned int wine_nx_threads_named_ticks(struct nx_spread_native *out, unsigned 
 }
 '''
 scenarios = r'''
+/* audio_unix.c's playback gaps. */
+unsigned int wine_nx_audio_underruns;
 /* runtime.c's count of frames drawn. */
 static unsigned int frames;
 unsigned int wine_nx_frames_now(void) { return frames; }
@@ -361,6 +385,13 @@ static int logged(const char *text)
     unsigned int i;
     for (i = 0; i < nlines; i++) if (strstr(lines[i], text)) return 1;
     return 0;
+}
+
+static unsigned int spilled(const char *text)
+{
+    unsigned int i, n = 0;
+    for (i = 0; i < nlines; i++) n += !!strstr(lines[i], text);
+    return n;
 }
 
 static unsigned int moves(void)
@@ -544,6 +575,52 @@ int main(int argc, char **argv)
         for (r = 0; r < 10; r++) round_of(650, 900, 400, 600);
         assert(logged(", 1 spilled"));
     }
+    else if (!strcmp(scenario, "audio") || !strcmp(scenario, "audio-off"))
+    {
+        /* Mafia II: FMOD's feeder writes to the device (~audio), cores
+         * 0-2 95/70/82% busy -- not all full, the old rule spills nothing --
+         * and core 3 has room: the sound thread goes there first. */
+        int on = !strcmp(scenario, "audio");
+
+        thread_at(0, 4, "MafiaMainThread", 0, 600);
+        thread_at(1, 144, "", 0, 300);
+        registry[1].audio = NX_AUDIO_WRITER;
+        thread_at(2, 108, "Render thread", 2, 700);
+        thread_at(3, 80, "Worker#1", 1, 600);
+        wine_nx_thread_configure_audio_core3(on);
+        assert(logged(on ? "[CORES] the game's sound thread to core 3 first: on, while cores 0-2 are 80% busy"
+                         : "[CORES] the game's sound thread to core 3 first: off (audio-core3=0)"));
+        wine_nx_thread_balance();
+        for (r = 0; r < 6 && !logged("spill 144w"); r++) round_of(950, 700, 820, 300);
+        if (!on)
+        {
+            assert(!logged("spill 144w") && h_mask[1] == 1);
+            puts(scenario);
+            return 0;
+        }
+        assert(logged("[BALANCE] spill 144w 0->3 30.0%: the game's sound thread, audio-core3=0 keeps it; cores 0-2 "
+                      "95.0% 70.0% 82.0% busy"));
+        assert(h_mask[1] == 8 && h_prio[1] == 63 && registry[1].spilled);
+        /* Gaps as before: it stays. Three more in a round: back, none again
+         * for a minute. */
+        for (r = 0; r < 8; r++) round_of(850, 700, 820, 600);
+        assert(h_mask[1] == 8);
+        wine_nx_audio_underruns += 3;
+        round_of(850, 700, 820, 600);
+        assert(logged("the game's sound thread back, 3 playback gaps on core 3 against 0 in the 10 s before; none "
+                      "goes there for a minute"));
+        assert(h_mask[1] != 8 && h_prio[1] == 59 && !registry[1].spilled && !registry[1].helper);
+        for (r = 0; r < 25; r++) round_of(950, 700, 820, 300);
+        assert(spilled("spill 144w") == 1 && h_mask[1] != 8);
+        /* After the minute again, and more gaps again: none this run. */
+        for (r = 0; r < 10 && spilled("spill 144w") < 2; r++) round_of(950, 700, 820, 300);
+        assert(spilled("spill 144w") == 2 && h_mask[1] == 8);
+        wine_nx_audio_underruns += 2;
+        round_of(850, 700, 820, 600);
+        assert(logged("no sound thread goes to core 3 again this run") && h_mask[1] != 8);
+        for (r = 0; r < 60; r++) round_of(950, 950, 950, 300);
+        assert(spilled("spill 144w") == 2);
+    }
     else return 2;
     puts(scenario);
     return 0;
@@ -577,7 +654,7 @@ def runtime_part(name, source):
     exe = build('runtime-' + name, {'test.c': text}, ['-pthread', f'-I{root / "dlls/ntdll/unix"}'])
     failed = []
     for scenario in ('off-core-3', 'back-to-core-3', 'spread-off', 'four-cores-off', 'balancer-off', 'peak',
-                     'main-core', 'other-fps', 'spill'):
+                     'main-core', 'other-fps', 'spill', 'audio', 'audio-off'):
         result = subprocess.run([str(exe), scenario], capture_output=True, text=True, timeout=60)
         if result.returncode:
             failed.append((scenario, result.stderr.strip().splitlines()[-1:] if result.stderr else ''))
@@ -590,6 +667,18 @@ print('runtime: wined3d_cs off core 3 and back after its hold, idle read on each
       'the measuring thread back on its cores, nothing moved with spread or balancer off, '
       'a core busy a round ago and the main thread\'s core passed over, [CORES] other and fps')
 profile_mutants = {
+    # The game's sound thread first and its gap guard.
+    'sound marks not passed': ('        t->audio = spread_audio_enabled && thread->audio;\n', ''),
+    'gap guard never run': ('    if (spread_audio_enabled && spread_audio_guard_locked( threads, owner, count, line, size )) return;\n',
+                            '    if (0 && spread_audio_guard_locked( threads, owner, count, line, size )) return;\n'),
+    'sound not brought back': ('        if (!restore_thread_locked( thread, to, spread_state.shared ? spread_state.shared : 1u << to )) continue;',
+                               '        if (1) continue;'),
+    'audio-core3=0 ignored': ('    spread_audio_enabled = enabled;\n', ''),
+    'gaps not read': ('&wine_nx_audio_underruns ? __atomic_load_n( &wine_nx_audio_underruns, __ATOMIC_RELAXED ) : 0', '0'),
+    'kept sound not marked': ('    for (i = 0; i < count; i++) threads[i].stay = threads[i].audio && !nx_spread_audio_allowed( &spread_audio );\n', ''),
+    'brought back still spilled': ('        thread->spilled = 0;\n        thread->spread_hold = NX_SPREAD_HOLD;\n        snprintf(',
+                                   '        thread->spread_hold = NX_SPREAD_HOLD;\n        snprintf('),
+    'guard told nothing spilled': ('if (threads[i].audio && threads[i].spilled && threads[i].helper) on = 1;', 'if (0) on = 1;'),
     'idle read wherever it runs': (
         '    if (R_FAILED( __real_svcSetThreadCoreMask( CUR_THREAD_HANDLE, (s32)core, 1u << core ) )) return 0;\n', ''),
     'measuring thread left on the last core': (
@@ -597,7 +686,7 @@ profile_mutants = {
     'core 3 visited with four-cores off': (
         'count = four_cores_enabled ? NX_SPREAD_CORES : NX_SPREAD_CORE3', 'count = NX_SPREAD_CORES'),
     'spread off still moves': ('if (spread_enabled && interval) spread_round_locked(', 'if (interval) spread_round_locked('),
-    'no hold after a move': ('    thread->spread_hold = NX_SPREAD_HOLD;\n', ''),
+    'no hold after a move': ('    thread->spread_hold = NX_SPREAD_HOLD;\n    spread_moves[move.kind]++;\n', '    spread_moves[move.kind]++;\n'),
     'renamed worker back to core 3': ('if (!thread->spread && (moved = offload_thread_locked( thread )))',
                                       'if ((moved = offload_thread_locked( thread )))'),
     'priority 63 kept off core 3': (

@@ -353,6 +353,65 @@ static void test_gap_blame(void)
     timed = FALSE;
 }
 
+/* Another rate than 48 kHz: linear between the source frame before the
+ * output frame's place and the one at it (nx_release_render_buffer). A ramp
+ * of 64 a frame at 44.1 kHz comes out as the ramp at 48 kHz a frame late,
+ * across writes; a silent write or a reset starts from nothing. */
+static void test_resample(void)
+{
+    WAVEFORMATEX fmt = {WAVE_FORMAT_PCM, 1, 44100, 88200, 2, 16, 0};
+    stream_handle handle = 0;
+    UINT32 channels = 0;
+    struct create_stream_params create = {.flow=eRender, .share=AUDCLNT_SHAREMODE_SHARED,
+        .duration=1000000, .fmt=&fmt, .channel_count=&channels, .stream=&handle};
+    BYTE *data = NULL;
+    struct get_render_buffer_params get = {.data=&data};
+    struct release_render_buffer_params put = {0};
+    struct reset_params resetp;
+    struct release_stream_params release;
+    struct nx_audio_stream *s;
+    unsigned int i, j, w;
+    nx_create_stream(&create); assert(create.result == S_OK && handle);
+    s = nx_stream(handle);
+    get.stream = put.stream = resetp.stream = release.stream = handle;
+    for (w = 0; w < 2; w++)
+    {
+        get.frames = put.written_frames = 441;
+        nx_get_render_buffer(&get); assert(get.result == S_OK);
+        for (i = 0; i < 441; i++) ((short *)data)[i] = (short)((w * 441 + i) * 64 - 30000);
+        nx_release_render_buffer(&put); assert(put.result == S_OK && s->held == 480 * (w + 1));
+    }
+    for (j = 0; j < 960; j++)
+    {
+        UINT64 place = (UINT64)j * 44100;
+        unsigned int at = place / NX_RATE, frac = place % NX_RATE;
+        int before = at ? (int)(at - 1) * 64 - 30000 : 0;
+        int want = before + (int)((INT64)((int)at * 64 - 30000 - before) * frac / NX_RATE);
+        const short *out = (const short *)s->ring + j * 2;
+        if (out[0] != want || out[1] != want)
+        {
+            fprintf(stderr, "frame %u: %d %d, wanted %d\n", j, out[0], out[1], want);
+            assert(0);
+        }
+    }
+    /* A silent write: the next one starts from nothing. */
+    get.frames = put.written_frames = 441;
+    nx_get_render_buffer(&get); assert(get.result == S_OK);
+    put.flags = AUDCLNT_BUFFERFLAGS_SILENT;
+    nx_release_render_buffer(&put); assert(put.result == S_OK);
+    assert(!s->last[0] && ((const short *)s->ring)[(960 + 100) * 2] == 0);
+    put.flags = 0;
+    get.frames = put.written_frames = 1;
+    nx_get_render_buffer(&get); assert(get.result == S_OK);
+    ((short *)data)[0] = 12000;
+    nx_release_render_buffer(&put); assert(put.result == S_OK && s->last[0] == 12000);
+    /* 1323 frames written: output frame 1440 at source frame 1323, 0 into
+     * it -- the frame before, the silent write's last. */
+    assert(((const short *)s->ring)[1440 * 2] == 0);
+    nx_reset(&resetp); assert(resetp.result == S_OK && !s->last[0]);
+    nx_release_stream(&release); assert(release.result == S_OK);
+}
+
 int main(void)
 {
     struct test_connect_params connect = {0};
@@ -558,6 +617,7 @@ int main(void)
     memset(&audio_stats, 0, sizeof(audio_stats));
     assert(model_gaps(1, 11000, 12000) > 10 && audio_stats.app_late > 10 && !audio_stats.pump_late);
     test_gap_blame();
+    test_resample();
     puts("Audio backend: playback, multichannel mixing, channel volumes and formats passed");
     return 0;
 }
