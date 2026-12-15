@@ -148,6 +148,31 @@ static inline int low_memory_machine_taken( unsigned int machine )
     return machine == LOW_MEMORY_MACHINE;
 }
 
+/* The DXVK that goes over the game's choice as a run starts: a profile's
+ * (runtime.c, runtime_profile_dxvk), else the mark's (runtime_low_memory_dxvk:
+ * a 64-bit game, then low_memory_step); neither with Direct3D DXVK + VKD3D
+ * nor with game-fix=0. The shader prebuild foresees the release by it
+ * (runtime_prebuild_predict_tag): FlipWitch's mark put 3.1.1-autorun over
+ * its 3.2.1, and the prebuild took the record file of 3.2.1
+ * profile_on_card: the game's profile names a DXVK that is on the card
+ * for the program's machine; installed: ours, LOW_MEMORY_DXVK_VERSION. */
+enum low_memory_over
+{
+    LOW_MEMORY_OVER_NONE,
+    LOW_MEMORY_OVER_PROFILE,
+    LOW_MEMORY_OVER_MARK,
+};
+
+static inline int low_memory_dxvk_over( int vkd3d, int game_fix, int profile_on_card, int marked, int enabled,
+                                        unsigned int machine, int installed )
+{
+    if (vkd3d || !game_fix) return LOW_MEMORY_OVER_NONE;
+    if (profile_on_card) return LOW_MEMORY_OVER_PROFILE;
+    if (!low_memory_machine_taken( machine )) return LOW_MEMORY_OVER_NONE;
+    return low_memory_step( marked, enabled, game_fix, 0, installed ) == LOW_MEMORY_GO ? LOW_MEMORY_OVER_MARK
+                                                                                      : LOW_MEMORY_OVER_NONE;
+}
+
 /* The setting's value: on unless 0 or off. */
 static inline int low_memory_setting( const char *value )
 {

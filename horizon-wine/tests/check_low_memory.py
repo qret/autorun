@@ -22,6 +22,13 @@ paired with VKD3D (the game draws through Direct3D 12). A run on DXVK that
 did not write dxvk.conf with the program's settings writes it from the
 game's own, or removes it, so DXVK never reads an earlier game's.
 
+The shader prebuild foresees the release the game starts with by the
+same choice (low_memory_dxvk_over in runtime_prebuild_predict_tag, with the
+Direct3D of the DXVK block, game-fix, low-memory, no-low-memory.txt, the
+mark, and the stand-in for a build gone): FlipWitch's mark put
+3.1.1-autorun over its 3.2.1 and the prebuild took the file of 3.2.1
+
+
 Runs tests/low_memory.c on the header as it is and on mutants of it, and
 reads the runtime's and the launcher's part from the source, with mutants of
 it too.
@@ -110,6 +117,31 @@ def runtime_checks(text, launcher_text):
     assert game_fix < launcher_lines < profile < low < resolve < chunk < options < game < saved
     # A profile that took its DXVK says so.
     assert 'runtime_profile_dxvk_taken = 1;' in block(text, 'static int runtime_profile_dxvk(')
+    # The prebuild foresees the same DXVK: the switches as the start reads
+    # them, the Direct3D of the DXVK block, then the stand-in, then the version.
+    predict = block(text, 'static void runtime_prebuild_predict_tag(')
+    assert 'const struct game_profile *profile = game_profile_find( target );' in predict
+    assert 'game_fix = strcmp( value, "0" ) && strcasecmp( value, "off" );' in predict
+    assert 'if (launcher_kv_get( &kv, LOW_MEMORY_SETTING, value, sizeof(value) ) && !low_memory_setting( value )) low = 0;' \
+        in predict
+    assert '"%.*s" LOW_MEMORY_OFF_FILE' in predict and '!access( off, F_OK )) low = 0;' in predict
+    assert 'low_marked = low_memory_mark_path( settings_path, mark_path, sizeof(mark_path) ) &&\n' \
+           '                     low_memory_mark_read( mark_path, reason, sizeof(reason) );' in predict
+    block_d3d = predict.index('    d3d_block = d3d;')
+    assert block_d3d < predict.index('    if (api) d3d = api == 11 ?') < predict.index('d3d = d3d_block = LAUNCHER_D3D_DXVK_VKD3D;')
+    over_at = predict.index('    switch (low_memory_dxvk_over( d3d_block != LAUNCHER_D3D_DXVK, game_fix,\n')
+    assert 'dxvk_release_installed( DXVK_SOURCE_OFFICIAL, RUNTIME_DIR, machine,\n' \
+           '                                                          profile->dxvk_version )' in predict
+    assert 'low_marked && dxvk_release_installed( DXVK_SOURCE_OFFICIAL, RUNTIME_DIR, machine,\n' \
+           '                                                                        LOW_MEMORY_DXVK_VERSION )' in predict
+    profile_case = predict.index('    case LOW_MEMORY_OVER_PROFILE:\n        source = DXVK_SOURCE_OFFICIAL;\n'
+                                 '        snprintf( dxvk_version, sizeof(dxvk_version), "%s", profile->dxvk_version );\n', over_at)
+    mark_case = predict.index('    case LOW_MEMORY_OVER_MARK:\n        source = DXVK_SOURCE_OFFICIAL;\n'
+                              '        snprintf( dxvk_version, sizeof(dxvk_version), "%s", LOW_MEMORY_DXVK_VERSION );\n',
+                              over_at)
+    stand_in = predict.index('    dxvk_own_build_stand_in( &source, RUNTIME_DIR, machine, dxvk_version );\n', over_at)
+    assert profile_case < stand_in and mark_case < stand_in < \
+        predict.index('    dxvk_resolve_version( source, RUNTIME_DIR, machine, dxvk_version, &dxvk );\n', stand_in)
     # The mark's DXVK: the step with every switch, our DXVK only when on the
     # card, over the game's choice with a [LOWMEM] line, the lines added.
     low_fn = block(text, 'static int runtime_low_memory_dxvk(')
@@ -282,6 +314,15 @@ mutants = {
     'more samples than kept': ('    if (count > LOW_MEMORY_VULKAN_SAMPLES) count = LOW_MEMORY_VULKAN_SAMPLES;\n    for (i = 0;',
                                '    for (i = 0;'),
     'always as on': ('    return value && !strcasecmp( value, LOW_MEMORY_ALWAYS );', '    return value && strcmp( value, "0" );'),
+    'over with VKD3D': ('    if (vkd3d || !game_fix) return LOW_MEMORY_OVER_NONE;\n',
+                        '    (void)vkd3d;\n    if (!game_fix) return LOW_MEMORY_OVER_NONE;\n'),
+    'over with game-fix=0': ('    if (vkd3d || !game_fix) return LOW_MEMORY_OVER_NONE;\n',
+                             '    if (vkd3d) return LOW_MEMORY_OVER_NONE;\n'),
+    'the mark over the profile': ('    if (profile_on_card) return LOW_MEMORY_OVER_PROFILE;\n    if (!low_memory_machine_taken',
+                                  '    if (profile_on_card && !marked) return LOW_MEMORY_OVER_PROFILE;\n'
+                                  '    if (profile_on_card) return LOW_MEMORY_OVER_MARK;\n    if (!low_memory_machine_taken'),
+    'over a 32-bit game': ('    if (!low_memory_machine_taken( machine )) return LOW_MEMORY_OVER_NONE;\n',
+                           '    (void)machine;\n'),
 }
 for name, (old, new) in mutants.items():
     assert header.count(old) == 1, name
@@ -353,6 +394,13 @@ source_mutants = {
                                           '    snprintf( game_conf,'),
     'the launcher ignores no-low-memory.txt': ('launcher',
         'if (n > 0 && (size_t)n < sizeof(path) - length && file_exists( path )) low = 0;', '(void)n;'),
+    'the prebuild ignores the mark': ('runtime', '    switch (low_memory_dxvk_over( d3d_block != LAUNCHER_D3D_DXVK, game_fix,\n',
+                                      '    switch (low_memory_dxvk_over( d3d_block != LAUNCHER_D3D_DXVK, game_fix, 0 &&\n'),
+    'the prebuild takes the final Direct3D': ('runtime', '    d3d_block = d3d;', '    d3d_block = LAUNCHER_D3D_DXVK;'),
+    'the prebuild ignores no-low-memory.txt': ('runtime', '!access( off, F_OK )) low = 0;', '!access( off, F_OK )) {}'),
+    'the prebuild without the stand-in': ('runtime',
+        '    dxvk_own_build_stand_in( &source, RUNTIME_DIR, machine, dxvk_version );\n    dxvk_resolve_version( source,',
+        '    dxvk_resolve_version( source,'),
 }
 for name, (which, old, new) in source_mutants.items():
     texts = {'runtime': runtime, 'launcher': launcher}

@@ -77,6 +77,47 @@ int main( void )
     assert( !low_memory_machine_taken( 0 ) );
     puts( "a mark is taken unless switched off, a profile has it, or our DXVK is not on the card" );
 
+    /* The DXVK over the game's choice, as the start takes it (runtime.c:
+     * runtime_profile_dxvk, then runtime_low_memory_dxvk), which the
+     * prebuild foresees: FlipWitch, 64-bit, marked, 3.1.1-autorun over 3.2.1
+     * */
+    assert( low_memory_dxvk_over( 0, 1, 0, 1, 1, 0x8664, 1 ) == LOW_MEMORY_OVER_MARK );
+    assert( low_memory_dxvk_over( 0, 1, 1, 1, 1, 0x8664, 1 ) == LOW_MEMORY_OVER_PROFILE );   /* Replaced */
+    assert( low_memory_dxvk_over( 0, 1, 1, 0, 1, 0x14c, 0 ) == LOW_MEMORY_OVER_PROFILE );
+    assert( low_memory_dxvk_over( 1, 1, 1, 1, 1, 0x8664, 1 ) == LOW_MEMORY_OVER_NONE );      /* RE2 on VKD3D */
+    assert( low_memory_dxvk_over( 0, 0, 1, 1, 1, 0x8664, 1 ) == LOW_MEMORY_OVER_NONE );      /* game-fix=0 */
+    assert( low_memory_dxvk_over( 0, 1, 0, 1, 1, 0x14c, 1 ) == LOW_MEMORY_OVER_NONE );       /* DmC, 32-bit */
+    assert( low_memory_dxvk_over( 0, 1, 0, 1, 0, 0x8664, 1 ) == LOW_MEMORY_OVER_NONE );      /* low-memory=0 */
+    assert( low_memory_dxvk_over( 0, 1, 0, 1, 1, 0x8664, 0 ) == LOW_MEMORY_OVER_NONE );      /* not on the card */
+    assert( low_memory_dxvk_over( 0, 1, 0, 0, 1, 0x8664, 1 ) == LOW_MEMORY_OVER_NONE );
+    /* Every case against the start's two steps written out as runtime.c
+     * takes them. */
+    {
+        unsigned bits;
+
+        for (bits = 0; bits < 128; bits++)
+        {
+            int vkd3d = bits & 1, game_fix = !!(bits & 2), profile_on_card = !!(bits & 4), marked = !!(bits & 8);
+            int enabled = !!(bits & 16), installed = !!(bits & 32);
+            unsigned machine = bits & 64 ? 0x8664 : 0x14c;
+            int taken = 0, want = LOW_MEMORY_OVER_NONE;
+
+            /* runtime_profile_dxvk */
+            if (!vkd3d && game_fix && profile_on_card)
+            {
+                taken = 1;
+                want = LOW_MEMORY_OVER_PROFILE;
+            }
+            /* runtime_low_memory_dxvk */
+            if (!(marked && vkd3d) &&
+                !(marked && enabled && game_fix && !taken && !low_memory_machine_taken( machine )) &&
+                low_memory_step( marked, enabled, game_fix, taken, installed ) == LOW_MEMORY_GO)
+                want = LOW_MEMORY_OVER_MARK;
+            assert( low_memory_dxvk_over( vkd3d, game_fix, profile_on_card, marked, enabled, machine, installed ) == want );
+        }
+    }
+    puts( "the DXVK over the game's choice is the start's: a profile's, else the mark's for a 64-bit game" );
+
     /* The setting: on unless 0 or off. */
     assert( low_memory_setting( NULL ) );
     assert( low_memory_setting( "1" ) && low_memory_setting( "on" ) );

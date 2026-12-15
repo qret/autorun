@@ -7805,19 +7805,23 @@ unsigned int wine_nx_program_exit_code = ~0u;
 /* The release the game will start with, worked out before the start as
  * runtime_create_process_params will (and the recorder names its file after,
  * pipeline_tag.h): the program's settings, its own Direct3D choice, the D3D12
- * mark, and the DXVK and VKD3D those resolve to on the card. A profile's
- * DXVK and a stand-in are not foreseen here; the file of the last
- * start (runtime_prebuild_note_tag) covers them. Empty: Wine's Direct3D, or
- * no DXVK on the card -- nothing is recorded then. */
+ * mark, the DXVK a profile or the low-memory mark puts over the game's
+ * choice (low_memory_dxvk_over, with what the DXVK block reads then: the
+ * Direct3D of before the game's own choice, game-fix, low-memory and
+ * no-low-memory.txt), a build of ours that is gone and what stands in for it
+ * (dxvk_own_build_stand_in), and the DXVK and VKD3D those resolve to on the
+ * card. Empty: Wine's Direct3D, or no DXVK on the card -- nothing is
+ * recorded then. */
 static void runtime_prebuild_predict_tag( const char *target, char *tag, size_t size )
 {
+    const struct game_profile *profile = game_profile_find( target );
     struct launcher_settings settings;
     struct launcher_kv kv;
     struct dxvk_version dxvk = {0}, vkd3d = {0};
     char settings_path[520], mark_path[1024], reason[8], value[8];
     enum dxvk_source source = DXVK_SOURCE_OFFICIAL;
     char dxvk_version[sizeof(runtime_dxvk_version)] = "", vkd3d_version[sizeof(runtime_vkd3d_version)] = "";
-    int d3d = LAUNCHER_D3D_DXVK, api, mark_on = 1;
+    int d3d = LAUNCHER_D3D_DXVK, d3d_block, api, mark_on = 1, game_fix = 1, low = 1, low_marked = 0;
     const char *slash = strrchr( target, '/' );
     USHORT machine;
 
@@ -7835,10 +7839,24 @@ static void runtime_prebuild_predict_tag( const char *target, char *tag, size_t 
         memcpy( vkd3d_version, settings.vkd3d_version, sizeof(vkd3d_version) );
         if (launcher_kv_get( &kv, D3D12_MARK_SETTING, value, sizeof(value) ) && !d3d12_mark_setting( value ))
             mark_on = 0;
+        /* runtime_low_memory_prepare and the settings' reader */
+        if (launcher_kv_get( &kv, "game-fix", value, sizeof(value) ))
+            game_fix = strcmp( value, "0" ) && strcasecmp( value, "off" );
+        if (launcher_kv_get( &kv, LOW_MEMORY_SETTING, value, sizeof(value) ) && !low_memory_setting( value )) low = 0;
+        low_marked = low_memory_mark_path( settings_path, mark_path, sizeof(mark_path) ) &&
+                     low_memory_mark_read( mark_path, reason, sizeof(reason) );
     }
     else settings_path[0] = 0;
+    if (slash)
+    {
+        char off[1024];
+        int length = snprintf( off, sizeof(off), "%.*s" LOW_MEMORY_OFF_FILE, (int)(slash + 1 - target), target );
+
+        if (length > 0 && (size_t)length < sizeof(off) && !access( off, F_OK )) low = 0;
+    }
     api = game_settings_d3d_api( WINE_ROOT, target, machine );
     if (api < 0) return;
+    d3d_block = d3d;   /* the DXVK block's runtime_d3d: the settings', then the D3D12 mark's */
     if (api) d3d = api == 11 ? LAUNCHER_D3D_DXVK : LAUNCHER_D3D_DXVK_VKD3D;
     else if (settings_path[0])
     {
@@ -7852,7 +7870,7 @@ static void runtime_prebuild_predict_tag( const char *target, char *tag, size_t 
         if (d3d12_mark_step( mark_path[0] && d3d12_mark_read( mark_path, reason, sizeof(reason) ), mark_on,
                              d3d == LAUNCHER_D3D_DXVK ) == D3D12_MARK_GO)
         {
-            d3d = LAUNCHER_D3D_DXVK_VKD3D;
+            d3d = d3d_block = LAUNCHER_D3D_DXVK_VKD3D;
             if (source == DXVK_SOURCE_SAREK ||
                 (dxvk_version[0] && !launcher_dxvk_vkd3d_compatible( source, dxvk_version )))
             {
@@ -7862,6 +7880,25 @@ static void runtime_prebuild_predict_tag( const char *target, char *tag, size_t 
         }
     }
     if (d3d == LAUNCHER_D3D_WINE) return;
+    /* runtime_profile_dxvk, runtime_low_memory_dxvk, runtime_dxvk_stand_in */
+    switch (low_memory_dxvk_over( d3d_block != LAUNCHER_D3D_DXVK, game_fix,
+                                  profile && profile->dxvk_version &&
+                                  dxvk_release_installed( DXVK_SOURCE_OFFICIAL, RUNTIME_DIR, machine,
+                                                          profile->dxvk_version ),
+                                  low_marked, low, machine,
+                                  low_marked && dxvk_release_installed( DXVK_SOURCE_OFFICIAL, RUNTIME_DIR, machine,
+                                                                        LOW_MEMORY_DXVK_VERSION ) ))
+    {
+    case LOW_MEMORY_OVER_PROFILE:
+        source = DXVK_SOURCE_OFFICIAL;
+        snprintf( dxvk_version, sizeof(dxvk_version), "%s", profile->dxvk_version );
+        break;
+    case LOW_MEMORY_OVER_MARK:
+        source = DXVK_SOURCE_OFFICIAL;
+        snprintf( dxvk_version, sizeof(dxvk_version), "%s", LOW_MEMORY_DXVK_VERSION );
+        break;
+    }
+    dxvk_own_build_stand_in( &source, RUNTIME_DIR, machine, dxvk_version );
     dxvk_resolve_version( source, RUNTIME_DIR, machine, dxvk_version, &dxvk );
     if (!dxvk.installed) return;
     if (d3d == LAUNCHER_D3D_DXVK_VKD3D) vkd3d_resolve_version( RUNTIME_DIR, machine, vkd3d_version, &vkd3d );
