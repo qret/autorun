@@ -1,7 +1,15 @@
 /* QueryPerformanceCounter without a system call (fast-qpc): the unix
  * side's usd_init_qpc (dlls/ntdll/unix/virtual.c) and kernelbase's reader
  * (dlls/kernelbase/sync.c) cut out by tests/check_fast_qpc.py, on the host,
- * with the system counter, FEX's RDTSC and CPUID played here. */
+ * with the system counter, FEX's RDTSC and CPUID played here.
+ *
+ * QPC_ARM: the same built for aarch64 (run under qemu-aarch64) and for
+ * ARM64EC (built only), where kernelbase reads CNTPCT_EL0 itself; the counter
+ * is played by fake_cntpct, as qemu's user mode traps CNTPCT_EL0 the way
+ * Linux does. QPC_EXPECT_MACHINE is what the [QPC] line must name. */
+#ifndef QPC_EXPECT_MACHINE
+#define QPC_EXPECT_MACHINE "x86_64, FEX's RDTSC"
+#endif
 #include <assert.h>
 #include <stdio.h>
 #include <string.h>
@@ -12,7 +20,11 @@ typedef unsigned char UCHAR;
 typedef unsigned int ULONG;
 typedef unsigned long long ULONGLONG;
 typedef long long LONGLONG;
+#ifdef _WIN64
+typedef unsigned long long ULONG_PTR;  /* LLP64: ARM64EC */
+#else
 typedef unsigned long ULONG_PTR;
+#endif
 typedef union { LONGLONG QuadPart; } LARGE_INTEGER;
 #define TRUE 1
 #define FALSE 0
@@ -78,6 +90,16 @@ static void fake_cpuid( unsigned int leaf, unsigned int regs[4] )
     else if (leaf == 0x15) memcpy( regs, leaf15, sizeof(leaf15) );
 }
 
+/* CNTPCT_EL0 as an ARM64 kernelbase reads it; tsc_offset plays a counter
+ * that is not the unix side's. */
+static unsigned long long fake_cntpct(void)
+{
+    unsigned long long value = cntpct + tsc_offset;
+
+    cntpct += cntpct_step;
+    return value;
+}
+
 /* ntdll's, through the system call: the unix side's counter. */
 static BOOL WINAPI RtlQueryPerformanceCounter( LARGE_INTEGER *counter )
 {
@@ -103,6 +125,14 @@ static int WINAPI __wine_dbg_write( const char *str, unsigned int len )
 }
 
 KERNELBASE
+
+#ifdef QPC_ARM
+/* Kept whatever main comes to: the binaries are looked at for the reader as
+ * built (its reads of CNTPCT_EL0, its line), and a mutant that main proves
+ * fails early must not take them away. */
+void qpc_built_init(void);
+void qpc_built_init(void) { init_qpc(); }
+#endif
 
 /* ---- the cases ---- */
 static unsigned char page[4096] __attribute__((aligned(4096)));
@@ -138,13 +168,17 @@ static int attach( const void *where )
     user_shared_data = where;
     qpc_in_process = FALSE;
     qpc_multiplier = 0;
+#ifndef QPC_ARM
     qpc_shift = 0;
+#endif
     rtl_calls = 0;
     qpc_lines = 0;
     qpc_line[0] = 0;
     init_qpc();
     /* one line, which says what was decided */
-    assert( qpc_lines == 1 && !strncmp( qpc_line, "[QPC] kernelbase (x86_64, FEX's RDTSC): QueryPerformanceCounter ", 64 ) );
+    assert( qpc_lines == 1 );
+    assert( !strncmp( qpc_line, "[QPC] kernelbase (" QPC_EXPECT_MACHINE "): QueryPerformanceCounter ",
+                      strlen( "[QPC] kernelbase (" QPC_EXPECT_MACHINE "): QueryPerformanceCounter " ) ) );
     assert( !!strstr( qpc_line, qpc_in_process ? " is read in the process, no system call (counter "
                                                : " keeps the system call: " ) );
     return qpc_in_process;
@@ -254,6 +288,7 @@ int main(void)
     assert( !usd->QpcBypassEnabled && !qpc->magic );
     puts( "unix side: on with the 32-bit bit per translator, off by fast-qpc, off for a counter armTicksToNs does not know" );
 
+#ifndef QPC_ARM
     /* kernelbase on that page. */
     reset_machine();
     unix_init( 1, 1, 19200000 );
@@ -301,6 +336,34 @@ int main(void)
     assert( strstr( qpc_line, "system call: a copy of the page" ) );
     reads_match( 0 );
     puts( "kernelbase keeps the system call: a copy of the page (0x7ffe0000 served from elsewhere)" );
+#else
+    /* kernelbase on that page, reading CNTPCT_EL0 itself: no CPUID, no shift. */
+    reset_machine();
+    unix_init( 1, 1, 19200000 );
+    assert( attach( page ) && rtl_calls == 1 );
+    assert( strstr( qpc_line, "(counter 19200000 Hz, TSC shift 0)\n" ) );
+    reads_match( 1 );
+    reset_machine();
+    unix_init( 1, 0, 19200000 );
+    assert( attach( page ) );  /* Windows' flag stops 32-bit readers only */
+    reads_match( 1 );
+    reset_machine();
+    puts( "kernelbase reads CNTPCT_EL0 itself: the same values as the system call, in order, Box64's flag aside" );
+
+    unix_init( 0, 1, 19200000 );
+    refused( "fast-qpc off", "system call: the unix side does not allow it" );
+    unix_init( 1, 1, 24000000 );
+    refused( "a counter the unix side refused", "system call: the unix side does not allow it" );
+    unix_init( 1, 1, 19200000 );
+    tsc_offset = 1000000000000ull;
+    refused( "the counter counts from elsewhere (the system call is not between two reads)",
+             "system call: the system call's " );
+    memcpy( other, page, sizeof(page) );
+    assert( !attach( other ) );
+    assert( strstr( qpc_line, "system call: a copy of the page" ) );
+    reads_match( 0 );
+    puts( "kernelbase keeps the system call: a copy of the page (0x7ffe0000 served from elsewhere)" );
+#endif
     ((struct horizon_qpc *)(page + HORIZON_QPC_OFFSET))->magic = 0;
     refused( "no magic", "system call: no Autorun fields in the page (magic)\n" );
     unix_init( 1, 1, 19200000 );
