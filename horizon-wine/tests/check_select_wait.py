@@ -165,6 +165,6 @@ int main(void) {
 '''
 with tempfile.TemporaryDirectory(prefix='wine-nx-wait-test-') as tmp:
     c = Path(tmp) / 'test.c'; exe = Path(tmp) / 'test'
-    c.write_text(fixture + extract('static unsigned int horizon_server_select_wait(', 'static unsigned int horizon_server_select_status(') + extract('static int horizon_server_handle_select(', 'int horizon_server_sync_call(') + tests)
+    c.write_text(fixture + extract('static unsigned int horizon_server_select_wait(', 'static unsigned int horizon_server_select_status(') + extract('static int horizon_server_handle_select(', '/* The handles of a request the fast path did not know') + tests)
     subprocess.run(['clang', '-Wall', '-Wextra', '-Werror', '-fsanitize=address,undefined', str(c), '-o', str(exe)], check=True)
     subprocess.run([str(exe)], check=True)

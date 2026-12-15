@@ -118,6 +118,19 @@ struct nx_sync_wake_stats
     unsigned long long queued, shared, broadcasts, broadcast_woken, targeted, targeted_woken;
 };
 
+/* Fast waits (horizon_sync_fast.h, [SYNC] fast): sets, resets, pulses,
+ * releases and queries answered without the server's object lock (ops); waits
+ * there (waits), of which ended at once, slept, were woken with what they
+ * waited for, timed out; fast waiters kicked back to the server's lock; the
+ * requests it had to take (to_server: a waiter or a select of its own on the
+ * object, a thread stopped, a socket operation ready, the quit) and those with
+ * a handle not known yet (missed); and the times the fast lock was waited
+ * for. Counted from many threads: atomic additions. */
+struct nx_sync_fast_stats
+{
+    unsigned long long ops, waits, at_once, slept, woken, timed_out, kicked, to_server, missed, lock_waited;
+};
+
 /* A place in horizon.c that took or let go the server's object lock: the
  * function and line of the call (func NULL: not known). */
 struct nx_sync_lock_site

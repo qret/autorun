@@ -1339,6 +1339,11 @@ static int runtime_audio_signal_thread = 1;
  * (dlls/ntdll/unix/horizon.c, horizon_sock_poller_thread;
  * WINE_NX_SOCK_POLL_UNLOCKED). On by default. */
 static int runtime_sock_poll_unlocked = 1;
+/* fast-waits=0 in the game's settings: with Horizon sync every event,
+ * semaphore and mutex request takes the server's object lock again, as before
+ * (dlls/ntdll/unix/horizon_sync_fast.h, horizon_sync_fast_enabled). On by
+ * default. */
+static int runtime_fast_waits = 1;
 /* allow-1080p=1 in the game's settings, or allow-1080p.txt in its folder:
  * display modes wider than 1280 or larger than 1280x720 are listed to the game
  * (win32u sysparams.c, horizon-wine/source/display_modes.h). Off by default:
@@ -2370,6 +2375,8 @@ static void runtime_report_interpreter(void)
         extern int wine_nx_gl_pinned_memory __attribute__((weak));
         extern unsigned int wine_nx_syscall_counts[] __attribute__((weak));
         extern unsigned long long wine_nx_syscall_ticks[] __attribute__((weak));
+        extern unsigned long long wine_nx_syscall_work_calls __attribute__((weak));
+        extern unsigned long long wine_nx_syscall_work_ticks __attribute__((weak));
         extern int wine_nx_fex_stats_total( uint64_t *total, unsigned int *refused ) __attribute__((weak));
         static unsigned int calls, last_reads = ~0u, last_frames = ~0u;
         static unsigned int last_usb_reads = ~0u, last_usb_hits = ~0u;
@@ -2386,7 +2393,7 @@ static void runtime_report_interpreter(void)
         unsigned long long read_ms = &wine_nx_file_read_100ns
                                      ? __atomic_load_n( &wine_nx_file_read_100ns, __ATOMIC_RELAXED ) / 10000 : 0;
         unsigned int syscalls = &wine_nx_syscalls ? __atomic_load_n( &wine_nx_syscalls, __ATOMIC_RELAXED ) : 0;
-        char native[384] = "", gl[512] = "", vk[256] = "", clk[48] = "", audio[32] = "", systop[128] = "", usb[128] = "";
+        char native[384] = "", gl[512] = "", vk[256] = "", clk[48] = "", audio[32] = "", systop[160] = "", usb[128] = "";
         char sd[288] = "", pace[80] = "";
 
         if (!start) start = now;
@@ -2448,6 +2455,32 @@ static void runtime_report_interpreter(void)
                     len += snprintf( systop + len, sizeof(systop) - len, "@%llu.%lluus", tenths / 10, tenths % 10 );
             }
             if (!best_n[0]) systop[0] = 0;
+        }
+        /* Before it, what a call that does not wait costs by itself, in
+         * tenths of a microsecond (signal_arm64.c, wine_nx_syscall_work_calls):
+         * the waits last as long as what they wait for. */
+        if (&wine_nx_syscall_work_calls && &wine_nx_syscall_work_ticks)
+        {
+            static unsigned long long last_work_calls, last_work_ticks;
+            unsigned long long work_calls = __atomic_load_n( &wine_nx_syscall_work_calls, __ATOMIC_RELAXED );
+            unsigned long long work_ticks = __atomic_load_n( &wine_nx_syscall_work_ticks, __ATOMIC_RELAXED );
+            unsigned long long n = work_calls - last_work_calls, ticks = work_ticks - last_work_ticks;
+
+            last_work_calls = work_calls;
+            last_work_ticks = work_ticks;
+            if (n)
+            {
+                unsigned long long tenths = ticks * 100 / 192 / n;
+                char head[40];
+                size_t used = strlen( systop ), size;
+
+                size = snprintf( head, sizeof(head), " sys_us=%llu.%llu", tenths / 10, tenths % 10 );
+                if (size < sizeof(head) && used + size < sizeof(systop))
+                {
+                    memmove( systop + size, systop, used + 1 );
+                    memcpy( systop, head, size );
+                }
+            }
         }
 #ifdef WINE_NX_BOX64_DYNAREC
         {
@@ -8828,6 +8861,7 @@ int main( int argc, char **argv )
         runtime_async_key_poll = 1;
         runtime_audio_signal_thread = 1;
         runtime_sock_poll_unlocked = 1;
+        runtime_fast_waits = 1;
         runtime_allow_1080p = 0;
         runtime_allow_1080p_from = "default";
         runtime_first_run_low = 1;
@@ -8952,6 +8986,8 @@ int main( int argc, char **argv )
                     runtime_audio_signal_thread = strcmp( value, "0" ) && strcasecmp( value, "off" );
                 if (launcher_kv_get( &kv, "sock-poll-unlocked", value, sizeof(value) ))
                     runtime_sock_poll_unlocked = strcmp( value, "0" ) && strcasecmp( value, "off" );
+                if (launcher_kv_get( &kv, "fast-waits", value, sizeof(value) ))
+                    runtime_fast_waits = strcmp( value, "0" ) && strcasecmp( value, "off" );
             }
             {
                 char allow[8];
@@ -9438,6 +9474,15 @@ int main( int argc, char **argv )
                                        "targeted-wakes=0 or no-targeted-wakes.txt turns it off"
                                      : "off: every change wakes every waiting server thread "
                                        "(targeted-wakes=0 or no-targeted-wakes.txt)" );
+    /* Set here, for the game, and with Horizon sync alone: Standard's waits
+     * go through connection threads, which the fast path does not serve. */
+    horizon_sync_fast_enabled = horizon_fast_sync_enabled && runtime_fast_waits;
+    log_line( "[SYNC] fast waits (fast-waits): %s",
+              !horizon_fast_sync_enabled ? "off with Standard sync" :
+              runtime_fast_waits ? "on: events, semaphores and mutexes are set, released and waited for without the "
+                                   "server's lock when nothing else waits for them there; fast-waits=0 turns it off"
+                                 : "off: every event, semaphore and mutex request takes the server's lock "
+                                   "(fast-waits=0)" );
     /* Only now, for the game: the launcher's views went where libnx put
      * them, and the map of reservations starts from what is there. */
     {

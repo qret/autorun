@@ -173,6 +173,9 @@ static unsigned long long horizon_async_now( void ) { return fake_now; }
 static void horizon_sock_poller_start( void ) {}
 static void horizon_sync_notify_object_locked(struct horizon_server_object *o, int satisfy) { (void)o; (void)satisfy; woken++; }
 static void horizon_server_free_object( struct horizon_server_object *object ) { (void)object; freed++; }
+/* Fast waits' lock (check_sync_fast.py): nothing to guard here. */
+static void horizon_fast_lock_take( void ) {}
+static void horizon_fast_lock_drop( void ) {}
 static void horizon_client_forget_fd( unsigned int handle ) { forgotten[nforgotten++] = handle; }
 
 static struct horizon_server_handle_entry *horizon_server_find_handle_locked( unsigned int handle )

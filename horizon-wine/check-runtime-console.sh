@@ -157,6 +157,8 @@ job '"${CC:-clang}" $flags -pthread "$root/horizon-wine/tests/sync_lock.c" -o "$
 alone 'TMPDIR="$build" python3 "$root/horizon-wine/tests/check_sync_lock.py"'
 # Targeted wakes with Standard sync and [SYNC] wakes (horizon.c, thread_profile.c).
 job 'TMPDIR="$build" python3 "$root/horizon-wine/tests/check_sync_wakes.py"'
+# Fast waits: events, semaphores and mutexes without the server's lock (horizon_sync_fast.h), races.
+alone 'TMPDIR="$build" python3 "$root/horizon-wine/tests/check_sync_fast.py"'
 job '"${CC:-clang}" $flags "$root/horizon-wine/tests/box64_options.c" -o "$build/box64_options" && "$build/box64_options"'
 job '"${CC:-clang}" $flags "$root/horizon-wine/tests/fex_options.c" -o "$build/fex_options" && "$build/fex_options"'
 job '"${CC:-clang}" $flags "$root/horizon-wine/tests/horizon_pool.c" -o "$build/horizon_pool" && "$build/horizon_pool"'

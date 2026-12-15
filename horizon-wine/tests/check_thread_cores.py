@@ -32,6 +32,7 @@ hw = root / 'horizon-wine'
 header = (hw / 'source/thread_profile.h').read_text()
 profile = (hw / 'source/thread_profile.c').read_text()
 runtime = (hw / 'source/runtime.c').read_text(encoding='utf-8')
+signal = (root / 'dlls/ntdll/unix/signal_arm64.c').read_text()
 work = Path(tempfile.mkdtemp(prefix='thread-cores-'))
 cc = os.environ.get('CC') or shutil.which('clang') or 'cc'
 flags = ['-std=gnu11', '-Wall', '-Wextra', '-Werror', '-fsanitize=address,undefined', '-fno-omit-frame-pointer']
@@ -122,6 +123,7 @@ static unsigned int looks_asked, probes, nlines;
 static char lines[16][NX_PROF_LINE + 24];
 static int slot(Handle h) { assert(h >= 100 && h < 100 + NX_PROF_MAX_THREADS); return (int)(h - 100); }
 static u64 armGetSystemTick(void) { return now_tick; }
+static u64 armTicksToNs(u64 ticks) { return ticks * 625 / 12; }
 static u32 svcGetCurrentProcessorNumber(void) { looks_asked++; return current_core; }
 static Result svcGetThreadCoreMask(s32 *core, u64 *mask, Handle h)
 {
@@ -214,11 +216,15 @@ int main(int argc, char **argv)
     looks(&registry[3], 3, 5);
     assert(looks_asked == 115);
     assert(registry[0].core_seen[0] == 70 && registry[0].core_seen[2] == 30 && registry[3].core_seen[3] == 5);
+    /* System calls, sampled by 64 (signal_arm64.c): 12544 a second for
+     * RenderingThread, 64 for 9w -- under 100, not said. */
+    registry[1].syscalls += 125440;
+    registry[3].syscalls += 640;
     interval(start, loads);
     wine_nx_thread_report();
     assert(nlines == 2);
     assert(!strcmp(lines[0], "[THREADS] 4 threads use 1.25 cores: 4w:<exe+1000>@-1[0+2] 80.0% "
-                             "68w:RenderingThread@2 30.0% 4s@-1 10.0% 9w:<fmodex.dll+2a0>@0[3] 5.0%"));
+                             "68w:RenderingThread@2 30.0% sc=12.5k 4s@-1 10.0% 9w:<fmodex.dll+2a0>@0[3] 5.0%"));
     if (by_core) assert(!strcmp(lines[1], "[CORES] thread ticks by core: 153600000 of 153600000 on 4 cores read"));
     else assert(!strcmp(lines[1], "[CORES] thread ticks by core: 0 of 153600000 on 4 cores read (not kept by this "
                                   "kernel); [THREADS] [n] is where a thread was seen at its system calls"));
@@ -267,6 +273,10 @@ for name, (old, new) in {
     'clock of the last look not kept': ('    thread->core_looked = now;\n', ''),
     'core 3 not counted': ('    if (core < NX_PROF_CORES)\n', '    if (core < 3)\n'),
     'looks never reset': ('            thread->core_reported[c] = looks;\n', ''),
+    'calls never reset': ('            thread->syscalls_reported = calls;\n', ''),
+    'calls said from 1 a second': ('        if (rate >= 100) snprintf(', '        if (rate >= 1) snprintf('),
+    'calls not a second': ('rows[i].syscalls * 1000000000ull / armTicksToNs( interval )',
+                           'rows[i].syscalls * 100000000ull / armTicksToNs( interval )'),
     'server threads shown': ("int shown = rows[i].kind == 'w' && nx_prof_seen_cores(",
                              'int shown = nx_prof_seen_cores('),
     'kernel asked every report': ('        core_ticks_said = 1;\n', ''),
@@ -282,7 +292,7 @@ for name, (old, new) in {
 
 
 # 3. The wiring.
-def wiring(profile, runtime):
+def wiring(profile, runtime, signal):
     enter = function(profile, 'wine_nx_kernel_enter')
     assert ('        return NULL;\n    }\n    core_note( thread );\n'
             '    __atomic_store_n( &thread->frame, frame, __ATOMIC_SEQ_CST );') in enter
@@ -294,9 +304,42 @@ def wiring(profile, runtime):
         assert count in frames, count
     assert 'extern unsigned int wine_nx_frames_now( void ) __attribute__((weak));' in profile
     assert '    if (&wine_nx_frames_now) frames = wine_nx_frames_now();\n' in function(profile, 'spread_measure')
+    # [THREADS] sc=: each Wine thread's count, kept through a pointer
+    # of its own from its registration to its end, added to in the sampled
+    # system calls.
+    assert '__thread unsigned int *wine_nx_thread_syscalls;' in profile
+    assert '        wine_nx_thread_syscalls = &registry[slot].syscalls;\n' in function(profile, 'wine_nx_thread_register')
+    assert '    wine_nx_thread_syscalls = NULL;\n' in function(profile, 'wine_nx_thread_unregister')
+    dispatch = function(signal, 'wine_nx_do_syscall')
+    sampled = dispatch[dispatch.index('!(++wine_nx_syscall_sample & 63)'):dispatch.index('mrs %0, cntpct_el0')]
+    assert 'if (wine_nx_thread_syscalls) __atomic_add_fetch( wine_nx_thread_syscalls, 64, __ATOMIC_RELAXED );' in sampled
+    # [PROGRESS] sys_us=: the sampled calls that do not wait, in the sampled
+    # branch's end; the waits ntdll's by handler, win32u's by number.
+    ended = dispatch[dispatch.index('    if (sample_start)\n'):]
+    assert ended.index('if (!syscall_waits( table_idx, func_idx, handler ))') < \
+        ended.index('__atomic_add_fetch( &wine_nx_syscall_work_calls, 64, __ATOMIC_RELAXED );') < \
+        ended.index('__atomic_add_fetch( &wine_nx_syscall_work_ticks, (end - sample_start) * 64, __ATOMIC_RELAXED );')
+    waits = function(signal, 'syscall_waits')
+    for name in ('NtWaitForSingleObject', 'NtWaitForMultipleObjects', 'NtSignalAndWaitForSingleObject',
+                 'NtDelayExecution', 'NtRemoveIoCompletion', 'NtRemoveIoCompletionEx', 'NtWaitForAlertByThreadId',
+                 'NtWaitForKeyedEvent', 'NtReleaseKeyedEvent'):
+        assert f'(const void *){name} ' in waits or f'(const void *){name};' in waits, name
+    assert 'if (table_idx == 1) return func_idx == 0x41b || func_idx == 0x4bb || func_idx == 0x5f8 || func_idx == 0x5fb;' in waits
+    win32u = (root / 'dlls/win32u/win32syscalls.h').read_text()
+    for number, name in ((0x41b, 'NtUserGetMessage'), (0x4bb, 'NtUserMsgWaitForMultipleObjectsEx'),
+                         (0x5f8, 'NtUserWaitForInputIdle'), (0x5fb, 'NtUserWaitMessage')):
+        assert f'SYSCALL_ENTRY( {0x1000 | number:#x}, {name},' in win32u, name
+    progress = runtime[runtime.index('        if (&wine_nx_syscall_work_calls && &wine_nx_syscall_work_ticks)'):]
+    progress = progress[:progress.index('#ifdef WINE_NX_BOX64_DYNAREC')]
+    assert 'unsigned long long tenths = ticks * 100 / 192 / n;' in progress
+    assert '" sys_us=%llu.%llu", tenths / 10, tenths % 10' in progress
+    assert 'memmove( systop + size, systop, used + 1 );' in progress and 'last_work_calls = work_calls;' in progress
+    # Put before sys_top, and kept when there is no top to say.
+    assert runtime.index('if (!best_n[0]) systop[0] = 0;') < runtime.index('if (&wine_nx_syscall_work_calls &&')
+    assert 'systop[0] = 0' not in progress
 
 
-wiring(profile, runtime)
+wiring(profile, runtime, signal)
 for name, (which, old, new) in {
     'no look at a system call': ('profile', '    core_note( thread );\n', ''),
     'frames under the presenter\'s lock': ('runtime', '           wine_nx_compositor_frames_fast() +\n'
@@ -306,8 +349,20 @@ for name, (which, old, new) in {
     'Vulkan frames left out': ('runtime', '           (&wine_nx_vk_presents ? __atomic_load_n( &wine_nx_vk_presents, '
                                           '__ATOMIC_RELAXED ) : 0);\n}', '           0);\n}'),
     'fps never read': ('profile', '    if (&wine_nx_frames_now) frames = wine_nx_frames_now();\n', ''),
+    'calls of a thread not counted': ('signal', '        if (wine_nx_thread_syscalls) __atomic_add_fetch( '
+                                      'wine_nx_thread_syscalls, 64, __ATOMIC_RELAXED );\n', ''),
+    'count of a thread not kept': ('profile', '        wine_nx_thread_syscalls = &registry[slot].syscalls;\n', ''),
+    'count kept past the thread': ('profile', '    wine_nx_thread_syscalls = NULL;\n', ''),
+    'waits counted as work': ('signal', '        if (!syscall_waits( table_idx, func_idx, handler ))\n', '        if (1)\n'),
+    'a wait left out of the list': ('signal', 'handler == (const void *)NtDelayExecution ||', 'handler == NULL ||'),
+    'win32u waits by the wrong numbers': ('signal', 'func_idx == 0x41b ||', 'func_idx == 0x41c ||'),
+    'sys_us not in tenths': ('runtime', 'unsigned long long tenths = ticks * 100 / 192 / n;',
+                             'unsigned long long tenths = ticks / 192 / n;'),
+    'sys_us not kept from the last line': ('runtime', '            last_work_calls = work_calls;\n', ''),
+    'sys_us lost without a top': ('runtime', '            last_work_ticks = work_ticks;\n',
+                                  '            last_work_ticks = work_ticks;\n            systop[0] = 0;\n'),
 }.items():
-    texts = {'profile': profile, 'runtime': runtime}
+    texts = {'profile': profile, 'runtime': runtime, 'signal': signal}
     texts[which] = mutate(texts[which], name, old, new)
     try:
         wiring(**texts)

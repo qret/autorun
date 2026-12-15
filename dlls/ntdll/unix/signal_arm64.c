@@ -758,6 +758,29 @@ unsigned int wine_nx_syscall_counts[0x2000];
  * cost could only be guessed. */
 unsigned long long wine_nx_syscall_ticks[0x2000];
 static __thread unsigned int wine_nx_syscall_sample;
+/* The sampled calls that do not wait, and their ticks: [PROGRESS] sys_us=,
+ * what a system call costs by itself -- the price of the way in
+ * and out of the kernel side that fewer calls would cut. A wait lasts as long as
+ * what it waits for, so the waits are left out by what they are: ntdll's,
+ * and win32u's for messages (syscall_waits). */
+unsigned long long wine_nx_syscall_work_calls, wine_nx_syscall_work_ticks;
+/* The calling thread's count of system calls in thread_profile.c, sampled
+ * as above: [THREADS] sc=, who makes them. NULL for a thread not there. */
+extern __thread unsigned int *wine_nx_thread_syscalls;
+
+/* Whether a call waits: ntdll's waits by their handlers, win32u's (table 1)
+ * by their numbers (win32syscalls.h): NtUserGetMessage,
+ * NtUserMsgWaitForMultipleObjectsEx, NtUserWaitForInputIdle and
+ * NtUserWaitMessage. */
+static BOOL syscall_waits( unsigned int table_idx, unsigned int func_idx, const void *handler )
+{
+    if (table_idx == 1) return func_idx == 0x41b || func_idx == 0x4bb || func_idx == 0x5f8 || func_idx == 0x5fb;
+    return handler == (const void *)NtWaitForSingleObject || handler == (const void *)NtWaitForMultipleObjects ||
+           handler == (const void *)NtSignalAndWaitForSingleObject || handler == (const void *)NtDelayExecution ||
+           handler == (const void *)NtRemoveIoCompletion || handler == (const void *)NtRemoveIoCompletionEx ||
+           handler == (const void *)NtWaitForAlertByThreadId || handler == (const void *)NtWaitForKeyedEvent ||
+           handler == (const void *)NtReleaseKeyedEvent;
+}
 void *wine_nx_arm64ec_dispatch_ret;
 
 extern __thread volatile int *wine_nx_stop_word;
@@ -827,6 +850,7 @@ ULONG_PTR wine_nx_do_syscall( ULONG_PTR *stack_args,
     {
         __atomic_add_fetch( &wine_nx_syscalls, 64, __ATOMIC_RELAXED );
         __atomic_add_fetch( &wine_nx_syscall_counts[syscall_id & 0x1fff], 64, __ATOMIC_RELAXED );
+        if (wine_nx_thread_syscalls) __atomic_add_fetch( wine_nx_thread_syscalls, 64, __ATOMIC_RELAXED );
         __asm__ __volatile__( "mrs %0, cntpct_el0" : "=r" (sample_start) );
     }
 
@@ -886,6 +910,11 @@ ULONG_PTR wine_nx_do_syscall( ULONG_PTR *stack_args,
         __asm__ __volatile__( "mrs %0, cntpct_el0" : "=r" (end) );
         __atomic_add_fetch( &wine_nx_syscall_ticks[syscall_id & 0x1fff], (end - sample_start) * 64,
                             __ATOMIC_RELAXED );
+        if (!syscall_waits( table_idx, func_idx, handler ))
+        {
+            __atomic_add_fetch( &wine_nx_syscall_work_calls, 64, __ATOMIC_RELAXED );
+            __atomic_add_fetch( &wine_nx_syscall_work_ticks, (end - sample_start) * 64, __ATOMIC_RELAXED );
+        }
     }
 
     if (trace_syscall)
