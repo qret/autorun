@@ -181,6 +181,15 @@ job 'TMPDIR="$build" python3 "$root/horizon-wine/tests/check_exception_fpu_windo
 job 'TMPDIR="$build" python3 "$root/horizon-wine/tests/check_fault_registers.py"'
 # A context handed out with an exception and continued as it was keeps its vector registers ([XMMGUARD], horizon.c)
 job 'TMPDIR="$build" python3 "$root/horizon-wine/tests/check_xmm_guard.py"'
+# The shared CPU context and the user shared data clock with fast-qpc's usd_init_qpc; native stack writes
+# of the dispatcher with [XMMGUARD]: built for aarch64, under qemu-aarch64 on an x86_64 host.
+job 'TMPDIR="$build" python3 "$root/horizon-wine/tests/check_shared_cpu_context.py"'
+job 'TMPDIR="$build" python3 "$root/horizon-wine/tests/check_native_stack_write.py"'
+# Raised exceptions to the log, with the registers of an access violation, with mutants.
+job 'TMPDIR="$build" python3 "$root/horizon-wine/tests/check_raise_diagnostics.py"'
+# A thread's descriptors freed with its server object; delete-on-close with fast waits and dir streams.
+job 'TMPDIR="$build" python3 "$root/horizon-wine/tests/check_horizon_thread_fds.py"'
+job 'TMPDIR="$build" python3 "$root/horizon-wine/tests/check_delete_on_close.py"'
 # Mewgenics' growth factor counted in integers in its image, every proven place or none (horizon_game_fix.h)
 job 'TMPDIR="$build" python3 "$root/horizon-wine/tests/check_game_fix.py"'
 job 'python3 "$root/horizon-wine/tests/check_dll_open_paths.py"'
@@ -233,6 +242,10 @@ job 'python3 "$root/horizon-wine/tests/check_afd_poll_timeout.py"'
 # QueryPerformanceCounter read by kernelbase without the system call (fast-qpc): values as the
 # unix side's, FEX's TSC scale, Box64 and the switch, both multiplies, with mutants.
 job 'TMPDIR="$build" python3 "$root/horizon-wine/tests/check_fast_qpc.py"'
+# fork-dlls: the list, opens, FEX's choice and the 64-bit kernelbase.dll of fast-qpc, with mutants.
+job 'TMPDIR="$build" python3 "$root/horizon-wine/tests/check_fork_dlls.py"'
+# The audio pump's events set by a thread of its own, the resampler's switch audio-linear-resample, with mutants.
+job 'TMPDIR="$build" python3 "$root/horizon-wine/tests/check_audio_signal.py"'
 job 'python3 "$root/horizon-wine/tests/check_tcp_keepalive_tolerant.py"'
 job 'python3 "$root/horizon-wine/tests/check_xinput_rumble.py"'
 job 'python3 "$root/horizon-wine/tests/check_launch_chain.py"'
@@ -251,6 +264,8 @@ job 'TMPDIR="$build" python3 "$root/horizon-wine/tests/check_dxvk_shader_cache_k
 # Our DXVK 3.x build's shader options: pipeline libraries only, the cache's switch.
 job 'TMPDIR="$build" python3 "$root/horizon-wine/tests/check_dxvk_shader_defaults.py"'
 job 'TMPDIR="$build" python3 "$root/horizon-wine/tests/check_dxvk_stats.py"'
+# A DXVK build the card lacks stands in by order; 3.1.1-carafe-autorun no build of ours, removed, with mutants.
+job 'TMPDIR="$build" python3 "$root/horizon-wine/tests/check_dxvk_stand_in.py"'
 # Recorded pipelines: the codec of create-infos, round trips, fuzzing, mutants.
 job 'TMPDIR="$build" python3 "$root/horizon-wine/tests/check_pipeline_codec.py"'
 # The native probe asks what the DXVK source requires: vendor/dxvk, or WINE_NX_DXVK_SOURCE
