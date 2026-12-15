@@ -65,8 +65,12 @@ static void log_clear( void )
 /* The runtime's counters (weak in the prebuild): Mesa's queue. */
 unsigned int wine_nx_mesa_cache_puts, wine_nx_mesa_cache_done;
 static unsigned fake_queued;
+static unsigned long long first_queued_us;   /* the first look at the queue: a build began */
+static unsigned long long real_us( void );
 unsigned int wine_nx_mesa_cache_queued( void )
 {
+    unsigned long long zero = 0, now = real_us();
+    __atomic_compare_exchange_n( &first_queued_us, &zero, now, 0, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE );
     return __atomic_load_n( &fake_queued, __ATOMIC_ACQUIRE );
 }
 
@@ -132,7 +136,7 @@ struct writer
     uint32_t seq;
     struct { uint64_t handle, key; uint32_t type; } handles[64];
     unsigned nhandles;
-    uint64_t modules[256];
+    uint64_t modules[2048];
     unsigned nmodules;
     unsigned flags;
 };
@@ -166,7 +170,7 @@ static void w_inline_module( void *user, uint64_t key, const uint32_t *code, siz
     CHECK_EQ( nxp_encode_module( code, size, 1, &b ), NXP_OK );
     w_record( w, NXP_REC_MODULE, key, b.data, (uint32_t)b.size );
     nxp_buf_free( &b );
-    CHECK( w->nmodules < 256 );
+    CHECK( w->nmodules < 2048 );
     w->modules[w->nmodules++] = key;
 }
 
@@ -178,9 +182,22 @@ static void w_name( struct writer *w, uint32_t type, uint64_t handle, uint64_t k
     w->handles[w->nhandles++].key = key;
 }
 
+/* Module identifiers: the test's own, 16 bytes made from the code. */
+static struct { uint8_t id[16]; uint64_t module_key, code_hash; } idents[8];
+static unsigned nidents;
+
+static uint64_t w_identifier_key( void *user, const uint8_t *identifier, uint32_t size )
+{
+    unsigned i;
+    (void)user;
+    for (i = 0; i < nidents; i++)
+        if (size == 16 && !memcmp( idents[i].id, identifier, 16 )) return idents[i].module_key;
+    return 0;
+}
+
 static uint64_t w_object( struct writer *w, uint32_t type, const void *info, uint64_t handle )
 {
-    struct nxp_encode_ctx ctx = { w, w->flags, w_handle_key, NULL, w_inline_module };
+    struct nxp_encode_ctx ctx = { w, w->flags, w_handle_key, w_identifier_key, w_inline_module };
     struct nxp_encode_result result;
     struct nxp_buf b = {0};
     uint64_t key;
@@ -206,8 +223,9 @@ static void w_instance( struct writer *w )
 }
 
 /* The device as DXVK makes it on NVK: GPL, maintenance5, dynamic rendering;
- * bogus: an extension lavapipe has not, so the device cannot be made. */
-static void w_device( struct writer *w, int bogus )
+ * mode 1: an extension lavapipe has not, so the device cannot be made;
+ * mode 2: without maintenance5, as an older run made it. */
+static void w_device( struct writer *w, int mode )
 {
     const char *exts[] = { "VK_KHR_pipeline_library", "VK_EXT_graphics_pipeline_library", "VK_KHR_maintenance5",
                            "VK_NV_device_generated_commands" };
@@ -218,10 +236,12 @@ static void w_device( struct writer *w, int bogus )
         VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_GRAPHICS_PIPELINE_LIBRARY_FEATURES_EXT, &m5, VK_TRUE };
     VkPhysicalDeviceVulkan13Features v13 = { VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_3_FEATURES, &gpl };
     VkPhysicalDeviceFeatures2 f2 = { VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2, &v13 };
-    VkDeviceCreateInfo ci = { VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO, &f2, 0, 1, &queue, 0, NULL, bogus ? 4 : 3, exts, NULL };
+    VkDeviceCreateInfo ci = { VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO, &f2, 0, 1, &queue, 0, NULL, mode == 1 ? 4 : mode == 2 ? 2 : 3,
+                              exts, NULL };
     struct nxp_encode_result result;
     struct nxp_buf b = {0};
 
+    if (mode == 2) gpl.pNext = NULL;
     v13.dynamicRendering = VK_TRUE;
     v13.pipelineCreationCacheControl = VK_TRUE;
     CHECK_EQ( nxp_encode_device( &ci, &b, &result ), NXP_OK );
@@ -245,20 +265,41 @@ static void w_layouts( struct writer *w )
     w_object( w, NXP_REC_PLAYOUT, &layout, H_LAYOUT );
 }
 
-/* A compute pipeline; flags2: its flags in VkPipelineCreateFlags2CreateInfo. */
-static uint64_t w_compute( struct writer *w, uint32_t variant, int flags2, uint64_t layout )
+/* A compute pipeline; flags2: its flags in VkPipelineCreateFlags2CreateInfo;
+ * ident: its stage by module identifier, as DXVK tries first (the code's
+ * record must be in the file before). */
+static uint64_t w_compute_ex( struct writer *w, uint32_t variant, int flags2, uint64_t layout, int ident )
 {
     size_t size;
     uint32_t *code = spirv( 5, variant, &size );
     VkShaderModuleCreateInfo module = { VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO, NULL, 0, size, code };
+    VkPipelineShaderStageModuleIdentifierCreateInfoEXT by_id = {
+        VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_MODULE_IDENTIFIER_CREATE_INFO_EXT, NULL, 16, NULL };
     VkPipelineCreateFlags2CreateInfoKHR f2 = { VK_STRUCTURE_TYPE_PIPELINE_CREATE_FLAGS_2_CREATE_INFO_KHR, NULL, 0 };
     VkComputePipelineCreateInfo info = { VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO, flags2 ? &f2 : NULL, 0,
         { VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO, &module, 0, VK_SHADER_STAGE_COMPUTE_BIT, VK_NULL_HANDLE,
           "main", NULL }, (VkPipelineLayout)(uintptr_t)layout, VK_NULL_HANDLE, -1 };
-    uint64_t key = w_object( w, NXP_REC_COMPUTE, &info, 0 );
+    uint64_t key;
 
+    if (ident)
+    {
+        uint64_t hash = nxp_hash64( code, size, 0 );
+        CHECK( nidents < 8 );
+        memcpy( idents[nidents].id, &hash, 8 );
+        memcpy( idents[nidents].id + 8, "identity", 8 );
+        idents[nidents].module_key = nxp_module_key( code, size );
+        idents[nidents].code_hash = hash;
+        by_id.pIdentifier = idents[nidents++].id;
+        info.stage.pNext = &by_id;
+    }
+    key = w_object( w, NXP_REC_COMPUTE, &info, 0 );
     free( code );
     return key;
+}
+
+static uint64_t w_compute( struct writer *w, uint32_t variant, int flags2, uint64_t layout )
+{
+    return w_compute_ex( w, variant, flags2, layout, 0 );
 }
 
 /* DXVK's way: four GPL libraries, an LTO link of them, and a fast link
@@ -365,10 +406,15 @@ struct file_spec
     int fast;                /* a fast link after each set */
     int flags2;              /* compute variant 1 carries VkPipelineCreateFlags2CreateInfo */
     int incomplete;          /* a compute pipeline on a layout not recorded */
-    unsigned bogus_device;   /* compute pipelines on a device that cannot be made here */
+    unsigned bogus_device;   /* then a device that cannot be made here, and compute pipelines */
+    int ident;               /* compute variant 1 again, by module identifier */
+    int old_device_first;    /* a device as an older run made it before the one of now */
+    int only_bogus;          /* the one device cannot be made here */
 };
 
-static uint64_t compute_keys[512], gpl_lto[16], gpl_libs[16][4];
+/* compute_keys: the layer's keys of the compute pipelines (variant_key). */
+static uint64_t compute_keys[1100], gpl_lto[16], gpl_libs[16][4];
+static uint64_t variant_key( uint32_t variant );
 
 static char *records_path( char *out, size_t size )
 {
@@ -393,10 +439,16 @@ static void write_file( const struct file_spec *spec )
     nxp_file_header_init( &header, nxp_tag_hash( tag ) );
     CHECK( fwrite( &header, 1, sizeof(header), w.file ) == sizeof(header) );
     w_instance( &w );
-    w_device( &w, 0 );
+    if (spec->old_device_first) w_device( &w, 2 );
+    w_device( &w, spec->only_bogus ? 1 : 0 );
     w_layouts( &w );
     for (i = 0; i < spec->gpl; i++) gpl_lto[i] = w_gpl( &w, 100 + i, gpl_libs[i], NULL );
-    for (i = 0; i < spec->compute; i++) compute_keys[i] = w_compute( &w, 1 + i, spec->flags2 && !i, H_LAYOUT );
+    for (i = 0; i < spec->compute; i++)
+    {
+        w_compute( &w, 1 + i, spec->flags2 && !i, H_LAYOUT );
+        compute_keys[i] = variant_key( 1 + i );
+    }
+    if (spec->ident) w_compute_ex( &w, 1, 0, H_LAYOUT, 1 );
     if (spec->fast)
     {
         uint64_t libs[4], fast;
@@ -409,8 +461,8 @@ static void write_file( const struct file_spec *spec )
     }
     if (spec->bogus_device)
     {
+        /* the store writes a record once: the layouts are not written again */
         w_device( &w, 1 );
-        w_layouts( &w );
         for (i = 0; i < spec->bogus_device; i++) w_compute( &w, 950 + i, 0, H_LAYOUT );
     }
     CHECK( !fclose( w.file ) );
@@ -419,14 +471,16 @@ static void write_file( const struct file_spec *spec )
 /* ---- Mesa's cache, played over lavapipe ------------------------------------- */
 
 static pthread_mutex_t cache_lock = PTHREAD_MUTEX_INITIALIZER;
-static struct { uint64_t key; unsigned compiled, made, stored; } cache[1024];
+static struct { uint64_t key; unsigned compiled, made, stored; } cache[4096];
 static unsigned ncache, compile_seq;
 static int cache_loaded;
-static struct { uint64_t pipeline, key; } live[1024];
+static struct { uint64_t pipeline, key; } live[4096];
 static unsigned nlive;
-static struct { uint64_t key; unsigned seq; int lto; } order[1024];
+static struct { uint64_t key; unsigned seq; int lto; } order[4096];
 static unsigned norder;
-static unsigned instances_made, compile_delay_ms;
+static unsigned compile_jitter_us;
+static unsigned instances_made, compile_delay_ms, ident_probes, device_extensions;
+static PFN_vkCreateDevice real_create_device;
 
 /* What the scenario does to the Nth compile (1-based); 0 = nothing. */
 static unsigned crash_compile, hang_compile, oom_compile, fail_compile, hang_ms = 10000;
@@ -456,7 +510,7 @@ static unsigned cache_entry( uint64_t key )
 {
     int at = cache_find( key );
     if (at >= 0) return (unsigned)at;
-    CHECK( ncache < 1024 );
+    CHECK( ncache < 4096 );
     cache[ncache].key = key;
     return ncache++;
 }
@@ -500,6 +554,17 @@ static void cache_store( uint64_t key )
 static uint64_t mix( uint64_t h, uint64_t v )
 {
     return (h ^ v) * 0x100000001b3ull + 0x9e3779b97f4a7c15ull;
+}
+
+/* The layer's key of compute variant: what my_create_compute works out. */
+static uint64_t variant_key( uint32_t variant )
+{
+    size_t size;
+    uint32_t *code = spirv( 5, variant, &size );
+    uint64_t key = mix( 0xc0, nxp_hash64( code, size, 0 ) );
+
+    free( code );
+    return key;
 }
 
 static uint64_t code_hash( const void *next )
@@ -585,6 +650,7 @@ static VkResult cache_call( uint64_t key, uint64_t flags, int lto, VkResult (*ma
         if (seq == oom_compile) injected = VK_ERROR_OUT_OF_HOST_MEMORY;
         if (seq == fail_compile) injected = VK_ERROR_UNKNOWN;
         if (compile_delay_ms) usleep( compile_delay_ms * 1000 );
+        if (compile_jitter_us) usleep( (seq * 2654435761u >> 8) % compile_jitter_us );   /* a cost of its own */
     }
     if (injected) return (VkResult)injected;
     if ((vr = make( arg )) != VK_SUCCESS) return vr;
@@ -593,7 +659,7 @@ static VkResult cache_call( uint64_t key, uint64_t flags, int lto, VkResult (*ma
     {
         cache[at].compiled++;
         cache_store( key );
-        CHECK( norder < 1024 );
+        CHECK( norder < 4096 );
         order[norder].key = key;
         order[norder].lto = lto;
         order[norder++].seq = seq;
@@ -623,7 +689,7 @@ static VkResult make_real( void *arg )
 static void remember( VkPipeline pipeline, uint64_t key )
 {
     pthread_mutex_lock( &cache_lock );
-    CHECK( nlive < 1024 );
+    CHECK( nlive < 4096 );
     live[nlive].pipeline = (uint64_t)(uintptr_t)pipeline;
     live[nlive++].key = key;
     pthread_mutex_unlock( &cache_lock );
@@ -640,6 +706,32 @@ static VkResult VKAPI_CALL my_create_compute( VkDevice device, VkPipelineCache c
 
     (void)cache_handle; (void)a;
     CHECK_EQ( count, 1 );
+    {
+        const VkBaseInStructure *n;
+        for (n = info->stage.pNext; n; n = n->pNext)
+            if (n->sType == VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_MODULE_IDENTIFIER_CREATE_INFO_EXT)
+            {
+                const VkPipelineShaderStageModuleIdentifierCreateInfoEXT *id = (const void *)n;
+                unsigned i;
+                int at;
+
+                /* By identifier: only with FAIL_ON (the prebuild never builds
+                 * one), a hit when the same code was compiled. */
+                CHECK( flags & VK_PIPELINE_CREATE_FAIL_ON_PIPELINE_COMPILE_REQUIRED_BIT );
+                CHECK( id->identifierSize == 16 );
+                for (i = 0; i < nidents && memcmp( idents[i].id, id->pIdentifier, 16 ); i++) ;
+                CHECK( i < nidents );
+                key = mix( 0xc0, idents[i].code_hash );
+                pthread_mutex_lock( &cache_lock );
+                if (!cache_loaded) cache_load();
+                at = cache_find( key );
+                vr = at >= 0 && (cache[at].stored || cache[at].compiled) ? VK_SUCCESS : VK_PIPELINE_COMPILE_REQUIRED;
+                ident_probes++;
+                pthread_mutex_unlock( &cache_lock );
+                *pipelines = VK_NULL_HANDLE;
+                return vr;
+            }
+    }
     CHECK( code_hash( info->stage.pNext ) );
     if ((vr = cache_call( key, flags, 0, make_real, &args, pipelines )) == VK_SUCCESS) remember( *pipelines, key );
     return vr;
@@ -725,9 +817,22 @@ static VkResult VKAPI_CALL my_create_instance( const VkInstanceCreateInfo *info,
     return real_create_instance( info, a, instance );
 }
 
+static VkResult VKAPI_CALL my_create_device( VkPhysicalDevice gpu, const VkDeviceCreateInfo *info,
+                                             const VkAllocationCallbacks *a, VkDevice *device )
+{
+    VkResult vr = real_create_device( gpu, info, a, device );
+    if (vr == VK_SUCCESS) device_extensions = info->enabledExtensionCount;
+    return vr;
+}
+
 static void *my_gipa( void *instance, const char *name )
 {
     if (!real_gipa) real_gipa = vkGetInstanceProcAddr;
+    if (!strcmp( name, "vkCreateDevice" ))
+    {
+        real_create_device = (PFN_vkCreateDevice)real_gipa( instance, name );
+        return (void *)my_create_device;
+    }
     if (!strcmp( name, "vkCreateInstance" ))
     {
         real_create_instance = (PFN_vkCreateInstance)real_gipa( instance, name );
@@ -780,9 +885,12 @@ static int fake_perf_config( unsigned *config )
     return 0;
 }
 
+static unsigned long long boost_asked_us;   /* fake time of the first set_boost( 1 ) */
+
 static int fake_set_boost( int on )
 {
     size_t len = strlen( boost_calls );
+    if (on && !boost_asked_us) boost_asked_us = fake_now_us();
     snprintf( boost_calls + len, sizeof(boost_calls) - len, "%s%d", len ? "," : "", on );
     if (on && refuse_boost) return -1;
     boosted = on;
@@ -1005,6 +1113,53 @@ static void scenario_cold( void )
     CHECK_EQ( r.warm, 0 );
 }
 
+/* One worker builds in the order it is given: the LTO link after every
+ * library and compute pipeline. */
+static void scenario_passes( void )
+{
+    struct nxp_prebuild_result r;
+    unsigned i;
+
+    options.threads = 1;
+    write_file( &plain );
+    CHECK_EQ( run( &r ), PREBUILD_START );
+    CHECK_EQ( r.built, 17 );
+    CHECK_EQ( norder, 17 );
+    for (i = 0; i + 1 < norder; i++) CHECK( !order[i].lto );
+    CHECK( order[norder - 1].lto );
+}
+
+/* V6: 4 workers, 1000 records of random cost: each built
+ * exactly once, the second pass begun after the end of the first. */
+static void scenario_many( void )
+{
+    struct file_spec spec = { .compute = 1000, .gpl = 2 };
+    struct nxp_prebuild_result r;
+    unsigned i, last_first = 0, first_lto = ~0u, lto = 0;
+
+    compile_jitter_us = 3000;
+    write_file( &spec );
+    CHECK_EQ( run( &r ), PREBUILD_START );
+    CHECK_EQ( r.built, 1010 );
+    /* the two sets' vertex input and fragment output libraries are the same
+     * pipeline: Mesa compiles it once */
+    CHECK_EQ( norder, 1008 );
+    for (i = 0; i < 1000; i++) CHECK_EQ( compiled( compute_keys[i] ), 1 );
+    for (i = 0; i < norder; i++)
+    {
+        CHECK_EQ( compiled( order[i].key ), 1 );
+        if (order[i].lto)
+        {
+            lto++;
+            if (order[i].seq < first_lto) first_lto = order[i].seq;
+        }
+        else if (order[i].seq > last_first) last_first = order[i].seq;
+    }
+    CHECK_EQ( lto, 2 );
+    CHECK( first_lto > last_first );
+    CHECK( log_find( " cpu_ms=" ) );
+}
+
 /* The mark gone, Mesa's cache there: all warm, nothing built, no screen. */
 static void scenario_warm( void )
 {
@@ -1087,11 +1242,14 @@ static void scenario_skips( void )
     CHECK_EQ( run( &r ), PREBUILD_START );
     CHECK_EQ( r.records, 4 + 5 + 5 + 1 + 2 + 1 );   /* the fast set's libraries count, its link is skipped */
     CHECK_EQ( r.skipped_incomplete, 1 );
-    CHECK_EQ( r.skipped_device, 2 );
+    CHECK_EQ( r.skipped_device, 0 );
     CHECK_EQ( r.failed, 1 );
-    CHECK_EQ( r.built, 4 + 5 + 4 - 1 );
-    CHECK( log_find( "2 pipelines skipped: their device (" ) );
+    CHECK_EQ( r.built, 4 + 5 + 5 + 2 - 1 );
+    /* the last device cannot be made here: the one before it */
+    CHECK( log_find( "(1 of 2 back from the last) could not be made: vkCreateDevice" ) );
     CHECK( log_find( "this NVK lacks what the game enabled" ) );
+    CHECK( log_find( ", an older one of 2 recorded" ) );
+    CHECK_EQ( device_extensions, 3 );
     /* a refused one is not tried again: the mark reaches the end */
     mark_text( mark, sizeof(mark) );
     {
@@ -1104,22 +1262,73 @@ static void scenario_skips( void )
     }
 }
 
+/* Two devices: the last one recorded is the one built on; none that can be
+ * made: everything skipped. */
+static void scenario_devices( void )
+{
+    struct file_spec spec = { .compute = 3, .old_device_first = 1 };
+    struct file_spec bogus = { .compute = 3, .only_bogus = 1 };
+    struct nxp_prebuild_result r;
+
+    write_file( &spec );
+    CHECK_EQ( run( &r ), PREBUILD_START );
+    CHECK_EQ( r.built, 3 );
+    CHECK_EQ( device_extensions, 3 );
+    CHECK( log_find( ", the last of 2 recorded" ) );
+    rm_rf( mesa_dir );
+    mkdir( mesa_dir, 0777 );
+    pthread_mutex_lock( &cache_lock );
+    ncache = 0;
+    pthread_mutex_unlock( &cache_lock );
+    log_clear();
+    write_file( &bogus );
+    CHECK_EQ( run( &r ), PREBUILD_START );
+    CHECK_EQ( r.skipped_device, 3 );
+    CHECK_EQ( r.built, 0 );
+    CHECK( log_find( "3 pipelines skipped: no recorded device could be made here" ) );
+}
+
+/* By module identifier (a record of its own beside the one with code): only
+ * probed; cold, the one with code is built and Mesa has both. */
+static void scenario_identifier( void )
+{
+    struct file_spec spec = { .compute = 3, .ident = 1 };
+    struct nxp_prebuild_result r;
+    char path[1024], tag_file[NXP_TAG_MAX];
+
+    write_file( &spec );
+    CHECK_EQ( run( &r ), PREBUILD_START );
+    CHECK_EQ( r.records, 4 );
+    CHECK_EQ( r.built, 3 );
+    CHECK_EQ( ident_probes, 1 );
+    CHECK( log_find( "by identifier 1 (built with their code)" ) );
+    nxp_tag_file( tag_file, tag );
+    CHECK( pipeline_prebuild_mark_path( path, sizeof(path), mesa_dir, game, tag_file ) );
+    CHECK( !unlink( path ) );
+    log_clear();
+    CHECK_EQ( run( &r ), PREBUILD_START );
+    CHECK_EQ( r.warm, 4 );
+    CHECK_EQ( r.built, 0 );
+    CHECK( log_find( "by identifier 0 " ) );
+}
+
 /* Out of memory: tried again next time, so the mark stops before it. */
 static void scenario_oom( void )
 {
+    struct file_spec spec = { .compute = 12 };
     struct nxp_prebuild_result r;
     unsigned i;
 
     oom_compile = 1;
-    write_file( &plain );
+    write_file( &spec );
     CHECK_EQ( run( &r ), PREBUILD_START );
     CHECK_EQ( r.failed, 1 );
-    CHECK_EQ( r.built, 16 );
+    CHECK_EQ( r.built, 11 );
     oom_compile = 0;
     norder = 0;
     CHECK_EQ( run( &r ), PREBUILD_START );
     CHECK_EQ( r.built, 1 );
-    CHECK( r.warm >= 1 );
+    CHECK_EQ( r.failed, 0 );
     for (i = 0; i < 12; i++) CHECK_EQ( compiled( compute_keys[i] ), 1 );
 }
 
@@ -1195,6 +1404,7 @@ static void scenario_crash( int second, int by_switch )
  * and the worker still in the driver keeps the process from the loader. */
 static void scenario_hang( int second )
 {
+    struct file_spec spec = { .compute = 12 };
     struct nxp_prebuild_result r;
 
     if (!second)
@@ -1203,7 +1413,7 @@ static void scenario_hang( int second )
         hang_ms = 8000;
         options.watchdog_ms = 400;
         ui_cancel_hang = 1;
-        write_file( &plain );
+        write_file( &spec );
         CHECK_EQ( run( &r ), PREBUILD_RESTART );
         CHECK( !pipeline_prebuild_threads_ended() );
         CHECK( journal_exists() );
@@ -1213,10 +1423,10 @@ static void scenario_hang( int second )
         CHECK( strstr( ui_what, "too long" ) );
         return;
     }
-    write_file( &plain );
+    write_file( &spec );
     CHECK_EQ( run( &r ), PREBUILD_START );
     CHECK_EQ( r.skipped_blacklist, 1 );
-    CHECK_EQ( r.built, 16 );
+    CHECK_EQ( r.built + r.warm, 11 );
 }
 
 /* Three prebuilds that never ended: none until the game ends cleanly. */
@@ -1272,6 +1482,7 @@ static void scenario_nothing( void )
 static void *drain_later( void *arg )
 {
     (void)arg;
+    while (!__atomic_load_n( &first_queued_us, __ATOMIC_ACQUIRE )) usleep( 1000 );
     usleep( 300000 );
     __atomic_store_n( &fake_queued, 100, __ATOMIC_RELEASE );
     return NULL;
@@ -1292,7 +1503,8 @@ static void scenario_backpressure( void )
     CHECK_EQ( run( &r ), PREBUILD_START );
     pthread_join( thread, NULL );
     CHECK_EQ( r.built, 17 );
-    CHECK( first_compile_us >= from + 280000 );
+    CHECK( first_queued_us >= from );
+    CHECK( first_compile_us >= first_queued_us + 280000 );
     CHECK( log_find( " queued_max=1000 " ) );
     CHECK( (at = log_find( " disk_wait_ms=" )) && sscanf( at, " disk_wait_ms=%u", &wait_ms ) == 1 && wait_ms >= 250 );
 }
@@ -1319,6 +1531,10 @@ static void scenario_boost( const char *how )
     printf( "boost calls: %s\n", boost_calls );
     if (!strcmp( how, "on" ))
     {
+        /* asked for after 2 s of build, not before */
+        unsigned long long build_from = (first_compile_us - real_start) * time_scale + 1000000;
+        printf( "boost asked %llu ms after the first build\n", (boost_asked_us - build_from) / 1000 );
+        CHECK( boost_asked_us >= build_from + 1900000 );
         CHECK( !strcmp( boost_calls, "1,0" ) );
         CHECK( r.boost );
         CHECK( log_find( " boost=on clk=1020->1020->1785/768/1600 " ) );
@@ -1427,10 +1643,14 @@ int main( int argc, char **argv )
     if (!strcmp( name, "layout" )) scenario_layout();
     else if (!strcmp( name, "cold" )) scenario_cold();
     else if (!strcmp( name, "warm" )) scenario_warm();
+    else if (!strcmp( name, "passes" )) scenario_passes();
+    else if (!strcmp( name, "many" )) scenario_many();
     else if (!strcmp( name, "tail" )) scenario_tail();
     else if (!strcmp( name, "flags2" )) scenario_flags2();
     else if (!strcmp( name, "skips" )) scenario_skips();
     else if (!strcmp( name, "oom" )) scenario_oom();
+    else if (!strcmp( name, "devices" )) scenario_devices();
+    else if (!strcmp( name, "identifier" )) scenario_identifier();
     else if (!strcmp( name, "cancel" )) scenario_cancel();
     else if (!strcmp( name, "crash" )) scenario_crash( second, 0 );
     else if (!strcmp( name, "crash-at" )) scenario_crash( second, 1 );

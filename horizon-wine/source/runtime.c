@@ -4067,6 +4067,32 @@ static void runtime_d3d12_mark_prepare( const char *target, const char *settings
  * or pipeline-record off. */
 char wine_nx_pipeline_tag[NXP_TAG_MAX], wine_nx_pipeline_game[NXP_GAME_MAX];
 
+/* The release a game's last start took, for the launcher's prebuild: what the
+ * settings alone do not tell -- a profile's or Carafe's DXVK, a stand-in for
+ * one not on the card. <Mesa's folder>/prebuilt/<game>.tag, written when it
+ * changes. */
+static int runtime_prebuild_tag_path( char *out, size_t size, const char *game )
+{
+    const char *mesa = getenv( "MESA_SHADER_CACHE_DIR" );
+    int n;
+
+    if (!mesa || !mesa[0]) return 0;
+    n = snprintf( out, size, "%s/prebuilt/%s.tag", mesa, game );
+    return n > 0 && (size_t)n < size;
+}
+
+static void runtime_prebuild_note_tag( const char *game, const char *tag )
+{
+    char path[640], dir[640], *slash, last[NXP_TAG_MAX];
+
+    if (!runtime_prebuild_tag_path( path, sizeof(path), game )) return;
+    if (read_first_line( path, last, sizeof(last) ) && !strcmp( last, tag )) return;
+    snprintf( dir, sizeof(dir), "%s", path );
+    if ((slash = strrchr( dir, '/' ))) *slash = 0;
+    mkdir( dir, 0777 );
+    write_line( path, tag );
+}
+
 static void runtime_pipeline_tag( const char *target, int graphics, int vkd3d, const char *dxvk_version,
                                   const char *vkd3d_version )
 {
@@ -4083,6 +4109,7 @@ static void runtime_pipeline_tag( const char *target, int graphics, int vkd3d, c
     nxp_game_dir( game, runtime_chain_owner_or( target ) );
     memcpy( wine_nx_pipeline_game, game, sizeof(game) );
     memcpy( wine_nx_pipeline_tag, tag, sizeof(tag) );
+    runtime_prebuild_note_tag( game, tag );
     log_line( "[PIPEREC] tag %s, game %s: the Vulkan pipelines the game makes are recorded to %s/%s "
               "(pipeline-record)", tag, game, NXP_PIPELINES_DIR, game );
 }
@@ -7257,22 +7284,122 @@ static int crash_note_write( const char *path, const char *text )
 
 /* The shader prebuild for the program the launcher picked, on its screen
  * (launcher.c): the game's records by nxp_game_dir of the path the launcher
- * gives, which is the path its settings keep (runtime_settings_target); the
- * newest record file of that game, the graphics release its last run took
- * (the recorder writes one per release, nx_pipeline.h). [MEMUSE] and the lent
+ * gives -- the first program of the chain, whose settings apply and whose
+ * name the recorder takes (runtime_chain_owner_or); the record file of the
+ * release it will start with (runtime_prebuild_tag). [MEMUSE] and the lent
  * regions after it, when there was anything to look at. */
+/* The release the game will start with, worked out before the start as
+ * runtime_create_process_params will (and the recorder names its file after,
+ * pipeline_tag.h): the program's settings, its own Direct3D choice, the D3D12
+ * mark, and the DXVK and VKD3D those resolve to on the card. A profile's or
+ * Carafe's DXVK and a stand-in are not foreseen here; the file of the last
+ * start (runtime_prebuild_note_tag) covers them. Empty: Wine's Direct3D, or
+ * no DXVK on the card -- nothing is recorded then. */
+static void runtime_prebuild_predict_tag( const char *target, char *tag, size_t size )
+{
+    struct launcher_settings settings;
+    struct launcher_kv kv;
+    struct dxvk_version dxvk = {0}, vkd3d = {0};
+    char settings_path[520], mark_path[1024], reason[8], value[8];
+    enum dxvk_source source = DXVK_SOURCE_OFFICIAL;
+    char dxvk_version[sizeof(runtime_dxvk_version)] = "", vkd3d_version[sizeof(runtime_vkd3d_version)] = "";
+    int d3d = LAUNCHER_D3D_DXVK, api, mark_on = 1;
+    const char *slash = strrchr( target, '/' );
+    USHORT machine;
+
+    tag[0] = 0;
+    if (runtime_target_machine( target, &machine )) return;
+    settings_path[0] = 0;
+    if (target[1] != ':' &&
+        launcher_program_settings_path( RUNTIME_DIR, target, settings_path, sizeof(settings_path) ) &&
+        launcher_kv_load( &kv, settings_path ))
+    {
+        launcher_settings_read( &kv, &settings );
+        d3d = settings.d3d;
+        source = settings.dxvk_source;
+        memcpy( dxvk_version, settings.dxvk_version, sizeof(dxvk_version) );
+        memcpy( vkd3d_version, settings.vkd3d_version, sizeof(vkd3d_version) );
+        if (launcher_kv_get( &kv, D3D12_MARK_SETTING, value, sizeof(value) ) && !d3d12_mark_setting( value ))
+            mark_on = 0;
+    }
+    else settings_path[0] = 0;
+    api = game_settings_d3d_api( WINE_ROOT, target, machine );
+    if (api < 0) return;
+    if (api) d3d = api == 11 ? LAUNCHER_D3D_DXVK : LAUNCHER_D3D_DXVK_VKD3D;
+    else if (settings_path[0])
+    {
+        /* runtime_d3d12_mark_take */
+        char off[1024];
+        int length = slash ? snprintf( off, sizeof(off), "%.*s" D3D12_MARK_OFF_FILE, (int)(slash + 1 - target), target )
+                           : -1;
+
+        if (length > 0 && (size_t)length < sizeof(off) && !access( off, F_OK )) mark_on = 0;
+        d3d12_mark_path( settings_path, mark_path, sizeof(mark_path) );
+        if (d3d12_mark_step( mark_path[0] && d3d12_mark_read( mark_path, reason, sizeof(reason) ), mark_on,
+                             d3d == LAUNCHER_D3D_DXVK ) == D3D12_MARK_GO)
+        {
+            d3d = LAUNCHER_D3D_DXVK_VKD3D;
+            if (source == DXVK_SOURCE_SAREK ||
+                (dxvk_version[0] && !launcher_dxvk_vkd3d_compatible( source, dxvk_version )))
+            {
+                source = DXVK_SOURCE_OFFICIAL;
+                dxvk_version[0] = 0;
+            }
+        }
+    }
+    if (d3d == LAUNCHER_D3D_WINE) return;
+    dxvk_resolve_version( source, RUNTIME_DIR, machine, dxvk_version, &dxvk );
+    if (!dxvk.installed) return;
+    if (d3d == LAUNCHER_D3D_DXVK_VKD3D) vkd3d_resolve_version( RUNTIME_DIR, machine, vkd3d_version, &vkd3d );
+    if (!pipeline_tag_make( tag, size, d3d == LAUNCHER_D3D_DXVK_VKD3D && vkd3d.installed,
+                            runtime_dxvk_source_name( source ), dxvk.version, vkd3d.version ))
+        tag[0] = 0;
+}
+
+/* Which record file to build: the predicted release's when the game has one,
+ * else the last start's, else none (pipeline_prebuild_run takes the newest). */
+static const char *runtime_prebuild_tag( const char *target, const char *game, char *tag, size_t size )
+{
+    char file[NXP_TAG_MAX], path[1024], last[NXP_TAG_MAX];
+
+    runtime_prebuild_predict_tag( target, tag, size );
+    if (tag[0])
+    {
+        nxp_tag_file( file, tag );
+        snprintf( path, sizeof(path), "%s/%s/%s" NXP_FILE_SUFFIX, NXP_PIPELINES_DIR, game, file );
+        if (!access( path, F_OK )) return "the game's settings";
+    }
+    if (runtime_prebuild_tag_path( path, sizeof(path), game ) && read_first_line( path, last, sizeof(last) ) && last[0])
+    {
+        if (tag[0] && strcmp( tag, last ))
+            log_line( "[PREBUILD] %s: nothing recorded yet with %s, which the settings choose; built: %s, of the "
+                      "last start", game, tag, last );
+        snprintf( tag, size, "%s", last );
+        return "the last start";
+    }
+    tag[0] = 0;
+    return "the newest record file";
+}
+
 static void runtime_prebuild( const char *target,
                               int (*progress)( void *user, unsigned done, unsigned total, unsigned eta_s,
                                                const char *what ), void *user )
 {
     struct nxp_prebuild_ui ui = { user, progress };
     struct nxp_prebuild_result result;
-    char game[NXP_GAME_MAX];
+    char game[NXP_GAME_MAX], tag[NXP_TAG_MAX], dir[640];
+    const char *from;
     int ret;
 
     if (!&pipeline_prebuild_run || !target || !target[0]) return;
     nxp_game_dir( game, target );
-    ret = pipeline_prebuild_run( &ui, game, NULL, &result );
+    snprintf( dir, sizeof(dir), "%s/%s", NXP_PIPELINES_DIR, game );
+    if (access( dir, F_OK )) return;   /* nothing recorded for it */
+    from = runtime_prebuild_tag( target, game, tag, sizeof(tag) );
+    if (tag[0]) log_line( "[PREBUILD] %s: tag %s, by %s", game, tag, from );
+    runtime_report_memory( NULL, NULL );
+    log_lent_memory( "the launcher, before the shader prebuild" );
+    ret = pipeline_prebuild_run( &ui, game, tag[0] ? tag : NULL, &result );
     if (result.records)
     {
         runtime_report_memory( NULL, NULL );

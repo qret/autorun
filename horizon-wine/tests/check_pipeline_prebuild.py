@@ -9,7 +9,9 @@ horizon-wine/source/pipeline_prebuild.c with the real codec and lavapipe.
    Vulkan instance; Mesa's index gone builds everything again; the mark gone
    with Mesa's cache there probes all warm; new records past the mark are the
    only ones probed; FAIL_ON reaches VkPipelineCreateFlags2CreateInfo; a
-   missing layout, a device lavapipe cannot make and a fast link are skipped,
+   missing layout and a fast link are skipped, the last device recorded is
+   built on (an older one when it cannot be made here), a pipeline by module
+   identifier is only probed (its twin with code is built),
    a refused pipeline is not tried again, an out-of-memory one is; B leaves
    the built ones built; a driver crash or prebuild-crash-at restarts into
    the game with the key in the journal, and the next prebuild black-lists
@@ -46,14 +48,15 @@ ENV = dict(os.environ, VK_ICD_FILENAMES=str(icd), ASAN_OPTIONS='detect_leaks=0',
            UBSAN_OPTIONS='print_stacktrace=1')
 
 # Each scenario, and the second run of those a restart separates.
-SCENARIOS = ['layout', 'cold', 'warm', 'tail', 'flags2', 'skips', 'oom', 'cancel', ['crash'], ['crash-at'],
+SCENARIOS = ['layout', 'cold', 'passes', 'many', 'warm', 'tail', 'flags2', 'skips', 'devices', 'identifier', 'oom', 'cancel', ['crash'], ['crash-at'],
              ['hang'], 'attempts', 'nothing', 'backpressure', 'boost-on', 'boost-high', 'boost-lower',
              'boost-refused', 'boost-off', 'boost-home', 'boost-cancel', 'memory', 'quiet']
 
 
-def compile_object(directory, src, name, flags):
+def compile_object(directory, src, name, flags, werror=True):
     obj = directory / name
-    subprocess.run([cc, '-std=gnu11', '-g', '-O1', *WARN, *SAN, *flags, '-c', str(src), '-o', str(obj)], check=True)
+    warn = WARN if werror else [w for w in WARN if w != '-Werror']
+    subprocess.run([cc, '-std=gnu11', '-g', '-O1', *warn, *SAN, *flags, '-c', str(src), '-o', str(obj)], check=True)
     return obj
 
 
@@ -65,10 +68,11 @@ def build_common(directory):
     return [codec, test]
 
 
-def build(directory, common, text, name):
+def build(directory, common, text, name, werror=True):
     src = directory / f'{name}.c'
     src.write_text(text)
-    obj = compile_object(directory, src, f'{name}.o', ['-I', str(source), '-I', str(win32u)])
+    # a mutant may leave a function or a variable unused
+    obj = compile_object(directory, src, f'{name}.o', ['-I', str(source), '-I', str(win32u)], werror)
     exe = directory / name
     subprocess.run([cc, *SAN, *map(str, common), str(obj), '-lvulkan', '-lzstd', '-lpthread', '-o', str(exe)],
                    check=True)
@@ -125,8 +129,9 @@ MUTANTS = {
     'small stacks': ('PREBUILD_STACK, pb_worker_main', '65536 * 4, pb_worker_main'),
     'no back pressure': ('    if (!probe) pb_back_pressure( w );\n', ''),
     'boost at once': ('now - ctx->build_started_us >= PREBUILD_BOOST_AFTER_MS * 1000ull', '1'),
-    'boost above FastLoad': ('    if (watch->clk_load[0] >= PREBUILD_BOOST_MHZ) watch->boost = BOOST_NOT_NEEDED;\n    else ', '    '),
-    'boost kept when the clock fell': ('            pb_boost_off( ctx, watch, BOOST_UNDONE );\n        ', '        '),
+    'boost above FastLoad': ('        if (watch->clk_load[0] >= PREBUILD_BOOST_MHZ) watch->boost = BOOST_NOT_NEEDED;\n        else ',
+                             '        '),
+    'boost kept when the clock fell': ('watch->clk_boost[0] < watch->clk_load[0])', '0)'),
     'boost kept at HOME': ('    if (watch->boost == BOOST_ON && !pb_platform->in_focus()) pb_boost_off( ctx, watch, BOOST_UNDONE );\n', ''),
     'boost kept at the end': ('    if (watch.boost == BOOST_ON) pb_platform->set_boost( 0 );\n', ''),
     'no watch': ('            if (started && now > started && now - started >= watchdog * 1000ull)',
@@ -139,8 +144,11 @@ MUTANTS = {
                                 '    ((VkDeviceCreateInfo *)device_info)->enabledExtensionCount = 0;\n'
                                 '    ((VkDeviceCreateInfo *)device_info)->pNext = NULL;\n'
                                 '    if ((vr = create_device( ctx->gpu, device_info, NULL, &ctx->device )) != VK_SUCCESS)'),
+    'oldest device first': ('    for (d = (int)ctx->nrecs; d-- > 0;)\n    {\n        const struct pb_rec *rec = &ctx->recs[d];',
+                            '    for (d = 0; d < (int)ctx->nrecs; d++)\n    {\n        const struct pb_rec *rec = &ctx->recs[d];'),
+    'built by identifier': ('job->ident ? JOB_IDENT : JOB_COLD', 'JOB_COLD'),
     'libraries not kept': ('    w->lib[w->libs++] = library;', '    ctx->destroy_pipeline( ctx->device, library, NULL );'),
-    'memory line never': ('watch.mem_before - watch.mem_after >= PREBUILD_MEMORY_DROP_MB', '0'),
+    'memory line never': ('    if (watch.memory_known && watch.mem_after >= 0 &&', '    if (0 &&'),
     'clean exit keeps the journal': ('        pb_platform->journal_close( journal, 1 );\n    }\n    mark.length',
                                      '        pb_platform->journal_close( journal, 0 );\n    }\n    mark.length'),
 }
@@ -165,7 +173,7 @@ with tempfile.TemporaryDirectory(prefix='wine-nx-prebuild-') as d:
         mdir = directory / ('m-' + ''.join(c if c.isalnum() else '-' for c in name))
         mdir.mkdir()
         try:
-            mexe = build(mdir, common, prebuild.replace(old, new), 'prebuild')
+            mexe = build(mdir, common, prebuild.replace(old, new), 'prebuild', werror=False)
         except subprocess.CalledProcessError:
             return name, 'does not build'
         mwork = mdir / 'work'
@@ -176,10 +184,12 @@ with tempfile.TemporaryDirectory(prefix='wine-nx-prebuild-') as d:
     with ThreadPoolExecutor(max_workers=3) as pool:
         for name, outcome in pool.map(mutant, MUTANTS.items()):
             if outcome == 'does not build':
+                print(f'MUTANT DOES NOT BUILD: {name}')
                 survivors.append(f'{name} (does not build)')
             elif outcome:
                 print(f'mutant fails as it should: {name} ({outcome[0][0]})')
             else:
+                print(f'MUTANT LIVES: {name}')
                 survivors.append(name)
     if survivors:
         raise SystemExit('mutants not caught: ' + ', '.join(survivors))

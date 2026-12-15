@@ -1026,6 +1026,11 @@ if(WINE_NX_MESA_SWITCH_DIR)
     target_sources(wine-nx-runtime PRIVATE source/vulkan_probe.c)
     set_source_files_properties(source/vulkan_probe.c PROPERTIES
         INCLUDE_DIRECTORIES "${WINE_NX_MESA_SWITCH_DIR}/../include")
+    # The shader prebuild before a game: the recorded pipelines
+    # made again on NVK from the launcher, with win32u's codec.
+    target_sources(wine-nx-runtime PRIVATE source/pipeline_prebuild.c)
+    set_source_files_properties(source/pipeline_prebuild.c PROPERTIES
+        INCLUDE_DIRECTORIES "${WINE_NX_MESA_SWITCH_DIR}/../include")
 
     # Vulkan for Windows programs: win32u's Vulkan over NVK, the display driver's
     # VK_NN_vi_surface (dlls/win32u/winnx_vulkan.c), and winevulkan's unix side

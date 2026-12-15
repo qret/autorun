@@ -242,6 +242,9 @@ job 'if [ -f "$root/horizon-wine/vendor/dxvk/src/dxvk/dxvk_device_info.cpp" ]; t
 # so alone; and its hooks in win32u's Vulkan and the runtime.
 alone 'TMPDIR="$build" python3 "$root/horizon-wine/tests/check_pipeline_store.py"'
 job 'python3 "$root/horizon-wine/tests/check_pipeline_record_hooks.py"'
+# The shader prebuild before a game: the codec's records
+# made again on lavapipe, crash, hang, B, boost, with mutants; timed, so alone.
+alone 'TMPDIR="$build" python3 "$root/horizon-wine/tests/check_pipeline_prebuild.py"'
 
 export root build flags
 [ -z "${CC:-}" ] || export CC

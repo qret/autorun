@@ -727,7 +727,7 @@ struct pb_rec
     uint64_t key;
     uint64_t offset;             /* of its header in the file */
     const unsigned char *payload;
-    int instance, device;        /* the INSTANCE and DEVICE records in force where it stands; -1 none */
+    int instance;                /* the INSTANCE record in force where it stands; -1 none */
 };
 
 enum pb_job_state
@@ -742,6 +742,7 @@ enum pb_job_state
     JOB_BLACKLIST,
     JOB_DEVICE,       /* its device could not be made here */
     JOB_FAST,         /* fast-linked: nothing to compile */
+    JOB_IDENT,        /* by module identifier and cold: its twin with code is built */
 };
 
 struct pb_job
@@ -750,6 +751,7 @@ struct pb_job
     uint8_t  kind;    /* enum nxp_pipeline_kind */
     uint8_t  pass;    /* 1 or 2 */
     uint8_t  state;
+    uint8_t  ident;   /* a stage given by module identifier: probed, never built */
 };
 
 struct pb_obj
@@ -804,7 +806,7 @@ struct pb_ctx
     unsigned nrecs, recs_capacity;
     uint32_t *map;
     unsigned map_mask;
-    int last_instance, last_device;
+    int last_instance;
     struct pb_job *jobs;
     unsigned njobs;
     struct pb_mark mark;
@@ -850,7 +852,7 @@ struct pb_ctx
 
     /* Counts. */
     unsigned done;               /* items of this phase taken and finished */
-    unsigned build_done, cold_total, probed;
+    unsigned build_done, cold_total, probed, ident_cold;
     unsigned long long probe_us, build_wall_us, build_started_us, drain_us;
     unsigned queued_max;
     int screen, hung;
@@ -904,9 +906,7 @@ static int pb_scan_record( void *user, const struct nxp_record_header *header, c
     rec->offset = offset;
     rec->payload = payload;
     if (header->type == NXP_REC_INSTANCE) ctx->last_instance = (int)ctx->nrecs;
-    if (header->type == NXP_REC_DEVICE) ctx->last_device = (int)ctx->nrecs;
     rec->instance = ctx->last_instance;
-    rec->device = ctx->last_device;
     ctx->nrecs++;
     return 0;
 }
@@ -1278,7 +1278,10 @@ static void pb_run_job( struct pb_worker *w, struct pb_job *job )
             __atomic_add_fetch( &ctx->build_done, 1, __ATOMIC_RELAXED );
         }
     }
-    else if (vr == VK_PIPELINE_COMPILE_REQUIRED && probe) job->state = JOB_COLD;
+    /* The recorder writes a pipeline the game made by module identifier as a
+     * record of its own beside the one with code: that one is built, and
+     * Mesa then has this one too. */
+    else if (vr == VK_PIPELINE_COMPILE_REQUIRED && probe) job->state = job->ident ? JOB_IDENT : JOB_COLD;
     else if (vr == PB_INCOMPLETE) job->state = JOB_INCOMPLETE;
     else if (vr == PB_BLACKLISTED) job->state = JOB_BLACKLIST;
     else if (vr == VK_ERROR_OUT_OF_HOST_MEMORY || vr == VK_ERROR_OUT_OF_DEVICE_MEMORY) job->state = JOB_RETRY;
@@ -1607,6 +1610,7 @@ static int pb_run_phase( struct pb_ctx *ctx, struct pb_watch *watch, int phase, 
     ctx->running = ctx->nworkers;
     ctx->generation++;
     if (phase != PHASE_PROBE && !ctx->build_started_us) ctx->build_started_us = from;
+    if (phase != PHASE_PROBE) watch->last_ui_us = 0;   /* the screen at once, when there is one */
     pthread_cond_broadcast( &ctx->start );
     pthread_mutex_unlock( &ctx->lock );
     result = pb_wait_phase( ctx, watch );
@@ -1732,32 +1736,67 @@ static void pb_close_device( struct pb_ctx *ctx )
     ctx->drain_us += pb_platform->now_us() - from;
 }
 
-static int pb_build_device( struct pb_ctx *ctx, struct pb_watch *watch, int device, unsigned *items )
+static int pb_last_device( const struct pb_ctx *ctx )
+{
+    int d;
+
+    for (d = (int)ctx->nrecs; d-- > 0;) if (ctx->recs[d].type == NXP_REC_DEVICE) return d;
+    return 0;
+}
+
+/* The device to build on. The file ties no pipeline to a device, and the
+ * store writes each DEVICE record once: the last one is what the game made
+ * last. An older one only when that one cannot be made here or
+ * is in the black list -- Mesa's keys take the device's features, so the
+ * one the game makes now is the one whose entries it will look for. */
+static int pb_choose_device( struct pb_ctx *ctx, unsigned *recorded )
 {
     const char *why;
-    unsigned i, count = 0, pass1 = 0, pass2 = 0;
-    int result;
+    unsigned tried = 0;
+    int d;
+
+    *recorded = 0;
+    for (d = 0; d < (int)ctx->nrecs; d++) *recorded += ctx->recs[d].type == NXP_REC_DEVICE;
+    for (d = (int)ctx->nrecs; d-- > 0;)
+    {
+        const struct pb_rec *rec = &ctx->recs[d];
+
+        if (rec->type != NXP_REC_DEVICE) continue;
+        tried++;
+        if (pb_blacklisted( &ctx->mark, rec->key ))
+        {
+            pb_log( "[PREBUILD] device %016llx (%u of %u back from the last) is in the black list",
+                    (unsigned long long)rec->key, tried, *recorded );
+            continue;
+        }
+        pb_journal_set( ctx, PB_MAIN_SLOT, rec->key );
+        if (pb_open_device( ctx, rec, &why )) return d;
+        pb_journal_set( ctx, PB_MAIN_SLOT, 0 );
+        pb_log( "[PREBUILD] device %016llx (%u of %u back from the last) could not be made: %s",
+                (unsigned long long)rec->key, tried, *recorded, why );
+        pb_close_device( ctx );
+    }
+    return -1;
+}
+
+static int pb_build_device( struct pb_ctx *ctx, struct pb_watch *watch, unsigned *items )
+{
+    unsigned i, count = 0, pass1 = 0, pass2 = 0, recorded;
+    int result, device;
 
     for (i = 0; i < ctx->njobs; i++)
-        if (ctx->jobs[i].state == JOB_PENDING && ctx->recs[ctx->jobs[i].rec].device == device) items[count++] = i;
+        if (ctx->jobs[i].state == JOB_PENDING) items[count++] = i;
     if (!count) return WAIT_DONE;
-    if (device < 0 || pb_blacklisted( &ctx->mark, ctx->recs[device].key ))
+    if ((device = pb_choose_device( ctx, &recorded )) < 0)
     {
         for (i = 0; i < count; i++) ctx->jobs[items[i]].state = JOB_DEVICE;
-        pb_log( "[PREBUILD] %u pipelines skipped: %s", count, device < 0 ? "no device recorded before them"
-                                                                         : "their device is in the black list" );
+        pb_log( "[PREBUILD] %s tag %s: %u pipelines skipped: %s", ctx->game, ctx->tag_file, count,
+                recorded ? "no recorded device could be made here" : "no device recorded" );
         return WAIT_DONE;
     }
-    pb_journal_set( ctx, PB_MAIN_SLOT, ctx->recs[device].key );
-    if (!pb_open_device( ctx, &ctx->recs[device], &why ))
-    {
-        pb_journal_set( ctx, PB_MAIN_SLOT, 0 );
-        for (i = 0; i < count; i++) ctx->jobs[items[i]].state = JOB_DEVICE;
-        pb_log( "[PREBUILD] %u pipelines skipped: their device (%016llx) %s", count,
-                (unsigned long long)ctx->recs[device].key, why );
-        pb_close_device( ctx );
-        return WAIT_DONE;
-    }
+    pb_log( "[PREBUILD] %s tag %s: device %016llx, %s of %u recorded", ctx->game, ctx->tag_file,
+            (unsigned long long)ctx->recs[device].key,
+            device == pb_last_device( ctx ) ? "the last" : "an older one", recorded );
     /* Samplers and layouts first, on this thread: few, and quick. */
     for (i = 0; i < count; i++)
     {
@@ -1775,7 +1814,11 @@ static int pb_build_device( struct pb_ctx *ctx, struct pb_watch *watch, int devi
 
     /* What Mesa has comes back at once. */
     result = pb_run_phase( ctx, watch, PHASE_PROBE, items, count );
-    for (i = 0; i < count; i++) ctx->probed += ctx->jobs[items[i]].state != JOB_PENDING;
+    for (i = 0; i < count; i++)
+    {
+        ctx->probed += ctx->jobs[items[i]].state != JOB_PENDING;
+        ctx->ident_cold += ctx->jobs[items[i]].state == JOB_IDENT;
+    }
     if (result == WAIT_DONE)
     {
         /* The cold ones, in the file's order: first what the game stutters
@@ -1806,6 +1849,12 @@ static int pb_build_device( struct pb_ctx *ctx, struct pb_watch *watch, int devi
 
 /* ---- The run ---------------------------------------------------------------------- */
 
+/* The platform's entry, called as its own type. */
+static PFN_vkVoidFunction VKAPI_CALL pb_platform_gipa( VkInstance instance, const char *name )
+{
+    return (PFN_vkVoidFunction)pb_platform->get_instance_proc_addr( (void *)instance, name );
+}
+
 static int pb_load( struct pb_ctx *ctx )
 {
     const struct nxp_file_header *header;
@@ -1824,7 +1873,7 @@ static int pb_load( struct pb_ctx *ctx )
     /* The file's own tag: its name is the tag's, made for a file name. */
     header = (const struct nxp_file_header *)ctx->file;
     tag_hash = header->tag_hash;
-    ctx->last_instance = ctx->last_device = -1;
+    ctx->last_instance = -1;
     ctx->sound = nxp_scan( ctx->file, ctx->file_size, tag_hash, pb_scan_record, ctx, NULL );
     if (!ctx->sound || !pb_index( ctx )) return 0;
     if (!(ctx->jobs = calloc( ctx->nrecs ? ctx->nrecs : 1, sizeof(*ctx->jobs) ))) return 0;
@@ -1839,6 +1888,7 @@ static int pb_load( struct pb_ctx *ctx )
         job->rec = i;
         if (nxp_inspect( rec->type, rec->payload, rec->size, &info, NULL, NULL ) != NXP_OK) info.kind = NXP_PIPE_NONE;
         job->kind = (uint8_t)info.kind;
+        job->ident = info.identifier_stages != 0;
         job->pass = info.kind == NXP_PIPE_LINKED_LTO ? 2 : 1;
         if (info.kind == NXP_PIPE_NONE) job->state = JOB_INCOMPLETE;
         else if (info.kind == NXP_PIPE_LINKED_FAST) job->state = JOB_FAST;
@@ -1889,7 +1939,7 @@ int pipeline_prebuild_run( const struct nxp_prebuild_ui *ui, const char *game, c
     char dir[512];
     unsigned long long index_size;
     uint64_t from = 0, attempts = 0;
-    unsigned *items = NULL, i, devices = 0, folded = 0, pending = 0;
+    unsigned *items = NULL, i, folded = 0, pending = 0;
     int outcome = WAIT_DONE, ret = PREBUILD_START;
     long largest = -1;
 
@@ -2001,13 +2051,13 @@ int pipeline_prebuild_run( const struct nxp_prebuild_ui *ui, const char *game, c
         if (pb_blacklisted( &ctx->mark, rec->key )) job->state = JOB_BLACKLIST;
     }
     result->records = ctx->njobs;
-    ctx->gipa = pb_platform->get_instance_proc_addr ? (PFN_vkGetInstanceProcAddr)pb_platform->get_instance_proc_addr
-                                                    : vkGetInstanceProcAddr;
+    ctx->gipa = pb_platform->get_instance_proc_addr ? pb_platform_gipa : vkGetInstanceProcAddr;
     pthread_mutex_init( &ctx->lock, NULL );
     pthread_cond_init( &ctx->start, NULL );
     nxp_arena_init( &ctx->main_arena, 0 );
     if (pb_platform->read_clocks( watch.clk_before )) memset( watch.clk_before, 0, sizeof(watch.clk_before) );
     watch.model = pb_platform->model();
+    if (!pb_platform->perf_config( &watch.perf )) watch.perf_known = 1;
     if (!ctx->opt.boost) watch.boost = BOOST_SWITCH_OFF;
     watch.nak_start = &wine_nx_nak_shaders ? __atomic_load_n( &wine_nx_nak_shaders, __ATOMIC_RELAXED ) : 0;
     watch.puts_start = &wine_nx_mesa_cache_puts ? __atomic_load_n( &wine_nx_mesa_cache_puts, __ATOMIC_RELAXED ) : 0;
@@ -2022,17 +2072,7 @@ int pipeline_prebuild_run( const struct nxp_prebuild_ui *ui, const char *game, c
         pb_log( "[PREBUILD] %s tag %s: no worker could start", game, ctx->tag_file );
         outcome = WAIT_CANCELLED;
     }
-    /* Device by device, in the order the game first made them. */
-    while (outcome == WAIT_DONE)
-    {
-        int device = -2;
-
-        for (i = 0; i < ctx->njobs && device == -2; i++)
-            if (ctx->jobs[i].state == JOB_PENDING) device = ctx->recs[ctx->jobs[i].rec].device;
-        if (device == -2) break;
-        devices++;
-        outcome = pb_build_device( ctx, &watch, device, items );
-    }
+    if (outcome == WAIT_DONE && pending) outcome = pb_build_device( ctx, &watch, items );
     /* Back to Normal at the end, at B and before a restart;
      * the line still says it was on. */
     if (watch.boost == BOOST_ON) pb_platform->set_boost( 0 );
@@ -2092,9 +2132,10 @@ int pipeline_prebuild_run( const struct nxp_prebuild_ui *ui, const char *game, c
     watch.largest_after = largest;
     result->mem_after_mb = watch.mem_after;
     pb_log( "[PREBUILD] %s tag %s: %u records, warm %u (probe %u ms), built %u in %.1f s on %u threads (boost "
-            "FastLoad %s), skipped %u (blacklist %u, incomplete %u, device %u), failed %u, cancelled at %s, "
-            "memory before/after %ld/%ld MB", game, ctx->tag_file, result->records, result->warm, result->probe_ms,
-            result->built, result->build_ms / 1000.0, ctx->nworkers, result->boost ? "on" : "off",
+            "FastLoad %s), by identifier %u (built with their code), skipped %u (blacklist %u, incomplete %u, "
+            "device %u), failed %u, cancelled at %s, memory before/after %ld/%ld MB", game, ctx->tag_file,
+            result->records, result->warm, result->probe_ms, result->built, result->build_ms / 1000.0, ctx->nworkers,
+            result->boost ? "on" : "off", ctx->ident_cold,
             result->skipped_blacklist + result->skipped_incomplete + result->skipped_device, result->skipped_blacklist,
             result->skipped_incomplete, result->skipped_device, result->failed,
             result->cancelled_at < 0 ? "-" : (snprintf( dir, sizeof(dir), "%d/%u", result->cancelled_at,
@@ -2108,7 +2149,6 @@ int pipeline_prebuild_run( const struct nxp_prebuild_ui *ui, const char *game, c
         pb_log( "[PREBUILD] memory after the prebuild: %ld MB free (%ld before), largest piece %ld MB (%ld before) -- "
                 "the prebuild left it smaller", watch.mem_after, watch.mem_before, watch.largest_after,
                 watch.largest_before );
-    (void)devices;
     free( items );
     pb_free( ctx );
     pthread_mutex_destroy( &ctx->lock );
