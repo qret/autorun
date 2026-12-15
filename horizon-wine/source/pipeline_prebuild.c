@@ -386,6 +386,13 @@ static int nx_journal_write( void *journal, uint64_t offset, const void *data, s
     return R_SUCCEEDED( fsFileWrite( &j->file, offset, data, size, FsWriteOption_None ) ) ? 0 : -1;
 }
 
+static int nx_journal_flush( void *journal )
+{
+    struct nx_journal *j = journal;
+
+    return R_SUCCEEDED( fsFileFlush( &j->file ) ) ? 0 : -1;
+}
+
 static void nx_journal_close( void *journal, int remove_it )
 {
     struct nx_journal *j = journal;
@@ -408,7 +415,8 @@ static const struct prebuild_platform pb_default_platform =
     .read_clocks = nx_read_clocks, .perf_config = nx_perf_config, .set_boost = nx_set_boost,
     .in_focus = nx_in_focus, .model = nx_model, .memory = nx_memory,
     .journal_open = nx_journal_open, .journal_size = nx_journal_size, .journal_set_size = nx_journal_set_size,
-    .journal_read = nx_journal_read, .journal_write = nx_journal_write, .journal_close = nx_journal_close,
+    .journal_read = nx_journal_read, .journal_write = nx_journal_write, .journal_flush = nx_journal_flush,
+    .journal_close = nx_journal_close,
     .crash = nx_crash,
 };
 
@@ -567,6 +575,13 @@ static int host_journal_write( void *journal, uint64_t offset, const void *data,
     return pwrite( j->fd, data, size, (off_t)offset ) == (ssize_t)size ? 0 : -1;
 }
 
+static int host_journal_flush( void *journal )
+{
+    struct host_journal *j = journal;
+
+    return fsync( j->fd ) ? -1 : 0;
+}
+
 static void host_journal_close( void *journal, int remove_it )
 {
     struct host_journal *j = journal;
@@ -588,7 +603,8 @@ static const struct prebuild_platform pb_default_platform =
     .read_clocks = host_read_clocks, .perf_config = host_perf_config, .set_boost = host_set_boost,
     .in_focus = host_in_focus, .model = host_model, .memory = host_memory,
     .journal_open = host_journal_open, .journal_size = host_journal_size, .journal_set_size = host_journal_set_size,
-    .journal_read = host_journal_read, .journal_write = host_journal_write, .journal_close = host_journal_close,
+    .journal_read = host_journal_read, .journal_write = host_journal_write, .journal_flush = host_journal_flush,
+    .journal_close = host_journal_close,
     .crash = host_crash,
 };
 
@@ -1305,12 +1321,25 @@ static int pb_index( struct pb_ctx *ctx )
 
 /* ---- The journal ------------------------------------------------------------- */
 
+static void pb_journal_flush( struct pb_ctx *ctx )
+{
+    if (ctx->journal && pb_platform->journal_flush) pb_platform->journal_flush( ctx->journal );
+}
+
+/* The device's slot is flushed onto the card: a console frozen while the
+ * device was made comes back with it after a hold of the power button. The
+ * pipelines' slots are not -- a flush for each pipeline costs the card a
+ * write of its own, and the attempts the header counts (flushed) end the
+ * prebuilds that freeze it all the same. */
 static void pb_journal_set( struct pb_ctx *ctx, unsigned slot, uint64_t key )
 {
     if (!ctx->journal) return;
     pthread_mutex_lock( &ctx->journal_lock );
     if (!(ctx->journal_frozen & (1u << slot)))
+    {
         pb_platform->journal_write( ctx->journal, (PB_SLOT_WORD + slot) * 8, &key, 8 );
+        if (slot == PB_DEVICE_SLOT && key) pb_journal_flush( ctx );
+    }
     pthread_mutex_unlock( &ctx->journal_lock );
 }
 
@@ -2736,6 +2765,7 @@ int pipeline_prebuild_run( const struct nxp_prebuild_ui *ui, const char *game, c
             memcpy( &words[0], PB_JOURNAL_MAGIC, 8 );
             words[PB_ATTEMPTS_WORD] = attempts + 1;
             pb_platform->journal_write( ctx->journal, 0, words, sizeof(words) );
+            pb_journal_flush( ctx );
         }
     }
 
@@ -2821,6 +2851,16 @@ int pipeline_prebuild_run( const struct nxp_prebuild_ui *ui, const char *game, c
                     __atomic_load_n( &ctx->crashed, __ATOMIC_ACQUIRE ) ? "the graphics driver crashed in a worker"
                                                                         : "the graphics driver hangs in a worker",
                     pb_ended_all ? "every worker ended" : "a worker is still in the driver: the process is closed" );
+        /* No worker left to write it: closed, with the keys it holds for the
+         * start after this one, and flushed for a console held off before. */
+        if (pb_ended_all && ctx->journal)
+        {
+            pthread_mutex_lock( &ctx->journal_lock );
+            pb_journal_flush( ctx );
+            pb_platform->journal_close( ctx->journal, 0 );
+            ctx->journal = NULL;
+            pthread_mutex_unlock( &ctx->journal_lock );
+        }
         result->built = __atomic_load_n( &ctx->build_done, __ATOMIC_RELAXED );
         result->cancelled_at = (int)result->built;
         return PREBUILD_RESTART;  /* ctx stays: a worker may still use it */

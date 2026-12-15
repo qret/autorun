@@ -174,6 +174,9 @@ struct prebuild_platform
     int  (*journal_set_size)( void *journal, uint64_t size );
     int  (*journal_read)( void *journal, uint64_t offset, void *data, size_t size );
     int  (*journal_write)( void *journal, uint64_t offset, const void *data, size_t size );
+    /* What was written, out of the file system's cache onto the card: what
+     * a console that froze and was held off keeps. 0 = done; NULL = none. */
+    int  (*journal_flush)( void *journal );
     void (*journal_close)( void *journal, int remove_it );
     /* prebuild-crash-at: fault here, as a driver bug would. */
     void (*crash)( void );

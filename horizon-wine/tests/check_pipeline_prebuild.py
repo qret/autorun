@@ -199,6 +199,11 @@ MUTANTS = {
                                                    '    if (deps->failed || deps->count == 16) return;\n'),
     'a stuck queue waited for': ('        else if (now - moved >= PREBUILD_QUEUE_STALL_MS * 1000ull)\n',
                                           '        else if (0)\n'),
+    'the journal\'s header not flushed': ('            pb_platform->journal_write( ctx->journal, 0, words, sizeof(words) );\n'
+                                          '            pb_journal_flush( ctx );\n',
+                                          '            pb_platform->journal_write( ctx->journal, 0, words, sizeof(words) );\n'),
+    'the device\'s slot not flushed': ('        if (slot == PB_DEVICE_SLOT && key) pb_journal_flush( ctx );\n', ''),
+    'the journal left open at a restart': ('        if (pb_ended_all && ctx->journal)\n', '        if (0)\n'),
 }
 
 

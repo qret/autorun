@@ -1028,6 +1028,30 @@ static void fake_crash( void )
 
 static struct prebuild_platform platform;
 
+/* The journal onto the card: the header before the first pipeline, and a
+ * journal kept at a restart closed when no worker is left. */
+static unsigned journal_flushes, journal_kept_closes;
+static unsigned long long journal_first_flush_us;
+static uint64_t journal_first_flush_device = ~0ull;  /* the device's slot then: 0 = the header's flush */
+
+static int fake_journal_flush( void *journal )
+{
+    unsigned long long zero = 0;
+
+    __atomic_add_fetch( &journal_flushes, 1, __ATOMIC_RELAXED );
+    if (__atomic_compare_exchange_n( &journal_first_flush_us, &zero, real_us(), 0, __ATOMIC_ACQ_REL,
+                                     __ATOMIC_ACQUIRE ))
+        /* the words: magic, attempts, then a slot for each worker and the device's */
+        CHECK( !host->journal_read( journal, (2 + PREBUILD_THREADS_MAX + 1) * 8, &journal_first_flush_device, 8 ) );
+    return host->journal_flush( journal );
+}
+
+static void fake_journal_close( void *journal, int remove_it )
+{
+    if (!remove_it) __atomic_add_fetch( &journal_kept_closes, 1, __ATOMIC_RELAXED );
+    host->journal_close( journal, remove_it );
+}
+
 /* ---- The screen -------------------------------------------------------------- */
 
 static unsigned ui_calls, ui_last_done, ui_last_total, ui_cancel_at = ~0u;
@@ -1063,6 +1087,8 @@ static void setup( const char *dir )
     platform = *host;
     platform.thread_start = fake_thread_start;
     platform.now_us = fake_now_us;
+    platform.journal_flush = fake_journal_flush;
+    platform.journal_close = fake_journal_close;
     platform.sleep_ms = fake_sleep_ms;
     platform.read_clocks = fake_read_clocks;
     platform.perf_config = fake_perf_config;
@@ -1186,6 +1212,9 @@ static void scenario_cold( void )
     CHECK_EQ( r.warm, 0 );
     CHECK_EQ( r.failed, 0 );
     CHECK_EQ( r.cancelled_at, -1 );
+    CHECK( journal_first_flush_us && journal_first_flush_us <= first_compile_us );
+    CHECK_EQ( journal_first_flush_device, 0 );   /* the header's, before the device was made */
+    CHECK( journal_flushes >= 2 );               /* and the device's slot */
     for (i = 0; i < 12; i++) CHECK_EQ( compiled( compute_keys[i] ), 1 );
     for (i = 0; i < norder; i++)
     {
@@ -1539,6 +1568,7 @@ static void scenario_crash( int second, int by_switch )
         CHECK( log_find( "the graphics driver crashed in a worker" ) );
         CHECK( log_find( "every worker ended" ) );
         CHECK( log_find( "it goes to the black list" ) );
+        CHECK_EQ( journal_kept_closes, 1 );
         if (by_switch) CHECK( log_find( "prebuild-crash-at=5: pipeline " ) );
         return;
     }
