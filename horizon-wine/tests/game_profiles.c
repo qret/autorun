@@ -170,6 +170,22 @@ int main(void)
     assert( !strcmp( re2->dxvk_conf, "d3d11.downscaleTextures = 512\nd3d11.downscaleLevels = 2\ndxvk.maxChunkSize = 32\n" ) );
     assert( !re2->box64 && !re2->fex_option );
 
+    /* GTA San Andreas: gta_sa.exe or Steam's gta-sa.exe beside models, x87
+     * at full precision by default (FEX issue 6180); not another program. */
+    folder( "GTASA" );
+    file( "GTASA/gta_sa.exe" );
+    file( "GTASA/gta-sa.exe" );
+    assert( !find( "GTASA/gta_sa.exe" ) );
+    folder( "GTASA/models" );
+    assert( find( "GTASA/gta_sa.exe" ) && !strcmp( find( "GTASA/gta_sa.exe" )->name, "GTA San Andreas" ) );
+    assert( find( "GTASA/GTA-SA.EXE" ) && !strcmp( find( "GTASA/GTA-SA.EXE" )->name, "GTA San Andreas" ) );
+    assert( !find( "GTASA/gta_vc.exe" ) );
+    assert( game_profile_fex_choice( find( "GTASA/gta_sa.exe" ), nx_fex_options + NX_FEX_X87_REDUCED ) == 0 );
+    assert( game_profile_fex_choice( find( "GTASA/gta-sa.exe" ), nx_fex_options + NX_FEX_X87_REDUCED ) == 0 );
+    assert( game_profile_fex_choice( find( "GTASA/gta_sa.exe" ), nx_fex_options + NX_FEX_TSO ) == 0 );
+    assert( game_profile_fex_choice( styx, nx_fex_options + NX_FEX_X87_REDUCED ) == 1 );
+    assert( game_profile_fex( find( "GTASA/gta_sa.exe" ), 0, 1 ) );
+
     /* Unity on Mono: <game>.exe beside <game>_Data and Mono's runtime, as
      * BALDI and CloverPit are laid out; IL2CPP's players are left alone. */
     folder( "Baldi" );
@@ -284,7 +300,8 @@ int main(void)
         const struct game_profile *profile = game_profiles + i;
         int found = !profile->fex_option;
 
-        if (profile == replaced || profile == re2) assert( !profile->folders[0] );
+        if (profile == replaced || profile == re2 || !strcmp( profile->name, "GTA San Andreas" ))
+            assert( !profile->folders[0] );
         else if (profile->program) assert( profile->folders[0] );
 
         assert( profile->name[0] && profile->why[0] );

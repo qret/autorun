@@ -84,6 +84,12 @@ def runtime_checks(runtime, launcher, settings):
     assert runtime.index('    if (set_used) log_line( "[FEX] set in the game\'s settings (FEX options):%s", set );\n',
                          env_end) < runtime.index('    return used;\n', env_end)
     assert runtime.index('fex_environment_size = runtime_fex_environment( target, fex_environment') < params
+    # x87's precision said in an [INIT] line after [FEX], with where it came
+    # from: the value the game's environment gets, not the catalog's default.
+    x87 = runtime.index('        else if (option->id == NX_FEX_X87_REDUCED)\n'
+                        '        {\n'
+                        '            x87 = nx_fex_option_choice( option, value );\n', env)
+    assert x87 < env_end < runtime.index('    log_line( "[INIT] x87 under FEX: %s (FEX_X87REDUCEDPRECISION=%d, %s)', env_end)
     # The launcher: the profile's translator shown where none is chosen, reset
     # to it, and a choice kept as one; FEX options shown, reset and left out
     # of the settings at the profile's value.
@@ -153,7 +159,7 @@ runtime_checks(runtime, launcher, settings)
 
 DXVK_LINE = '      "3.1.1-autorun", "d3d11.downscaleTextures = 512\\nd3d11.downscaleLevels = 2\\ndxvk.maxChunkSize = 32\\n", NULL },\n'
 REPLACED_DXVK = DXVK_LINE + '    /* Resident Evil 2 (2019)'
-RE2_DXVK = DXVK_LINE + '    /* Any Unity game'
+RE2_DXVK = DXVK_LINE + '    /* FEX_X87REDUCEDPRECISION=1'
 mutants = {
     'Witcher on FEX': ('"Data", 1, NULL, NULL,', '"Data", 0, NULL, NULL,'),
     'DmC without TSO': ('"DevilGame", 0,\n      "FEX_TSOENABLED", "1",', '"DevilGame", 0,\n      "FEX_TSOENABLED", "0",'),
@@ -205,6 +211,10 @@ mutants = {
     'Resident Evil 2 by another name': ('"Resident Evil 2", "re2.exe", "", "",', '"Resident Evil 2", "re3.exe", "", "",'),
     'Resident Evil 2 on the game\'s DXVK': ('"Resident Evil 2", "re2.exe", "", "", 0, NULL, NULL,\n      "its textures and DXVK\'s memory chunks did not fit the console\'s memory",\n      "3.1.1-autorun"',
                                            '"Resident Evil 2", "re2.exe", "", "", 0, NULL, NULL,\n      "its textures and DXVK\'s memory chunks did not fit the console\'s memory",\n      NULL'),
+    'GTA San Andreas reduced x87': ('"gta_sa.exe", "", "models", 0, "FEX_X87REDUCEDPRECISION", "0",',
+                                    '"gta_sa.exe", "", "models", 0, "FEX_X87REDUCEDPRECISION", "1",'),
+    'Steam GTA San Andreas left out': ('"gta-sa.exe", "", "models",', '"gta-sa.dll", "", "models",'),
+    'GTA San Andreas without models': ('"gta_sa.exe", "", "models",', '"gta_sa.exe", "", "",'),
     'no folders taken as any': (': snprintf( suffix, sizeof(suffix), "/%s", profile->program );',
                                 ': snprintf( suffix, sizeof(suffix), "%s", profile->program );'),
 }
