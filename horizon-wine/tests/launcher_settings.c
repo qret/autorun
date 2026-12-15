@@ -395,6 +395,17 @@ static void test_settings( const char *dir )
     settings.fork_dlls = 1;
     assert( launcher_settings_write( &kv, &settings ) && !strstr( kv.text, "fork-dlls" ) );
 
+    /* The fork's 64-bit kernelbase.dll alone: on unless fork-kernelbase64=0, kept when written back. */
+    load_text( &kv, "" );
+    launcher_settings_read( &kv, &settings );
+    assert( settings.fork_kernelbase64 == 1 );
+    load_text( &kv, "fork-kernelbase64=0\n" );
+    launcher_settings_read( &kv, &settings );
+    assert( settings.fork_kernelbase64 == 0 && settings.fork_dlls == 1 );
+    assert( launcher_settings_write( &kv, &settings ) && strstr( kv.text, "fork-kernelbase64=0" ) );
+    settings.fork_kernelbase64 = 1;
+    assert( launcher_settings_write( &kv, &settings ) && !strstr( kv.text, "fork-kernelbase64" ) );
+
     /* File pages: on unless file-pages=0, which is kept when written back. */
     load_text( &kv, "" );
     launcher_settings_read( &kv, &settings );
@@ -455,6 +466,7 @@ static void test_settings( const char *dir )
     load_text( &kv, "# written by hand\n" );
     memset( &settings, 0, sizeof(settings) );
     settings.fex = settings.four_cores = settings.fork_dlls = settings.registry_fill = settings.dialog_ok = 1;
+    settings.fork_kernelbase64 = 1;
     settings.game_config = 1;
     settings.thread_spread = settings.lock_boost = settings.targeted_wakes = settings.file_pages = 1;
     settings.shared_cores = 1;
@@ -479,6 +491,7 @@ static void test_settings( const char *dir )
     /* Back to the global settings: only the comment stays; without it the file goes. */
     memset( &settings, 0, sizeof(settings) );
     settings.fex = settings.four_cores = settings.fork_dlls = settings.registry_fill = settings.dialog_ok = 1;
+    settings.fork_kernelbase64 = 1;
     settings.game_config = 1;
     settings.thread_spread = settings.lock_boost = settings.targeted_wakes = settings.file_pages = 1;
     settings.shared_cores = 1;

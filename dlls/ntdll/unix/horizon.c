@@ -17400,10 +17400,17 @@ void horizon_futex_wake( const int *addr, int count )
     svcSignalToAddress( (void *)addr, SignalType_Signal, 0, count );
 }
 
+/* System counter ticks in 100 ns units; the in-process QueryPerformanceCounter
+ * is checked against it (virtual.c, usd_init_qpc). */
+unsigned long long horizon_ticks_to_interrupt_time( unsigned long long ticks )
+{
+    return armTicksToNs( ticks ) / 100;
+}
+
 /* Monotonic time since boot in 100 ns units (KUSER_SHARED_DATA InterruptTime). */
 unsigned long long horizon_interrupt_time(void)
 {
-    return armTicksToNs( armGetSystemTick() ) / 100;
+    return horizon_ticks_to_interrupt_time( armGetSystemTick() );
 }
 
 /* Horizon has no console: the runtime points the standard handles at files

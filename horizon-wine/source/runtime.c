@@ -1271,6 +1271,10 @@ static int runtime_fork_dlls = 1;
  * them again before the game starts. */
 static int runtime_pipeline_record = 1;
 static int runtime_fork_game;
+/* The fork's 64-bit kernelbase.dll (QueryPerformanceCounter without
+ * the system call) left out for one game alone, the rest of fork-dlls kept:
+ * fork-kernelbase64=0 in its settings or no-fork-kernelbase64.txt in its folder. */
+static int runtime_fork_kernelbase64 = 1;
 /* The fork's own ntdll.dll (fork-dlls/system32/ntdll.dll, with the heap
  * traps of dlls/ntdll/heap.c, HEAPTRAP) for one 64-bit game: fork-ntdll.txt in
  * its folder. Every other game keeps the DLL repository's, as before: a game
@@ -1473,6 +1477,11 @@ extern int wine_nx_nouveau_skip_clean __attribute__((weak));
 extern int wine_nx_sleep_without_yield __attribute__((weak));
 /* dlls/ntdll/unix/horizon.c: a thread given every core is the core placement's. */
 extern int wine_nx_affinity_all_cores_free __attribute__((weak));
+/* dlls/ntdll/unix/virtual.c, usd_init_qpc: QueryPerformanceCounter without a
+ * system call (fast-qpc); a 32-bit game's only with FEX's RDTSC; what it did. */
+extern int wine_nx_fast_qpc __attribute__((weak));
+extern int wine_nx_fast_qpc_x86 __attribute__((weak));
+extern char wine_nx_fast_qpc_note[] __attribute__((weak));
 /* dlls/ntdll/unix/file.c: a file's NT name from its unix name (file-object-names). */
 extern int wine_nx_file_object_names __attribute__((weak));
 extern int wine_nx_file_unix_name __attribute__((weak));
@@ -5015,6 +5024,9 @@ static void runtime_fork_dlls_prepare( int enabled, int fork_fex, USHORT machine
         else if (!strcmp( dll->path, "system32/ntdll.dll" ) && !runtime_fork_ntdll)
             log_line( "[FORKDLL] %s: only for a game with fork-ntdll.txt in its folder; the DLL repository's is used",
                       dll->path );
+        else if (!strcmp( dll->path, "system32/kernelbase.dll" ) && !runtime_fork_kernelbase64)
+            log_line( "[FORKDLL] %s skipped by fork-kernelbase64=0 in its settings or no-fork-kernelbase64.txt "
+                      "in its folder; the DLL repository's is used", dll->path );
         else if (stat( path, &st ) || (unsigned long long)st.st_size != dll->size)
             log_line( "[FORKDLL] %s: %s %llu bytes; the DLL repository's is used", dll->path,
                       access( path, F_OK ) ? "missing, the list has" : "not the size the list has,",
@@ -9050,6 +9062,7 @@ int main( int argc, char **argv )
                   wine_nx_affinity_all_cores_free ? "stays the core placement's"
                                                   : "is pinned there at core 0, as before" );
     }
+    if (&wine_nx_fast_qpc) wine_nx_fast_qpc = wine_nx_config_bool( &runtime_config, "fast-qpc", 1 );
     /* native_heap.c: newlib's free room for an aligned block the aligned
      * storage has none for, before the reserve. */
     wine_nx_native_aligned_small = wine_nx_config_bool( &runtime_config, "heap-aligned-in-small", 1 );
@@ -9379,6 +9392,7 @@ int main( int argc, char **argv )
         runtime_dxvk_source = DXVK_SOURCE_OFFICIAL;
         runtime_dxvk_hud = 0;
         runtime_fork_game = 1;
+        runtime_fork_kernelbase64 = 1;
         runtime_file_pages = 1;
         runtime_compress_memory = 1;
         runtime_registry_fill_game = 1;
@@ -9488,6 +9502,7 @@ int main( int argc, char **argv )
             runtime_file_pages = settings.file_pages;
             runtime_compress_memory = settings.compress_memory;
             runtime_fork_game = settings.fork_dlls;
+            runtime_fork_kernelbase64 = settings.fork_kernelbase64;
             runtime_registry_fill_game = settings.registry_fill;
             runtime_game_config = settings.game_config;
             wine_nx_dialog_answer = settings.dialog_ok;
@@ -9714,6 +9729,16 @@ int main( int argc, char **argv )
                                        (int)(slash + 1 - target), target ) : -1;
 
         if (length > 0 && (size_t)length < sizeof(marker) && !access( marker, F_OK )) runtime_fork_game = 0;
+    }
+    /* The fork's 64-bit kernelbase.dll alone left out: no-fork-kernelbase64.txt in its folder. */
+    if (runtime_fork_kernelbase64)
+    {
+        char marker[520];
+        const char *slash = strrchr( target, '/' );
+        int length = slash ? snprintf( marker, sizeof(marker), "%.*sno-fork-kernelbase64.txt",
+                                       (int)(slash + 1 - target), target ) : -1;
+
+        if (length > 0 && (size_t)length < sizeof(marker) && !access( marker, F_OK )) runtime_fork_kernelbase64 = 0;
     }
     /* The game's own settings file left alone: no-game-config.txt in its folder. */
     if (runtime_game_config)
@@ -10435,8 +10460,12 @@ int main( int argc, char **argv )
                   total >> 20, used >> 20 );
         if (runtime_video_capture_note[0]) log_line( "[FORWARDER] %s", runtime_video_capture_note );
     }
+    /* Box64's RDTSC is not the system counter shifted as FEX's is. */
+    if (&wine_nx_fast_qpc_x86) wine_nx_fast_qpc_x86 = target_machine != IMAGE_FILE_MACHINE_I386 || runtime_fex;
     wine_nx_start_user_shared_data_clock();
     log_line( "[INIT] shared data clock initialized" );
+    if (wine_nx_fast_qpc_note && wine_nx_fast_qpc_note[0])
+        log_line( "[INIT] QueryPerformanceCounter %s (fast-qpc)", wine_nx_fast_qpc_note );
 
 #ifdef WINE_NX_AMD64
     if (target_machine != IMAGE_FILE_MACHINE_AMD64)

@@ -97,6 +97,7 @@
 #include "winnt.h"
 #include "winternl.h"
 #include "ddk/wdm.h"
+#include "wine/horizon_qpc.h"
 #include "wine/list.h"
 #include "wine/rbtree.h"
 #include "wine/unixlib.h"
@@ -6136,6 +6137,64 @@ static void *usd_clock_thread( void *arg )
     return NULL;
 }
 
+/* settings.json fast-qpc (runtime.c): QueryPerformanceCounter read in the
+ * process, without a system call. The runtime clears wine_nx_fast_qpc_x86
+ * when a 32-bit game's RDTSC is not FEX's (Box64). */
+int wine_nx_fast_qpc = 1;
+int wine_nx_fast_qpc_x86 = 1;
+/* What usd_init_qpc did, for the runtime's [INIT] line. */
+char wine_nx_fast_qpc_note[160];
+
+/* Windows' fields for QueryPerformanceCounter, and ours beside them
+ * (wine/horizon_qpc.h): kernelbase reads the system counter itself and gets
+ * what NtQueryPerformanceCounter would, horizon_interrupt_time, in 100 ns at
+ * 10 MHz. Checked here on ticks across the counter's range first: a counter
+ * of another rate than libnx's armTicksToNs knows leaves it all off. */
+static void usd_init_qpc( KUSER_SHARED_DATA *data )
+{
+    struct horizon_qpc *qpc = (struct horizon_qpc *)((char *)data + HORIZON_QPC_OFFSET);
+    ULONGLONG frequency, now, multiplier, ticks[8];
+    unsigned int i;
+
+    data->QpcFrequency = TICKSPERSEC;
+    data->QpcShift = 0;
+    data->QpcBias = 0;
+    if (!wine_nx_fast_qpc)
+    {
+        snprintf( wine_nx_fast_qpc_note, sizeof(wine_nx_fast_qpc_note), "goes through the system call, as before" );
+        return;
+    }
+    __asm__ __volatile__( "mrs %0, cntfrq_el0" : "=r" (frequency) );
+    __asm__ __volatile__( "isb\n\tmrs %0, cntpct_el0" : "=r" (now) :: "memory" );
+    ticks[0] = 0;
+    ticks[1] = 1;
+    ticks[2] = 47;
+    ticks[3] = 48;
+    ticks[4] = now;
+    ticks[5] = now + frequency * 3600 * 24 * 365;  /* a year on */
+    ticks[6] = (1ull << 40) + 47;
+    ticks[7] = (1ull << 50) - 1;
+    multiplier = horizon_qpc_multiplier( frequency );
+    for (i = 0; multiplier && i < ARRAY_SIZE(ticks); i++)
+        if (horizon_qpc_100ns( ticks[i], multiplier ) != horizon_ticks_to_interrupt_time( ticks[i] )) break;
+    if (!multiplier || i < ARRAY_SIZE(ticks))
+    {
+        snprintf( wine_nx_fast_qpc_note, sizeof(wine_nx_fast_qpc_note),
+                  "goes through the system call: the system counter runs at %llu Hz, the 100 ns of the unix side "
+                  "differ", (unsigned long long)frequency );
+        return;
+    }
+    qpc->magic = HORIZON_QPC_MAGIC;
+    qpc->frequency = frequency;
+    qpc->multiplier = multiplier;
+    qpc->page = (ULONG_PTR)data;
+    __atomic_store_n( &data->QpcBypassEnabled, HORIZON_QPC_BYPASS |
+                      (wine_nx_fast_qpc_x86 ? 0 : SHARED_GLOBAL_FLAGS_QPC_BYPASS_DISABLE_32BIT), __ATOMIC_RELEASE );
+    snprintf( wine_nx_fast_qpc_note, sizeof(wine_nx_fast_qpc_note),
+              "is read by kernelbase from the system counter (%llu Hz), no system call; a 32-bit game %s",
+              (unsigned long long)frequency, wine_nx_fast_qpc_x86 ? "by FEX's RDTSC" : "by the system call (Box64)" );
+}
+
 /***********************************************************************
  *           wine_nx_start_user_shared_data_clock
  *
@@ -6158,6 +6217,7 @@ void wine_nx_start_user_shared_data_clock(void)
     data->ActiveGroupCount      = 1;
     data->NativeProcessorArchitecture = PROCESSOR_ARCHITECTURE_ARM64;
     init_shared_data_cpuinfo( data );
+    usd_init_qpc( data );
     usd_update_time();
     if (pthread_create( &thread, NULL, usd_clock_thread, NULL ))
         ERR( "failed to start the shared user data clock\n" );

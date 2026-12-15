@@ -31,6 +31,7 @@
 #include "winternl.h"
 #include "winioctl.h"
 #include "ddk/wdm.h"
+#include "wine/horizon_qpc.h"
 
 #include "kernelbase.h"
 #include "wine/asm.h"
@@ -47,14 +48,18 @@ static const struct _KUSER_SHARED_DATA *user_shared_data = (struct _KUSER_SHARED
  * Wine-NX cannot always map the page at its Windows address on Horizon;
  * ntdll exports where it is.
  */
+static void init_qpc(void);
+
 void init_user_shared_data(void)
 {
     const UNICODE_STRING name = RTL_CONSTANT_STRING( L"ntdll.dll" );
     const struct _KUSER_SHARED_DATA **ptr;
     HMODULE ntdll;
 
-    if (LdrGetDllHandle( NULL, 0, &name, &ntdll )) return;
-    if ((ptr = RtlFindExportedRoutineByName( ntdll, "wine_nx_user_shared_data" ))) user_shared_data = *ptr;
+    if (!LdrGetDllHandle( NULL, 0, &name, &ntdll ) &&
+        (ptr = RtlFindExportedRoutineByName( ntdll, "wine_nx_user_shared_data" )))
+        user_shared_data = *ptr;
+    init_qpc();
 }
 
 /* check if current version is NT or Win95 */
@@ -216,6 +221,107 @@ ULONGLONG WINAPI DECLSPEC_HOTPATCH GetTickCount64(void)
     while (high != user_shared_data->TickCount.High2Time);
     /* note: we ignore TickCountMultiplier */
     return (ULONGLONG)high << 32 | low;
+}
+
+
+/* Autorun (Horizon): QueryPerformanceCounter without the system call, as
+ * Windows reads it in the process (wine/horizon_qpc.h). The unix side allows
+ * it in KUSER_SHARED_DATA (virtual.c, usd_init_qpc; settings.json fast-qpc)
+ * and gives the multiplier from system counter ticks to 100 ns, the same
+ * NtQueryPerformanceCounter uses, so QueryPerformanceFrequency stays 10 MHz.
+ * Each call costs a few instructions in place of a system call, which a game
+ * makes tens of thousands of times a second (DmC, Mafia II). Decided once, as
+ * the module is attached, before the game's threads run. */
+static BOOL qpc_in_process;
+static ULONGLONG qpc_multiplier;
+#if !defined(__arm64ec__) && !defined(__aarch64__) && (defined(__i386__) || defined(__x86_64__))
+static unsigned int qpc_shift;
+#endif
+
+static inline ULONGLONG qpc_counter(void)
+{
+#if defined(__arm64ec__) || defined(__aarch64__)
+    ULONGLONG ret;
+
+    /* The barrier keeps the read after what came before it, as a system call did. */
+    __asm__ __volatile__( "isb\n\tmrs %0, cntpct_el0" : "=r" (ret) :: "memory" );
+    return ret;
+#elif defined(__i386__) || defined(__x86_64__)
+    ULONG low, high;
+
+    /* FEX's RDTSC is CNTPCT_EL0 shifted left by its TSC scale. */
+    __asm__ __volatile__( "rdtsc" : "=a" (low), "=d" (high) );
+    return ((ULONGLONG)high << 32 | low) >> qpc_shift;
+#else
+    return 0;
+#endif
+}
+
+#if !defined(__arm64ec__) && !defined(__aarch64__) && (defined(__i386__) || defined(__x86_64__))
+static void qpc_cpuid( unsigned int leaf, unsigned int regs[4] )
+{
+    __asm__ __volatile__( "cpuid" : "=a" (regs[0]), "=b" (regs[1]), "=c" (regs[2]), "=d" (regs[3])
+                          : "a" (leaf), "c" (0) );
+}
+
+/* The TSC is the system counter shifted left: FEX says by how much in CPUID
+ * leaf 0x15 (TSC rate = ECX * EBX / EAX: 1, 2^scale, CNTFRQ_EL0) and that it
+ * is invariant (leaf 0x80000007, EDX bit 8). Anything else, Box64 included,
+ * keeps the system call. */
+static BOOL qpc_tsc_shift( const struct horizon_qpc *qpc, UCHAR flags )
+{
+    unsigned int regs[4];
+
+    if (sizeof(void *) == 4 && (flags & SHARED_GLOBAL_FLAGS_QPC_BYPASS_DISABLE_32BIT)) return FALSE;
+    qpc_cpuid( 0, regs );
+    if (regs[0] < 0x15) return FALSE;
+    qpc_cpuid( 0x80000000, regs );
+    if (regs[0] < 0x80000007) return FALSE;
+    qpc_cpuid( 0x80000007, regs );
+    if (!(regs[3] & (1u << 8))) return FALSE;
+    qpc_cpuid( 0x15, regs );
+    if (regs[0] != 1 || !regs[1] || (regs[1] & (regs[1] - 1)) || regs[2] != qpc->frequency) return FALSE;
+    qpc_shift = __builtin_ctz( regs[1] );
+    return TRUE;
+}
+#endif
+
+static void init_qpc(void)
+{
+    const struct horizon_qpc *qpc = (const struct horizon_qpc *)((const char *)user_shared_data + HORIZON_QPC_OFFSET);
+    UCHAR flags = user_shared_data->QpcBypassEnabled;
+    LARGE_INTEGER system;
+    ULONGLONG before, after;
+
+    if (!(flags & HORIZON_QPC_BYPASS) || qpc->magic != HORIZON_QPC_MAGIC ||
+        qpc->page != (ULONG_PTR)user_shared_data || !qpc->multiplier)
+        return;
+#if !defined(__arm64ec__) && !defined(__aarch64__)
+#if defined(__i386__) || defined(__x86_64__)
+    if (!qpc_tsc_shift( qpc, flags )) return;
+#else
+    return;
+#endif
+#endif
+    qpc_multiplier = qpc->multiplier;
+    /* The system call's answer must come between two of ours: the same
+     * counter, the same scale, the same start. */
+    before = horizon_qpc_100ns( qpc_counter(), qpc_multiplier );
+    RtlQueryPerformanceCounter( &system );
+    after = horizon_qpc_100ns( qpc_counter(), qpc_multiplier );
+    if (before > (ULONGLONG)system.QuadPart || (ULONGLONG)system.QuadPart > after) return;
+    qpc_in_process = TRUE;
+}
+
+
+/******************************************************************************
+ *           QueryPerformanceCounter   (kernelbase.@)
+ */
+BOOL WINAPI DECLSPEC_HOTPATCH QueryPerformanceCounter( LARGE_INTEGER *counter )
+{
+    if (!qpc_in_process) return RtlQueryPerformanceCounter( counter );
+    counter->QuadPart = horizon_qpc_100ns( qpc_counter(), qpc_multiplier );
+    return TRUE;
 }
 
 

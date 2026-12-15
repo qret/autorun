@@ -450,6 +450,7 @@ static void load_program_settings( struct launcher *l, struct program *p )
     p->settings.lock_boost = 1;  /* lock waits at priority 58 unless lock-boost=0 */
     p->settings.targeted_wakes = 1;  /* Standard sync wakes waiters one by one unless targeted-wakes=0 */
     p->settings.fork_dlls = 1;  /* the fork's modules and FEX unless fork-dlls=0 */
+    p->settings.fork_kernelbase64 = 1;  /* the fork's 64-bit kernelbase.dll unless fork-kernelbase64=0 */
     p->settings.file_pages = 1;  /* file pages unless file-pages=0 */
     p->settings.compress_memory = 1;  /* compression near a shortage unless compress-memory=0 */
     p->settings.registry_fill = 1;  /* a copied game's missing keys filled in unless registry-fill=0 */
