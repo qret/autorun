@@ -249,6 +249,8 @@ def run(source_text, tmp, extra=()):
     assert affinity, "enum nx_shader_affinity"
     # Registering a thread also gives it its stop word (1e42dbec, SuspendThread).
     stop = "static __thread volatile int *wine_nx_stop_word;\nstatic __thread struct nx_prof_thread *self_thread;\n"
+    # And its count of system calls for [THREADS] sc= (check_thread_cores.py).
+    stop += "static __thread unsigned int *wine_nx_thread_syscalls;\n"
     # And notes its native stack for [MEMUSE] (check_memuse.py).
     stop += "static size_t nx_thread_own_stack(void) { return 1 << 20; }\n"
     c.write_text(fixture + affinity.group(0) + definition("nx_prof_thread", True) + stop + globals_ + functions + test)
