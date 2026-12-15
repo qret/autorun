@@ -19,9 +19,12 @@ child), a sibling of thread 10, and a layered transparent overlay: first the
 switch off (as before: no window at any point, the event to the main
 window); then the windows under a point from the desktop down, the overlay
 passed over; the event to the child's thread's highest window there, the main
-window elsewhere; the buttons' state as Wine's set_key_state leaves it. The
-mouse path of the hardware message handler is checked in the source. Each
-mutant must fail."""
+window elsewhere; two siblings of other threads over each other: the one on
+top, first in the list (horizon_server_link_window_locked keeps siblings in
+z-order, top first), and the other once raised (the list
+is the z-order already); the buttons' state as Wine's set_key_state leaves
+it. The mouse path of the hardware message handler is checked in the source.
+Each mutant must fail."""
 from pathlib import Path
 import os
 import re
@@ -85,6 +88,8 @@ static struct horizon_user_window windows[] =
     { 0x60, 0x30, 10, V, 0, {700, 0, 800, 100}, {700, 0, 800, 100} },           /* a sibling of the main thread */
     { 0x70, 0x20, 10, V, HORIZON_WS_EX_LAYERED | HORIZON_WS_EX_TRANSPARENT, {0, 0, 1280, 720}, {0, 0, 1280, 720} },
     { 0x80, 0x30, 30, 0, 0, {0, 0, 1280, 720}, {0, 0, 1280, 720} },             /* hidden, another thread */
+    { 0x90, 0x30, 40, V, 0, {900, 300, 1000, 400}, {900, 300, 1000, 400} },     /* over the next one */
+    { 0xa0, 0x30, 50, V, 0, {950, 350, 1050, 450}, {950, 350, 1050, 450} },     /* under it */
 };
 
 static unsigned int at( int x, int y, unsigned int *handles )
@@ -126,6 +131,16 @@ int main( void )
     assert( horizon_server_mouse_target_from_point_locked( &windows[1], 1010, 1010 ) == &windows[1] );
     assert( !horizon_server_mouse_target_from_point_locked( NULL, 1220, 1220 ) );
     assert( traces == 1 );
+
+    /* Siblings over each other: the one on top, first in the list, then the other raised over it. */
+    assert( horizon_server_mouse_target_from_point_locked( &windows[1], 1960, 1360 ) == &windows[7] );
+    count = at( 960, 360, handles );
+    assert( count == 4 && handles[0] == 0x90 && handles[1] == 0xa0 && handles[2] == 0x30 );
+    windows[6].next = &windows[8]; windows[8].next = &windows[7]; windows[7].next = NULL;
+    assert( horizon_server_mouse_target_from_point_locked( &windows[1], 1960, 1360 ) == &windows[8] );
+    count = at( 960, 360, handles );
+    assert( count == 4 && handles[0] == 0xa0 && handles[1] == 0x90 && handles[2] == 0x30 );
+    assert( horizon_server_mouse_target_from_point_locked( &windows[1], 1920, 1320 ) == &windows[7] );
 
     /* Buttons, as Wine's set_key_state: the desktop keeps 0x40 past the release. */
     horizon_server_mouse_button_state( thread, desktop, 0x01, 1 );
@@ -189,6 +204,19 @@ try:
          '    if (!scope) return scope;'),
         ('the point not mapped', '    horizon_server_map_point_raw_to_virt_locked( &x, &y );\n    deep =',
          '    deep ='),
+        ('the bottom sibling under the point',
+         '        return horizon_server_child_window_from_point_locked( child, x, y );\n',
+         '        {\n'
+         '            struct horizon_user_window *last = child, *other;\n'
+         '            struct horizon_rectangle r, c;\n'
+         '            for (other = child->next; other; other = other->next)\n'
+         '            {\n'
+         '                if (other->parent != parent->handle || !(other->style & HORIZON_WS_VISIBLE)) continue;\n'
+         '                horizon_server_window_screen_rects_locked( other, &r, &c );\n'
+         '                if (horizon_server_point_in_rect( &r, x, y )) last = other;\n'
+         '            }\n'
+         '            return horizon_server_child_window_from_point_locked( last, x, y );\n'
+         '        }\n'),
         ('no pressed-since bit', '    horizon_keyboard_set( desktop_state, vk, down ? 0xc0 : 0 );',
          '    horizon_keyboard_set( desktop_state, vk, down ? 0x80 : 0 );'),
         ('set as before', '    horizon_keyboard_set( desktop_state, vk, down ? 0xc0 : 0 );',
