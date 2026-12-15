@@ -89,6 +89,19 @@ static BOOL WINAPI RtlQueryPerformanceCounter( LARGE_INTEGER *counter )
 
 static const KUSER_SHARED_DATA *user_shared_data;
 
+/* ntdll's, to the runtime's log: kernelbase's one [QPC] line, kept here. */
+static char qpc_line[512];
+static int qpc_lines;
+
+static int WINAPI __wine_dbg_write( const char *str, unsigned int len )
+{
+    assert( len && len < sizeof(qpc_line) && str[len - 1] == '\n' && !memchr( str, '\n', len - 1 ) );
+    memcpy( qpc_line, str, len );
+    qpc_line[len] = 0;
+    qpc_lines++;
+    return len;
+}
+
 KERNELBASE
 
 /* ---- the cases ---- */
@@ -127,7 +140,13 @@ static int attach( const void *where )
     qpc_multiplier = 0;
     qpc_shift = 0;
     rtl_calls = 0;
+    qpc_lines = 0;
+    qpc_line[0] = 0;
     init_qpc();
+    /* one line, which says what was decided */
+    assert( qpc_lines == 1 && !strncmp( qpc_line, "[QPC] kernelbase (x86_64, FEX's RDTSC): QueryPerformanceCounter ", 64 ) );
+    assert( !!strstr( qpc_line, qpc_in_process ? " is read in the process, no system call (counter "
+                                               : " keeps the system call: " ) );
     return qpc_in_process;
 }
 
@@ -168,9 +187,11 @@ static void reads_match( int in_process )
     else assert( rtl_calls == calls + 9 * 3000 + 200000 );
 }
 
-static void refused( const char *why )
+/* said says why in the line */
+static void refused( const char *why, const char *said )
 {
     assert( !attach( page ) );
+    assert( strstr( qpc_line, said ) );
     reads_match( 0 );
     printf( "kernelbase keeps the system call: %s\n", why );
     reset_machine();
@@ -237,6 +258,7 @@ int main(void)
     reset_machine();
     unix_init( 1, 1, 19200000 );
     assert( attach( page ) && rtl_calls == 1 && qpc_shift == 6 );
+    assert( strstr( qpc_line, "(counter 19200000 Hz, TSC shift 6)\n" ) );
     reads_match( 1 );
     tsc_scale = 0;  /* FEX_SMALLTSCSCALE=0 */
     leaf15[1] = 1;
@@ -251,37 +273,40 @@ int main(void)
     puts( "kernelbase reads the counter itself: FEX's TSC scale 6 and 0, the same values as the system call, in order" );
 
     unix_init( 1, 0, 19200000 );
-    refused( "a 32-bit game on Box64 (QPC_BYPASS_DISABLE_32BIT)" );
+    refused( "a 32-bit game on Box64 (QPC_BYPASS_DISABLE_32BIT)", "system call: a 32-bit game on Box64" );
     unix_init( 0, 1, 19200000 );
-    refused( "fast-qpc off" );
+    refused( "fast-qpc off", "system call: the unix side does not allow it" );
     unix_init( 1, 1, 24000000 );
-    refused( "a counter the unix side refused" );
+    refused( "a counter the unix side refused", "system call: the unix side does not allow it" );
     unix_init( 1, 1, 19200000 );
     cpu_max = 0xd;
-    refused( "no CPUID leaf 0x15" );
+    refused( "no CPUID leaf 0x15", "system call: no CPUID leaf 0x15\n" );
     ext_max = 0x80000006;
-    refused( "no CPUID leaf 0x80000007" );
+    refused( "no CPUID leaf 0x80000007", "system call: no CPUID leaf 0x80000007\n" );
     invariant = 0;
-    refused( "the TSC not invariant" );
+    refused( "the TSC not invariant", "system call: the TSC is not invariant" );
     leaf15[2] = 24000000;
-    refused( "CPUID gives another counter rate" );
+    refused( "CPUID gives another counter rate", "system call: CPUID 0x15 does not give" );
     leaf15[0] = 2;
-    refused( "CPUID gives a rate not over 1" );
+    refused( "CPUID gives a rate not over 1", "system call: CPUID 0x15 does not give" );
     leaf15[1] = 96;
-    refused( "a TSC scale not a power of two" );
+    refused( "a TSC scale not a power of two", "system call: CPUID 0x15 does not give" );
     tsc_offset = 1000000000000ull;
-    refused( "the TSC counts from elsewhere (the system call is not between two reads)" );
+    refused( "the TSC counts from elsewhere (the system call is not between two reads)",
+             "system call: the system call's " );
     tsc_scale = 5;
-    refused( "the TSC runs at half the rate CPUID gives" );
+    refused( "the TSC runs at half the rate CPUID gives", " is not between two reads, " );
     memcpy( other, page, sizeof(page) );
     assert( !attach( other ) );
+    assert( strstr( qpc_line, "system call: a copy of the page" ) );
     reads_match( 0 );
     puts( "kernelbase keeps the system call: a copy of the page (0x7ffe0000 served from elsewhere)" );
     ((struct horizon_qpc *)(page + HORIZON_QPC_OFFSET))->magic = 0;
-    refused( "no magic" );
+    refused( "no magic", "system call: no Autorun fields in the page (magic)\n" );
     unix_init( 1, 1, 19200000 );
     ((struct horizon_qpc *)(page + HORIZON_QPC_OFFSET))->multiplier = 0;
-    refused( "no multiplier" );
+    refused( "no multiplier", "system call: no multiplier\n" );
+    puts( "kernelbase says once in the log which way it reads the counter, and why not in the process" );
     puts( "fast QPC: all cases passed" );
     return 0;
 }

@@ -13,7 +13,13 @@ the TSC and CPUID played there, twice: with the 32-bit halves of i386 and
 with the 64-bit multiply of ARM64. Values equal the unix side's over the
 range and in order; fast-qpc off, Box64, a counter or CPUID that does not
 fit, and a copy of the page keep the system call. Then each of the mutants
-must fail."""
+must fail.
+
+Kernelbase says in one [QPC] line of the log which way it reads the
+counter and why not in the process (init_qpc, qpc_note): earlier 64-bit games
+still made the system call up to 290 thousand times in 10 s and nothing told
+whether kernelbase had taken the fast way. The host test
+checks the line for each case."""
 from pathlib import Path
 import os
 import re
@@ -130,18 +136,21 @@ mutants = {
                                           '(low_low >> 32) + high_low + low_high'),
     'TSC not shifted back': ('sync', 'return ((ULONGLONG)high << 32 | low) >> qpc_shift;',
                              'return ((ULONGLONG)high << 32 | low);'),
-    'no check against the system call': ('sync', 'if (before > (ULONGLONG)system.QuadPart || (ULONGLONG)system.QuadPart > after) return;',
-                                         'if (0 && (before > (ULONGLONG)system.QuadPart || (ULONGLONG)system.QuadPart > after)) return;'),
-    'Box64 not refused': ('sync', '(flags & SHARED_GLOBAL_FLAGS_QPC_BYPASS_DISABLE_32BIT)) return FALSE;',
-                          '(flags & 0)) return FALSE;'),
-    'invariant TSC not asked': ('sync', "    if (!(regs[3] & (1u << 8))) return FALSE;\n", ''),
-    'counter rate not compared': ('sync', ' || regs[2] != qpc->frequency) return FALSE;', ') return FALSE;'),
+    'no check against the system call': ('sync', '    if (before > (ULONGLONG)system.QuadPart || (ULONGLONG)system.QuadPart > after)\n',
+                                         '    if (0)\n'),
+    'Box64 not refused': ('sync', '(flags & SHARED_GLOBAL_FLAGS_QPC_BYPASS_DISABLE_32BIT))', '(flags & 0))'),
+    'invariant TSC not asked': ('sync', '    if (!(regs[3] & (1u << 8))) return "the TSC is not invariant (CPUID 0x80000007)";\n', ''),
+    'counter rate not compared': ('sync', ' || regs[2] != qpc->frequency)\n', ')\n'),
     # A scale that is not a power of two is refused twice: by its own check and
     # by the check against the system call, which a TSC at that rate cannot
     # pass; so dropping the first alone changes nothing to see.
     'rate over 1 taken': ('sync', 'if (regs[0] != 1 || !regs[1]', 'if (!regs[1]'),
-    'leaf 0x15 not asked for': ('sync', '    if (regs[0] < 0x15) return FALSE;\n', ''),
-    'a copy of the page taken': ('sync', ' ||\n        qpc->page != (ULONG_PTR)user_shared_data', ''),
+    'leaf 0x15 not asked for': ('sync', '    if (regs[0] < 0x15) return "no CPUID leaf 0x15";\n', ''),
+    'a copy of the page taken': ('sync', '    if (qpc->page != (ULONG_PTR)user_shared_data)\n', '    if (0)\n'),
+    'no line when taken': ('sync', '    qpc_in_process = TRUE;\n    qpc_note( NULL );\n', '    qpc_in_process = TRUE;\n'),
+    'no line when refused': ('sync', '        qpc_note( "no multiplier" );\n', ''),
+    'the refusal not said': ('sync', '        if (tsc)\n        {\n            qpc_note( tsc );\n',
+                             '        if (tsc)\n        {\n            qpc_note( "" );\n'),
     'always in the process': ('sync', '    if (!qpc_in_process) return RtlQueryPerformanceCounter( counter );\n', ''),
     'unix: switch ignored': ('virtual', '    if (!wine_nx_fast_qpc)\n', '    if (0)\n'),
     'unix: Box64 not marked': ('virtual', '(wine_nx_fast_qpc_x86 ? 0 : SHARED_GLOBAL_FLAGS_QPC_BYPASS_DISABLE_32BIT)', '0'),

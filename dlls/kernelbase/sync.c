@@ -267,24 +267,68 @@ static void qpc_cpuid( unsigned int leaf, unsigned int regs[4] )
 /* The TSC is the system counter shifted left: FEX says by how much in CPUID
  * leaf 0x15 (TSC rate = ECX * EBX / EAX: 1, 2^scale, CNTFRQ_EL0) and that it
  * is invariant (leaf 0x80000007, EDX bit 8). Anything else, Box64 included,
- * keeps the system call. */
-static BOOL qpc_tsc_shift( const struct horizon_qpc *qpc, UCHAR flags )
+ * keeps the system call. NULL when it fits, else why not. */
+static const char *qpc_tsc_shift( const struct horizon_qpc *qpc, UCHAR flags )
 {
     unsigned int regs[4];
 
-    if (sizeof(void *) == 4 && (flags & SHARED_GLOBAL_FLAGS_QPC_BYPASS_DISABLE_32BIT)) return FALSE;
+    if (sizeof(void *) == 4 && (flags & SHARED_GLOBAL_FLAGS_QPC_BYPASS_DISABLE_32BIT))
+        return "a 32-bit game on Box64 (QPC_BYPASS_DISABLE_32BIT)";
     qpc_cpuid( 0, regs );
-    if (regs[0] < 0x15) return FALSE;
+    if (regs[0] < 0x15) return "no CPUID leaf 0x15";
     qpc_cpuid( 0x80000000, regs );
-    if (regs[0] < 0x80000007) return FALSE;
+    if (regs[0] < 0x80000007) return "no CPUID leaf 0x80000007";
     qpc_cpuid( 0x80000007, regs );
-    if (!(regs[3] & (1u << 8))) return FALSE;
+    if (!(regs[3] & (1u << 8))) return "the TSC is not invariant (CPUID 0x80000007)";
     qpc_cpuid( 0x15, regs );
-    if (regs[0] != 1 || !regs[1] || (regs[1] & (regs[1] - 1)) || regs[2] != qpc->frequency) return FALSE;
+    if (regs[0] != 1 || !regs[1] || (regs[1] & (regs[1] - 1)) || regs[2] != qpc->frequency)
+        return "CPUID 0x15 does not give the system counter times a power of two";
     qpc_shift = __builtin_ctz( regs[1] );
-    return TRUE;
+    return NULL;
 }
 #endif
+
+/* One line in the runtime's log, straight, as the loader's [NXLDR] lines go
+ * (__wine_dbg_write; no channel's flags asked): which way this kernelbase
+ * reads the counter, and why not in the process. 64-bit games still
+ * made the system call up to 290 thousand times in 10 s, and nothing said
+ * whether kernelbase had taken the fast way. */
+#if defined(__arm64ec__)
+#define QPC_MACHINE "ARM64EC, the system counter"
+#elif defined(__aarch64__)
+#define QPC_MACHINE "ARM64, the system counter"
+#elif defined(__i386__)
+#define QPC_MACHINE "i386, FEX's RDTSC"
+#elif defined(__x86_64__)
+#define QPC_MACHINE "x86_64, FEX's RDTSC"
+#else
+#define QPC_MACHINE "unknown"
+#endif
+
+static void qpc_note( const char *why )
+{
+    const struct horizon_qpc *qpc = (const struct horizon_qpc *)((const char *)user_shared_data + HORIZON_QPC_OFFSET);
+    unsigned int shift = 0;
+    char line[320];
+    int len;
+
+#if !defined(__arm64ec__) && !defined(__aarch64__) && (defined(__i386__) || defined(__x86_64__))
+    shift = qpc_shift;
+#endif
+    if (why)
+        len = snprintf( line, sizeof(line), "[QPC] kernelbase (" QPC_MACHINE "): QueryPerformanceCounter keeps the "
+                        "system call: %s\n", why );
+    else
+        len = snprintf( line, sizeof(line), "[QPC] kernelbase (" QPC_MACHINE "): QueryPerformanceCounter is read "
+                        "in the process, no system call (counter %u Hz, TSC shift %u)\n", qpc->frequency, shift );
+    if (len <= 0) return;
+    if (len >= (int)sizeof(line))
+    {
+        len = sizeof(line) - 1;
+        line[len - 1] = '\n';
+    }
+    __wine_dbg_write( line, len );
+}
 
 static void init_qpc(void)
 {
@@ -292,14 +336,41 @@ static void init_qpc(void)
     UCHAR flags = user_shared_data->QpcBypassEnabled;
     LARGE_INTEGER system;
     ULONGLONG before, after;
+    char why[160];
 
-    if (!(flags & HORIZON_QPC_BYPASS) || qpc->magic != HORIZON_QPC_MAGIC ||
-        qpc->page != (ULONG_PTR)user_shared_data || !qpc->multiplier)
+    if (!(flags & HORIZON_QPC_BYPASS))
+    {
+        qpc_note( "the unix side does not allow it (fast-qpc false, or a counter it does not know)" );
         return;
+    }
+    if (qpc->magic != HORIZON_QPC_MAGIC)
+    {
+        qpc_note( "no Autorun fields in the page (magic)" );
+        return;
+    }
+    if (qpc->page != (ULONG_PTR)user_shared_data)
+    {
+        qpc_note( "a copy of the page (KUSER_SHARED_DATA served from elsewhere)" );
+        return;
+    }
+    if (!qpc->multiplier)
+    {
+        qpc_note( "no multiplier" );
+        return;
+    }
 #if !defined(__arm64ec__) && !defined(__aarch64__)
 #if defined(__i386__) || defined(__x86_64__)
-    if (!qpc_tsc_shift( qpc, flags )) return;
+    {
+        const char *tsc = qpc_tsc_shift( qpc, flags );
+
+        if (tsc)
+        {
+            qpc_note( tsc );
+            return;
+        }
+    }
 #else
+    qpc_note( "no counter this CPU reads" );
     return;
 #endif
 #endif
@@ -309,8 +380,15 @@ static void init_qpc(void)
     before = horizon_qpc_100ns( qpc_counter(), qpc_multiplier );
     RtlQueryPerformanceCounter( &system );
     after = horizon_qpc_100ns( qpc_counter(), qpc_multiplier );
-    if (before > (ULONGLONG)system.QuadPart || (ULONGLONG)system.QuadPart > after) return;
+    if (before > (ULONGLONG)system.QuadPart || (ULONGLONG)system.QuadPart > after)
+    {
+        snprintf( why, sizeof(why), "the system call's %llu is not between two reads, %llu and %llu",
+                  (unsigned long long)system.QuadPart, (unsigned long long)before, (unsigned long long)after );
+        qpc_note( why );
+        return;
+    }
     qpc_in_process = TRUE;
+    qpc_note( NULL );
 }
 
 
