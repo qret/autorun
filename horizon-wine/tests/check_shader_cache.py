@@ -190,11 +190,14 @@ int main( void )
     CHECK( "said: older removed", strstr( lines, "1 folder(s) of another Mesa removed from " CARD " (3 file(s)) -- NVK" ) );
     CHECK( "said: on the card", strstr( lines, "in " CARD ", kept when switch/wine is installed afresh; Mesa's in "
                                                "mesa-" REVISION ) );
+    CHECK( "all moved: none said missing", !strstr( lines, "nothing of" ) );
 
-    /* The next start: nothing to move, nothing said of it. */
+    /* The next start: nothing to move, and that it looked and found none. */
     lines[0] = 0;
     runtime_shader_cache_setup( 1 );
     CHECK( "a quiet start", !strstr( lines, "moved" ) && !strstr( lines, "removed" ) );
+    CHECK( "said: nothing to move", strstr( lines, "[INIT] shader caches: nothing of Mesa's, DXVK's, VKD3D's to move "
+                                                   "from switch/wine's AppData/Local\n" ) );
 
     /* Mesa's line: NVK's and OpenGL's files three folders down, apart. */
     report();
@@ -228,6 +231,7 @@ int main( void )
     CHECK( "said: merged", strstr( lines, "Mesa's -- 2 moved to " WINE "/mesa-shader-cache, 2 older removed, "
                                           "0 left where they were" ) );
     CHECK( "said: in switch/wine", strstr( lines, "in switch/wine's AppData/Local, as before" ) );
+    CHECK( "all back: none said missing", !strstr( lines, "nothing of" ) );
     CHECK( "older Mesa not looked for off the card", there( CARD "/mesa-note.txt" ) );
 
     /* A card that cannot have the folder: the caches stay in switch/wine. */
@@ -238,6 +242,7 @@ int main( void )
     runtime_shader_cache_setup( 1 );
     CHECK( "no folder: switch/wine", !shader_cache_on_card && strstr( lines, "could not make" ) &&
            !strcmp( getenv( "MESA_SHADER_CACHE_DIR" ), WINE "/mesa-shader-cache" ) );
+    CHECK( "no folder: nothing from the card", strstr( lines, "nothing of Mesa's, DXVK's, VKD3D's to move from " CARD "\n" ) );
     unlink( CARD );
     if (rename( CARD ".away", CARD )) exit( 2 );
 
@@ -326,6 +331,8 @@ mutants = [
     ('Mesa told the other folder', S, 'setenv( "MESA_SHADER_CACHE_DIR", shader_cache_dir( SHADER_CACHE_MESA ), 1 );',
      'setenv( "MESA_SHADER_CACHE_DIR", shader_cache_places[SHADER_CACHE_MESA].card, 1 );'),
     ('the move not said', S, 'if (moved.whole) log_line', 'if (0) log_line'),
+    ('nothing to move not said', S, '    if (none[0])\n', '    if (0)\n'),
+    ('a moved cache said as none', S, '        else snprintf( none + strlen( none )', '        snprintf( none + strlen( none )'),
     ('switch/wine walked', R, 'shader_cache_mesa_count( shader_cache_dir( SHADER_CACHE_MESA ), &count );',
      'shader_cache_mesa_count( shader_cache_places[SHADER_CACHE_MESA].wine, &count );'),
     ('cap not said', R, 'count.seen >= SHADER_CACHE_MESA_MAX ?', '0 ?'),

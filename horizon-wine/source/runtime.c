@@ -3957,6 +3957,7 @@ static void runtime_shader_cache_setup( int on_card )
     struct shader_cache_moved moved;
     struct stat st;
     unsigned int older, files, kept;
+    char none[64] = "";
     int which;
 
     if (on_card)
@@ -3978,9 +3979,16 @@ static void runtime_shader_cache_setup( int on_card )
         else if (moved.moved || moved.dropped || moved.left > 0)
             log_line( "[INIT] shader caches: %s's -- %u moved to %s, %u older removed, %d left where they were",
                       name, moved.moved, to, moved.dropped, moved.left > 0 ? moved.left : 0 );
+        else snprintf( none + strlen( none ), sizeof(none) - strlen( none ), "%s%s's", none[0] ? ", " : "", name );
         /* DXVK makes its folder when it first writes, as before. */
         if (on_card || which != SHADER_CACHE_DXVK) mkdir( to, 0777 );
     }
+    /* Said on every start, so a log whose game compiled every shader shows
+     * the move looked and found none where the other setting keeps them
+     * */
+    if (none[0])
+        log_line( "[INIT] shader caches: nothing of %s to move from %s", none,
+                  on_card ? "switch/wine's AppData/Local" : SHADER_CACHE_CARD );
     if (on_card && ((older = shader_cache_remove_older_mesa( &files, &kept )) || kept))
         log_line( "[INIT] shader caches: %u folder(s) of another Mesa removed from " SHADER_CACHE_CARD " (%u file(s))"
                   "%s -- NVK names its shaders by Mesa's version only, this Mesa's are in " SHADER_CACHE_MESA_NAME,
