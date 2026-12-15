@@ -185,6 +185,7 @@ static int runtime_file_pages = 1;
  * compress-memory=0 in its settings or no-compress-memory.txt in its folder. */
 extern int horizon_cmem_configure( int on, char *line, size_t size );
 extern int wine_nx_cmem_no_shift;
+extern int wine_nx_cmem_no_windows;
 extern int wine_nx_page_out_no_retry;
 extern int horizon_cmem_report( char *line, size_t size );
 extern int horizon_cmem_crash_line( char *line, size_t size );
@@ -1229,6 +1230,14 @@ static int runtime_fex;
  * unless no-fex-errors.txt is in the game's folder: then
  * WINE_NX_FEX_ERRORS=0 in its environment (runtime_fex_environment). */
 static int runtime_fex_errors = 1;
+/* FEX's ThreadCreationMutex taken again by its holder goes on
+ * (fex/thread-mutex-taken-again.patch) unless no-fex-recursive-lock.txt
+ * is in the game's folder: then WINE_NX_FEX_RECURSIVE_LOCK=0. */
+static int runtime_fex_recursive_lock = 1;
+/* A code page FEX keeps trapping for writes that faults 16 times stops being
+ * trapped and its blocks check themselves (fex/hot-code-pages-check-themselves.patch,
+ * unless no-fex-hot-smc.txt is in the game's folder: then WINE_NX_FEX_HOT_SMC=0. */
+static int runtime_fex_hot_smc = 1;
 /* Whether the game's settings choose its translator (cpu=), and its defaults
  * where they choose nothing (games/profiles.h). */
 static int runtime_cpu_chosen;
@@ -1299,6 +1308,10 @@ static int runtime_targeted_wakes;
  * random search puts them, however much the program reserves
  * (horizon_virtmem.c, horizon_virtmem_place). */
 static int runtime_va_pack = 1;
+/* no-large-views-2mb.txt in the game's folder: a 64-bit program's views of
+ * 2 MB and more start where Wine's 64 KB put them, not on a 2 MB boundary
+ * (virtual.c, horizon_large_view_aligned; after Carafe's 0078). */
+static int runtime_large_views_2mb = 1;
 /* xmm-guard in the game's settings -- on unless 0 (off) or log (said, never
  * put back) -- or no-xmm-guard.txt / xmm-guard-log.txt in its folder: whether
  * [XMMGUARD] compares the vector registers of contexts continued after a
@@ -3316,6 +3329,22 @@ static size_t runtime_fex_environment( const char *target, char *buffer, size_t 
         if (sizeof(no_errors) > size - used) return 0;
         memcpy( buffer + used, no_errors, sizeof(no_errors) );
         used += sizeof(no_errors);
+    }
+    if (!runtime_fex_recursive_lock)
+    {
+        static const char plain_lock[] = "WINE_NX_FEX_RECURSIVE_LOCK=0";
+
+        if (sizeof(plain_lock) > size - used) return 0;
+        memcpy( buffer + used, plain_lock, sizeof(plain_lock) );
+        used += sizeof(plain_lock);
+    }
+    if (!runtime_fex_hot_smc)
+    {
+        static const char no_hot[] = "WINE_NX_FEX_HOT_SMC=0";
+
+        if (sizeof(no_hot) > size - used) return 0;
+        memcpy( buffer + used, no_hot, sizeof(no_hot) );
+        used += sizeof(no_hot);
     }
     if (runtime_fex_window && runtime_window_shift)
     {
@@ -9154,6 +9183,11 @@ int main( int argc, char **argv )
         length = slash ? snprintf( marker, sizeof(marker), "%.*sno-cmem-shift.txt",
                                    (int)(slash + 1 - target), target ) : -1;
         wine_nx_cmem_no_shift = length > 0 && (size_t)length < sizeof(marker) && !access( marker, F_OK );
+        /* 2 MB windows taken in part as readily as whole (cm_window_plan):
+         * no-cmem-windows.txt. */
+        length = slash ? snprintf( marker, sizeof(marker), "%.*sno-cmem-windows.txt",
+                                   (int)(slash + 1 - target), target ) : -1;
+        wine_nx_cmem_no_windows = length > 0 && (size_t)length < sizeof(marker) && !access( marker, F_OK );
     }
     /* A compressed chunk, or file pages, with no room to come back fail at
      * once, without more given up and a retry (page_out_backing_again_locked):
@@ -9235,6 +9269,9 @@ int main( int argc, char **argv )
                                        (int)(slash + 1 - target), target ) : -1;
 
         if (length > 0 && (size_t)length < sizeof(marker) && !access( marker, F_OK )) runtime_va_pack = 0;
+        length = slash ? snprintf( marker, sizeof(marker), "%.*sno-large-views-2mb.txt",
+                                   (int)(slash + 1 - target), target ) : -1;
+        if (length > 0 && (size_t)length < sizeof(marker) && !access( marker, F_OK )) runtime_large_views_2mb = 0;
     }
     /* The watch file left off for one game: no-watch-file.txt in its folder. */
     {
@@ -9417,6 +9454,18 @@ int main( int argc, char **argv )
                                     "below to what must be there"
                                   : "off: views go where libnx's random search puts them, and below 4 GB first" );
     }
+    /* Only now, for the game, as well: the launcher's views stay as they were. */
+    {
+        extern int wine_nx_large_views_2mb;
+
+        __atomic_store_n( &wine_nx_large_views_2mb, runtime_large_views_2mb, __ATOMIC_RELAXED );
+        log_line( "[INIT] large views on 2 MB (large-views-2mb): %s",
+                  runtime_large_views_2mb ? "on: a 64-bit program's views of 2 MB and more that Wine places above "
+                                            "4 GB start on a 2 MB boundary when there is room, so the kernel maps their 2 MB with "
+                                            "one entry and compressed memory gives them back whole; "
+                                            "no-large-views-2mb.txt turns it off"
+                                          : "off (no-large-views-2mb.txt): on Wine's 64 KB as before" );
+    }
     /* Only now, for the game, as well. */
     {
         extern int horizon_xmmguard_mode __attribute__((weak));
@@ -9485,6 +9534,24 @@ int main( int argc, char **argv )
                       "on: the fork's FEX writes its errors, \"Couldn't allocate ... code buffer\" among them, as "
                       "[FEXLOG] lines, 64 at most" :
                       "off, the file is there" );
+        /* FEX's thread mutex taken again (fex/thread-mutex-taken-again.patch). */
+        length = slash ? snprintf( marker, sizeof(marker), "%.*sno-fex-recursive-lock.txt",
+                                   (int)(slash + 1 - target), target ) : -1;
+        runtime_fex_recursive_lock = !(length > 0 && (size_t)length < sizeof(marker) && !access( marker, F_OK ));
+        if (runtime_fex)
+            log_line( "[INIT] FEX's thread mutex taken again (no-fex-recursive-lock.txt turns it off): %s", runtime_fex_recursive_lock ?
+                      "on: a memory call that faults on code FEX guards goes on instead of hanging, said as "
+                      "[FEXLOG] \"ThreadCreationMutex taken again\"; no-fex-recursive-lock.txt turns it off" :
+                      "off (no-fex-recursive-lock.txt): FEX's plain mutex" );
+        /* Hot code pages (fex/hot-code-pages-check-themselves.patch). */
+        length = slash ? snprintf( marker, sizeof(marker), "%.*sno-fex-hot-smc.txt",
+                                   (int)(slash + 1 - target), target ) : -1;
+        runtime_fex_hot_smc = !(length > 0 && (size_t)length < sizeof(marker) && !access( marker, F_OK ));
+        if (runtime_fex)
+            log_line( "[INIT] FEX's hot code pages (no-fex-hot-smc.txt turns it off): %s", runtime_fex_hot_smc ?
+                      "on: with SMC checks on MTrack, a code page written 16 times stays open and its blocks check "
+                      "themselves, said as [FEXLOG] \"code page ... written\"; no-fex-hot-smc.txt turns it off" :
+                      "off (no-fex-hot-smc.txt): every write to translated code faults" );
     }
     /* Only now, for the game: the launcher ran as if it were not built in. */
     {

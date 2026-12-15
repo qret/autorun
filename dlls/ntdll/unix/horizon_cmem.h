@@ -153,6 +153,9 @@ struct cm_stats
     unsigned long long unheld_regions;             /* regions let go so */
     unsigned long long repacked, repack_saved, repack_raced;   /* packed again at the full level (cm_repack_put) */
     unsigned long long shifts, shifted_bytes;      /* segments moved down in place (cm_shift_segment) */
+    /* 2 MB windows that could go whole (cm_window_plan): taken whole, taken in
+     * part, passed over to keep them whole */
+    unsigned long long windows_whole, windows_part, windows_skipped;
 };
 
 struct cm_region
@@ -190,6 +193,8 @@ struct cm_store
     int rush;                        /* memory about to run short (cm_pace): what was touched is left alone briefly */
     int acute;                       /* memory running out now: what was unpacked may go again too (cm_keep_over) */
     int no_shift;                    /* never move a segment down in place (cm_shift_segment): a switch */
+    int windows;                     /* 2 MB windows whole first (cm_window_plan): a switch */
+    int window_part;                 /* this sweep of the probe takes windows in part too */
     struct cm_stats st;
 };
 
@@ -436,6 +441,67 @@ static inline int cm_candidate( struct cm_store *store, uintptr_t addr, uint64_t
     }
     region = cm_region_of( store, addr );
     return !cm_region_skipped( store, region, now );
+}
+
+/* ---- 2 MB windows ----
+ *
+ * The kernel maps a 2 MB window whose program address and source are aligned
+ * alike with one entry, and pays a page table, for good, on each side for
+ * every window a mapping splits. A window the probe takes out
+ * whole leaves a hole and an arena all given up: when all of it is packed the
+ * arena goes back to the pool, or to the heap, in one piece. A window taken
+ * in part splits both sides and leaves an arena in pieces, which only a
+ * request of 64 KB or so can use. So whole windows go first: a window that
+ * begins in a mapping, its source on a 2 MB boundary as the window is (a
+ * 64-bit program's large views start on one: virtual.c, map_view), is taken
+ * whole when all of it is in the mapping, its chunks all candidates and none
+ * found not to compress. Any other such window -- one of them touched or
+ * incompressible, or the mapping's last, which ends inside it -- is passed
+ * over, and taken in part only by every other sweep of the probe
+ * (window_part, cm_window_sweep_end) or when memory runs out now (acute):
+ * the whole ones are not kept waiting while the budget goes to the rest. A
+ * window that begins before its mapping, or with a source off the boundary,
+ * is taken as before: 32-bit programs and small views are not slowed. */
+#define CM_WINDOW               ((uintptr_t)2 << 20)
+#define CM_WINDOW_CHUNKS        ((unsigned int)(CM_WINDOW / CM_CHUNK))
+
+enum cm_window_plan
+{
+    CM_WINDOW_ANY,     /* never lines up: taken as before */
+    CM_WINDOW_WHOLE,   /* all of it from its start, or nothing in a whole sweep */
+    CM_WINDOW_PART,    /* lines up, cannot go whole now; this sweep takes it in part */
+    CM_WINDOW_SKIP,    /* lines up, cannot go whole now; passed over */
+};
+
+/* Whether the probe may take a window that lines up in part now. */
+static inline int cm_window_part_ok( const struct cm_store *store )
+{
+    return store->window_part || store->acute;
+}
+
+/* For the chunk at, the first candidate from where the probe is, in the
+ * mapping [map_start, map_end) whose window holding at begins at source in
+ * its source. */
+static inline enum cm_window_plan cm_window_plan( struct cm_store *store, uintptr_t at, uintptr_t map_start,
+                                                  uintptr_t map_end, uintptr_t source, uint64_t now )
+{
+    uintptr_t window = at & ~(CM_WINDOW - 1);
+    unsigned int i;
+
+    if (!store->windows || window < map_start || (source & (CM_WINDOW - 1))) return CM_WINDOW_ANY;
+    if (at == window && map_end - window >= CM_WINDOW)
+    {
+        for (i = 1; i < CM_WINDOW_CHUNKS && cm_candidate( store, window + i * CM_CHUNK, now ); i++) {}
+        if (i == CM_WINDOW_CHUNKS) return CM_WINDOW_WHOLE;
+    }
+    return cm_window_part_ok( store ) ? CM_WINDOW_PART : CM_WINDOW_SKIP;
+}
+
+/* The probe went round once: the next sweep takes windows in part if this
+ * one did not, and the other way round. */
+static inline void cm_window_sweep_end( struct cm_store *store )
+{
+    store->window_part = !store->window_part;
 }
 
 /* The caller took the chunk out (unmapped, pages kept). */

@@ -1,0 +1,186 @@
+Code pages that keep taking write faults stop being trapped. Under MTrack
+every guest write to a page FEX compiled code from faults, invalidates the
+page blocks and opens the page until the next compile closes it again: a
+packer that keeps its data on the page of the loop that writes it pays a
+fault, an invalidation and a compile for every write (Carafe FEX 0029: one
+stood four hours). The 16th write fault of a page makes it hot: it joins
+the natively written pages (NativeWriteIntervals), whose blocks check their
+own code for changes instead, and stays open until it is freed. FEXLOG says
+the first four and then every power of two. WINE_NX_FEX_HOT_SMC=0
+(no-fex-hot-smc.txt in the game folder, runtime.c) keeps every page
+trapped. Ours (Autorun), after Carafe. MIT, as the files it changes.
+
+diff --git a/Source/Windows/Common/InvalidationTracker.cpp b/Source/Windows/Common/InvalidationTracker.cpp
+index e95f74c..b3592c6 100644
+--- a/Source/Windows/Common/InvalidationTracker.cpp
++++ b/Source/Windows/Common/InvalidationTracker.cpp
+@@ -11,6 +11,8 @@
+ #include <winternl.h>
+ #ifdef FEX_HORIZON
+ #include <FEXCore/Utils/Horizon.h>
++#include <cstdlib>
++#include <cstring>
+ #endif
+ 
+ namespace FEX::Windows {
+@@ -23,6 +25,8 @@ InvalidationTracker::InvalidationTracker(FEXCore::Context::Context& CTX, const s
+   // Cached translations do not record whether individual pages could be trapped.
+   PermissionSMC = SMCChecks == FEXCore::Config::CONFIG_SMC_MTRACK &&
+                   !FEXCore::Config::Get_DISKCACHE() && !FEXCore::Config::Get_ENABLECODECACHINGWIP();
++  const char* HotSwitch = getenv("WINE_NX_FEX_HOT_SMC");
++  HotPagesOn = PermissionSMC && !(HotSwitch && !strcmp(HotSwitch, "0"));
+ #endif
+ 
+   MEMORY_BASIC_INFORMATION Info;
+@@ -204,6 +208,7 @@ InvalidationTracker::InvalidateContainingSectionResult InvalidationTracker::Inva
+     RWXIntervals.Remove({SectionBase, SectionBase + SectionSize});
+ #ifdef FEX_HORIZON
+     NativeWriteIntervals.Remove({SectionBase, SectionBase + SectionSize});
++    HotPages.Clear(SectionBase, SectionSize);
+ #endif
+   }
+ 
+@@ -236,6 +241,7 @@ void InvalidationTracker::InvalidateAlignedInterval(uint64_t Address, uint64_t S
+     RWXIntervals.Remove({AlignedBase, AlignedBase + AlignedSize});
+ #ifdef FEX_HORIZON
+     NativeWriteIntervals.Remove({AlignedBase, AlignedBase + AlignedSize});
++    HotPages.Clear(AlignedBase, AlignedSize);
+ #endif
+   }
+ }
+@@ -254,6 +260,10 @@ bool InvalidationTracker::HandleRWXAccessViolation(FEXCore::Core::InternalThread
+   }(FaultAddress);
+ 
+   if (NeedsInvalidate) {
++#ifdef FEX_HORIZON
++    const uint64_t Page = FaultAddress & FEXCore::Utils::FEX_PAGE_MASK;
++    bool Hot = false;
++#endif
+     // IntervalsLock cannot be held during invalidation
+     {
+       std::scoped_lock Lock(CTX.GetCodeInvalidationMutex());
+@@ -262,7 +272,14 @@ bool InvalidationTracker::HandleRWXAccessViolation(FEXCore::Core::InternalThread
+ 
+       // Invalidate, then unprotect the faulting page with the compilation lock held to ensure that any racing invalidations are not dropped.
+ #ifdef FEX_HORIZON
+-      if (!FEXCore::Allocator::HorizonProtectCode(FaultAddress & FEXCore::Utils::FEX_PAGE_MASK, false)) return false;
++      if (!FEXCore::Allocator::HorizonProtectCode(Page, false)) return false;
++      // Hot: open for good, its blocks checking themselves; put there with the
++      // compilation lock held, so no compile between arms it again.
++      if (HotPagesOn && HotPages.Fault(Page)) {
++        std::unique_lock IntervalLock(IntervalsLock);
++        NativeWriteIntervals.Insert({Page, Page + FEXCore::Utils::FEX_PAGE_SIZE});
++        Hot = true;
++      }
+ #else
+       ULONG TmpProt;
+       void* TmpAddress = reinterpret_cast<void*>(FaultAddress);
+@@ -270,6 +287,17 @@ bool InvalidationTracker::HandleRWXAccessViolation(FEXCore::Core::InternalThread
+       if (NtProtectVirtualMemory(NtCurrentProcess(), &TmpAddress, &TmpSize, UntrapProt, &TmpProt)) return false;
+ #endif
+     }
++#ifdef FEX_HORIZON
++    // Said after the lock: the line goes to the card.
++    if (Hot) {
++      const uint32_t Made = HotPagesMade.fetch_add(1, std::memory_order_relaxed) + 1;
++      if (Made <= 4 || !(Made & (Made - 1))) {
++        LogMan::Msg::EFmt("code page {:X} written {} times: its blocks check themselves from now, the page stays open "
++                          "({} pages so far, fex-hot-smc)",
++                          Page, HotCodePages::Faults, Made);
++      }
++    }
++#endif
+     DetectMonoBackpatcherBlock(Thread, HostPc);
+     return true;
+   }
+diff --git a/Source/Windows/Common/InvalidationTracker.h b/Source/Windows/Common/InvalidationTracker.h
+index 9f2b156..d3c5ba7 100644
+--- a/Source/Windows/Common/InvalidationTracker.h
++++ b/Source/Windows/Common/InvalidationTracker.h
+@@ -3,6 +3,8 @@
+ 
+ #include <FEXCore/Utils/IntervalList.h>
+ #include <FEXCore/HLE/SyscallHandler.h>
++#include <atomic>
++#include <cstdint>
+ #include <mutex>
+ #include <shared_mutex>
+ #include <unordered_map>
+@@ -17,6 +19,66 @@ class Context;
+ }
+ 
+ namespace FEX::Windows {
++#ifdef FEX_HORIZON
++// Code pages that keep taking write faults (fex/hot-code-pages-check-themselves.patch).
++// Under MTrack every write to a page FEX compiled code from faults, and the
++// fault invalidates the page's blocks, opens the page and lets the next
++// compile close it again: a packer that keeps its data on the page of the loop
++// that writes it pays a fault, an invalidation and a compile for every write,
++// for ever (Carafe's FEX 0029: one stood four hours). The 16th fault of a page
++// since it was last seen in its slot makes it hot: the caller puts it with
++// the natively written pages, whose blocks check their own code for changes
++// instead (Frontend: ExecutableRangeWriteTracked false), and the page stays
++// open. A slot is a page's by its number; another page there starts it again.
++// Ours (Autorun), after Carafe.
++struct HotCodePages {
++  static constexpr size_t Slots = 512;
++  static constexpr uint32_t Faults = 16;
++  static constexpr uint64_t PageSize = 4096;
++
++  // A write fault on Page: true for the one that makes it hot.
++  bool Fault(uint64_t Page) {
++    std::scoped_lock Lock(Mutex);
++    auto& Slot = Table[(Page / PageSize) % Slots];
++    if (Slot.Page != Page) {
++      Slot.Page = Page;
++      Slot.Count = 0;
++    }
++    return ++Slot.Count == Faults;
++  }
++
++  // [Start, Start + Size) freed: its pages start again.
++  void Clear(uint64_t Start, uint64_t Size) {
++    if (!Size) {
++      return;
++    }
++    std::scoped_lock Lock(Mutex);
++    if (Size >= Slots * PageSize) {
++      for (auto& Slot : Table) {
++        Slot = {};
++      }
++      return;
++    }
++    const uint64_t Last = Size - 1 > UINT64_MAX - Start ? UINT64_MAX : Start + Size - 1;
++    for (uint64_t Page = Start & ~(PageSize - 1);; Page += PageSize) {
++      auto& Slot = Table[(Page / PageSize) % Slots];
++      if (Slot.Page == Page) {
++        Slot = {};
++      }
++      if (Last - Page < PageSize) {
++        break;
++      }
++    }
++  }
++
++  std::mutex Mutex;
++  struct {
++    uint64_t Page;
++    uint32_t Count;
++  } Table[Slots] {};
++};
++#endif
++
+ /**
+  * @brief Handles SMC and regular code invalidation
+  */
+@@ -66,6 +128,10 @@ private:
+ #ifdef FEX_HORIZON
+   FEXCore::IntervalList<uint64_t> NativeWriteIntervals;
+   bool PermissionSMC {};
++  // WINE_NX_FEX_HOT_SMC=0 (no-fex-hot-smc.txt in the game's folder) keeps every page trapped.
++  bool HotPagesOn {};
++  HotCodePages HotPages;
++  std::atomic<uint32_t> HotPagesMade {};
+ #endif
+   std::shared_mutex IntervalsLock;
+   FEXCore::Context::Context& CTX;

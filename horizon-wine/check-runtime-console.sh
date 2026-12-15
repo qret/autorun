@@ -189,6 +189,10 @@ job 'TMPDIR="$build" python3 "$root/horizon-wine/tests/check_fex_code_memory.py"
 job 'TMPDIR="$build" python3 "$root/horizon-wine/tests/check_fex_code_reserve.py"'
 # FEX's errors to the log (fex/errors-to-the-runtime-log.patch), LogMan run on the host
 job 'WINE_NX_FEX_DIR="$root/horizon-wine/toolchains/fex-2611-fork" TMPDIR="$build" python3 "$root/horizon-wine/tests/check_fex_errors.py"'
+# FEX's ThreadCreationMutex taken again by its holder (fex/thread-mutex-taken-again.patch), the mutex run on the host
+job 'WINE_NX_FEX_DIR="$root/horizon-wine/toolchains/fex-2611-fork" TMPDIR="$build" python3 "$root/horizon-wine/tests/check_fex_thread_mutex.py"'
+# FEX's hot code pages check themselves (fex/hot-code-pages-check-themselves.patch), the counter run on the host
+job 'WINE_NX_FEX_DIR="$root/horizon-wine/toolchains/fex-2611-fork" TMPDIR="$build" python3 "$root/horizon-wine/tests/check_fex_hot_code_pages.py"'
 job 'python3 "$root/horizon-wine/tests/check_user_profile.py"'
 job 'python3 "$root/horizon-wine/tests/check_sims2_setup.py"'
 job 'python3 "$root/horizon-wine/tests/check_sims2_layout.py"'
@@ -196,6 +200,7 @@ job 'python3 "$root/horizon-wine/tests/check_lazy_file_views.py"'
 job 'TMPDIR="$build" python3 "$root/horizon-wine/tests/check_file_pages.py"'
 job 'TMPDIR="$build" python3 "$root/horizon-wine/tests/check_cmem.py"'
 job 'TMPDIR="$build" python3 "$root/horizon-wine/tests/check_cmem_locks.py"'
+job 'TMPDIR="$build" python3 "$root/horizon-wine/tests/check_cmem_windows.py"'
 job 'TMPDIR="$build" python3 "$root/horizon-wine/tests/check_refill_retry.py"'
 job 'TMPDIR="$build" python3 "$root/horizon-wine/tests/check_fex_state_kept.py"'
 job 'TMPDIR="$build" python3 "$root/horizon-wine/tests/check_fex_block_list.py"'
