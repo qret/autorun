@@ -9,9 +9,6 @@ import subprocess
 import tempfile
 root = Path(__file__).resolve().parents[2]
 source = (root / 'dlls/ntdll/unix/horizon.c').read_text()
-a = source.index('static unsigned int horizon_server_close_object_handle(')
-b = source.index('static unsigned int horizon_server_duplicate_object_handle', a)
-
 def function(name):
     start = source.index(name)
     brace = source.index('{', start)
@@ -38,6 +35,8 @@ fixture = r'''
 #define HORIZON_SERVER_OBJECT_FILE 1
 #define HORIZON_SERVER_OBJECT_COMPLETION 2
 #define HORIZON_SERVER_OBJECT_SOCK 3
+#define HORIZON_SERVER_OBJECT_NAMED_PIPE 4
+#define HORIZON_SERVER_OBJECT_DEVICE 5
 /* Closing a socket ends what waits on it (check_horizon_async_sockets.py); no socket here. */
 static struct { void *head; } horizon_asyncs;
 static unsigned long long horizon_async_now(void) { return 0; }
@@ -56,6 +55,14 @@ static void horizon_sync_notify_async_locked(void) {}
 static void horizon_sync_notify_object_locked(struct horizon_server_object *o, int satisfy) {
     (void)o; assert(!satisfy);
 }
+/* A handle unlinked is forgotten by the fast waits (horizon_sync_fast.h, 254c49de). */
+static unsigned forgotten;
+static void horizon_fast_forget_locked(unsigned handle, struct horizon_server_object *o) {
+    (void)o; assert(handle); forgotten++;
+}
+/* Directory streams are closed before a deletion (d8addc0d): Horizon cannot delete an open one. */
+static unsigned dir_streams_closed;
+static void horizon_dir_streams_close(void) { dir_streams_closed++; }
 static unsigned horizon_server_errno_status(int e) { return 0xc0000000u | e; }
 static void horizon_server_free_object(struct horizon_server_object *o) { if (o->file_fd != -1) close(o->file_fd); free(o->file_name); free(o); }
 static int expected_closed_fd = -1;
@@ -140,10 +147,13 @@ int main(void)
     stress_table();
     int fd = mkstemp(path); assert(fd >= 0); close(fd);
     setup(path, 0, 0, 1);
+    unsigned before = forgotten;
     assert(!horizon_server_close_object_handle(1) && access(path, F_OK) == 0);
+    assert(forgotten == before + 1 && !dir_streams_closed);
     setup(path, 0x1000, 0, 2);
     assert(!horizon_server_close_object_handle(1) && access(path, F_OK) == 0);
     assert(!horizon_server_close_object_handle(2) && access(path, F_OK) == -1 && errno == ENOENT);
+    assert(dir_streams_closed == 1);
     assert(horizon_server_close_object_handle(2) == HORIZON_STATUS_INVALID_HANDLE);
     /* Trying file unlink on a directory must not silently succeed. */
     assert(mkdir(path, 0700) == 0);
@@ -158,6 +168,6 @@ int main(void)
 with tempfile.TemporaryDirectory(prefix='wine-nx-delete-test-') as tmp:
     c = Path(tmp) / 'test.c'
     exe = Path(tmp) / 'test'
-    c.write_text('#include <sys/stat.h>\n' + fixture + helpers + setup + source[a:b] + tests)
+    c.write_text('#include <sys/stat.h>\n' + fixture + helpers + setup + function('static unsigned int horizon_server_close_object_handle(') + '\n' + tests)
     subprocess.run(['clang', '-Wall', '-Wextra', '-Werror', '-fsanitize=address,undefined', str(c), '-o', str(exe)], check=True)
     subprocess.run([str(exe)], check=True)
