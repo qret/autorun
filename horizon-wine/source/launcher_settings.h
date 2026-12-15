@@ -355,12 +355,51 @@ static inline int launcher_dxvk_version_selectable( const char *version )
  * the launcher never picks them by itself (stable_version, dxvk_releases.c). */
 #define LAUNCHER_DXVK_OWN_SUFFIX "-autorun"
 
+/* <major>.<minor>[.<patch>]-autorun and nothing else, as the package's check
+ * has it (tools/verify-package.py): a variant with patches of others
+ * (3.1.1-carafe-autorun) is no build of ours to list or stand in. */
 static inline int launcher_dxvk_own_build( const char *version )
 {
-    size_t length, suffix = sizeof(LAUNCHER_DXVK_OWN_SUFFIX) - 1;
+    const unsigned char *p = (const unsigned char *)version;
+    int parts = 0;
 
-    if (!launcher_dxvk_version_valid( version ) || (length = strlen( version )) <= suffix) return 0;
-    return !strcmp( version + length - suffix, LAUNCHER_DXVK_OWN_SUFFIX );
+    if (!launcher_dxvk_version_valid( version )) return 0;
+    for (;;)
+    {
+        if (!isdigit( *p )) return 0;
+        while (isdigit( *p )) p++;
+        parts++;
+        if (*p != '.') break;
+        p++;
+    }
+    return parts >= 2 && parts <= 3 && !strcmp( (const char *)p, LAUNCHER_DXVK_OWN_SUFFIX );
+}
+
+/* Builds of ours the package brought and no longer does, each with the build
+ * that takes its place: 3.1.1-carafe-autorun, 3.1.1 with Carafe's patches,
+ * was in one build only and made DmC slower. Its folders are removed from
+ * the card at the start (dxvk_releases.c, dxvk_remove_retired), and a game's
+ * settings that name it take the other (launcher_settings_read). NULL for
+ * any other version; launcher_dxvk_retired_at, the i-th of them. */
+static inline const char *launcher_dxvk_retired_at( size_t i, const char **instead )
+{
+    static const char *const retired[][2] = {
+        { "3.1.1-carafe-autorun", "3.1.1-autorun" },
+    };
+
+    if (i >= sizeof(retired) / sizeof(retired[0])) return NULL;
+    if (instead) *instead = retired[i][1];
+    return retired[i][0];
+}
+
+static inline const char *launcher_dxvk_retired( const char *version )
+{
+    const char *build, *instead;
+    size_t i;
+
+    for (i = 0; version && (build = launcher_dxvk_retired_at( i, &instead )); i++)
+        if (!strcmp( version, build )) return instead;
+    return NULL;
 }
 
 /* The release one of our builds was made from: 1.14.1-autorun is 1.14.1. */
@@ -524,7 +563,12 @@ static inline void launcher_settings_read( const struct launcher_kv *kv, struct 
         memcpy( settings->vkd3d_version, value, strlen( value ) + 1 );
     settings->dxvk_version[0] = 0;
     if (launcher_kv_get( kv, "dxvk-version", value, sizeof(value) ) && launcher_dxvk_version_valid( value ))
+    {
+        const char *instead = launcher_dxvk_retired( value );
+
+        if (instead) snprintf( value, sizeof(value), "%s", instead );
         memcpy( settings->dxvk_version, value, strlen( value ) + 1 );
+    }
     if (settings->d3d == LAUNCHER_D3D_DXVK_VKD3D &&
         (settings->dxvk_source == DXVK_SOURCE_SAREK ||
          (settings->dxvk_version[0] && !launcher_dxvk_vkd3d_compatible( settings->dxvk_source,

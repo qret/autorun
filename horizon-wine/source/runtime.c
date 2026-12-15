@@ -9149,6 +9149,17 @@ int main( int argc, char **argv )
     log_line( "[INIT] a game's XInput rumble %s (controller-vibration)",
               wine_nx_xinput_vibration ? "goes to the controller's HD Rumble" : "is not sent, as before" );
     runtime_shader_cache_setup( wine_nx_config_bool( &runtime_config, "shader-cache-outside-wine", 1 ) );
+    {
+        /* Builds of DXVK the package brought and no longer does: unpacking
+         * A new build over an old one leaves them, and they were listed and stood in as ours
+         * */
+        char removed[256];
+        int gone = dxvk_remove_retired( RUNTIME_DIR, removed, sizeof(removed) );
+
+        if (gone)
+            log_line( "[INIT] DXVK: %s of an earlier Autorun %s; a game that chose it runs Autorun's own DXVK of "
+                      "the same release", removed, gone > 0 ? "removed from the card" : "could not be removed" );
+    }
     if (&wine_nx_mesa_cache_write_out)
     {
         wine_nx_mesa_cache_write_out = wine_nx_config_bool( &runtime_config, "shader-cache-written-at-exit", 1 );
