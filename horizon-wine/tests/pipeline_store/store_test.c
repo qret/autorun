@@ -795,8 +795,8 @@ static int scenario_tag_make( int argc, char **argv )
         volatile size_t small = 8;   /* the compiler would see the truncation coming */
         CHECK( !pipeline_tag_make( tag, small, 0, "DXVK", "3.1.1-autorun", "" ) && !tag[0] );
     }
-    nxp_tag_file( file, "3.1.1 carafe/autorun" );
-    CHECK( !strcmp( file, "3.1.1_carafe_autorun" ) );
+    nxp_tag_file( file, "3.1.1 sarek/autorun" );
+    CHECK( !strcmp( file, "3.1.1_sarek_autorun" ) );
     return 0;
 }
 

@@ -274,8 +274,8 @@ static void test_primitives( void )
     CHECK( nxp_key( NXP_REC_GFX, "x", 1 ) != nxp_key( NXP_REC_DSL, "x", 1 ) );
     nxp_game_dir( game, "sdmc:/Games/DmC/DMC Devil May Cry.exe" );
     CHECK( !strncmp( game, "DMC_Devil_May_Cry.exe-", 22 ) && strlen( game ) == 38 );
-    nxp_tag_file( tag, "3.1.1-carafe/autorun" );
-    CHECK( !strcmp( tag, "3.1.1-carafe_autorun" ) );
+    nxp_tag_file( tag, "3.1.1-sarek/autorun" );
+    CHECK( !strcmp( tag, "3.1.1-sarek_autorun" ) );
 }
 
 static void simple( uint32_t type, const void *payload, size_t size, int fuzz_it )

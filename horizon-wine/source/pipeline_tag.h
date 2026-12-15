@@ -14,7 +14,7 @@
  * prebuild must name the same before it, from the same choice -- the
  * release the runtime resolved, not the one the settings ask for.
  *   VKD3D-Proton (Direct3D 12)  "vkd3d-proton-" + its version, "bundled" if none
- *   DXVK                        its version: "2.7.1", "3.1.1-autorun", "3.1.1-carafe-autorun"
+ *   DXVK                        its version: "2.7.1", "3.1.1-autorun"
  *   Sarek, GPLAsync             "Sarek-1.14.1", "GPLAsync-2.6.2"; "-bundled" if no version
  * Wine's own Direct3D draws through OpenGL: no tag, nothing recorded.
  */

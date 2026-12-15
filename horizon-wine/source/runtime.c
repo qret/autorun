@@ -4147,8 +4147,8 @@ static void runtime_d3d12_mark_prepare( const char *target, const char *settings
 char wine_nx_pipeline_tag[NXP_TAG_MAX], wine_nx_pipeline_game[NXP_GAME_MAX];
 
 /* The release a game's last start took, for the launcher's prebuild: what the
- * settings alone do not tell -- a profile's or Carafe's DXVK, a stand-in for
- * one not on the card. <Mesa's folder>/prebuilt/<game>.tag, written when it
+ * settings alone do not tell -- a profile's DXVK, a stand-in for one not on
+ * the card. <Mesa's folder>/prebuilt/<game>.tag, written when it
  * changes. */
 static int runtime_prebuild_tag_path( char *out, size_t size, const char *game )
 {
@@ -7743,8 +7743,8 @@ unsigned int wine_nx_program_exit_code = ~0u;
 /* The release the game will start with, worked out before the start as
  * runtime_create_process_params will (and the recorder names its file after,
  * pipeline_tag.h): the program's settings, its own Direct3D choice, the D3D12
- * mark, and the DXVK and VKD3D those resolve to on the card. A profile's or
- * Carafe's DXVK and a stand-in are not foreseen here; the file of the last
+ * mark, and the DXVK and VKD3D those resolve to on the card. A profile's
+ * DXVK and a stand-in are not foreseen here; the file of the last
  * start (runtime_prebuild_note_tag) covers them. Empty: Wine's Direct3D, or
  * no DXVK on the card -- nothing is recorded then. */
 static void runtime_prebuild_predict_tag( const char *target, char *tag, size_t size )
