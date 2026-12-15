@@ -69,6 +69,9 @@ extern unsigned long long wine_nx_processor_number_calls __attribute__((weak));
 extern struct nx_sync_wake_stats wine_nx_sync_wake_stats __attribute__((weak));
 extern int horizon_sync_targeted_wakes __attribute__((weak));
 extern int horizon_fast_sync_enabled __attribute__((weak));
+/* ... and its fast waits (horizon_sync_fast.h): whether on, and what they did. */
+extern int horizon_sync_fast_enabled __attribute__((weak));
+extern struct nx_sync_fast_stats wine_nx_sync_fast_stats __attribute__((weak));
 
 enum nx_shader_affinity
 {
@@ -2303,6 +2306,39 @@ static void wake_report( u64 interval )
 /* [SYNC] lock, profiler or not: the server's object lock since the last
  * report (horizon_sync_lock.h), the libnx lock waits and how many of them
  * waited at 58 (the lock boost), and the calls for the processor number. */
+/* [SYNC] fast: what the fast waits did since the last line (horizon_sync_fast.h),
+ * while they are on. */
+static void fast_report( u64 interval )
+{
+    static unsigned long long last[10];
+    unsigned long long now[10], delta[10];
+    char line[NX_PROF_LINE];
+    int i;
+
+    if (!&wine_nx_sync_fast_stats) return;
+    now[0] = __atomic_load_n( &wine_nx_sync_fast_stats.ops, __ATOMIC_RELAXED );
+    now[1] = __atomic_load_n( &wine_nx_sync_fast_stats.waits, __ATOMIC_RELAXED );
+    now[2] = __atomic_load_n( &wine_nx_sync_fast_stats.at_once, __ATOMIC_RELAXED );
+    now[3] = __atomic_load_n( &wine_nx_sync_fast_stats.slept, __ATOMIC_RELAXED );
+    now[4] = __atomic_load_n( &wine_nx_sync_fast_stats.woken, __ATOMIC_RELAXED );
+    now[5] = __atomic_load_n( &wine_nx_sync_fast_stats.timed_out, __ATOMIC_RELAXED );
+    now[6] = __atomic_load_n( &wine_nx_sync_fast_stats.kicked, __ATOMIC_RELAXED );
+    now[7] = __atomic_load_n( &wine_nx_sync_fast_stats.to_server, __ATOMIC_RELAXED );
+    now[8] = __atomic_load_n( &wine_nx_sync_fast_stats.missed, __ATOMIC_RELAXED );
+    now[9] = __atomic_load_n( &wine_nx_sync_fast_stats.lock_waited, __ATOMIC_RELAXED );
+    for (i = 0; i < 10; i++)
+    {
+        delta[i] = now[i] - last[i];
+        last[i] = now[i];
+    }
+    if (!interval || !&horizon_sync_fast_enabled || !horizon_sync_fast_enabled) return;
+    appendf( line, 0, "[SYNC] fast %llus: ops=%llu waits=%llu at_once=%llu slept=%llu woken=%llu timed_out=%llu "
+             "kicked=%llu to_server=%llu missed=%llu lock_waited=%llu",
+             (unsigned long long)armTicksToNs( interval ) / 1000000000ull, delta[0], delta[1], delta[2], delta[3],
+             delta[4], delta[5], delta[6], delta[7], delta[8], delta[9] );
+    wine_nx_runtime_trace( line );
+}
+
 static void sync_report( u64 interval )
 {
     static struct nx_sync_lock_stats last;
@@ -2325,6 +2361,7 @@ static void sync_report( u64 interval )
     if (!interval)
     {
         wake_report( 0 );
+        fast_report( 0 );
         return;
     }
     len = appendf( line, 0, "[SYNC] lock %llus: taken=%llu waited=%llu wait_ms=%llu wait_max_us=%llu held_ms=%llu "
@@ -2359,6 +2396,7 @@ static void sync_report( u64 interval )
     }
     wine_nx_runtime_trace( line );
     wake_report( interval );
+    fast_report( interval );
 }
 
 /* Once, for a busy thread of the program: whether this kernel keeps a thread's

@@ -3628,6 +3628,13 @@ struct horizon_server_object
     unsigned long long last_wake_ns;
     unsigned int refs;
     struct horizon_sync_link *waiters;
+    /* Fast waits (horizon_sync_fast.h), under horizon_fast_lock: its fast
+     * waiters, their links to it, references kept for them by closed handles,
+     * and its place among the objects to give those back. */
+    struct horizon_fast_link *fast_waiters;
+    unsigned int fast_links, fast_pins;
+    int fast_release_queued;
+    struct horizon_server_object *fast_release_next;
     int manual_reset;
     int signaled;
     unsigned int count;
@@ -3814,6 +3821,71 @@ static void horizon_sync_notify_object_locked( struct horizon_server_object *obj
 static void horizon_sync_notify_async_locked(void);
 static unsigned int horizon_server_find_io_object_locked( unsigned int handle, struct horizon_server_object **object );
 
+/* Fast waits (horizon_sync_fast.h): fast-waits in a game's settings, set by
+ * runtime.c when the game starts (off until then, and with Standard sync,
+ * whose waits go through connection threads); [SYNC] fast. */
+int horizon_sync_fast_enabled;
+struct nx_sync_fast_stats wine_nx_sync_fast_stats;
+
+static int horizon_fast_futex_wait( int *word, long long ns )
+{
+    return svcWaitForAddress( word, ArbitrationType_WaitIfEqual, 0, ns ) ? -1 : 0;
+}
+
+static void horizon_fast_futex_wake( int *word )
+{
+    svcSignalToAddress( word, SignalType_Signal, 0, 1 );
+}
+
+/* What is left of a select's timeout, in 100 ns, as horizon_server_handle_select
+ * reads it: none (0), for ever, a performance counter's or the system time's
+ * deadline. */
+static long long horizon_fast_time_left( long long timeout )
+{
+    LARGE_INTEGER now;
+
+    if (timeout == 0x7fffffffffffffffLL) return timeout;
+    if (timeout < 0)
+    {
+        NtQueryPerformanceCounter( &now, NULL );
+        return now.QuadPart > -(timeout + 1) ? 0 : -(timeout + 1) - now.QuadPart + 1;
+    }
+    if (!timeout) return 0;
+    NtQuerySystemTime( &now );
+    return now.QuadPart >= timeout ? 0 : timeout - now.QuadPart;
+}
+
+static int horizon_fast_quitting( void )
+{
+    extern volatile int wine_nx_quit_requested __attribute__((weak));
+
+    /* Read without the server's lock, which the quit is asked under. */
+    return &wine_nx_quit_requested && __atomic_load_n( &wine_nx_quit_requested, __ATOMIC_RELAXED );
+}
+
+static int horizon_fast_asyncs_ready( void )
+{
+    return __atomic_load_n( &horizon_asyncs.ready, __ATOMIC_RELAXED ) > 0;
+}
+
+/* Asked to end, ended or suspended: what horizon_server_handle_select sees to. */
+static int horizon_fast_thread_stopped( const struct horizon_server_object *thread )
+{
+    return __atomic_load_n( &thread->ending, __ATOMIC_ACQUIRE ) || thread->thread.terminated ||
+           thread->thread.suspend;
+}
+
+/* For the [WAIT] lines of a stall (horizon_server_log_waiters). */
+static void horizon_fast_note_wake( struct horizon_server_object *object, unsigned int tid )
+{
+    object->last_wake_tid = tid;
+#ifndef HORIZON_STANDALONE_SYNTAX
+    object->last_wake_ns = armTicksToNs( armGetSystemTick() );
+#endif
+}
+
+#include "horizon_sync_fast.h"
+
 /* [SYNC] wakes (thread_profile.c): how the waits below slept and were woken. */
 struct nx_sync_wake_stats wine_nx_sync_wake_stats;
 
@@ -3850,6 +3922,8 @@ static void horizon_server_signal_changed_locked(void)
 
     horizon_sync_notify_legacy_locked();
     for (waiter = horizon_sync_waiters; waiter; waiter = waiter->next) horizon_sync_notify_locked( waiter );
+    /* A suspension, a start or an end: the fast waiters look again here. */
+    horizon_fast_kick_all_locked();
 }
 
 /* With Horizon sync the clients share the server pool's workers instead of a
@@ -5583,6 +5657,7 @@ static void horizon_server_unlink_handle_locked( struct horizon_server_handle_en
     if ((*entry->pprev = entry->next)) entry->next->pprev = entry->pprev;
     while (*ptr != entry) ptr = &(*ptr)->hash_next;
     *ptr = entry->hash_next;
+    horizon_fast_forget_locked( entry->handle, entry->object );
 }
 
 static struct horizon_server_handle_entry *horizon_server_create_handle_locked( int type )
@@ -8010,10 +8085,12 @@ static void horizon_server_end_thread_locked( struct horizon_server_connection *
     horizon_server_remove_thread_hooks_locked( thread->thread.tid );
     if (horizon_clip_thread_ended( &horizon_clipboard, thread->thread.tid )) horizon_server_clipboard_notify_locked();
     horizon_server_destroy_queue_locked( thread->thread.tid );
+    horizon_fast_lock_take();
     for (entry = horizon_server_handles; entry; entry = entry->next)
         if (entry->object->type == HORIZON_SERVER_OBJECT_MUTEX &&
             horizon_mutex_abandon( &entry->object->mutex, thread->thread.tid ))
             horizon_sync_notify_object_locked( entry->object, 1 );
+    horizon_fast_lock_drop();
     horizon_sync_notify_object_locked( thread, 1 );
     horizon_server_signal_changed_locked();
     if (!--thread->refs) horizon_server_free_object( thread );
@@ -8023,11 +8100,14 @@ static unsigned int horizon_server_signal_object_locked( unsigned int handle )
 {
     struct horizon_server_handle_entry *entry;
     struct horizon_server_object *object;
+    unsigned int status = HORIZON_STATUS_SUCCESS, previous;
 
     if (!handle) return HORIZON_STATUS_INVALID_HANDLE;
     if (!(entry = horizon_server_find_handle_locked( handle ))) return HORIZON_STATUS_INVALID_HANDLE;
 
     object = entry->object;
+    /* The state fast waits change too (horizon_sync_fast.h). */
+    horizon_fast_lock_take();
     switch (object->type)
     {
     case HORIZON_SERVER_OBJECT_EVENT:
@@ -8036,22 +8116,26 @@ static unsigned int horizon_server_signal_object_locked( unsigned int handle )
             object->signaled = 1;
             horizon_sync_notify_object_locked( object, 1 );
         }
-        return HORIZON_STATUS_SUCCESS;
+        break;
     case HORIZON_SERVER_OBJECT_MUTEX:
-    {
-        unsigned int previous, status = horizon_mutex_release( &object->mutex, horizon_server_current_tid(), &previous );
-
+        status = horizon_mutex_release( &object->mutex, horizon_server_current_tid(), &previous );
         if (!status && !object->mutex.count) horizon_sync_notify_object_locked( object, 1 );
-        return status;
-    }
+        break;
     case HORIZON_SERVER_OBJECT_SEMAPHORE:
-        if (object->count == object->max) return HORIZON_STATUS_SEMAPHORE_LIMIT_EXCEEDED;
+        if (object->count == object->max)
+        {
+            status = HORIZON_STATUS_SEMAPHORE_LIMIT_EXCEEDED;
+            break;
+        }
         object->count++;
         horizon_sync_notify_object_locked( object, 1 );
-        return HORIZON_STATUS_SUCCESS;
+        break;
     default:
-        return HORIZON_STATUS_OBJECT_TYPE_MISMATCH;
+        status = HORIZON_STATUS_OBJECT_TYPE_MISMATCH;
+        break;
     }
+    horizon_fast_lock_drop();
+    return status;
 }
 
 /* Returns SUCCESS, ABANDONED_WAIT_0 (inherited an abandoned mutex), TIMEOUT
@@ -8076,9 +8160,14 @@ static unsigned int horizon_server_wait_object_locked( unsigned int handle, int 
 
         if (queue) horizon_server_refresh_wait_queue_locked( queue );
     }
-    if (!horizon_server_object_is_signaled( object )) return HORIZON_STATUS_TIMEOUT;
-    if (consume && horizon_server_consume_signal( object )) return HORIZON_STATUS_ABANDONED_WAIT_0;
-    return HORIZON_STATUS_SUCCESS;
+    /* The state fast waits change too (horizon_sync_fast.h); a select holds
+     * this lock over all its objects already. */
+    horizon_fast_lock_take();
+    if (!horizon_server_object_is_signaled( object )) status = HORIZON_STATUS_TIMEOUT;
+    else if (consume && horizon_server_consume_signal( object )) status = HORIZON_STATUS_ABANDONED_WAIT_0;
+    else status = HORIZON_STATUS_SUCCESS;
+    horizon_fast_lock_drop();
+    return status;
 }
 
 static int horizon_server_handle_init_first_thread( struct horizon_server_connection *connection,
@@ -14600,7 +14689,11 @@ static struct horizon_async *horizon_server_async_create_locked( struct horizon_
     }
     if (data->event && (event = horizon_server_find_handle_locked( data->event )) &&
         event->object->type == HORIZON_SERVER_OBJECT_EVENT)
+    {
+        horizon_fast_lock_take();
         event->object->signaled = 0;
+        horizon_fast_lock_drop();
+    }
     horizon_async_add( &horizon_asyncs, async );
     return async;
 }
@@ -14851,6 +14944,12 @@ static int horizon_sock_poll_all_asyncs_locked(void)
 static pthread_t horizon_sock_poller_thread_id;
 static int horizon_sock_poller_running;
 
+/* A fast waiter with an operation ready for its thread goes to run it. */
+static int horizon_sync_fast_async_ready( const struct horizon_fast_waiter *waiter, void *now )
+{
+    return !!horizon_async_ready_for( &horizon_asyncs, waiter->tid, *(unsigned long long *)now, HORIZON_ASYNC_STALE );
+}
+
 static void horizon_sync_notify_async_locked(void)
 {
     struct horizon_sync_waiter *waiter;
@@ -14860,6 +14959,9 @@ static void horizon_sync_notify_async_locked(void)
     for (waiter = horizon_sync_waiters; waiter; waiter = waiter->next)
         if (!waiter->completed && horizon_async_ready_for( &horizon_asyncs, waiter->connection->tid, now, HORIZON_ASYNC_STALE ))
             horizon_sync_notify_locked( waiter );
+    horizon_fast_lock_take();
+    horizon_fast_kick_locked( horizon_sync_fast_async_ready, &now );
+    horizon_fast_lock_drop();
 }
 
 /* sock-poll-unlocked=0 in the game's settings (WINE_NX_SOCK_POLL_UNLOCKED,
@@ -16190,7 +16292,11 @@ static void horizon_server_ioctl_start( const struct horizon_async_data *data )
     pthread_mutex_lock( &horizon_server_objects_mutex );
     if ((event = horizon_server_find_handle_locked( data->event )) &&
         event->object->type == HORIZON_SERVER_OBJECT_EVENT)
+    {
+        horizon_fast_lock_take();
         event->object->signaled = 0;
+        horizon_fast_lock_drop();
+    }
     pthread_mutex_unlock( &horizon_server_objects_mutex );
 }
 
@@ -16768,7 +16874,11 @@ static int horizon_server_handle_socket_get_events( struct horizon_server_connec
             struct horizon_server_handle_entry *event_entry =
                 horizon_server_find_handle_locked( request->event );
             if (event_entry && event_entry->object->type == HORIZON_SERVER_OBJECT_EVENT)
+            {
+                horizon_fast_lock_take();
                 event_entry->object->signaled = 0;
+                horizon_fast_lock_drop();
+            }
         }
     }
     pthread_mutex_unlock( &horizon_server_objects_mutex );
@@ -17771,6 +17881,8 @@ static int horizon_server_handle_event_op( struct horizon_server_connection *con
     memset( &reply, 0, sizeof(reply) );
     horizon_server_sync_lock( connection );
     status = horizon_server_find_typed_object_locked( request->handle, HORIZON_SERVER_OBJECT_EVENT, &object );
+    /* The state fast waits change too (horizon_sync_fast.h). */
+    horizon_fast_lock_take();
     if (status == HORIZON_STATUS_SUCCESS)
     {
         reply.state = object->signaled;
@@ -17797,6 +17909,7 @@ static int horizon_server_handle_event_op( struct horizon_server_connection *con
             break;
         }
     }
+    horizon_fast_lock_drop();
     pthread_mutex_unlock( &horizon_server_objects_mutex );
 
     reply.header.error = status;
@@ -17814,11 +17927,13 @@ static int horizon_server_handle_query_event( struct horizon_server_connection *
     memset( &reply, 0, sizeof(reply) );
     horizon_server_sync_lock( connection );
     status = horizon_server_find_typed_object_locked( request->handle, HORIZON_SERVER_OBJECT_EVENT, &object );
+    horizon_fast_lock_take();
     if (status == HORIZON_STATUS_SUCCESS)
     {
         reply.manual_reset = object->manual_reset;
         reply.state = object->signaled;
     }
+    horizon_fast_lock_drop();
     pthread_mutex_unlock( &horizon_server_objects_mutex );
 
     reply.header.error = status;
@@ -18108,10 +18223,12 @@ static int horizon_server_handle_release_mutex( struct horizon_server_connection
     memset( &reply, 0, sizeof(reply) );
     horizon_server_sync_lock( connection );
     status = horizon_server_find_typed_object_locked( request->handle, HORIZON_SERVER_OBJECT_MUTEX, &object );
+    horizon_fast_lock_take();
     if (status == HORIZON_STATUS_SUCCESS)
         status = horizon_mutex_release( &object->mutex, connection->tid, &reply.prev_count );
     /* Only a release that frees the mutex lets a waiter take it. */
     if (status == HORIZON_STATUS_SUCCESS && !object->mutex.count) horizon_sync_notify_object_locked( object, 1 );
+    horizon_fast_lock_drop();
     pthread_mutex_unlock( &horizon_server_objects_mutex );
 
     reply.header.error = status;
@@ -18129,12 +18246,14 @@ static int horizon_server_handle_query_mutex( struct horizon_server_connection *
     memset( &reply, 0, sizeof(reply) );
     horizon_server_sync_lock( connection );
     status = horizon_server_find_typed_object_locked( request->handle, HORIZON_SERVER_OBJECT_MUTEX, &object );
+    horizon_fast_lock_take();
     if (status == HORIZON_STATUS_SUCCESS)
     {
         reply.count = object->mutex.count;
         reply.owned = object->mutex.count && object->mutex.owner == connection->tid;
         reply.abandoned = object->mutex.abandoned;
     }
+    horizon_fast_lock_drop();
     pthread_mutex_unlock( &horizon_server_objects_mutex );
 
     reply.header.error = status;
@@ -18186,6 +18305,7 @@ static int horizon_server_handle_release_semaphore( struct horizon_server_connec
     memset( &reply, 0, sizeof(reply) );
     horizon_server_sync_lock( connection );
     status = horizon_server_find_typed_object_locked( request->handle, HORIZON_SERVER_OBJECT_SEMAPHORE, &object );
+    horizon_fast_lock_take();
     if (status == HORIZON_STATUS_SUCCESS)
     {
         if (!request->count) status = HORIZON_STATUS_INVALID_PARAMETER;
@@ -18198,6 +18318,7 @@ static int horizon_server_handle_release_semaphore( struct horizon_server_connec
             horizon_sync_notify_object_locked( object, 1 );
         }
     }
+    horizon_fast_lock_drop();
     pthread_mutex_unlock( &horizon_server_objects_mutex );
 
     reply.header.error = status;
@@ -18215,11 +18336,13 @@ static int horizon_server_handle_query_semaphore( struct horizon_server_connecti
     memset( &reply, 0, sizeof(reply) );
     horizon_server_sync_lock( connection );
     status = horizon_server_find_typed_object_locked( request->handle, HORIZON_SERVER_OBJECT_SEMAPHORE, &object );
+    horizon_fast_lock_take();
     if (status == HORIZON_STATUS_SUCCESS)
     {
         reply.current = object->count;
         reply.max = object->max;
     }
+    horizon_fast_lock_drop();
     pthread_mutex_unlock( &horizon_server_objects_mutex );
 
     reply.header.error = status;
@@ -18439,6 +18562,8 @@ static unsigned int horizon_server_select_status( const struct horizon_select_re
 
 static void horizon_sync_unqueue_locked( struct horizon_sync_waiter *waiter )
 {
+    /* The lists of waiters are read by fast waits too (horizon_sync_fast.h). */
+    horizon_fast_lock_take();
     if (waiter->queued)
     {
         *waiter->prev = waiter->next;
@@ -18461,6 +18586,7 @@ static void horizon_sync_unqueue_locked( struct horizon_sync_waiter *waiter )
         if (source != object && !--source->refs) horizon_server_free_object( source );
         if (!--object->refs) horizon_server_free_object( object );
     }
+    horizon_fast_lock_drop();
 }
 
 static int horizon_sync_queue_locked( struct horizon_sync_waiter *waiter )
@@ -18491,6 +18617,9 @@ static int horizon_sync_queue_locked( struct horizon_sync_waiter *waiter )
     else return 0;
     if (count > 64) return 0;
 
+    /* Its look at the objects held this lock already (horizon_server_handle_select):
+     * a fast change sees the waiter, or the waiter saw the change. */
+    horizon_fast_lock_take();
     for (unsigned int i = 0; i < count; i++)
     {
         struct horizon_server_object *object = horizon_server_find_handle_object_locked( handles[i], 0 );
@@ -18534,10 +18663,12 @@ static int horizon_sync_queue_locked( struct horizon_sync_waiter *waiter )
     if (waiter->next) waiter->next->prev = &waiter->next;
     horizon_sync_waiters = waiter;
     waiter->queued = 1;
+    horizon_fast_lock_drop();
     return 1;
 
 unsupported:
     horizon_sync_unqueue_locked( waiter );
+    horizon_fast_lock_drop();
     return 0;
 }
 
@@ -18555,7 +18686,9 @@ static void horizon_sync_notify_object_locked( struct horizon_server_object *obj
 #endif
 
     horizon_sync_notify_legacy_locked();
-    if (!link) return;
+    /* Its state and its waiters are fast waits' too (horizon_sync_fast.h). */
+    horizon_fast_lock_take();
+    if (!link) goto fast;
     do
     {
         struct horizon_sync_waiter *waiter = link->waiter;
@@ -18578,6 +18711,9 @@ static void horizon_sync_notify_object_locked( struct horizon_server_object *obj
         waiter->completed = 1;
         horizon_sync_notify_locked( waiter );
     } while ((link = link->next) != object->waiters);
+fast:
+    if (satisfy) horizon_fast_notify_locked( object );
+    horizon_fast_lock_drop();
 }
 
 static long long horizon_sync_queue_timeout_locked( unsigned int tid, long long timeout )
@@ -18786,10 +18922,15 @@ static void horizon_async_finish_locked( struct horizon_async *async, unsigned i
     if (actions & HORIZON_ASYNC_POST)
         horizon_server_post_completion_locked( port, async->port_key, async->data.apc_context, status, total );
     if ((actions & HORIZON_ASYNC_EVENT) && (event = horizon_server_find_handle_locked( async->data.event )) &&
-        event->object->type == HORIZON_SERVER_OBJECT_EVENT && !event->object->signaled)
+        event->object->type == HORIZON_SERVER_OBJECT_EVENT)
     {
-        event->object->signaled = 1;
-        horizon_sync_notify_object_locked( event->object, 1 );
+        horizon_fast_lock_take();
+        if (!event->object->signaled)
+        {
+            event->object->signaled = 1;
+            horizon_sync_notify_object_locked( event->object, 1 );
+        }
+        horizon_fast_lock_drop();
     }
     if (async->kind == HORIZON_ASYNC_DEVICE_READ) horizon_server_device_done_locked( async->sock );
     if (async->pending) horizon_report_async( "done", async, status );
@@ -18918,6 +19059,37 @@ void horizon_server_log_waiters( void (*out)( const char *line ) )
         }
         else len += snprintf( line + len, sizeof(line) - len, " %d", op );
         out( line );
+    }
+    /* Fast waiters (horizon_sync_fast.h): their objects, without handles. Not
+     * waited for either: their lock held is the finding too. */
+    if (pthread_mutex_trylock( &horizon_fast_lock ))
+        out( "[WAIT] the fast waits' lock is held; fast waiters not listed" );
+    else
+    {
+        struct horizon_fast_waiter *fast;
+
+        for (fast = horizon_fast_waiters; fast; fast = fast->next)
+        {
+            size_t len = snprintf( line, sizeof(line), "[WAIT] tid %04x fast %s:", fast->tid,
+                                   fast->wait_all ? "all of" : "any of" );
+            unsigned int i;
+
+            for (i = 0; i < fast->count && i < 8 && len < sizeof(line) - 120; i++)
+            {
+                struct horizon_server_object *object = fast->links[i].object;
+                unsigned long long ago = 0;
+
+#ifndef HORIZON_STANDALONE_SYNTAX
+                if (object->last_wake_ns) ago = (armTicksToNs( armGetSystemTick() ) - object->last_wake_ns) / 1000000;
+#endif
+                len += snprintf( line + len, sizeof(line) - len, " %s#%u%s woke %04x %llu ms ago",
+                                 kinds[object->type], object->id,
+                                 horizon_fast_signaled( object, fast->tid ) ? " set" : "", object->last_wake_tid,
+                                 object->last_wake_ns ? ago : 0ull );
+            }
+            out( line );
+        }
+        pthread_mutex_unlock( &horizon_fast_lock );
     }
     pthread_mutex_unlock( &horizon_server_objects_mutex );
 }
@@ -19060,26 +19232,44 @@ static int horizon_server_handle_select( struct horizon_server_connection *conne
             break;
         }
         horizon_server_update_timers_locked();
+        /* Fast waits (horizon_sync_fast.h) change events, semaphores and
+         * mutexes under their own lock alone: it is held from this look at
+         * the objects until the waiter is queued, or counted among the
+         * selects on the shared condition variable, where a fast change sees
+         * it and leaves the change to this lock. */
+        horizon_fast_lock_take();
         if (waiter.completed)
         {
             reply.header.error = waiter.status;
+            horizon_fast_lock_drop();
             break;
         }
         reply.header.error = horizon_server_select_status( request, data, data_size );
-        if (reply.header.error != HORIZON_STATUS_TIMEOUT || !request->timeout) break;
+        if (reply.header.error != HORIZON_STATUS_TIMEOUT || !request->timeout)
+        {
+            horizon_fast_lock_drop();
+            break;
+        }
         if (request->timeout != 0x7fffffffffffffffLL)
         {
+            int passed;
+
             if (request->timeout < 0)
             {
                 NtQueryPerformanceCounter( &now, NULL );
-                if (now.QuadPart > -(request->timeout + 1)) break;
+                passed = now.QuadPart > -(request->timeout + 1);
                 timeout = -(request->timeout + 1) - now.QuadPart + 1;
             }
             else
             {
                 NtQuerySystemTime( &now );
-                if (now.QuadPart >= request->timeout) break;
+                passed = now.QuadPart >= request->timeout;
                 timeout = request->timeout - now.QuadPart;
+            }
+            if (passed)
+            {
+                horizon_fast_lock_drop();
+                break;
             }
         }
         /* Queued: woken only by a change of its own objects, and a mutex,
@@ -19092,11 +19282,14 @@ static int horizon_server_handle_select( struct horizon_server_connection *conne
         if (queued < 0 && (connection->direct_reply ||
                            (horizon_sync_targeted_wakes && !horizon_fast_sync_enabled && connection->thread)))
             queued = horizon_sync_queue_locked( &waiter );
+        if (queued <= 0) horizon_fast_legacy_add( 1 );
+        horizon_fast_lock_drop();
         if (queued > 0) horizon_sync_sleep_locked( &waiter, timeout );
         else
         {
             if (polls && timeout > HORIZON_SERVER_POLL_INTERVAL) timeout = HORIZON_SERVER_POLL_INTERVAL;
             horizon_server_sleep_locked( timeout );
+            horizon_fast_legacy_add( -1 );
         }
         {
             extern volatile int wine_nx_quit_requested __attribute__((weak));
@@ -19143,6 +19336,51 @@ static int horizon_server_handle_select( struct horizon_server_connection *conne
     return horizon_server_sync_reply( connection, &reply, sizeof(reply), NULL, 0 );
 }
 
+/* The handles of a request the fast path did not know, learnt for the next
+ * one (horizon_sync_fast.h): those of events, semaphores and mutexes. */
+static void horizon_sync_fast_learn_locked( const struct horizon_server_request_header *request,
+                                            const unsigned char *data, unsigned int data_size )
+{
+    struct horizon_server_handle_entry *entry;
+    unsigned int handles[HORIZON_FAST_MAX_HANDLES], count = 0, i;
+
+    switch (request->req)
+    {
+    case HORIZON_REQ_SELECT:
+    {
+        const struct horizon_select_request *select = (const void *)request;
+        int op;
+
+        if (select->size < offsetof( struct horizon_select_wait_op, handles[1] ) ||
+            data_size != HORIZON_APC_RESULT_SIZE + select->size)
+            return;
+        memcpy( &op, data + HORIZON_APC_RESULT_SIZE, sizeof(op) );
+        if (op != HORIZON_SELECT_WAIT && op != HORIZON_SELECT_WAIT_ALL) return;
+        count = (select->size - offsetof( struct horizon_select_wait_op, handles )) / sizeof(handles[0]);
+        if (count > HORIZON_FAST_MAX_HANDLES) return;
+        memcpy( handles, data + HORIZON_APC_RESULT_SIZE + offsetof( struct horizon_select_wait_op, handles ),
+                count * sizeof(handles[0]) );
+        break;
+    }
+    case HORIZON_REQ_EVENT_OP:
+    case HORIZON_REQ_QUERY_EVENT:
+    case HORIZON_REQ_RELEASE_MUTEX:
+    case HORIZON_REQ_QUERY_MUTEX:
+    case HORIZON_REQ_RELEASE_SEMAPHORE:
+    case HORIZON_REQ_QUERY_SEMAPHORE:
+        /* Each names its handle first, after the header. */
+        memcpy( handles, (const char *)request + offsetof( struct horizon_event_op_request, handle ),
+                sizeof(handles[0]) );
+        count = 1;
+        break;
+    default:
+        return;
+    }
+    for (i = 0; i < count; i++)
+        if ((entry = horizon_server_find_handle_locked( handles[i] )))
+            horizon_fast_learn_locked( handles[i], entry->object );
+}
+
 int horizon_server_sync_call( unsigned int tid, const void *message, const void *data,
                               unsigned int data_size, void *reply, void *reply_data )
 {
@@ -19171,12 +19409,19 @@ int horizon_server_sync_call( unsigned int tid, const void *message, const void 
         pthread_once( &horizon_sync_thread_once, horizon_sync_init_thread_key );
         if (!horizon_sync_thread_key_valid) return 0;
     }
+    /* Events, semaphores and mutexes this lock has served before: without it
+     * when nothing else needs it (horizon_sync_fast.h). */
+    else if (horizon_sync_fast_enabled &&
+             horizon_fast_call( horizon_sync_thread, tid, message, data, data_size, reply ))
+        return 1;
     pthread_mutex_lock( &horizon_server_objects_mutex );
     if (!(thread = horizon_sync_get_thread_locked( tid )))
     {
         pthread_mutex_unlock( &horizon_server_objects_mutex );
         return 0;
     }
+    horizon_fast_release_locked( horizon_server_free_object );
+    if (horizon_sync_fast_enabled) horizon_sync_fast_learn_locked( request, data, data_size );
 
     connection.tid = tid;
     connection.pid = thread->thread.pid;

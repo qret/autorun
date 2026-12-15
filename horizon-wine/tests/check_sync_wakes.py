@@ -404,8 +404,8 @@ standard_mutants = {
         '''        if (queued < 0 && connection->direct_reply)'''),
     'every queued waiter woken': (
         '''    horizon_sync_notify_legacy_locked();
-    if (!link) return;''', '''    horizon_server_signal_changed_locked();
-    if (!link) return;'''),
+    /* Its state''', '''    horizon_server_signal_changed_locked();
+    /* Its state'''),
     'wake lost': ('''    nx_sync_lock_add( &wine_nx_sync_wake_stats.targeted, 1 );
     pthread_cond_signal( &waiter->cond );''', '''    nx_sync_lock_add( &wine_nx_sync_wake_stats.targeted, 1 );'''),
     'pulse not handed over': ('''            object->signaled = 1;
@@ -527,7 +527,8 @@ def wiring(horizon, runtime, launcher, settings_h, profile, console):
     assert 'launcher_kv_set( kv, "targeted-wakes", settings->targeted_wakes ? NULL : "0" )' in settings_h
     # [SYNC] wakes with every [SYNC] lock, its counts started with the first call.
     report = function(profile, 'sync_report')
-    assert '    if (!interval)\n    {\n        wake_report( 0 );\n        return;\n    }' in report
+    first = report[report.index('    if (!interval)\n    {\n'):]
+    assert first.index('        wake_report( 0 );\n') < first.index('        return;\n    }')
     assert report.index('wine_nx_runtime_trace( line );') < report.index('    wake_report( interval );\n')
     begin = function(profile, 'lock_boost_begin')
     assert begin.index('    lock_wait_counted();\n') < begin.index('    if (!enabled) return 0;')

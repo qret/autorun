@@ -86,6 +86,8 @@ static void server_leave_uninterrupted_section(pthread_mutex_t *mutex, sigset_t 
 }
 static int remove_fd_from_cache(HANDLE handle) { (void)handle; assert(0); return -1; }
 static void close_inproc_sync(HANDLE handle) { (void)handle; assert(0); }
+/* Fast waits' handle cache (check_sync_fast.py): none here. */
+static void horizon_fast_forget_locked(unsigned handle, struct horizon_server_object *object) { (void)handle; (void)object; }
 static unsigned server_queue_process_apc(HANDLE handle, const union apc_call *call, union apc_result *result) {
     (void)handle; (void)call; (void)result; assert(0); return STATUS_NOT_IMPLEMENTED;
 }

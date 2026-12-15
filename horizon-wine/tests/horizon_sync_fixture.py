@@ -17,4 +17,8 @@ static void horizon_sync_unqueue_locked(struct horizon_sync_waiter *w) { assert(
 static void horizon_sync_sleep_locked(struct horizon_sync_waiter *w, long long t) {
     (void)w; (void)t; assert(0);
 }
+/* Fast waits are off (check_sync_fast.py): their lock and count do nothing. */
+static void horizon_fast_lock_take(void) {}
+static void horizon_fast_lock_drop(void) {}
+static void horizon_fast_legacy_add(int n) { (void)n; }
 '''

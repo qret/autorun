@@ -51,8 +51,17 @@ fixture = r'''
 #define HORIZON_SERVER_POLL_INTERVAL 10000LL
 typedef struct { long long QuadPart; } LARGE_INTEGER;
 struct horizon_user_apc { unsigned size; unsigned char call[64]; };
+struct horizon_fast_link;
 struct horizon_server_object {
     int type, manual_reset, signaled;
+    unsigned id, last_wake_tid;
+    unsigned long long last_wake_ns;
+    int ending;
+    /* Fast waits (horizon_sync_fast.h): off here, on in check_sync_fast.py. */
+    struct horizon_fast_link *fast_waiters;
+    unsigned fast_links, fast_pins;
+    int fast_release_queued;
+    struct horizon_server_object *fast_release_next;
     unsigned refs, count, max;
     struct horizon_mutex_state mutex;
     struct horizon_thread_state thread;
@@ -169,9 +178,14 @@ static unsigned horizon_server_wait_object_locked(unsigned h, int consume) {
     if (consume && !o->manual_reset) o->signaled = 0;
     return 0;
 }
+static void horizon_fast_lock_take(void);
+static void horizon_fast_lock_drop(void);
 static unsigned horizon_server_signal_object_locked(unsigned h) {
     if (!h || h >= 8) return HORIZON_STATUS_INVALID_HANDLE;
-    objects[h].signaled = 1; horizon_sync_notify_object_locked(objects + h, 1); return 0;
+    horizon_fast_lock_take();   /* as horizon.c's: fast waits change it too */
+    objects[h].signaled = 1; horizon_sync_notify_object_locked(objects + h, 1);
+    horizon_fast_lock_drop();
+    return 0;
 }
 static void horizon_server_quit_check_locked(void);
 static void horizon_report_user_apc(const char *w, unsigned t, unsigned s, unsigned st) {
@@ -205,7 +219,7 @@ static struct horizon_server_handle_entry *horizon_server_find_handle_locked(uns
 #define FILE_READ_DATA 1
 #define FILE_WRITE_DATA 2
 #define FILE_APPEND_DATA 4
-static struct { void *head; } horizon_asyncs = { (void *)1 };
+static struct { void *head; int ready; } horizon_asyncs = { (void *)1, 0 };
 #define HORIZON_ASYNC_STALE 1
 static long long horizon_async_now(void) { return clock_ticks(); }
 static void *horizon_async_ready_for(const void *list, unsigned tid, long long now, long long stale) {
@@ -213,7 +227,22 @@ static void *horizon_async_ready_for(const void *list, unsigned tid, long long n
     for (unsigned i = 0; i < 2; i++) if (threads[i].thread.tid == tid && threads[i].system_apc) return threads + i;
     return NULL;
 }
+/* Fast waits (horizon_sync_fast.h): sleeps on a futex here, where horizon.c
+ * has svcWaitForAddress; the other hooks are horizon.c's own. */
+#include <linux/futex.h>
+#include <sys/syscall.h>
+static int horizon_fast_futex_wait(int *word, long long ns) {
+    struct timespec ts = { ns / 1000000000, ns % 1000000000 };
+    return syscall(SYS_futex, word, FUTEX_WAIT_PRIVATE, 0, &ts, NULL, 0) ? -1 : 0;
+}
+static void horizon_fast_futex_wake(int *word) { syscall(SYS_futex, word, FUTEX_WAKE_PRIVATE, 1, NULL, NULL, 0); }
+int horizon_sync_fast_enabled;
+struct nx_sync_fast_stats wine_nx_sync_fast_stats;
 '''
+fixture += ''.join(definition('horizon_fast_' + name) for name in (
+    'time_left', 'quitting', 'asyncs_ready', 'thread_stopped', 'note_wake'))
+# Not all of it is used with the server's lock alone.
+fixture += '#pragma clang diagnostic ignored "-Wunused-function"\n#include "horizon_sync_fast.h"\n'
 fixture += ''.join(definition(name, True) for name in (
     'horizon_sync_link', 'horizon_sync_waiter'))
 fixture += r'''
@@ -236,6 +265,7 @@ static void horizon_server_quit_check_locked(void) {
     wine_nx_quit_requested = 0;
 }
 '''
+fixture += definition('horizon_sync_fast_async_ready')
 fixture += ''.join(definition(name) for name in (
     'horizon_server_sleep_locked',
     'horizon_server_unlink_timer_locked', 'horizon_server_update_timers_locked',
@@ -251,7 +281,8 @@ functions = "".join(definition("horizon_server_" + name) for name in (
     "select_status", "select_polls_locked", "select_signals"))
 functions += ''.join(definition('horizon_sync_' + name) for name in (
     'unqueue_locked', 'queue_locked', 'notify_object_locked', 'queue_timeout_locked', 'sleep_locked'))
-functions += definition('horizon_server_handle_select') + definition('horizon_server_sync_call')
+functions += definition('horizon_server_handle_select') + definition('horizon_sync_fast_learn_locked')
+functions += definition('horizon_server_sync_call')
 functions = functions.replace('&waiter->cond.cond', '&waiter->cond').replace('&horizon_server_objects_mutex.normal', '&horizon_server_objects_mutex')
 tests = r'''
 static unsigned call(unsigned tid, const void *req, const void *data, unsigned size, void *reply, void *extra) {
