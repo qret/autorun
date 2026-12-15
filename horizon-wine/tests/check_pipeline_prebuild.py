@@ -48,7 +48,7 @@ ENV = dict(os.environ, VK_ICD_FILENAMES=str(icd), ASAN_OPTIONS='detect_leaks=0',
            UBSAN_OPTIONS='print_stacktrace=1')
 
 # Each scenario, and the second run of those a restart separates.
-SCENARIOS = ['layout', 'cold', 'passes', 'many', 'warm', 'tail', 'flags2', 'skips', 'devices', 'identifier', 'oom', 'cancel', ['crash'], ['crash-at'],
+SCENARIOS = ['layout', 'cold', 'passes', 'many', 'libs', 'warm', 'tail', 'flags2', 'skips', 'devices', 'identifier', 'oom', 'cancel', ['crash'], ['crash-at'],
              ['hang'], 'slow', ['cancel-hang'], ['crash-innocent'], 'attempts', 'clean', 'clean-first', 'clean-b', 'restarted', 'torn', 'nothing', 'backpressure', 'boost-on', 'boost-high', 'boost-lower',
              'boost-refused', 'boost-off', 'boost-home', 'boost-cancel', 'memory', 'quiet']
 
@@ -152,6 +152,9 @@ MUTANTS = {
     'oldest device first': ('    for (d = (int)ctx->nrecs; d-- > 0;)\n    {\n        const struct pb_rec *rec = &ctx->recs[d];',
                             '    for (d = 0; d < (int)ctx->nrecs; d++)\n    {\n        const struct pb_rec *rec = &ctx->recs[d];'),
     'built by identifier': ('job->ident ? JOB_IDENT : JOB_COLD', 'JOB_COLD'),
+    'libraries flushed in a link': ('    if (w->libs == PB_LIBS_MAX && !pb_libs_evict( w )) return PB_LIBS_FULL;',
+                                    '    if (w->libs == PB_LIBS_MAX) pb_libs_flush( w );'),
+    'a held library not kept for its link': ('            if (i < w->libs_old)\n', '            if (0)\n'),
     'libraries not kept': ('    w->lib[w->libs++] = library;', '    ctx->destroy_pipeline( ctx->device, library, NULL );'),
     'memory line never': ('    if (watch.memory_known && watch.mem_after >= 0 &&', '    if (0 &&'),
     'mark knows only the length': ('    if (!mark->found || !mark->head_known || mark->length < NXP_FILE_HEADER_SIZE) return 0;\n',

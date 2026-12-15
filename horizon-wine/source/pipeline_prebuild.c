@@ -993,6 +993,7 @@ struct pb_worker
     uint64_t lib_key[PB_LIBS_MAX];
     VkPipeline lib[PB_LIBS_MAX];
     unsigned libs;
+    unsigned libs_old;               /* lib[0..libs_old) were made for earlier pipelines: the ones evicted */
     unsigned long long started_us;   /* of the pipeline it makes now, 0 between */
     uint64_t current;                /* its key */
     unsigned long long hung_said;    /* started_us of the pipeline the watch has said is long */
@@ -1364,7 +1365,22 @@ static void pb_libs_flush( struct pb_worker *w )
     unsigned i;
 
     for (i = 0; i < w->libs; i++) w->ctx->destroy_pipeline( w->ctx->device, w->lib[i], NULL );
-    w->libs = 0;
+    w->libs = w->libs_old = 0;
+}
+
+/* The libraries kept for earlier pipelines go; those of the one being made
+ * (made for it, or asked for by it) stay, as its link needs all of them
+ * alive. 0 when there was none to evict. */
+static int pb_libs_evict( struct pb_worker *w )
+{
+    unsigned i, old = w->libs_old;
+
+    for (i = 0; i < old; i++) w->ctx->destroy_pipeline( w->ctx->device, w->lib[i], NULL );
+    memmove( w->lib_key, w->lib_key + old, (w->libs - old) * sizeof(*w->lib_key) );
+    memmove( w->lib, w->lib + old, (w->libs - old) * sizeof(*w->lib) );
+    w->libs -= old;
+    w->libs_old = 0;
+    return old != 0;
 }
 
 static VkResult pb_create( struct pb_ctx *ctx, uint32_t type, void *create_info, VkPipeline *pipeline )
@@ -1376,6 +1392,7 @@ static VkResult pb_create( struct pb_ctx *ctx, uint32_t type, void *create_info,
 
 #define PB_INCOMPLETE ((VkResult)0x7fff0001)
 #define PB_BLACKLISTED ((VkResult)0x7fff0002)
+#define PB_LIBS_FULL ((VkResult)0x7fff0003)  /* more libraries than a worker keeps: tried again next time */
 
 static VkResult pb_make_library( struct pb_worker *w, uint64_t key, int probe );
 
@@ -1421,7 +1438,10 @@ static VkResult pb_make_pipeline( struct pb_worker *w, const struct pb_rec *rec,
 
 /* A GPL library an LTO link needs alive in the device (the link takes the
  * libraries' shaders): made again, which is a hit in Mesa's cache once the
- * first pass built it. A worker keeps the last PB_LIBS_MAX it made. */
+ * first pass built it. A worker keeps up to PB_LIBS_MAX; when full, those of
+ * earlier pipelines go, never one the pipeline being made needs (
+ * a flush in the middle of a link left it without its first
+ * libraries, and the link was given up for good). */
 static VkResult pb_make_library( struct pb_worker *w, uint64_t key, int probe )
 {
     struct pb_ctx *ctx = w->ctx;
@@ -1430,10 +1450,26 @@ static VkResult pb_make_library( struct pb_worker *w, uint64_t key, int probe )
     unsigned i;
     int at;
 
-    for (i = 0; i < w->libs; i++) if (w->lib_key[i] == key) return VK_SUCCESS;
+    for (i = 0; i < w->libs; i++)
+        if (w->lib_key[i] == key)
+        {
+            if (i < w->libs_old)
+            {
+                /* this pipeline needs it: among its own, out of the eviction's reach */
+                unsigned last = --w->libs_old;
+                uint64_t k = w->lib_key[i];
+                VkPipeline l = w->lib[i];
+
+                w->lib_key[i] = w->lib_key[last];
+                w->lib[i] = w->lib[last];
+                w->lib_key[last] = k;
+                w->lib[last] = l;
+            }
+            return VK_SUCCESS;
+        }
     if (pb_blacklisted( &ctx->mark, key )) return PB_BLACKLISTED;
     if ((at = pb_find( ctx, NXP_REC_GFX, key )) < 0) return PB_INCOMPLETE;
-    if (w->libs == PB_LIBS_MAX) pb_libs_flush( w );
+    if (w->libs == PB_LIBS_MAX && !pb_libs_evict( w )) return PB_LIBS_FULL;
     pb_journal_set( ctx, w->index, key );
     vr = pb_make_pipeline( w, &ctx->recs[at], &w->lib_arena, probe, &library );
     pb_journal_set( ctx, w->index, w->current );
@@ -1478,6 +1514,7 @@ static void pb_run_job( struct pb_worker *w, struct pb_job *job )
     VkResult vr;
 
     if (!probe) pb_back_pressure( w );
+    w->libs_old = w->libs;   /* what is kept now was made for earlier pipelines */
     w->current = rec->key;
     pb_journal_set( ctx, w->index, rec->key );
     from = pb_platform->now_us();
@@ -1515,6 +1552,7 @@ static void pb_run_job( struct pb_worker *w, struct pb_job *job )
     else if (vr == PB_INCOMPLETE) job->state = JOB_INCOMPLETE;
     else if (vr == PB_BLACKLISTED) job->state = JOB_BLACKLIST;
     else if (vr == VK_ERROR_OUT_OF_HOST_MEMORY || vr == VK_ERROR_OUT_OF_DEVICE_MEMORY) job->state = JOB_RETRY;
+    else if (vr == PB_LIBS_FULL) job->state = JOB_RETRY;
     else job->state = JOB_FAILED;
 }
 

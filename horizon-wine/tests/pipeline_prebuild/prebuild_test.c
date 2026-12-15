@@ -134,7 +134,7 @@ struct writer
 {
     FILE *file;
     uint32_t seq;
-    struct { uint64_t handle, key; uint32_t type; } handles[64];
+    struct { uint64_t handle, key; uint32_t type; } handles[256];
     unsigned nhandles;
     uint64_t modules[2048];
     unsigned nmodules;
@@ -176,7 +176,7 @@ static void w_inline_module( void *user, uint64_t key, const uint32_t *code, siz
 
 static void w_name( struct writer *w, uint32_t type, uint64_t handle, uint64_t key )
 {
-    CHECK( w->nhandles < 64 );
+    CHECK( w->nhandles < 256 );
     w->handles[w->nhandles].handle = handle;
     w->handles[w->nhandles].type = type;
     w->handles[w->nhandles++].key = key;
@@ -415,7 +415,7 @@ struct file_spec
 };
 
 /* compute_keys: the layer's keys of the compute pipelines (variant_key). */
-static uint64_t compute_keys[1100], gpl_lto[16], gpl_libs[16][4];
+static uint64_t compute_keys[1100], gpl_lto[64], gpl_libs[64][4];
 static uint64_t variant_key( uint32_t variant );
 
 static char *records_path( char *out, size_t size )
@@ -444,6 +444,7 @@ static void write_file( const struct file_spec *spec )
     if (spec->old_device_first) w_device( &w, 2 );
     w_device( &w, spec->only_bogus ? 1 : 0 );
     w_layouts( &w );
+    CHECK( spec->gpl <= 64 );
     for (i = 0; i < spec->gpl; i++) gpl_lto[i] = w_gpl( &w, 100 + i, gpl_libs[i], NULL );
     for (i = 0; i < spec->compute; i++)
     {
@@ -1205,6 +1206,24 @@ static void scenario_many( void )
     CHECK( log_find( " cpu_ms=" ) );
 }
 
+/* More GPL libraries than a worker keeps (64): the links past that still find
+ * all theirs alive -- also the shared ones an earlier link made. */
+static void scenario_libs( void )
+{
+    struct file_spec spec = { .gpl = 34 };
+    struct nxp_prebuild_result r;
+    unsigned i, lto = 0;
+
+    options.threads = 1;
+    write_file( &spec );
+    CHECK_EQ( run( &r ), PREBUILD_START );
+    CHECK_EQ( r.skipped_incomplete, 0 );
+    CHECK_EQ( r.failed, 0 );
+    CHECK_EQ( r.built, 34 * 5 );
+    for (i = 0; i < norder; i++) lto += order[i].lto;
+    CHECK_EQ( lto, 34 );
+}
+
 /* The mark gone, Mesa's cache there: all warm, nothing built, no screen. */
 static void scenario_warm( void )
 {
@@ -1897,6 +1916,7 @@ int main( int argc, char **argv )
     else if (!strcmp( name, "warm" )) scenario_warm();
     else if (!strcmp( name, "passes" )) scenario_passes();
     else if (!strcmp( name, "many" )) scenario_many();
+    else if (!strcmp( name, "libs" )) scenario_libs();
     else if (!strcmp( name, "tail" )) scenario_tail();
     else if (!strcmp( name, "flags2" )) scenario_flags2();
     else if (!strcmp( name, "skips" )) scenario_skips();
