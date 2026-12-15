@@ -3,7 +3,7 @@
 runtime.c, runtime_dxvk_shader_defaults).
 
 dxvk.enableGraphicsPipelineLibrary = True goes into dxvk.conf for our build
-only -- not Carafe's, not Sarek's, not the authors' releases -- unless
+only -- not Sarek's, not the authors' releases -- unless
 dxvk-pipeline-libraries-only is off or a line so far chose it; the launcher's
 option and the game's own dxvk.conf come after and can choose another.
 dxvk.shaderCacheKeepEntries = False goes in only with
@@ -115,7 +115,6 @@ int main( void )
     CHECK( "ours: said", strstr( lines, "[DXVK] 3.1.1-autorun: dxvk.enableGraphicsPipelineLibrary = True -- " ) &&
                          strstr( lines, "[DXVK] 3.1.1-autorun: shader cache entries kept" ) );
     /* Not ours: nothing written, nothing said. */
-    CHECK( "carafe", go( DXVK_SOURCE_OFFICIAL, "3.1.1-carafe-autorun", "", sizeof(conf) ) && !conf[0] && !lines[0] );
     CHECK( "authors'", go( DXVK_SOURCE_OFFICIAL, "3.1.1", "", sizeof(conf) ) && !conf[0] && !lines[0] );
     CHECK( "sarek", go( DXVK_SOURCE_SAREK, "1.14.1-autorun", "", sizeof(conf) ) && !conf[0] && !lines[0] );
     CHECK( "2.x of ours", go( DXVK_SOURCE_OFFICIAL, "2.7.1-autorun", "", sizeof(conf) ) && !conf[0] && !lines[0] );
@@ -140,7 +139,7 @@ int main( void )
     runtime_dxvk_cache_keep = 1;
     /* No room: refused, as the chunk line is. */
     CHECK( "no room", !go( DXVK_SOURCE_OFFICIAL, "3.1.1-autorun", "", 20 ) );
-    printf( "dxvk shader defaults: ours, Carafe's, the authors', Sarek, 2.x, a profile's line, off, no room\n" );
+    printf( "dxvk shader defaults: ours, the authors', Sarek, 2.x, a profile's line, off, no room\n" );
     return 0;
 }
 '''
@@ -172,7 +171,6 @@ assert result.returncode == 0, result.stdout + result.stderr
 
 H, D = 'header', 'defaults'
 mutants = [
-    ('Carafe\'s taken', H, ' &&\n           !strstr( version, "-carafe-" );', ';'),
     ('any version of ours', H, " && version[0] == '3' && version[1] == '.'", ''),
     ('Sarek taken', H, 'return low_memory_own_dxvk( official, version )', 'return low_memory_own_dxvk( 1, version )'),
     ('a profile\'s line overridden', H, '    if (low_memory_conf_sets( conf, option )) return DXVK_SHADER_CHOSEN;\n', ''),

@@ -17,9 +17,7 @@
  * DXVK unless the line sets it False, which dxvk-shader-cache-keep-entries=
  * false in settings.json writes.
  *
- * Only our build of DXVK 3.x (low_memory_own_dxvk), not the one with
- * Carafe's patches, which builds pipelines its own way (carafe_dxvk.h).
- * Nothing here knows the console: tests/check_dxvk_shader_defaults.py. */
+ * Only our build of DXVK 3.x (low_memory_own_dxvk). Nothing here knows the console: tests/check_dxvk_shader_defaults.py. */
 #ifndef AUTORUN_DXVK_SHADER_DEFAULTS_H
 #define AUTORUN_DXVK_SHADER_DEFAULTS_H
 
@@ -39,11 +37,10 @@ enum dxvk_shader_default
     DXVK_SHADER_ADD,       /* the line goes in */
 };
 
-/* Our build of DXVK 3.x, Carafe's left out. */
+/* Our build of DXVK 3.x. */
 static inline int dxvk_shader_own_build( int official, const char *version )
 {
-    return low_memory_own_dxvk( official, version ) && version[0] == '3' && version[1] == '.' &&
-           !strstr( version, "-carafe-" );
+    return low_memory_own_dxvk( official, version ) && version[0] == '3' && version[1] == '.';
 }
 
 /* What to do with the GPL line (or the cache's off line): setting is the
