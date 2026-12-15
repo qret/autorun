@@ -106,6 +106,7 @@ extern void wine_nx_fex_exception_detach(void);
 #ifdef WINE_NX_LSFG
 #include "lsfg_config.h"
 #endif
+#include "home_flush.h"
 
 /* The sampler finds an x86 context through these without Wine's headers. */
 C_ASSERT( FIELD_OFFSET( TEB, TlsSlots[WOW64_TLS_CPURESERVED] ) == NX_PROF_TEB_CPU_AREA );
@@ -3123,6 +3124,9 @@ static void slash_to_backslash( char *path )
 #define CHAIN_FILE WINE_NX_RUNTIME_ROOT "/launch-chain.txt"
 #define CHAIN_DEPTH_MAX 3
 static int runtime_launch_chain = 1;
+/* home-flush in settings.json: closing a program from the HOME menu writes out
+ * what is held for the card first (home_flush.c). */
+static int runtime_home_flush = 1;
 static pthread_mutex_t chain_mutex = PTHREAD_MUTEX_INITIALIZER;
 static char chain_child[512];       /* the program asked for, as the runtime names files */
 static char chain_child_args[768];  /* the arguments it was asked with */
@@ -7048,8 +7052,12 @@ static int clear_heap_attributes( void )
  * still refuse to clean up. */
 static int leave_cleanly( void )
 {
-    int left = memory_left_behind( 0 ), after;
+    int left, after;
 
+    /* Its threads hold heap pages, and the next program must not find the
+     * exit held. */
+    wine_nx_home_flush_stop( "leaving" );
+    left = memory_left_behind( 0 );
     wine_nx_sd_cache_flush();
     /* Services opened for the whole run hold heap pages of their own: the
      * sockets take a transfer memory at start-up and nothing ever gave it back.
@@ -7065,6 +7073,35 @@ static int leave_cleanly( void )
     log_memory_map( "exit" );
     log_step( "leaving through the loader" );
     return left;
+}
+
+/***********************************************************************
+ * Closing from the HOME menu (home_flush.c)
+ */
+static void home_flush_log( const char *line )
+{
+    log_line( "%s", line );
+}
+
+/* Bounded, as everything on that way: a thread stopped with the log's lock
+ * holds it for good. */
+static void home_flush_log_flush( void )
+{
+    if (!log_lock_bounded()) return;
+    if (log_file) fflush( log_file );
+    if (game_log_file) fflush( game_log_file );
+    pthread_mutex_unlock( &log_mutex );
+}
+
+/* Once nothing starts the process again before the program: an application's
+ * only, the album's HOME button being another matter. */
+static void runtime_home_flush_start( void )
+{
+    static const struct home_flush_hooks hooks = { home_flush_log, home_flush_log_flush };
+
+    if (!runtime_home_flush || appletGetAppletType() != AppletType_Application) return;
+    if (wine_nx_home_flush_start( &hooks, HOME_FLUSH_BUDGET_MS ))
+        log_line( "[HOME] watching for a close from the HOME menu: what is held goes to the card first (home-flush)" );
 }
 
 /***********************************************************************
@@ -7865,6 +7902,8 @@ static int return_to_launcher( void )
 {
     int i, still_lent = 0;
 
+    /* A close from HOME from here on leaves Mesa's queue to this way out. */
+    wine_nx_home_flush_quitting();
     /* Only reached with the program's threads already gone. Both of these wait
      * for the thread they end: a thread of the runtime's own has no quit point
      * to stop at, and while it runs it holds the heap pages of its stack. */
@@ -7969,6 +8008,9 @@ static int return_to_launcher( void )
         log_line( "[FEX] code memory retained at exit: %zu bytes", retained );
     }
 #endif
+    /* After everything above has been written: a close from HOME until here
+     * still writes out first. Its threads end before the pages are counted. */
+    wine_nx_home_flush_stop( "the program ended" );
     socketExit();
     stop_log_flusher();
 #ifdef WINE_NX_SWAP_POC
@@ -8878,6 +8920,10 @@ int main( int argc, char **argv )
                   wine_nx_mesa_cache_write_out ? "written to the card before Mesa's workers end at the exit"
                                                : "left to Mesa's workers being ended at the exit, as before" );
     }
+    runtime_home_flush = wine_nx_config_bool( &runtime_config, "home-flush", 1 );
+    log_line( "[INIT] a game closed from the HOME menu %s (home-flush)",
+              runtime_home_flush ? "first writes out what is held for the card, 3 s at most"
+                                 : "is ended where it stands, as before" );
     runtime_fork_dlls = config_bool( "fork-dlls", 1, "no-fork-dlls.txt", 1 );
     log_line( "[INIT] the fork's own Windows modules and FEX (fork-dlls): %s", runtime_fork_dlls ? "on" : "off" );
     runtime_pipeline_record = config_bool( NXP_SWITCH_RECORD, 1, NXP_SWITCH_RECORD_OFF, 1 );
@@ -10078,6 +10124,8 @@ int main( int argc, char **argv )
     log_line( "[INIT] Wine paths/unix bridge ready" );
     virtual_init();
     log_line( "[INIT] virtual memory ready" );
+    /* After the last restart for the layout above. */
+    runtime_home_flush_start();
     /* After the launcher, where X may have turned it on or off, and after the
      * guest's reservations: libnx puts the sampler's stack at random in its
      * stack region, which on the 32-bit forwarder is where images go. Started

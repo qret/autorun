@@ -220,6 +220,8 @@ job 'TMPDIR="$build" python3 "$root/horizon-wine/tests/check_dxvk_state_cache.py
 job 'TMPDIR="$build" python3 "$root/horizon-wine/tests/check_shader_cache.py"'
 # Mesa's shader cache queue written out before its workers end, [PROGRESS] mesa_queued=
 job 'TMPDIR="$build" python3 "$root/horizon-wine/tests/check_mesa_cache_queue.py"'
+# A game closed from the HOME menu writes out what is held first, with a budget (home-flush)
+job 'TMPDIR="$build" python3 "$root/horizon-wine/tests/check_home_flush.py"'
 job 'python3 "$root/horizon-wine/tests/check_open_fs_result.py"'
 job 'python3 "$root/horizon-wine/tests/check_file_fd_cache.py"'
 job 'TMPDIR="$build" python3 "$root/horizon-wine/tests/check_find_file_in_dir.py"'
