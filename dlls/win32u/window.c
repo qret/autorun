@@ -5007,6 +5007,22 @@ static INT nx_startup_show_cmd( DWORD style, INT startup_cmd, INT cmd )
         return cmd;
     return startup_cmd;
 }
+
+/* settings.json show-message-on-maximize (runtime.c); off: as before. */
+extern int wine_nx_maximized_show_message __attribute__((weak));
+
+/* Whether show_window sends WM_SHOWWINDOW. Wine sends none for SW_SHOWMAXIMIZED,
+ * nor once the window's state changes, but show_window maximizes the main
+ * window for the screen when the program asked SW_SHOW, SW_SHOWNORMAL or
+ * SW_SHOWDEFAULT (promoted), and for those Windows sends it: a game that makes
+ * or shows its drawing window in WM_SHOWWINDOW stayed black. Carafe found it
+ * (runtime/patches/autorun/0208, LGPL-2.1). */
+static BOOL nx_show_sends_message( BOOL show_flag, BOOL was_visible, INT cmd, UINT swp, BOOL promoted )
+{
+    if (show_flag == was_visible && cmd != SW_SHOWNA) return FALSE;
+    if (promoted && (!&wine_nx_maximized_show_message || wine_nx_maximized_show_message)) return TRUE;
+    return cmd != SW_SHOWMAXIMIZED && !(swp & SWP_STATECHANGED);
+}
 #endif
 
 static BOOL show_window( HWND hwnd, INT cmd )
@@ -5016,7 +5032,7 @@ static BOOL show_window( HWND hwnd, INT cmd )
     DWORD style = get_window_long( hwnd, GWL_STYLE ), new_style;
     BOOL was_visible = (style & WS_VISIBLE) != 0;
     BOOL show_flag = TRUE;
-    BOOL nx_fullscreen = FALSE;
+    BOOL nx_fullscreen = FALSE, nx_promoted = FALSE;
     RECT newPos = {0, 0, 0, 0};
     UINT new_swp, swp = 0, context;
 
@@ -5037,7 +5053,10 @@ static BOOL show_window( HWND hwnd, INT cmd )
         nx_trace_window_words( hwnd );
     }
     if (nx_fullscreen && (cmd == SW_SHOW || cmd == SW_SHOWNORMAL || cmd == SW_SHOWDEFAULT))
+    {
         cmd = SW_SHOWMAXIMIZED;
+        nx_promoted = TRUE;
+    }
 #endif
 
     if ((!(style & (WS_POPUP | WS_CHILD))
@@ -5134,8 +5153,17 @@ static BOOL show_window( HWND hwnd, INT cmd )
     }
 #endif
 
+#ifdef __SWITCH__
+    if (nx_show_sends_message( show_flag, was_visible, cmd, swp, nx_promoted ))
+#else
     if ((show_flag != was_visible || cmd == SW_SHOWNA) && cmd != SW_SHOWMAXIMIZED && !(swp & SWP_STATECHANGED))
+#endif
     {
+#ifdef __SWITCH__
+        if (nx_promoted)
+            nx_window_trace( "[NXWIN] hwnd %p maximized for the screen gets WM_SHOWWINDOW %d, as for the show it asked",
+                             hwnd, show_flag );
+#endif
         send_message( hwnd, WM_SHOWWINDOW, show_flag, 0 );
         if (!is_window( hwnd )) goto done;
     }

@@ -2520,6 +2520,44 @@ static unsigned int horizon_unix_name_info( const char *unix_name, void *ptr, UL
     return io->Status = STATUS_SUCCESS;
 }
 
+/* FSCTL_GET_OBJECT_ID of a file on the card. Wine answers it with st_dev and
+ * st_ino, but libnx's sdmc devoptab gives every file 0 for both, so every
+ * file had one id; kernelbase's CopyFileExW asks it of the source and of a
+ * destination that exists, took them for one file and refused to copy over
+ * it with ERROR_SHARING_VIOLATION (a save copied over the last one). Carafe
+ * found it (runtime/patches/autorun/0141, LGPL-2.1) and answers
+ * STATUS_NOT_SUPPORTED there; this answers with the file's unix name hashed
+ * as horizon_unix_path_equal compares names, so a copy onto itself is still
+ * refused as on Windows. A file with an inode keeps Wine's answer.
+ * object-id-from-path=false in settings.json (runtime.c) gives Wine's answer
+ * to all, as before. */
+int wine_nx_object_id_from_path = 1;
+
+static unsigned int horizon_file_object_id( HANDLE handle, int fd, FILE_OBJECTID_BUFFER *info )
+{
+    extern void wine_nx_runtime_trace( const char *msg ) __attribute__((weak));
+    static LONG reported;
+    unsigned int status;
+    struct stat st;
+    char *unix_name;
+
+    if (fstat( fd, &st ) == -1) return errno_to_status( errno );
+    memset( info, 0, sizeof(*info) );
+    if (st.st_ino)
+    {
+        memcpy( info->ObjectId, &st.st_dev, sizeof(st.st_dev) );
+        memcpy( info->ObjectId + 8, &st.st_ino, sizeof(st.st_ino) );
+        return STATUS_SUCCESS;
+    }
+    if ((status = server_get_unix_name( handle, &unix_name ))) return status;
+    horizon_unix_path_hash( unix_name, info->ObjectId );
+    free( unix_name );
+    if (!InterlockedExchange( &reported, 1 ) && &wine_nx_runtime_trace)
+        wine_nx_runtime_trace( "[FILEID] a file without an inode number: its object id (CopyFile's same-file "
+                               "check) is made from its path" );
+    return STATUS_SUCCESS;
+}
+
 /* Where path goes on below root, or NULL, matched as horizon_cdrom_path_on
  * does: the card does not tell case apart, and a name may carry a doubled
  * slash. */
@@ -3585,6 +3623,47 @@ static unsigned int get_cached_dir_data( HANDLE handle, struct dir_data **data_r
 
 #ifdef __SWITCH__
 
+/* The Horizon server's listing (horizon.c, horizon_server_handle_query_directory_file)
+ * gave every byte of a card name's UTF-8 as a character of its own, so a name
+ * not in Latin letters came out garbled and could not be opened by what the
+ * listing gave; it matched its mask by ASCII alone, '?' for anything else, '<',
+ * '>' and '"' not as Wine reads them, and gave no short (8.3) names. Carafe found
+ * it (runtime/patches/autorun/0139, 0140, LGPL-2.1): a name is now decoded as
+ * UTF-8 and matched by Wine's match_filename, as append_entry matches on Linux,
+ * against its long name and then its short name, which the listing gives too.
+ * dir-names-wine=false in settings.json (runtime.c) goes back to all of that as
+ * */
+int wine_nx_dir_names_wine = 1;
+
+/* A name's short name, as append_entry makes one: none for a legal 8.3 name. */
+static unsigned int horizon_directory_short_name( const WCHAR *name, unsigned int length, WCHAR *short_name )
+{
+    unsigned int short_length = 0;
+
+    if (length && !is_legal_8dot3_name( name, length ))
+        short_length = hash_short_file_name( name, length, short_name );
+    short_name[short_length] = 0;
+    wcsupr( short_name );
+    return short_length;
+}
+
+/* For the Horizon server: whether a name matches the mask of a listing, its
+ * long name or its short one. */
+int horizon_directory_name_matches( const WCHAR *name, unsigned int length,
+                                    const WCHAR *mask, unsigned int mask_bytes )
+{
+    UNICODE_STRING pattern;
+    WCHAR short_name[13];
+    unsigned int short_length;
+
+    if (!mask || !mask_bytes) return TRUE;
+    pattern.Buffer = (WCHAR *)mask;
+    pattern.Length = pattern.MaximumLength = mask_bytes;
+    if (match_filename( name, length, &pattern )) return TRUE;
+    short_length = horizon_directory_short_name( name, length, short_name );
+    return short_length && match_filename( short_name, short_length, &pattern );
+}
+
 static char *horizon_dir_entry_unix_name( const char *dir, const WCHAR *name, unsigned int name_chars )
 {
     char *utf8, *path;
@@ -3605,7 +3684,7 @@ static NTSTATUS horizon_query_directory_file( HANDLE handle, IO_STATUS_BLOCK *io
                                               FILE_INFORMATION_CLASS info_class, BOOLEAN restart_scan,
                                               const UNICODE_STRING *mask )
 {
-    static const WCHAR empty_name[1];
+    WCHAR short_name[13];
     const ULONG entry_size = sizeof(struct directory_file_entry) + (MAX_DIR_ENTRY_LEN + 1) * sizeof(WCHAR);
     union file_directory_info *last_info = NULL;
     struct directory_file_entry *entry;
@@ -3655,7 +3734,9 @@ static NTSTATUS horizon_query_directory_file( HANDLE handle, IO_STATUS_BLOCK *io
 
         memset( &data, 0, sizeof(data) );
         names.long_name = long_name;
-        names.short_name = empty_name;
+        short_name[0] = 0;
+        if (wine_nx_dir_names_wine) horizon_directory_short_name( long_name, name_chars, short_name );
+        names.short_name = short_name;
         names.unix_name = unix_name;
         data.names = &names;
         data.size = data.count = 1;
@@ -8121,6 +8202,15 @@ NTSTATUS WINAPI NtFsControlFile( HANDLE handle, HANDLE event, PIO_APC_ROUTINE ap
         {
             status = server_get_unix_fd( handle, 0, &fd, &needs_close, NULL, NULL );
             if (status) break;
+#ifdef __SWITCH__
+            if (wine_nx_object_id_from_path)
+            {
+                status = horizon_file_object_id( handle, fd, info );
+                if (needs_close) close( fd );
+                if (!status) size = sizeof(*info);
+                break;
+            }
+#endif
             fstat( fd, &st );
             if (needs_close) close( fd );
             memset( info, 0, sizeof(*info) );

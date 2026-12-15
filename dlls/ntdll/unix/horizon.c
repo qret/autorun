@@ -3670,6 +3670,8 @@ struct horizon_server_object
     unsigned int dir_enum_index;
     int dir_queried;                /* a directory query has run on this handle */
     char *dir_mask;
+    WCHAR *dir_mask_wide;           /* the mask as the program gave it, UTF-16 */
+    unsigned int dir_mask_bytes;
     int sock_nonblocking;
     unsigned int sock_rcvtimeo, sock_sndtimeo;
     int sock_bound;                 /* bind() succeeded; Windows fails a second bind */
@@ -5803,6 +5805,7 @@ static void horizon_server_free_object( struct horizon_server_object *object )
     free( object->file_name );
     free( object->mapping_version );
     free( object->dir_mask );
+    free( object->dir_mask_wide );
     free( object->name );
     free( object );
 }
@@ -6660,15 +6663,30 @@ done:
     return status;
 }
 
+/* dlls/ntdll/unix/file.c: names on the card are UTF-8 (dir-names-wine). Off,
+ * each byte is a character, as before. */
+extern int wine_nx_dir_names_wine;
+
 static unsigned int horizon_server_utf16_name_len( const char *name )
 {
-    return name ? strlen( name ) * sizeof(unsigned short) : 0;
+    DWORD bytes = 0;
+
+    if (!name) return 0;
+    if (!wine_nx_dir_names_wine) return strlen( name ) * sizeof(unsigned short);
+    RtlUTF8ToUnicodeN( NULL, 0, &bytes, name, strlen( name ) );
+    return bytes;
 }
 
 static void horizon_server_write_utf16_name( unsigned char *dst, const char *name )
 {
     unsigned short *wide = (unsigned short *)dst;
+    DWORD bytes;
 
+    if (name && wine_nx_dir_names_wine)
+    {
+        RtlUTF8ToUnicodeN( (WCHAR *)dst, horizon_server_utf16_name_len( name ), &bytes, name, strlen( name ) );
+        return;
+    }
     for (; name && *name; name++, wide++)
         *wide = (unsigned char)*name;
 }
@@ -9433,6 +9451,45 @@ static void horizon_server_window_screen_rects_locked( const struct horizon_user
                                                        struct horizon_rectangle *window_rect,
                                                        struct horizon_rectangle *client_rect );
 
+/* settings.json paint-children (runtime.c). The controls of a Win32 window
+ * (settings windows, launchers made as dialogs) were not drawn until input
+ * came: a child got its WM_PAINT before its parent, whose painting then went
+ * over it; a parent's painting did not mark the children it covered; and new
+ * paint work changed no wake bit when the queue had one already, so a thread
+ * waiting for messages did not look. Now a pending parent paints first, a
+ * parent taking its paint or erase region marks its children under it again,
+ * and new paint work wakes the window's thread (Carafe 0178, 0179, 0183, 0184,
+ * LGPL-2.1). Off: as before. */
+int wine_nx_paint_children = 1;
+
+/* Whether a parent of window, below stop, visible and of thread tid, waits to
+ * paint: it paints first, as Wine's find_child_to_repaint goes parent first. */
+static int horizon_server_parent_paints_first_locked( const struct horizon_user_window *window,
+                                                      const struct horizon_user_window *stop, unsigned int tid )
+{
+    const struct horizon_user_window *parent;
+
+    if (!wine_nx_paint_children) return 0;
+    for (parent = window->parent ? horizon_server_find_window_locked( window->parent ) : NULL;
+         parent && parent != stop;
+         parent = parent->parent ? horizon_server_find_window_locked( parent->parent ) : NULL)
+        if ((parent->style & HORIZON_WS_VISIBLE) && parent->tid == tid &&
+            (parent->has_update_rect || parent->has_internal_paint))
+            return 1;
+    return 0;
+}
+
+/* The window's thread looks at its queue again; fresh: new paint work, which
+ * sets the paint bit even where it was set. */
+static void horizon_server_publish_window_paint_locked( const struct horizon_user_window *window, int fresh )
+{
+    struct horizon_msgq *queue;
+
+    if (!wine_nx_paint_children || !(queue = horizon_msgq_find( &horizon_msg_queues, window->tid ))) return;
+    if (fresh && (window->style & HORIZON_WS_VISIBLE)) horizon_msgq_touch( queue, HORIZON_MSGQ_QS_PAINT );
+    horizon_server_refresh_queue_locked( queue, horizon_server_timer_clock() );
+}
+
 static void horizon_server_mark_window_update_locked( struct horizon_user_window *window,
                                                       struct horizon_rectangle dirty,
                                                       int erase )
@@ -9445,6 +9502,7 @@ static void horizon_server_mark_window_update_locked( struct horizon_user_window
         window->update_rect = dirty;
     window->has_update_rect = 1;
     if (erase) window->needs_erase = 1;
+    horizon_server_publish_window_paint_locked( window, 1 );
 }
 
 static void horizon_server_redraw_children_locked( struct horizon_user_window *parent,
@@ -10109,6 +10167,8 @@ static int horizon_server_handle_set_window_pos( struct horizon_server_connectio
                            window->handle, win_screen.left, win_screen.top,
                            win_screen.right, win_screen.bottom, !was_visible );
         }
+        if (geometry_changed || (request->swp_flags & (HORIZON_SWP_SHOWWINDOW | HORIZON_SWP_HIDEWINDOW)))
+            horizon_server_publish_window_paint_locked( window, 0 );
     }
     pthread_mutex_unlock( &horizon_server_objects_mutex );
     return horizon_server_write_reply( connection->reply_fd, &reply, sizeof(reply), NULL, 0 );
@@ -10132,6 +10192,18 @@ static void horizon_server_window_screen_rects_locked( const struct horizon_user
 
 static int horizon_server_point_in_rect( const struct horizon_rectangle *rect, int x, int y );
 
+/* settings.json mouse-windows-wine (runtime.c). The desktop window has no
+ * rectangle here: nothing sets it, where explorer sets it under Wine, so
+ * WindowFromPoint, which asks for the desktop's children at a point, got none
+ * and answered NULL; the desktop is now searched whatever its rectangle, and a
+ * window that is both layered and transparent is passed over, as Wine's
+ * is_point_in_window does (Carafe 0210). A mouse event goes to the thread of the
+ * child window under the point when that is not the top-level window's thread,
+ * as Wine's window_thread_from_point: win32u drops a message for a window of
+ * another thread, so a game drawing in a child window of its own thread got no
+ * clicks or touches (Carafe 0211). Off: as before. */
+int wine_nx_mouse_windows_wine = 1;
+
 static void horizon_server_collect_windows_from_point_locked( struct horizon_user_window *window,
                                                               int x, int y, unsigned int *handles,
                                                               unsigned int max_handles,
@@ -10139,12 +10211,20 @@ static void horizon_server_collect_windows_from_point_locked( struct horizon_use
 {
     struct horizon_rectangle window_rect, client_rect;
     struct horizon_user_window *child;
+    int root = !window->parent && wine_nx_mouse_windows_wine;
 
-    horizon_server_window_screen_rects_locked( window, &window_rect, &client_rect );
-    if (!horizon_server_point_in_rect( &window_rect, x, y )) return;
+    if (!root)
+    {
+        if (wine_nx_mouse_windows_wine &&
+            (window->ex_style & (HORIZON_WS_EX_LAYERED | HORIZON_WS_EX_TRANSPARENT)) ==
+            (HORIZON_WS_EX_LAYERED | HORIZON_WS_EX_TRANSPARENT))
+            return;
+        horizon_server_window_screen_rects_locked( window, &window_rect, &client_rect );
+        if (!horizon_server_point_in_rect( &window_rect, x, y )) return;
+    }
 
-    if (!(window->style & (HORIZON_WS_MINIMIZE | HORIZON_WS_DISABLED)) &&
-        horizon_server_point_in_rect( &client_rect, x, y ))
+    if (root || (!(window->style & (HORIZON_WS_MINIMIZE | HORIZON_WS_DISABLED)) &&
+                 horizon_server_point_in_rect( &client_rect, x, y )))
     {
         for (child = horizon_windows; child; child = child->next)
         {
@@ -10264,6 +10344,72 @@ static struct horizon_user_window *horizon_server_shallow_window_from_point_lock
 }
 
 void wine_nx_runtime_trace( const char *msg );  /* weak, defined below */
+
+/* server/window.c child_window_from_point: the deepest visible child of parent
+ * under the point (in the windows' coordinates), parent if none. */
+static struct horizon_user_window *horizon_server_child_window_from_point_locked(
+    struct horizon_user_window *parent, int x, int y )
+{
+    struct horizon_rectangle rect, client;
+    struct horizon_user_window *child;
+
+    horizon_server_window_screen_rects_locked( parent, &rect, &client );
+    if ((parent->style & (HORIZON_WS_MINIMIZE | HORIZON_WS_DISABLED)) ||
+        !horizon_server_point_in_rect( &client, x, y ))
+        return parent;
+    for (child = horizon_windows; child; child = child->next)
+    {
+        struct horizon_rectangle child_rect, child_client;
+
+        if (child->parent != parent->handle || !(child->style & HORIZON_WS_VISIBLE)) continue;
+        if ((child->ex_style & (HORIZON_WS_EX_LAYERED | HORIZON_WS_EX_TRANSPARENT)) ==
+            (HORIZON_WS_EX_LAYERED | HORIZON_WS_EX_TRANSPARENT)) continue;
+        horizon_server_window_screen_rects_locked( child, &child_rect, &child_client );
+        if (!horizon_server_point_in_rect( &child_rect, x, y )) continue;
+        return horizon_server_child_window_from_point_locked( child, x, y );
+    }
+    return parent;
+}
+
+/* The window a mouse event at raw x,y goes to, given the top-level one: that
+ * window, or, when the child under the point is another thread's, the highest
+ * of its ancestors that thread owns (Carafe 0211; Wine queues to the child's
+ * thread, window_thread_from_point). */
+static struct horizon_user_window *horizon_server_mouse_target_from_point_locked(
+    struct horizon_user_window *scope, int x, int y )
+{
+    static int reported;
+    struct horizon_user_window *deep, *window, *parent;
+
+    if (!scope || !wine_nx_mouse_windows_wine) return scope;
+    horizon_server_map_point_raw_to_virt_locked( &x, &y );
+    deep = horizon_server_child_window_from_point_locked( scope, x, y );
+    if (deep->tid == scope->tid) return scope;
+    for (window = deep; window->parent && (parent = horizon_server_find_window_locked( window->parent )) &&
+                        parent->tid == deep->tid; window = parent) ;
+    if (window != scope && !reported)
+    {
+        char line[160];
+
+        reported = 1;
+        snprintf( line, sizeof(line), "[INPUT] the mouse goes to window %08x of thread %04x, a child of %08x "
+                  "(thread %04x) under the point (mouse-windows-wine)", window->handle, window->tid,
+                  scope->handle, scope->tid );
+        wine_nx_runtime_trace( line );
+    }
+    return window;
+}
+
+/* server/queue.c update_key_state for a mouse button: down 0xc0 on the desktop
+ * (GetAsyncKeyState's "pressed since the last call", 0x40, which a touch shorter
+ * than the game's poll needs) and 0x80 for the thread, the toggle in 0x01; up
+ * clears 0x80 alone. Both were once set to 0x80 or 0 (Carafe 0212). */
+static void horizon_server_mouse_button_state( unsigned char *thread_state, unsigned char *desktop_state,
+                                               unsigned char vk, int down )
+{
+    if (thread_state) horizon_keyboard_set( thread_state, vk, down ? 0x80 : 0 );
+    horizon_keyboard_set( desktop_state, vk, down ? 0xc0 : 0 );
+}
 
 /* The runtime log names the window under the mouse whenever that changes: a
  * program that gets no hover or clicks usually has another window there. */
@@ -10668,8 +10814,12 @@ static int horizon_server_handle_send_hardware_message( struct horizon_server_co
         desktop->cursor.last_change = time;
 
         if (input && input->capture) target = horizon_server_find_window_locked( input->capture );
-        if (!target && request->win) target = horizon_server_find_window_locked( request->win );
-        if (!target) target = horizon_server_shallow_window_from_point_locked( x, y );
+        if (!target)
+        {
+            if (request->win) target = horizon_server_find_window_locked( request->win );
+            if (!target) target = horizon_server_shallow_window_from_point_locked( x, y );
+            target = horizon_server_mouse_target_from_point_locked( target, x, y );
+        }
         if (target) target_handle = target->handle;
         horizon_server_log_mouse_target_locked( target, x, y, input ? input->capture : 0 );
         if (target) input = horizon_server_input_shared_locked( target->tid );
@@ -10693,8 +10843,8 @@ static int horizon_server_handle_send_hardware_message( struct horizon_server_co
             if (!(flags & event->flag)) continue;
             if (event->down) horizon_mouse_buttons |= event->mk;
             else horizon_mouse_buttons &= ~event->mk;
-            if (input) input->keystate[event->vk] = event->down ? 0x80 : 0;
-            desktop->keystate[event->vk] = event->down ? 0x80 : 0;
+            horizon_server_mouse_button_state( input ? input->keystate : NULL, desktop->keystate,
+                                               event->vk, event->down );
             if (!legacy) continue;
             if ((status = horizon_server_queue_mouse_locked( target, event->msg,
                                                              horizon_mouse_buttons, x, y, time,
@@ -11575,6 +11725,7 @@ static int horizon_server_handle_redraw_window( struct horizon_server_connection
                        window->has_internal_paint, window->needs_erase, window->needs_nonclient,
                        window->update_rect.left, window->update_rect.top,
                        window->update_rect.right, window->update_rect.bottom, status );
+        horizon_server_publish_window_paint_locked( window, !!(request->flags & HORIZON_RDW_INTERNALPAINT) );
     }
     pthread_mutex_unlock( &horizon_server_objects_mutex );
     return horizon_server_write_status( connection->reply_fd, status );
@@ -11791,6 +11942,10 @@ static int horizon_server_handle_get_update_region( struct horizon_server_connec
             reply.header.reply_size = data_size;
             if (!(request->flags & HORIZON_UPDATE_NOREGION))
             {
+                /* The parent paints over the children it does not clip: they paint after it. */
+                if (wine_nx_paint_children && target->has_update_rect &&
+                    (update_flags & (HORIZON_UPDATE_PAINT | HORIZON_UPDATE_ERASE)))
+                    horizon_server_redraw_children_locked( target, rect, 0 );
                 if (update_flags & (HORIZON_UPDATE_PAINT | HORIZON_UPDATE_INTERNALPAINT))
                 {
                     target->has_update_rect = 0;
@@ -11803,6 +11958,7 @@ static int horizon_server_handle_get_update_region( struct horizon_server_connec
                     if (update_flags & HORIZON_UPDATE_ERASE) target->needs_erase = 0;
                     if (update_flags & HORIZON_UPDATE_NONCLIENT) target->needs_nonclient = 0;
                 }
+                horizon_server_publish_window_paint_locked( target, 0 );
             }
         }
         horizon_trace( "[HZPAINT] get_update hwnd=%08x from=%08x req=%x child=%08x flags=%x size=%u has=%u internal=%u erase=%u nc=%u rect=%d,%d-%d,%d err=%08x\n",
@@ -12462,6 +12618,8 @@ static int horizon_server_handle_get_message( struct horizon_server_connection *
     {
         for (window = horizon_windows; window; window = window->next)
         {
+            struct horizon_user_window *stop = NULL;
+
             if (window->tid != connection->tid || !(window->style & HORIZON_WS_VISIBLE)) continue;
             if (!window->has_update_rect && !window->has_internal_paint) continue;
             if (request->get_win)
@@ -12469,7 +12627,9 @@ static int horizon_server_handle_get_message( struct horizon_server_connection *
                 for (parent = window; parent && parent->handle != request->get_win; )
                     parent = parent->parent ? horizon_server_find_window_locked( parent->parent ) : NULL;
                 if (!parent) continue;
+                stop = parent->parent ? horizon_server_find_window_locked( parent->parent ) : NULL;
             }
+            if (horizon_server_parent_paints_first_locked( window, stop, connection->tid )) continue;
             reply.win = window->handle;
             reply.msg = HORIZON_WM_PAINT;
             reply.type = HORIZON_MSG_POSTED;
@@ -13228,6 +13388,29 @@ static char *horizon_server_dir_mask_from_utf16( const unsigned char *data, unsi
     return mask;
 }
 
+/* dlls/ntdll/unix/file.c: Wine's match_filename, on the long name and the short one. */
+extern int horizon_directory_name_matches( const WCHAR *name, unsigned int length,
+                                           const WCHAR *mask, unsigned int mask_bytes );
+
+/* Whether a name read from the card is listed under the object's mask: 1, 0,
+ * or -1 for no memory. */
+static int horizon_server_dir_name_matches( const struct horizon_server_object *object, const char *name )
+{
+    WCHAR stack[260], *wide = stack;
+    unsigned int bytes;
+    int matches;
+
+    if (!wine_nx_dir_names_wine) return horizon_server_wildcard_match( object->dir_mask, name );
+    if (!object->dir_mask_wide) return 1;
+    bytes = horizon_server_utf16_name_len( name );
+    if (bytes > sizeof(stack) && !(wide = malloc( bytes ))) return -1;
+    horizon_server_write_utf16_name( (unsigned char *)wide, name );
+    matches = horizon_directory_name_matches( wide, bytes / sizeof(WCHAR), object->dir_mask_wide,
+                                              object->dir_mask_bytes );
+    if (wide != stack) free( wide );
+    return matches;
+}
+
 /* A card is formatted FAT, which has nowhere to keep a file's resource fork, so
  * macOS writes the fork of FILE to a second file named ._FILE beside it. That is
  * AppleDouble, and it is the same thing NTFS keeps in an alternate data stream,
@@ -13360,21 +13543,29 @@ static int horizon_server_handle_query_directory_file( struct horizon_server_con
     char trace_mask[128] = "<all>";
     unsigned int trace_index = 0;
     char *new_mask = NULL;
+    WCHAR *new_mask_wide = NULL;
     DIR *dir = NULL;
     unsigned int raw_index = 0;
-    int mask_changed = 0;
+    int mask_changed = 0, matches;
     int ret;
 
     memset( &reply, 0, sizeof(reply) );
 
     if (data_size)
     {
-        if (data_size & 1) reply.header.error = HORIZON_STATUS_INVALID_PARAMETER;
-        else if (!(new_mask = horizon_server_dir_mask_from_utf16( data, data_size )))
+        if ((data_size & 1) || data_size > 0xffff) reply.header.error = HORIZON_STATUS_INVALID_PARAMETER;
+        else if (!(new_mask = horizon_server_dir_mask_from_utf16( data, data_size )) ||
+                 !(new_mask_wide = malloc( data_size )))
             reply.header.error = HORIZON_STATUS_NO_MEMORY;
-        else mask_changed = 1;
+        else
+        {
+            memcpy( new_mask_wide, data, data_size );
+            mask_changed = 1;
+        }
     }
-    else if (request->restart_scan) mask_changed = 1;
+    /* As Wine's dir_data_cache: the mask of a scan's first query stays, a
+     * restart with a mask of its own replaces it, one without keeps it. */
+    else if (request->restart_scan && !wine_nx_dir_names_wine) mask_changed = 1;
 
     pthread_mutex_lock( &horizon_server_objects_mutex );
     if (!reply.header.error)
@@ -13390,11 +13581,15 @@ static int horizon_server_handle_query_directory_file( struct horizon_server_con
     if (!reply.header.error)
     {
         if (request->restart_scan) object->dir_enum_index = 0;
-        if (mask_changed)
+        if (mask_changed && (!wine_nx_dir_names_wine || !object->dir_queried || request->restart_scan))
         {
             free( object->dir_mask );
+            free( object->dir_mask_wide );
             object->dir_mask = new_mask;
+            object->dir_mask_wide = new_mask_wide;
+            object->dir_mask_bytes = new_mask_wide ? data_size : 0;
             new_mask = NULL;
+            new_mask_wide = NULL;
         }
 
         if ((dir = horizon_dir_stream_take( object, object->dir_enum_index ))) raw_index = object->dir_enum_index;
@@ -13429,7 +13624,12 @@ static int horizon_server_handle_query_directory_file( struct horizon_server_con
         }
 
         if (raw_index++ < object->dir_enum_index) continue;
-        if (!horizon_server_wildcard_match( object->dir_mask, name )) continue;
+        if ((matches = horizon_server_dir_name_matches( object, name )) < 0)
+        {
+            reply.header.error = HORIZON_STATUS_NO_MEMORY;
+            break;
+        }
+        if (!matches) continue;
 
         name_len = horizon_server_utf16_name_len( name );
         entry_size = (sizeof(dir_entry) + name_len + 3) & ~3;
@@ -13469,6 +13669,7 @@ static int horizon_server_handle_query_directory_file( struct horizon_server_con
                    request->handle, request->restart_scan, trace_mask, trace_name,
                    trace_index, reply.header.error );
     free( new_mask );
+    free( new_mask_wide );
 
     ret = horizon_server_write_reply( connection->reply_fd, &reply, sizeof(reply), out, out_size );
     free( out );

@@ -62,6 +62,10 @@ job '"${CC:-clang}" $flags "$root/horizon-wine/tests/horizon_cdrom.c" -o "$build
 job 'python3 "$root/horizon-wine/tests/check_cdrom.py"'
 # A file's NT name from its unix name, under kernelbase's GetFinalPathNameByHandleW (PUKEY's USNA), with mutants.
 job 'TMPDIR="$build" python3 "$root/horizon-wine/tests/check_file_object_name.py"'
+# A card file's object id from its path: CopyFile over another file is no sharing violation (Carafe 0141), with mutants.
+job 'TMPDIR="$build" python3 "$root/horizon-wine/tests/check_object_id.py"'
+# Card names out of ASCII in a listing, masks by Wine's rules, short names (Carafe 0139/0140), with mutants.
+job 'TMPDIR="$build" python3 "$root/horizon-wine/tests/check_dir_names.py"'
 # opengl32: a sync of 0 goes to the driver as 0, glDeleteSync(0) is ignored (Wolfenstein TNO), with mutants.
 job 'TMPDIR="$build" python3 "$root/horizon-wine/tests/check_gl_sync_null.py"'
 # A fault in a Unix call returns its status, as on Linux: dispatcher and escape under qemu-aarch64, with mutants.
@@ -73,8 +77,14 @@ job 'TMPDIR="$build" python3 "$root/horizon-wine/tests/check_hid_gamepad.py"'
 job 'TMPDIR="$build" python3 "$root/horizon-wine/tests/check_dll_store_features.py"'
 job 'TMPDIR="$build" python3 "$root/horizon-wine/tests/check_screen_map.py"'
 job 'TMPDIR="$build" python3 "$root/horizon-wine/tests/check_async_key_poll.py"'
+# WindowFromPoint under the desktop, the mouse to a child window's thread, the buttons' 0x40 (Carafe 0210-0212), with mutants.
+job 'TMPDIR="$build" python3 "$root/horizon-wine/tests/check_mouse_windows.py"'
+# Win32 child controls paint after their parent, new paint work wakes the thread (Carafe 0178/0179/0183/0184), with mutants.
+job 'TMPDIR="$build" python3 "$root/horizon-wine/tests/check_paint_children.py"'
 job 'TMPDIR="$build" python3 "$root/horizon-wine/tests/check_display_modes_720p.py"'
 job 'TMPDIR="$build" python3 "$root/horizon-wine/tests/check_startup_show.py"'
+# WM_SHOWWINDOW for the main window maximized for the screen (Carafe 0208), with mutants.
+job 'TMPDIR="$build" python3 "$root/horizon-wine/tests/check_show_message.py"'
 job 'python3 "$root/horizon-wine/tests/check_gpu_cache.py"'
 job 'python3 "$root/horizon-wine/tests/check_forwarder_restart.py"'
 job 'TMPDIR="$build" python3 "$root/horizon-wine/tests/check_generals.py"'
@@ -118,6 +128,8 @@ job '"${CC:-clang}" $flags -pthread -I"$root/horizon-wine/tests/horizon_virtmem"
 # search (horizon_virtmem_remove.c), and their mutants (horizon_virtmem.c)
 job 'TMPDIR="$build" python3 "$root/horizon-wine/tests/check_va_pack.py"'
 job 'python3 "$root/horizon-wine/tests/check_commit_chunks.py"'
+# VirtualQuery never answers an empty region for a SEC_RESERVE view the server does not know (Carafe 0206), with mutants.
+job 'TMPDIR="$build" python3 "$root/horizon-wine/tests/check_reserve_query.py"'
 job 'python3 "$root/horizon-wine/tests/check_waitable_timer.py"'
 job '"${CC:-clang}" $flags -D__WINESRC__ -DWINE_UNIX_LIB -D_WIN64 -I"$root/horizon-wine/tests/xinput-shims" -I"$root/include" "$root/horizon-wine/tests/xinput_nx_pad.c" "$root/horizon-wine/source/input_profile.c" -lm -o "$build/xinput_pad" && "$build/xinput_pad"'
 # The input profiles, key repeat among them; check-launcher-host.sh runs it too,

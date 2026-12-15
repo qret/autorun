@@ -1435,6 +1435,14 @@ extern int wine_nx_affinity_all_cores_free __attribute__((weak));
 /* dlls/ntdll/unix/file.c: a file's NT name from its unix name (file-object-names). */
 extern int wine_nx_file_object_names __attribute__((weak));
 extern int wine_nx_file_unix_name __attribute__((weak));
+/* dlls/ntdll/unix/file.c: a file without an inode gets an object id from its path (object-id-from-path). */
+extern int wine_nx_object_id_from_path __attribute__((weak));
+/* dlls/ntdll/unix/file.c: card names in a listing as UTF-8, matched by Wine's rules (dir-names-wine). */
+extern int wine_nx_dir_names_wine __attribute__((weak));
+/* dlls/ntdll/unix/horizon.c: WindowFromPoint under the desktop, the mouse to a child window's thread (mouse-windows-wine). */
+extern int wine_nx_mouse_windows_wine __attribute__((weak));
+/* dlls/ntdll/unix/horizon.c: a parent paints before its child controls, new paint work wakes the thread (paint-children). */
+extern int wine_nx_paint_children __attribute__((weak));
 /* dlls/ntdll/unix/signal_arm64.c: a fault in a unix call returns its status (unix-call-faults-return). */
 extern int wine_nx_unix_call_faults_return __attribute__((weak));
 
@@ -1450,6 +1458,11 @@ int wine_nx_display_devices = 1;
  * older card's no-swkbd-auto.txt is moved into it), leaving
  * programs to open it themselves through NtUserShowSoftwareKeyboard. */
 int wine_nx_swkbd_auto_enabled = 1;
+
+/* dlls/win32u/window.c, nx_show_sends_message: the main window maximized for
+ * the screen gets the WM_SHOWWINDOW of the show it asked (Carafe 0208);
+ * show-message-on-maximize: false in config/settings.json sends none, as before. */
+int wine_nx_maximized_show_message = 1;
 struct input_profile wine_nx_input_profile;
 uint64_t wine_nx_input_swallowed;
 
@@ -8247,6 +8260,39 @@ int main( int argc, char **argv )
         log_line( "[INIT] a file's unix name for wine_get_unix_file_name (the Bink player's movies) %s (file-unix-name)",
                   wine_nx_file_unix_name ? "comes from the server's get_handle_unix_name"
                                          : "is not known, as before" );
+    }
+    if (&wine_nx_object_id_from_path)
+    {
+        wine_nx_object_id_from_path = wine_nx_config_bool( &runtime_config, "object-id-from-path", 1 );
+        log_line( "[INIT] a file on the card, which has no inode number, %s (object-id-from-path)",
+                  wine_nx_object_id_from_path ? "has an object id made from its path, CopyFile over another file works"
+                                              : "has the object id of every other, as before" );
+    }
+    wine_nx_maximized_show_message = wine_nx_config_bool( &runtime_config, "show-message-on-maximize", 1 );
+    log_line( "[INIT] the main window maximized for the screen %s (show-message-on-maximize)",
+              wine_nx_maximized_show_message ? "gets WM_SHOWWINDOW, as for the show it asked"
+                                             : "gets no WM_SHOWWINDOW, as before" );
+    if (&wine_nx_mouse_windows_wine)
+    {
+        wine_nx_mouse_windows_wine = wine_nx_config_bool( &runtime_config, "mouse-windows-wine", 1 );
+        log_line( "[INIT] the window under the mouse %s (mouse-windows-wine)",
+                  wine_nx_mouse_windows_wine ? "is found from the desktop down, and a child window of another "
+                                               "thread gets the mouse, as Wine"
+                                             : "is the top-level one, WindowFromPoint finds none, as before" );
+    }
+    if (&wine_nx_paint_children)
+    {
+        wine_nx_paint_children = wine_nx_config_bool( &runtime_config, "paint-children", 1 );
+        log_line( "[INIT] a window's child controls %s (paint-children)",
+                  wine_nx_paint_children ? "paint after their parent, and new paint work wakes the window's thread"
+                                         : "may paint before their parent, as before" );
+    }
+    if (&wine_nx_dir_names_wine)
+    {
+        wine_nx_dir_names_wine = wine_nx_config_bool( &runtime_config, "dir-names-wine", 1 );
+        log_line( "[INIT] names in a folder listing %s (dir-names-wine)",
+                  wine_nx_dir_names_wine ? "are read as UTF-8 and matched by Wine's rules, short 8.3 names too"
+                                         : "are read byte by byte and matched in ASCII, as before" );
     }
     if (&wine_nx_unix_call_faults_return)
     {

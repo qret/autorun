@@ -3291,6 +3291,30 @@ static SIZE_T get_committed_size( struct file_view *view, void *base, size_t max
         }
         SERVER_END_REQ;
 
+#ifdef __SWITCH__
+        /* The Horizon server keeps the committed ranges of the views of
+         * sections without a file only, and refuses the others; a RegionSize
+         * of 0 from VirtualQuery made a walk of memory query the same place
+         * for ever (Malie's wrapper, Carafe 0206, LGPL-2.1). Windows never
+         * answers an empty region: the rest of the view is described from
+         * its pages, as for a view without SEC_RESERVE. */
+        if (!size && offset < view->size)
+        {
+            extern void wine_nx_runtime_trace( const char *msg ) __attribute__((weak));
+            static int reported;
+
+            if (!__atomic_exchange_n( &reported, 1, __ATOMIC_RELAXED ) && &wine_nx_runtime_trace)
+            {
+                char message[160];
+
+                snprintf( message, sizeof(message), "[MEM] no committed range known for the SEC_RESERVE view "
+                          "at %p: VirtualQuery describes it from its pages", view->base );
+                wine_nx_runtime_trace( message );
+            }
+            size = min( view->size - offset, max_size );
+            return get_vprot_range_size( base, size, vprot_mask, vprot );
+        }
+#endif
         if (!size || !(vprot_mask & ~VPROT_COMMITTED)) return size;
     }
     else size = min( view->size - offset, max_size );

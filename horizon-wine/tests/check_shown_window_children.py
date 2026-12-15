@@ -80,6 +80,9 @@ static struct horizon_user_window *horizon_server_find_window_locked( unsigned i
     for (window = horizon_windows; window; window = window->next) if (window->handle == handle) return window;
     return NULL;
 }
+/* The paint wakes (horizon_server_publish_window_paint_locked) are check_paint_children.py's. */
+static void horizon_server_publish_window_paint_locked( const struct horizon_user_window *window, int fresh )
+{ (void)window; (void)fresh; }
 static void horizon_server_link_window_locked( struct horizon_user_window *window, unsigned int previous )
 {
     (void)window; (void)previous;
