@@ -71,6 +71,7 @@ void wine_nx_runtime_trace( const char *msg );
 #include "sdl_hints.h"
 #include "early_log.h"
 #include "config_json.h"
+#include "pipeline_prebuild.h"
 #include "pointer_cursor.h"
 #include "compositor.h"
 #include "osk.h"
@@ -2985,6 +2986,18 @@ static int config_bool( const char *key, int fallback, const char *was, int flip
     }
     wine_nx_config_set_bool( &runtime_config, key, fallback );
     return fallback;
+}
+
+/* A number from settings.json, written as 4 or "4"; fallback when not there. */
+static int config_int( const char *key, int fallback )
+{
+    int i = wine_nx_config_find( &runtime_config, key );
+    const char *value;
+
+    if (i < 0) return fallback;
+    value = runtime_config.entries[i].value;
+    if (value[0] == '"') value++;
+    return (int)strtol( value, NULL, 10 );
 }
 
 
@@ -6866,6 +6879,23 @@ static char own_nro[512];
 #define LAUNCH_NOTE WINE_NX_RUNTIME_ROOT "/launch-note.txt"
 static char launch_note[400];
 
+/* The shader prebuild (pipeline_prebuild.c), linked
+ * with Mesa (CMakeLists.txt): weak, so a runtime without it builds and runs as
+ * before. */
+extern int pipeline_prebuild_run( const struct nxp_prebuild_ui *ui, const char *game, const char *tag,
+                                  struct nxp_prebuild_result *result ) __attribute__((weak));
+extern void pipeline_prebuild_configure( const struct pipeline_prebuild_options *options ) __attribute__((weak));
+extern unsigned pipeline_prebuild_layout( const struct pipeline_prebuild_options *options,
+                                          struct prebuild_layout *layout ) __attribute__((weak));
+extern int pipeline_prebuild_threads_ended( void ) __attribute__((weak));
+extern int pipeline_prebuild_native_crash( void ) __attribute__((weak));
+extern void pipeline_prebuild_crash_park( void ) __attribute__((weak));
+extern void pipeline_prebuild_mark_clean_exit( const char *game, const char *tag ) __attribute__((weak));
+/* pipeline-prebuild and what the prebuild asked for: 1 restart straight into
+ * the game, 2 the same but a worker is still in the driver, so the process is
+ * closed instead of handed back to the loader. */
+static int runtime_prebuild_on, runtime_prebuild_restart;
+
 static int launcher_schedule_restart(void)
 {
     return envHasNextLoad() && R_SUCCEEDED( envSetNextLoad( RUNTIME_DIR "/wine-nx-runtime.nro",
@@ -7104,6 +7134,14 @@ void wine_nx_native_crash( unsigned int status, unsigned long long pc, unsigned 
     }
     if (teb && wine_nx_guest_x86_here( teb, x86, sizeof(x86) ))
         log_line( "[CRASH] thread %04x's %s", tid, x86 );
+    /* A worker of the shader prebuild, in the launcher: it ends in its parking
+     * loop (wine_nx_crash_park) and the launcher restarts into the game. */
+    if (&pipeline_prebuild_native_crash && pipeline_prebuild_native_crash())
+    {
+        log_line( "[CRASH] it was a worker of the shader prebuild: that pipeline goes to the black list and Autorun "
+                  "starts again straight into the game" );
+        return;
+    }
     if (!main_module || wine_nx_quit_requested)
     {
         log_line( "[CRASH] no program is running; the thread stays stopped" );
@@ -7126,6 +7164,8 @@ void wine_nx_native_crash( unsigned int status, unsigned long long pc, unsigned 
  * thread of the runtime's own, which the quit does not wait for. */
 void wine_nx_crash_park( const void *teb )
 {
+    /* A prebuild worker ends here; nothing else of the runtime's is one. */
+    if (!teb && &pipeline_prebuild_crash_park) pipeline_prebuild_crash_park();
     if (!teb || !wine_nx_quit_requested) return;
     if (log_main_thread_set && pthread_equal( pthread_self(), log_main_thread )) return;
     wine_nx_quit_point();
@@ -7172,6 +7212,101 @@ static int crash_note_write( const char *path, const char *text )
     static char translated[FS_MAX_PATH], line[sizeof(runtime_crash_note) + 1];
 
     return card_write_direct( path, text, translated, line, sizeof(line) );
+}
+
+/* The shader prebuild for the program the launcher picked, on its screen
+ * (launcher.c): the game's records by nxp_game_dir of the path the launcher
+ * gives, which is the path its settings keep (runtime_settings_target); the
+ * newest record file of that game, the graphics release its last run took
+ * (the recorder writes one per release, nx_pipeline.h). [MEMUSE] and the lent
+ * regions after it, when there was anything to look at. */
+static void runtime_prebuild( const char *target,
+                              int (*progress)( void *user, unsigned done, unsigned total, unsigned eta_s,
+                                               const char *what ), void *user )
+{
+    struct nxp_prebuild_ui ui = { user, progress };
+    struct nxp_prebuild_result result;
+    char game[NXP_GAME_MAX];
+    int ret;
+
+    if (!&pipeline_prebuild_run || !target || !target[0]) return;
+    nxp_game_dir( game, target );
+    ret = pipeline_prebuild_run( &ui, game, NULL, &result );
+    if (result.records)
+    {
+        runtime_report_memory( NULL, NULL );
+        log_lent_memory( "the shader prebuild" );
+    }
+    if (ret == PREBUILD_RESTART)
+        runtime_prebuild_restart = &pipeline_prebuild_threads_ended && pipeline_prebuild_threads_ended() ? 1 : 2;
+}
+
+/* A prebuild worker crashed or hangs in the driver, whose locks are then in
+ * doubt: the game waits in run-next.txt and Autorun starts again, which takes
+ * it from there without the launcher and so without a prebuild
+ * too). The prebuild left its Vulkan device as it was; Mesa's workers end and
+ * the driver is taken apart as when a program ends (return_to_launcher), each
+ * on a thread of its own with a time limit. A worker still in the driver, a
+ * step that did not finish or a page still lent, and the loader must not have
+ * the process: it is closed, and the next start of Autorun starts the game. */
+static int runtime_prebuild_restart_game( const char *target )
+{
+    static char translated[FS_MAX_PATH], line[600];
+    const char *name = strrchr( target, '/' );
+    int mine = 0;
+
+    name = name ? name + 1 : target;
+    /* Past the SD cache: the process may be closed next. */
+    if (!card_write_direct( WINE_NX_RUNTIME_ROOT "/run-next.txt", target, translated, line, sizeof(line) ))
+        log_line( "[PREBUILD] could not write run-next.txt; the launcher opens again" );
+    if (runtime_prebuild_restart == 2)
+    {
+        log_flushed( "[PREBUILD] a worker is still in the graphics driver: Autorun closes; started again, it "
+                     "starts %s", name );
+        runtime_close_now();
+    }
+    log_flushed( "[PREBUILD] Autorun starts again straight into %s", name );
+    if (!run_closing_step( stop_mesa_workers, 5, "ending the graphics library's worker threads" ) ||
+        !run_closing_step( release_lent_memory, 15, "giving the graphics driver's pages back" ))
+    {
+        log_flushed( "[PREBUILD] the graphics driver did not let go: Autorun closes; started again, it starts %s",
+                     name );
+        runtime_close_now();
+    }
+    clear_heap_attributes();
+    memory_left_behind_ex( 1, &mine );
+    if (mine || !envHasNextLoad() || !own_nro[0] || R_FAILED( envSetNextLoad( own_nro, own_nro ) ))
+    {
+        log_flushed( "[PREBUILD] %s: Autorun closes; started again, it starts %s",
+                     mine ? "pages are still lent out" : "Autorun cannot start again by itself now", name );
+        runtime_close_now();
+    }
+    leave_cleanly();
+    return 0;
+}
+
+/* The program ended by itself, and Mesa's disk$ queue was written out before
+ * its workers ended (mesa_cache_queue.c; without that count nothing is
+ * known and nothing is marked): every pipeline of the record file is in
+ * Mesa's cache, so the next start needs no probe (level 2).
+ * The game and the release are those the recorder wrote under (nx_pipeline.h). */
+static void runtime_prebuild_clean_exit( void )
+{
+    extern unsigned int wine_nx_mesa_cache_queued( void ) __attribute__((weak));
+    extern char wine_nx_pipeline_tag[NXP_TAG_MAX] __attribute__((weak));
+    extern char wine_nx_pipeline_game[NXP_GAME_MAX] __attribute__((weak));
+    const char *tag = wine_nx_pipeline_tag, *game = wine_nx_pipeline_game;
+
+    if (!&pipeline_prebuild_mark_clean_exit || !tag || !game || !tag[0] || !game[0] ||
+        __atomic_load_n( &runtime_crash_pending, __ATOMIC_ACQUIRE ))
+        return;
+    if (!&wine_nx_mesa_cache_queued || wine_nx_mesa_cache_queued())
+    {
+        log_line( "[PREBUILD] %s: the prebuild mark stays -- Mesa's shader queue %s", game,
+                  &wine_nx_mesa_cache_queued ? "was not written out" : "is not counted in this build" );
+        return;
+    }
+    pipeline_prebuild_mark_clean_exit( game, tag );
 }
 
 /* The mark of a run whose memory ran out (low_memory.h), once, from the log
@@ -7664,6 +7799,7 @@ static int return_to_launcher( void )
     release_thread_local_pages();
     /* Mesa's worker threads outlive the program that made work for them. */
     run_closing_step( stop_mesa_workers, 5, "ending the graphics library's worker threads" );
+    runtime_prebuild_clean_exit();
     for (i = 0; i < 200 && wine_nx_threads_other(); i++) svcSleepThread( 10000000LL );
     /* A thread that has unregistered is not finished: it still runs its own
      * teardown, which touches memory that is about to be taken away. Its stack
@@ -8638,6 +8774,26 @@ int main( int argc, char **argv )
     wine_nx_xinput_vibration = wine_nx_config_bool( &runtime_config, "controller-vibration", 1 );
     log_line( "[INIT] a game's XInput rumble %s (controller-vibration)",
               wine_nx_xinput_vibration ? "goes to the controller's HD Rumble" : "is not sent, as before" );
+    {
+        /* The shader prebuild (pipeline_prebuild.h): on in test builds, each
+         * part with its switch; prebuild-threads only for A/B runs. */
+        struct pipeline_prebuild_options prebuild = {0};
+        struct prebuild_layout layout = {0};
+
+        prebuild.enabled = config_bool( NXP_SWITCH_PREBUILD, 1, NXP_SWITCH_PREBUILD_OFF, 1 );
+        prebuild.boost = wine_nx_config_bool( &runtime_config, NXP_SWITCH_BOOST, 1 );
+        prebuild.core3 = wine_nx_config_bool( &runtime_config, PREBUILD_SWITCH_CORE3, 1 );
+        prebuild.threads = config_int( PREBUILD_SWITCH_THREADS, 0 );
+        prebuild.crash_at = (unsigned)config_int( PREBUILD_SWITCH_CRASH_AT, 0 );
+        runtime_prebuild_on = prebuild.enabled && &pipeline_prebuild_run;
+        if (&pipeline_prebuild_configure) pipeline_prebuild_configure( &prebuild );
+        if (&pipeline_prebuild_layout) pipeline_prebuild_layout( &prebuild, &layout );
+        log_line( "[INIT] shader prebuild before a game (pipeline-prebuild): %s; %u workers%s, FastLoad boost "
+                  "(prebuild-cpu-boost) %s%s", !&pipeline_prebuild_run ? "not in this build" :
+                  prebuild.enabled ? "on" : "off", layout.count,
+                  layout.count > PREBUILD_THREADS_DEFAULT ? " (core 3 at 63, prebuild-core3)" : "",
+                  prebuild.boost ? "on" : "off", prebuild.crash_at ? ", prebuild-crash-at set" : "" );
+    }
     runtime_fork_dlls = config_bool( "fork-dlls", 1, "no-fork-dlls.txt", 1 );
     log_line( "[INIT] the fork's own Windows modules and FEX (fork-dlls): %s", runtime_fork_dlls ? "on" : "off" );
     if (runtime_config_moved && wine_nx_config_save( &runtime_config, CONFIG_FILE ))
@@ -8762,6 +8918,7 @@ int main( int argc, char **argv )
             .forwarders_rebuilt = launcher_forwarders_rebuilt,
             .launch_error = launch_error,
             .schedule_restart = envHasNextLoad() ? launcher_schedule_restart : NULL,
+            .prebuild = runtime_prebuild_on ? runtime_prebuild : NULL,
 #ifdef WINE_NX_MESA_SWITCH
             .vulkan = 1,
 #endif
@@ -8811,6 +8968,7 @@ int main( int argc, char **argv )
         wine_nx_config_set_bool( &runtime_config, "keyboard-on-text-focus", options.swkbd_auto );
         wine_nx_swkbd_auto_enabled = options.swkbd_auto;
         wine_nx_config_save( &runtime_config, CONFIG_FILE );
+        if (chosen && runtime_prebuild_restart) return runtime_prebuild_restart_game( target );
         if (!chosen)
         {
             log_line( "[LAUNCHER] closed without starting a program" );

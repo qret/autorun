@@ -1,0 +1,185 @@
+#!/usr/bin/env python3
+"""The shader prebuild before a game:
+horizon-wine/source/pipeline_prebuild.c with the real codec and lavapipe.
+
+1. tests/pipeline_prebuild/prebuild_test.c, under ASan and UBSan, one
+   scenario per process: cold records each built once, libraries and compute
+   before the LTO links, on 3 workers at 59 on cores 0-2 and one at 63 on
+   core 3 with 8 MB stacks; a second start that finds the mark makes no
+   Vulkan instance; Mesa's index gone builds everything again; the mark gone
+   with Mesa's cache there probes all warm; new records past the mark are the
+   only ones probed; FAIL_ON reaches VkPipelineCreateFlags2CreateInfo; a
+   missing layout, a device lavapipe cannot make and a fast link are skipped,
+   a refused pipeline is not tried again, an out-of-memory one is; B leaves
+   the built ones built; a driver crash or prebuild-crash-at restarts into
+   the game with the key in the journal, and the next prebuild black-lists
+   it; a hang is caught by the watch and leaves the process to be closed;
+   three unfinished prebuilds stop them until the game's clean exit; Mesa's
+   queue holds the workers back; FastLoad by its own rules;
+   the memory line; the screen only for 8 cold or more.
+2. Mutants of the prebuild, each of which must fail.
+
+Lavapipe (mesa-vulkan-drivers) and libvulkan-dev are needed; without them
+the check says so and stops.
+"""
+from concurrent.futures import ThreadPoolExecutor
+from pathlib import Path
+import os
+import shutil
+import subprocess
+import sys
+import tempfile
+
+root = Path(__file__).resolve().parents[2]
+win32u = root / 'dlls/win32u'
+source = root / 'horizon-wine/source'
+here = root / 'horizon-wine/tests/pipeline_prebuild'
+prebuild = (source / 'pipeline_prebuild.c').read_text()
+cc = os.environ.get('WINE_NX_HOST_CC', 'clang' if shutil.which('clang') else 'cc')
+icd = Path('/usr/share/vulkan/icd.d/lvp_icd.json')
+if not icd.exists() or not Path('/usr/include/vulkan/vulkan.h').exists():
+    raise SystemExit('lavapipe or the Vulkan headers are missing (mesa-vulkan-drivers, libvulkan-dev)')
+
+SAN = ['-fsanitize=address,undefined', '-fno-sanitize-recover=all']
+WARN = ['-Wall', '-Wextra', '-Werror', '-Wno-unused-parameter', '-Wno-missing-field-initializers']
+ENV = dict(os.environ, VK_ICD_FILENAMES=str(icd), ASAN_OPTIONS='detect_leaks=0',
+           UBSAN_OPTIONS='print_stacktrace=1')
+
+# Each scenario, and the second run of those a restart separates.
+SCENARIOS = ['layout', 'cold', 'warm', 'tail', 'flags2', 'skips', 'oom', 'cancel', ['crash'], ['crash-at'],
+             ['hang'], 'attempts', 'nothing', 'backpressure', 'boost-on', 'boost-high', 'boost-lower',
+             'boost-refused', 'boost-off', 'boost-home', 'boost-cancel', 'memory', 'quiet']
+
+
+def compile_object(directory, src, name, flags):
+    obj = directory / name
+    subprocess.run([cc, '-std=gnu11', '-g', '-O1', *WARN, *SAN, *flags, '-c', str(src), '-o', str(obj)], check=True)
+    return obj
+
+
+def build_common(directory):
+    codec = compile_object(directory, win32u / 'nx_pipeline_codec.c', 'codec.o',
+                           ['-D__SWITCH__', '-D_WIN64', '-DWINE_UNIX_LIB', '-D__WINESRC__',
+                            '-I', str(win32u), '-I', str(root / 'include')])
+    test = compile_object(directory, here / 'prebuild_test.c', 'test.o', ['-I', str(win32u), '-I', str(source)])
+    return [codec, test]
+
+
+def build(directory, common, text, name):
+    src = directory / f'{name}.c'
+    src.write_text(text)
+    obj = compile_object(directory, src, f'{name}.o', ['-I', str(source), '-I', str(win32u)])
+    exe = directory / name
+    subprocess.run([cc, *SAN, *map(str, common), str(obj), '-lvulkan', '-lzstd', '-lpthread', '-o', str(exe)],
+                   check=True)
+    return exe
+
+
+def run_scenario(exe, scenario, work):
+    """0 = passed; the output for the failure otherwise."""
+    names = [scenario] if isinstance(scenario, str) else scenario
+    name = names[0]
+    folder = Path(tempfile.mkdtemp(prefix=f'{name}-', dir=work))
+    out = ''
+    runs = [[name, str(folder)]] + ([[name, str(folder), '2']] if isinstance(scenario, list) else [])
+    for args in runs:
+        try:
+            result = subprocess.run([str(exe), *args], capture_output=True, text=True, timeout=120, env=ENV)
+        except subprocess.TimeoutExpired:
+            return f'{" ".join(args)}: timed out'
+        out += result.stdout + result.stderr
+        if result.returncode or f'scenario {name}' not in result.stdout:
+            return f'{" ".join(args)}: exit {result.returncode}\n{out}'
+    shutil.rmtree(folder, ignore_errors=True)
+    return 0
+
+
+def run_all(exe, work, stop_early):
+    failures = []
+    with ThreadPoolExecutor(max_workers=6) as pool:
+        for scenario, outcome in zip(SCENARIOS, pool.map(lambda s: run_scenario(exe, s, work), SCENARIOS)):
+            if outcome:
+                failures.append((scenario, outcome))
+                if stop_early:
+                    break
+    return failures
+
+
+MUTANTS = {
+    'no FAIL_ON in the probe': ('    if (probe) pb_fail_on( rec->type, create_info );\n', ''),
+    'FAIL_ON not in flags2': ('            flags2->flags |= PB_FAIL_ON;\n', ''),
+    'no second pass': ('            if (job->pass == 2) second[pass2++] = items[i];\n            else items[pass1++] = items[i];',
+                       '            items[pass1++] = items[i];'),
+    'mark ignores the file length': ('ctx->mark.length == (uint64_t)st.st_size && ', ''),
+    'Mesa index not looked at': ('index_size >= ctx->mark.mesa_index)\n            return PREBUILD_START;',
+                                 '1)\n            return PREBUILD_START;'),
+    'everything probed again': ('    from = ctx->cold_mesa ? 0 : ctx->mark.length;', '    from = 0;'),
+    'mark over what is not built': ('        if (!pb_job_done( &ctx->jobs[i] )) return rec->offset;\n', ''),
+    'journal not folded': ('        folded = pb_journal_fold( ctx->journal, &ctx->mark, &attempts );\n', ''),
+    'no journal slot': ('    pb_journal_set( ctx, w->index, rec->key );\n', ''),
+    'attempts not counted': ('    if (attempts >= PREBUILD_ATTEMPTS_MAX)', '    if (0)'),
+    'out of memory taken as refused': ('    else if (vr == VK_ERROR_OUT_OF_HOST_MEMORY || vr == VK_ERROR_OUT_OF_DEVICE_MEMORY) '
+                                       'job->state = JOB_RETRY;\n', ''),
+    'core 3 at 59': ('        layout->priority[base] = PREBUILD_PRIORITY_CORE3;', '        layout->priority[base] = PREBUILD_PRIORITY;'),
+    'no core 3 by default': ('        extra = !!options->core3;', '        extra = 0;'),
+    'small stacks': ('PREBUILD_STACK, pb_worker_main', '65536 * 4, pb_worker_main'),
+    'no back pressure': ('    if (!probe) pb_back_pressure( w );\n', ''),
+    'boost at once': ('now - ctx->build_started_us >= PREBUILD_BOOST_AFTER_MS * 1000ull', '1'),
+    'boost above FastLoad': ('    if (watch->clk_load[0] >= PREBUILD_BOOST_MHZ) watch->boost = BOOST_NOT_NEEDED;\n    else ', '    '),
+    'boost kept when the clock fell': ('            pb_boost_off( ctx, watch, BOOST_UNDONE );\n        ', '        '),
+    'boost kept at HOME': ('    if (watch->boost == BOOST_ON && !pb_platform->in_focus()) pb_boost_off( ctx, watch, BOOST_UNDONE );\n', ''),
+    'boost kept at the end': ('    if (watch.boost == BOOST_ON) pb_platform->set_boost( 0 );\n', ''),
+    'no watch': ('            if (started && now > started && now - started >= watchdog * 1000ull)',
+                 '            if (0)'),
+    'crash not noted': ('    __atomic_store_n( &ctx->crashed, 1, __ATOMIC_RELEASE );\n    return 1;', '    return 0;'),
+    'crashed worker not ended': ('    pb_platform->thread_exit_self();\n', ''),
+    'B ignored': ('                return WAIT_CANCELLED;\n', ''),
+    'screen for few': ('(ctx->phase != PHASE_PROBE && ctx->cold_total >= PREBUILD_SCREEN_MIN)', '(ctx->phase != PHASE_PROBE)'),
+    'device features dropped': ('    if ((vr = create_device( ctx->gpu, device_info, NULL, &ctx->device )) != VK_SUCCESS)',
+                                '    ((VkDeviceCreateInfo *)device_info)->enabledExtensionCount = 0;\n'
+                                '    ((VkDeviceCreateInfo *)device_info)->pNext = NULL;\n'
+                                '    if ((vr = create_device( ctx->gpu, device_info, NULL, &ctx->device )) != VK_SUCCESS)'),
+    'libraries not kept': ('    w->lib[w->libs++] = library;', '    ctx->destroy_pipeline( ctx->device, library, NULL );'),
+    'memory line never': ('watch.mem_before - watch.mem_after >= PREBUILD_MEMORY_DROP_MB', '0'),
+    'clean exit keeps the journal': ('        pb_platform->journal_close( journal, 1 );\n    }\n    mark.length',
+                                     '        pb_platform->journal_close( journal, 0 );\n    }\n    mark.length'),
+}
+
+
+with tempfile.TemporaryDirectory(prefix='wine-nx-prebuild-') as d:
+    directory = Path(d)
+    work = directory / 'work'
+    work.mkdir()
+    common = build_common(directory)
+    exe = build(directory, common, prebuild, 'prebuild')
+    failures = run_all(exe, work, stop_early=False)
+    for scenario, outcome in failures:
+        sys.stderr.write(f'--- {scenario}\n{outcome}\n')
+    if failures:
+        raise SystemExit(f'pipeline prebuild test failed: {", ".join(str(s) for s, _ in failures)}')
+    print(f'pipeline prebuild: {len(SCENARIOS)} scenarios pass on lavapipe')
+
+    def mutant(item):
+        name, (old, new) = item
+        assert prebuild.count(old) == 1, f'mutant {name}: {prebuild.count(old)} matches'
+        mdir = directory / ('m-' + ''.join(c if c.isalnum() else '-' for c in name))
+        mdir.mkdir()
+        try:
+            mexe = build(mdir, common, prebuild.replace(old, new), 'prebuild')
+        except subprocess.CalledProcessError:
+            return name, 'does not build'
+        mwork = mdir / 'work'
+        mwork.mkdir()
+        return name, run_all(mexe, mwork, stop_early=True)
+
+    survivors = []
+    with ThreadPoolExecutor(max_workers=3) as pool:
+        for name, outcome in pool.map(mutant, MUTANTS.items()):
+            if outcome == 'does not build':
+                survivors.append(f'{name} (does not build)')
+            elif outcome:
+                print(f'mutant fails as it should: {name} ({outcome[0][0]})')
+            else:
+                survivors.append(name)
+    if survivors:
+        raise SystemExit('mutants not caught: ' + ', '.join(survivors))
