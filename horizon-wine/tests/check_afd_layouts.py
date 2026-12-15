@@ -57,9 +57,13 @@ static unsigned int horizon_server_find_sock_locked(unsigned int handle, struct 
 }
 static unsigned int horizon_sock_errno_status(int err) { return err ? HORIZON_STATUS_INVALID_PARAMETER : 0; }
 static void horizon_sock_poller_start(void) { poller_starts++; }
+typedef union { long long QuadPart; } LARGE_INTEGER;
+static void NtQuerySystemTime(LARGE_INTEGER *now) { now->QuadPart = 0; }
+static void wine_nx_runtime_trace(const char *line) { (void)line; }
+static int wine_nx_afd_poll_timeout_exact = 1;
 '''
 for marker in ('static void horizon_sock_poll_entry_read(', 'static void horizon_sock_poll_entry_write(',
-               'static unsigned int horizon_sock_ioctl_poll('):
+               'static int horizon_afd_poll_timeout_ms(', 'static unsigned int horizon_sock_ioctl_poll('):
     fixture += block(marker)
 fixture += r'''
 static unsigned int event_select(const unsigned char *data, unsigned int data_size)

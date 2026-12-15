@@ -45,12 +45,41 @@
 #endif
 #ifdef __SWITCH__
 # include <arpa/inet.h> /* htons/htonl live here on newlib */
+# include <stdio.h>
 # include "horizon_sockaddr.h"
 /* The family the program opened a socket with (horizon.c): Horizon's sockets
  * are all IPv4, and an AF_INET6 one is IPv4 underneath. */
 extern unsigned int horizon_server_sock_family( unsigned int handle );
 /* Pages of a view read on demand, brought in before a send passes them on (horizon.c). */
 extern void horizon_touch_buffer( const void *buffer, size_t size );
+
+/* tcp-keepalive-tolerant in settings.json (runtime.c). The console's socket
+ * service may refuse keepalive's timing, TCP_KEEPIDLE and TCP_KEEPINTVL, while
+ * SO_KEEPALIVE itself is on: the timing is then the service's, and the program
+ * is not told it failed, said once. Before, setsockopt(TCP_KEEPALIVE) and
+ * SIO_KEEPALIVE_VALS gave the program WSAEINVAL, which network libraries take
+ * for a broken socket (from CorkDeck, LGPL-2.1). */
+int wine_nx_tcp_keepalive_tolerant = 1;
+
+static int horizon_keepalive_timing_refused( int level, int option )
+{
+    extern void wine_nx_runtime_trace( const char *msg ) __attribute__((weak));
+    static int said;
+    int err = errno;
+
+    if (!wine_nx_tcp_keepalive_tolerant || level != IPPROTO_TCP) return 0;
+    if (option != TCP_KEEPIDLE && option != TCP_KEEPINTVL) return 0;
+    if (&wine_nx_runtime_trace && !__atomic_exchange_n( &said, 1, __ATOMIC_RELAXED ))
+    {
+        char line[160];
+
+        snprintf( line, sizeof(line), "[NET] the socket service refused keepalive timing option %d (errno %d); "
+                  "keepalive stays on with its own timing (tcp-keepalive-tolerant)", option, err );
+        wine_nx_runtime_trace( line );
+    }
+    errno = err;
+    return 1;
+}
 #endif
 
 #ifdef HAVE_NETIPX_IPX_H
@@ -1671,6 +1700,7 @@ static NTSTATUS do_setsockopt( HANDLE handle, IO_STATUS_BLOCK *io, int level,
         }
         ret = 0;
     }
+    if (ret && horizon_keepalive_timing_refused( level, option )) ret = 0;
 #endif
     if (ret) return sock_errno_to_status( errno );
     if (io) io->Status = STATUS_SUCCESS;
@@ -2158,7 +2188,11 @@ NTSTATUS sock_ioctl( HANDLE handle, HANDLE event, PIO_APC_ROUTINE apc, void *apc
 #ifdef TCP_KEEPIDLE
                 int idle = max( 1, (k->keepalivetime + 500) / 1000 );
 
-                if (setsockopt( fd, IPPROTO_TCP, TCP_KEEPIDLE, &idle, sizeof(int) ) < 0)
+                if (setsockopt( fd, IPPROTO_TCP, TCP_KEEPIDLE, &idle, sizeof(int) ) < 0
+#ifdef __SWITCH__
+                    && !horizon_keepalive_timing_refused( IPPROTO_TCP, TCP_KEEPIDLE )
+#endif
+                    )
                 {
                     status = STATUS_INVALID_PARAMETER;
                     break;
@@ -2173,7 +2207,11 @@ NTSTATUS sock_ioctl( HANDLE handle, HANDLE event, PIO_APC_ROUTINE apc, void *apc
 #ifdef TCP_KEEPINTVL
                 int interval = max( 1, (k->keepaliveinterval + 500) / 1000 );
 
-                if (setsockopt( fd, IPPROTO_TCP, TCP_KEEPINTVL, &interval, sizeof(int) ) < 0)
+                if (setsockopt( fd, IPPROTO_TCP, TCP_KEEPINTVL, &interval, sizeof(int) ) < 0
+#ifdef __SWITCH__
+                    && !horizon_keepalive_timing_refused( IPPROTO_TCP, TCP_KEEPINTVL )
+#endif
+                    )
                     status = STATUS_INVALID_PARAMETER;
 #else
                 FIXME("ignoring keepalive interval\n");

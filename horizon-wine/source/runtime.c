@@ -1452,6 +1452,13 @@ extern int wine_nx_mouse_windows_wine __attribute__((weak));
 extern int wine_nx_paint_children __attribute__((weak));
 /* dlls/ntdll/unix/signal_arm64.c: a fault in a unix call returns its status (unix-call-faults-return). */
 extern int wine_nx_unix_call_faults_return __attribute__((weak));
+/* dlls/ntdll/unix/horizon.c: AFD_POLL's timeout rounded up to 1 ms, absolute kept (afd-poll-timeout-exact). */
+extern int wine_nx_afd_poll_timeout_exact __attribute__((weak));
+/* dlls/ntdll/unix/socket.c: a refused keepalive timing is not the program's failure (tcp-keepalive-tolerant). */
+extern int wine_nx_tcp_keepalive_tolerant __attribute__((weak));
+/* xinput_unix.c: XInput's motors on the controller's HD Rumble (controller-vibration). */
+extern int wine_nx_xinput_vibration;
+void wine_nx_xinput_vibration_stop( void );
 
 /* Whether the display driver registers its GPU, source and monitor with
  * win32u's device manager, which programs enumerate and wined3d insists on.
@@ -3024,6 +3031,130 @@ static void slash_to_backslash( char *path )
     for (; *path; path++) if (*path == '/') *path = '\\';
 }
 
+/* Horizon gives the game one process, so a Windows program cannot be given a
+ * child. What a game's launcher wants, though, is to be replaced: it asks for
+ * the game and ends (Kane & Lynch's KANEANDLYNCH.EXE starts launcher.exe and
+ * exits 0). The request is remembered here, and a program that ends by itself
+ * without having drawn a frame of its own (OpenGL or Vulkan; a dialog of the
+ * desktop is not one) is followed by the one it asked for, with the asker's
+ * settings and the arguments it was given: run-next.txt, and launch-chain.txt
+ * for who asked, which the runtime started again picks up. While nothing is
+ * drawn the request is answered as taken (dlls/ntdll/unix/process.c: two
+ * events already signalled, so waiting for it returns); a program that draws
+ * is refused as before, and helpers, crash reporters and installers always
+ * are (horizon_launch_chain.h). Three steps at most, never the program itself.
+ * launch-chain=false in settings.json refuses every one, as before. From
+ * CorkDeck (plv890/CorkDeck, LGPL-2.1), runtime.c. */
+#define CHAIN_FILE WINE_NX_RUNTIME_ROOT "/launch-chain.txt"
+#define CHAIN_DEPTH_MAX 3
+static int runtime_launch_chain = 1;
+static pthread_mutex_t chain_mutex = PTHREAD_MUTEX_INITIALIZER;
+static char chain_child[512];       /* the program asked for, as the runtime names files */
+static char chain_child_args[768];  /* the arguments it was asked with */
+static char chain_running[512];     /* the program running now */
+static char chain_for[512];         /* the program launch-chain.txt is for */
+static char chain_owner[512];       /* whose settings it runs with, when a step of a chain */
+static char chain_args[768];        /* the arguments it was started with then */
+static unsigned int chain_depth;
+
+/* Frames of the program's own: OpenGL swaps and Vulkan presents. */
+static unsigned int runtime_chain_own_frames( void )
+{
+    extern unsigned int wine_nx_gl_swaps __attribute__((weak));
+    extern unsigned int wine_nx_vk_presents __attribute__((weak));
+
+    unsigned int gl = &wine_nx_gl_swaps ? __atomic_load_n( &wine_nx_gl_swaps, __ATOMIC_RELAXED ) : 0;
+    unsigned int vk = &wine_nx_vk_presents ? __atomic_load_n( &wine_nx_vk_presents, __ATOMIC_RELAXED ) : 0;
+
+    return gl + vk;
+}
+
+int wine_nx_note_child_program( const char *unix_name, const char *args, int args_kept )
+{
+    const char *why = NULL;
+    int taken;
+
+    pthread_mutex_lock( &chain_mutex );
+    if (!runtime_launch_chain) why = "launch-chain is off";
+    else if (!chain_running[0]) why = "no program is running";
+    else if (strlen( unix_name ) >= sizeof(chain_child) || strlen( args ) >= sizeof(chain_child_args))
+        why = "its name or arguments are too long";
+    else if (!strcasecmp( unix_name, chain_running )) why = "it is this program";
+    else if (chain_depth >= CHAIN_DEPTH_MAX) why = "this program is already the last step of a chain";
+    else if (runtime_chain_own_frames()) why = "this program already draws";
+    if ((taken = !why))
+    {
+        snprintf( chain_child, sizeof(chain_child), "%s", unix_name );
+        snprintf( chain_child_args, sizeof(chain_child_args), "%s", args );
+    }
+    pthread_mutex_unlock( &chain_mutex );
+    if (taken)
+        log_line( "[CHAIN] %s asks to start %s%s%s%s: taken; it starts next if this program ends by itself "
+                  "without drawing (launch-chain)", path_basename( chain_running ), unix_name, args[0] ? " " : "",
+                  args, args_kept ? "" : " (its arguments are not carried over)" );
+    else
+        log_line( "[CHAIN] %s asks to start %s: refused, %s", chain_running[0] ? path_basename( chain_running ) : "?",
+                  unix_name, why );
+    return taken;
+}
+
+/* The program from run-next.txt as a step of a chain: who asked for it, and
+ * with which arguments. A launch-chain.txt left for another program is not
+ * this one's. */
+static void runtime_chain_resume( const char *target )
+{
+    char line[sizeof(chain_owner) + sizeof(chain_child) + sizeof(chain_args) + 16], *owner, *child, *args;
+
+    if (!read_first_line( CHAIN_FILE, line, sizeof(line) )) return;
+    if (!(owner = strchr( line, '\t' )) || !(child = strchr( owner + 1, '\t' )))
+    {
+        remove( CHAIN_FILE );
+        return;
+    }
+    *owner++ = 0;
+    *child++ = 0;
+    if ((args = strchr( child, '\t' ))) *args++ = 0;
+    if (strcmp( child, target ) || strlen( owner ) >= sizeof(chain_owner) ||
+        (args && strlen( args ) >= sizeof(chain_args)))
+    {
+        remove( CHAIN_FILE );
+        return;
+    }
+    chain_depth = (unsigned int)strtoul( line, NULL, 10 );
+    snprintf( chain_for, sizeof(chain_for), "%s", child );
+    snprintf( chain_owner, sizeof(chain_owner), "%s", owner );
+    snprintf( chain_args, sizeof(chain_args), "%s", args ? args : "" );
+    log_line( "[CHAIN] step %u: %s, started by %s, with its settings%s%s", chain_depth, path_basename( target ),
+              path_basename( owner ), chain_args[0] ? " and the arguments " : "", chain_args );
+}
+
+/* As the program starts: a chain read for another one (the components setup
+ * went first) waits for it in launch-chain.txt. One for this program stays
+ * there too until the program has run (runtime_chain_next): a new process for
+ * a better layout and the hand-over to Autorun 32-bit start it again. */
+static void runtime_chain_start( const char *target )
+{
+    if (chain_owner[0] && strcmp( chain_for, target ))
+    {
+        chain_owner[0] = chain_args[0] = 0;
+        chain_depth = 0;
+    }
+}
+
+/* The program that runs: an Unreal game's bootstrapper is the game beside it. */
+static void runtime_chain_running( const char *target )
+{
+    pthread_mutex_lock( &chain_mutex );
+    snprintf( chain_running, sizeof(chain_running), "%s", target );
+    pthread_mutex_unlock( &chain_mutex );
+}
+
+/* The program whose settings apply: the first of the chain, or target itself. */
+static const char *runtime_chain_owner_or( const char *target )
+{
+    return chain_owner[0] ? chain_owner : target;
+}
+
 static int target_to_dos_path( const char *target, char *dos_path, size_t size )
 {
     int ret;
@@ -3972,7 +4103,7 @@ static RTL_USER_PROCESS_PARAMETERS *runtime_create_process_params( const char *t
         int loaded = target[1] == ':' ?
             input_profile_global( RUNTIME_DIR, wine_nx_swkbd_auto_enabled, &wine_nx_input_profile,
                                   &kv, input_path, sizeof(input_path) ) :
-            input_profile_program( RUNTIME_DIR, target, wine_nx_swkbd_auto_enabled,
+            input_profile_program( RUNTIME_DIR, runtime_chain_owner_or( target ), wine_nx_swkbd_auto_enabled,
                                    &wine_nx_input_profile, &kv, input_path, sizeof(input_path) );
         if (!loaded) log_line( "[INPUT] could not read controller settings" );
         wine_nx_swkbd_auto_enabled = wine_nx_input_profile.keyboard_auto;
@@ -3994,6 +4125,11 @@ static RTL_USER_PROCESS_PARAMETERS *runtime_create_process_params( const char *t
     {
         cmdline_str = cmdline;
         log_line( "[ARGS] from %s; CommandLine='%s'", args_path, cmdline_str );
+    }
+    else if (chain_args[0] && launcher_command_line( dos_path, chain_args, cmdline, sizeof(cmdline) ))
+    {
+        cmdline_str = cmdline;
+        log_line( "[ARGS] from the program that asked for it (launch-chain); CommandLine='%s'", cmdline_str );
     }
     else if (!read_first_line( RUNTIME_DIR "/args.txt", args_buf, sizeof(args_buf) ) || !args_buf[0])
         log_line( "[ARGS] no args.txt; CommandLine='%s'", cmdline_str );
@@ -7391,6 +7527,44 @@ static void run_game_setup_first( char *target, size_t size )
     snprintf( target, size, "%s", setup );
 }
 
+/* A program that asked for another and ended by itself, drawing nothing of
+ * its own, is followed by that one (wine_nx_note_child_program above). Only
+ * when the runtime can start again now, and no other program waits in
+ * run-next.txt (the components setup's or a game's setup's). */
+static void runtime_chain_next( int still_lent )
+{
+    unsigned int code = wine_nx_program_exit_code, frames = runtime_chain_own_frames();
+    char line[sizeof(chain_owner) + sizeof(chain_child) + sizeof(chain_child_args) + 16];
+    const char *why = NULL;
+
+    pthread_mutex_lock( &chain_mutex );
+    /* Used up once the program has run; written again below for the next step. */
+    if (chain_owner[0] && code != ~0u) remove( CHAIN_FILE );
+    if (!chain_child[0]) why = "";
+    else if (code == ~0u) why = "the program did not end by itself";
+    else if ((code & 0xc0000000) == 0xc0000000) why = "the program ended with an error";
+    else if (frames) why = "the program drew";
+    else if (still_lent || !envHasNextLoad() || !own_nro[0]) why = "Autorun cannot start again by itself now";
+    else if (!access( WINE_NX_RUNTIME_ROOT "/run-next.txt", F_OK )) why = "another program waits in run-next.txt";
+    else if (access( chain_child, F_OK )) why = "it is not there";
+    else
+    {
+        snprintf( line, sizeof(line), "%u\t%s\t%s\t%s", chain_depth + 1, runtime_chain_owner_or( chain_running ),
+                  chain_child, chain_child_args );
+        if (!write_line( CHAIN_FILE, line ) || !write_line( WINE_NX_RUNTIME_ROOT "/run-next.txt", chain_child ))
+        {
+            remove( CHAIN_FILE );
+            why = "run-next.txt could not be written";
+        }
+    }
+    pthread_mutex_unlock( &chain_mutex );
+    if (!why)
+        log_line( "[CHAIN] the program ended by itself (exit code 0x%x) without drawing; starting %s next, "
+                  "step %u (launch-chain)", code, chain_child, chain_depth + 1 );
+    else if (why[0])
+        log_line( "[CHAIN] %s is not started: %s (exit code 0x%x, %u frames)", chain_child, why, code, frames );
+}
+
 static int return_to_launcher( void )
 {
     int i, still_lent = 0;
@@ -7404,6 +7578,8 @@ static int return_to_launcher( void )
 
         if (&wine_nx_input_thread_stop) wine_nx_input_thread_stop();
     }
+    /* A motor the program left running would go on in the menu. */
+    wine_nx_xinput_vibration_stop();
     wine_nx_compositor_stop();
     wine_nx_profile_stop();
 #ifdef WINE_NX_USB_STORAGE
@@ -7562,6 +7738,7 @@ static int return_to_launcher( void )
         log_line( wine_nx_program_exit_code ? "[SETUP] Windows components set up, but a step failed (%s)"
                                             : "[SETUP] Windows components set up (%s)", done );
     }
+    runtime_chain_next( still_lent );
     /* A program waiting in run-next.txt (after the components setup) is started
      * by the runtime started again, whether or not the launcher would be. */
     if (!still_lent && (runtime_reopen_launcher || !access( WINE_NX_RUNTIME_ROOT "/run-next.txt", F_OK )) &&
@@ -8368,6 +8545,26 @@ int main( int argc, char **argv )
                   wine_nx_unix_call_faults_return ? "returns its status to the call, as Wine on Linux"
                                                   : "goes to the program as an exception, as before" );
     }
+    if (&wine_nx_afd_poll_timeout_exact)
+    {
+        wine_nx_afd_poll_timeout_exact = wine_nx_config_bool( &runtime_config, "afd-poll-timeout-exact", 1 );
+        log_line( "[INIT] a socket poll's timeout %s (afd-poll-timeout-exact)",
+                  wine_nx_afd_poll_timeout_exact ? "under 1 ms waits 1 ms, an absolute one waits until then"
+                                                 : "under 1 ms does not wait, an absolute one polls once, as before" );
+    }
+    if (&wine_nx_tcp_keepalive_tolerant)
+    {
+        wine_nx_tcp_keepalive_tolerant = wine_nx_config_bool( &runtime_config, "tcp-keepalive-tolerant", 1 );
+        log_line( "[INIT] keepalive timing the socket service refuses %s (tcp-keepalive-tolerant)",
+                  wine_nx_tcp_keepalive_tolerant ? "is left to it; the program is not told it failed"
+                                                 : "fails the program's call, as before" );
+    }
+    runtime_launch_chain = wine_nx_config_bool( &runtime_config, "launch-chain", 1 );
+    log_line( "[INIT] a program that asks for another and ends without drawing %s (launch-chain)",
+              runtime_launch_chain ? "is followed by that one" : "ends there, as before" );
+    wine_nx_xinput_vibration = wine_nx_config_bool( &runtime_config, "controller-vibration", 1 );
+    log_line( "[INIT] a game's XInput rumble %s (controller-vibration)",
+              wine_nx_xinput_vibration ? "goes to the controller's HD Rumble" : "is not sent, as before" );
     runtime_fork_dlls = config_bool( "fork-dlls", 1, "no-fork-dlls.txt", 1 );
     log_line( "[INIT] the fork's own Windows modules and FEX (fork-dlls): %s", runtime_fork_dlls ? "on" : "off" );
     if (runtime_config_moved && wine_nx_config_save( &runtime_config, CONFIG_FILE ))
@@ -8408,6 +8605,7 @@ int main( int argc, char **argv )
         remove( WINE_NX_RUNTIME_ROOT "/run-next.txt" );
         autorun = resumed_program = 1;
         log_line( "[SETUP] resuming %s", target );
+        runtime_chain_resume( target );
     }
     /* A program started without the launcher -- from its forwarder, resumed
      * after the components setup, or named on the command line -- needs the
@@ -8639,7 +8837,8 @@ int main( int argc, char **argv )
         wine_nx_lazy_file_views = 0;
         /* The settings are those of the program chosen, an Unreal game's
          * bootstrapper too, which the game beside it replaces here. */
-        snprintf( runtime_settings_target, sizeof(runtime_settings_target), "%s", target );
+        runtime_chain_start( target );
+        snprintf( runtime_settings_target, sizeof(runtime_settings_target), "%s", runtime_chain_owner_or( target ) );
         if (target[1] != ':')
         {
             char keep[8];
@@ -8650,6 +8849,7 @@ int main( int argc, char **argv )
                 enabled = strcmp( keep, "0" ) && strcasecmp( keep, "off" );
             runtime_unreal_bootstrapper( target, sizeof(target), enabled );
         }
+        runtime_chain_running( target );
         runtime_low_memory_prepare( target, settings_target );
         if (settings_target[1] != ':' &&
             launcher_program_settings_path( RUNTIME_DIR, settings_target, settings_path, sizeof(settings_path) ) &&

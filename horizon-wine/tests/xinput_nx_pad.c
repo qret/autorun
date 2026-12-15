@@ -23,11 +23,63 @@ static int mock_keyboard;
 int wine_nx_osk_visible( void ) { return mock_keyboard; }
 /* The runtime log's lines. */
 static int notes;
-static char note_lines[4][160];
+static char note_lines[16][256];
 void wine_nx_runtime_trace( const char *msg )
 {
-    if (notes < 4) snprintf( note_lines[notes], sizeof(note_lines[notes]), "%s", msg );
+    if (notes < 16) snprintf( note_lines[notes], sizeof(note_lines[notes]), "%s", msg );
     notes++;
+}
+/* HD Rumble: what player 1 reads, and what the console was asked. */
+static int mock_handheld, mock_no1;
+static u32 mock_no1_style;
+static Result mock_init_rc[2];   /* handheld's, player 1's */
+static int inits, sends, sent_count;
+static u32 inited[8][3];
+static HidVibrationDeviceHandle sent_handles[4];
+static HidVibrationValue sent_values[4];
+int padIsHandheld( const PadState *pad ) { (void)pad; return mock_handheld; }
+int padIsNpadActive( const PadState *pad, HidNpadIdType id ) { (void)pad; assert( id == HidNpadIdType_No1 ); return mock_no1; }
+u32 hidGetNpadStyleSet( HidNpadIdType id ) { assert( id == HidNpadIdType_No1 ); return mock_no1_style; }
+Result hidInitializeVibrationDevices( HidVibrationDeviceHandle *handles, s32 total, HidNpadIdType id, HidNpadStyleTag style )
+{
+    Result rc = mock_init_rc[id == HidNpadIdType_No1];
+    s32 i;
+
+    assert( total == 1 || total == 2 );
+    assert( inits < 8 );
+    inited[inits][0] = id; inited[inits][1] = style; inited[inits][2] = total;
+    inits++;
+    if (rc) return rc;
+    for (i = 0; i < total; i++) handles[i].type_value = (id << 8) | (style << 16) | i;
+    return 0;
+}
+Result hidSendVibrationValues( const HidVibrationDeviceHandle *handles, const HidVibrationValue *values, s32 count )
+{
+    assert( count > 0 && count <= 4 );
+    sends++;
+    sent_count = count;
+    memcpy( sent_handles, handles, count * sizeof(*handles) );
+    memcpy( sent_values, values, count * sizeof(*values) );
+    return 0;
+}
+static void expect_sent( int count, float low, float high )
+{
+    int i;
+
+    assert( sent_count == count );
+    for (i = 0; i < count; i++)
+    {
+        assert( sent_values[i].amp_low == low && sent_values[i].amp_high == high );
+        assert( sent_values[i].freq_low == 160.0f && sent_values[i].freq_high == 320.0f );
+    }
+}
+static void rumble( WORD left, WORD right )
+{
+    struct nx_xinput_vibration_params vibration = { .index = 0 };
+
+    vibration.vibration.wLeftMotorSpeed = left;
+    vibration.vibration.wRightMotorSpeed = right;
+    wine_nx_xinput_unix_funcs[nx_xinput_set_state]( &vibration );
 }
 /* The count of sets for the [PAD] line (hid_gamepad.c). */
 static int sets;
@@ -37,6 +89,9 @@ int main(void)
 {
     XINPUT_GAMEPAD gamepad;
     input_profile_defaults( &wine_nx_input_profile, 1 );
+    /* controller-vibration off first: a set state only says the pad is there. */
+    wine_nx_xinput_vibration = 0;
+    mock_handheld = 1;
 
     /* Nothing held, sticks centred. */
     memset( &gamepad, 0xcc, sizeof(gamepad) );
@@ -138,8 +193,82 @@ int main(void)
         wine_nx_xinput_unix_funcs[nx_xinput_get_state](&state);
         assert(!state.connected);
         assert(notes == 2);
+        assert(!inits && !sends);
     }
 
-    puts( "XInput Switch pad: mapping, native and WoW64 tables, 64-bit call pointer, layout and the floating keyboard passed" );
+    /* HD Rumble (controller-vibration on). */
+    wine_nx_xinput_vibration = 1;
+    notes = 0;
+    mock_buttons = 0;
+    /* In the hand: the Joy-Cons on the console, both of their actuators. */
+    rumble( 0, 0 );
+    assert( inits == 1 && inited[0][0] == HidNpadIdType_Handheld && inited[0][1] == HidNpadStyleTag_NpadHandheld &&
+            inited[0][2] == 2 );
+    assert( sends == 1 );
+    expect_sent( 2, 0.0f, 0.0f );
+    assert( notes == 1 && !strcmp( note_lines[0], "[XINPUT] vibration (controller-vibration): Joy-Cons on the console, 2 motors" ) );
+    rumble( 0, 0 );
+    assert( sends == 1 && inits == 1 );
+    /* Left motor the low band, right the high band, on every actuator. */
+    rumble( 65535, 0 );
+    assert( sends == 2 );
+    expect_sent( 2, 1.0f, 0.0f );
+    assert( sent_handles[0].type_value != sent_handles[1].type_value );
+    assert( notes == 2 && !strcmp( note_lines[1], "[XINPUT] the game's first rumble: motors 65535 and 0, to 2 actuators" ) );
+    rumble( 0, 65535 );
+    expect_sent( 2, 0.0f, 1.0f );
+    rumble( 0, 65535 );
+    assert( sends == 3 && notes == 2 );
+    /* A Pro Controller taken up: both of its sides. */
+    mock_handheld = 0;
+    mock_no1 = 1;
+    mock_no1_style = HidNpadStyleTag_NpadFullKey;
+    rumble( 0, 65535 );
+    assert( inits == 2 && inited[1][0] == HidNpadIdType_No1 && inited[1][1] == HidNpadStyleTag_NpadFullKey &&
+            inited[1][2] == 2 );
+    assert( sends == 4 );
+    expect_sent( 2, 0.0f, 1.0f );
+    assert( notes == 3 && !strcmp( note_lines[2], "[XINPUT] vibration (controller-vibration): Pro Controller, 2 motors" ) );
+    /* Joy-Cons on the console and two in the hands: all four. */
+    mock_handheld = 1;
+    mock_no1_style = HidNpadStyleTag_NpadJoyDual;
+    rumble( 32768, 0 );
+    assert( inits == 4 && inited[3][1] == HidNpadStyleTag_NpadJoyDual && sends == 5 );
+    expect_sent( 4, 32768 / 65535.0f, 0.0f );
+    /* One Joy-Con: its one actuator; a refused one is left out. */
+    mock_handheld = 0;
+    mock_no1_style = HidNpadStyleTag_NpadJoyRight;
+    rumble( 32768, 0 );
+    assert( inits == 5 && inited[4][1] == HidNpadStyleTag_NpadJoyRight && inited[4][2] == 1 );
+    expect_sent( 1, 32768 / 65535.0f, 0.0f );
+    mock_handheld = 1;
+    mock_init_rc[0] = 0x2a0ca;
+    rumble( 32768, 0 );
+    assert( inits == 7 );
+    expect_sent( 1, 32768 / 65535.0f, 0.0f );
+    assert( strstr( note_lines[notes - 1], "Joy-Cons on the console refused (rc=0x2a0ca); right Joy-Con, 1 motors" ) );
+    mock_init_rc[0] = 0;
+    /* The program ends with a motor running: it stops, once. */
+    int before = sends;
+    wine_nx_xinput_vibration_stop();
+    assert( sends == before + 1 );
+    expect_sent( 1, 0.0f, 0.0f );
+    wine_nx_xinput_vibration_stop();
+    assert( sends == before + 1 );
+    /* Another player, no pad, or the switch off: nothing is sent. */
+    {
+        struct nx_xinput_vibration_params vibration = { .index = 1 };
+
+        vibration.vibration.wLeftMotorSpeed = 1000;
+        wine_nx_xinput_unix_funcs[nx_xinput_set_state]( &vibration );
+    }
+    mock_connected = 0;
+    rumble( 1000, 1000 );
+    mock_connected = 1;
+    wine_nx_xinput_vibration = 0;
+    rumble( 2000, 2000 );
+    assert( sends == before + 1 );
+
+    puts( "XInput Switch pad: mapping, native and WoW64 tables, 64-bit call pointer, layout, the floating keyboard and HD Rumble passed" );
     return 0;
 }
