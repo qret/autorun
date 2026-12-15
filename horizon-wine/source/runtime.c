@@ -56,6 +56,7 @@ void wine_nx_runtime_trace( const char *msg );
 #include "games/unreal.h"
 #include "first_run.h"
 #include "low_memory.h"
+#include "dxvk_shader_defaults.h"
 #include "d3d12_mark.h"
 #include "carafe_dxvk.h"
 #include "launcher_pe.h"
@@ -3856,6 +3857,56 @@ static int runtime_dxvk_chunk_default( const char *version, char *conf, size_t s
     if (!launcher_dxvk_config_add( conf, size, LOW_MEMORY_CHUNK_LINE, sizeof(LOW_MEMORY_CHUNK_LINE) - 1 )) return 0;
     log_line( "[DXVK] %s: dxvk.maxChunkSize = 32 for every game on our build -- Vulkan memory asked for in chunks "
               "of 32 MB at most, not up to 256; a dxvk.conf beside the game can choose another", version );
+    return 1;
+}
+
+/* dxvk-pipeline-libraries-only and dxvk-shader-cache-keep-entries in
+ * settings.json (main): our DXVK 3.x build's shader options
+ * (dxvk_shader_defaults.h). */
+static int runtime_dxvk_pipeline_libraries_only = 1, runtime_dxvk_cache_keep = 1;
+
+/* After the chunk line and before the launcher's options and the game's
+ * dxvk.conf, either of which can choose another. Returns 0 when a line
+ * does not fit. */
+static int runtime_dxvk_shader_defaults( const char *version, char *conf, size_t size )
+{
+    int official = runtime_dxvk_source == DXVK_SOURCE_OFFICIAL;
+
+    switch (dxvk_shader_default( runtime_dxvk_pipeline_libraries_only, official, version, conf, DXVK_GPL_OPTION ))
+    {
+    case DXVK_SHADER_NOT_OURS:
+        return 1;
+    case DXVK_SHADER_OFF:
+        log_line( "[DXVK] %s: dxvk.enableGraphicsPipelineLibrary left to DXVK, optimized pipelines compiled again in "
+                  "the background (dxvk-pipeline-libraries-only off)", version );
+        break;
+    case DXVK_SHADER_CHOSEN:
+        log_line( "[DXVK] %s: dxvk.enableGraphicsPipelineLibrary as the game's profile chose", version );
+        break;
+    case DXVK_SHADER_ADD:
+        if (!launcher_dxvk_config_add( conf, size, DXVK_GPL_LINE, sizeof(DXVK_GPL_LINE) - 1 )) return 0;
+        log_line( "[DXVK] %s: dxvk.enableGraphicsPipelineLibrary = True -- pipelines linked from shader libraries, "
+                  "none compiled again optimized in the background (dxvk-pipeline-libraries-only; a dxvk.conf beside "
+                  "the game or the launcher's DXVK option can choose another)", version );
+        break;
+    }
+    /* The cache's line only turns it off: our patch keeps entries unless told. */
+    switch (dxvk_shader_default( !runtime_dxvk_cache_keep, official, version, conf, DXVK_CACHE_KEEP_OPTION ))
+    {
+    case DXVK_SHADER_ADD:
+        if (!launcher_dxvk_config_add( conf, size, DXVK_CACHE_KEEP_OFF_LINE, sizeof(DXVK_CACHE_KEEP_OFF_LINE) - 1 ))
+            return 0;
+        log_line( "[DXVK] %s: shader cache written in batches of 32 and dropped at a broken entry, as upstream "
+                  "(dxvk-shader-cache-keep-entries off)", version );
+        break;
+    case DXVK_SHADER_CHOSEN:
+        log_line( "[DXVK] %s: dxvk.shaderCacheKeepEntries as the game's profile chose", version );
+        break;
+    default:
+        log_line( "[DXVK] %s: shader cache entries kept -- written whenever its queue is empty, a broken last entry "
+                  "cut off (dxvk-shader-cache-keep-entries)", version );
+        break;
+    }
     return 1;
 }
 #endif
@@ -8638,6 +8689,13 @@ int main( int argc, char **argv )
     runtime_loader_anyway = config_bool( "hand-the-process-back-anyway", 0, "loader-anyway.txt", 0 );
     runtime_reopen_launcher = config_bool( "reopen-the-launcher-on-exit", 1, "reload-launcher.txt", 0 );
     runtime_dxvk_on_add = wine_nx_config_bool( &runtime_config, "dxvk-for-new-games", 1 );
+#ifdef WINE_NX_MESA_SWITCH
+    runtime_dxvk_pipeline_libraries_only = wine_nx_config_bool( &runtime_config, "dxvk-pipeline-libraries-only", 1 );
+    runtime_dxvk_cache_keep = wine_nx_config_bool( &runtime_config, "dxvk-shader-cache-keep-entries", 1 );
+    log_line( "[INIT] our DXVK 3 build: pipeline libraries only %s (dxvk-pipeline-libraries-only), shader cache "
+              "entries kept %s (dxvk-shader-cache-keep-entries)", runtime_dxvk_pipeline_libraries_only ? "on" : "off",
+              runtime_dxvk_cache_keep ? "on" : "off" );
+#endif
     wine_nx_swkbd_auto_enabled = config_bool( "keyboard-on-text-focus", 1, "no-swkbd-auto.txt", 1 );
     log_line( "[INIT] on-screen keyboard opens on text focus: %s", wine_nx_swkbd_auto_enabled ? "yes" : "no" );
     if (&wine_nx_sleep_without_yield)
@@ -9222,6 +9280,12 @@ int main( int argc, char **argv )
                         !runtime_dxvk_chunk_default( selected.version, graphics.text, sizeof(graphics.text) ))
                     {
                         log_line( "[DXVK] the chunk size line exceeds the configuration limit" );
+                        return return_to_launcher();
+                    }
+                    if (selected.installed &&
+                        !runtime_dxvk_shader_defaults( selected.version, graphics.text, sizeof(graphics.text) ))
+                    {
+                        log_line( "[DXVK] the shader option lines exceed the configuration limit" );
                         return return_to_launcher();
                     }
                     if (selected.installed && !dxvk_options_apply( &kv, runtime_dxvk_source, selected.version,
