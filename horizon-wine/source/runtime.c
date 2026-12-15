@@ -3102,7 +3102,9 @@ static void runtime_chain_resume( const char *target )
 }
 
 /* As the program starts: a chain read for another one (the components setup
- * went first) waits for it; one for this program is used up. */
+ * went first) waits for it in launch-chain.txt. One for this program stays
+ * there too until the program has run (runtime_chain_next): a new process for
+ * a better layout and the hand-over to Autorun 32-bit start it again. */
 static void runtime_chain_start( const char *target )
 {
     if (chain_owner[0] && strcmp( chain_for, target ))
@@ -3110,7 +3112,6 @@ static void runtime_chain_start( const char *target )
         chain_owner[0] = chain_args[0] = 0;
         chain_depth = 0;
     }
-    else if (chain_owner[0]) remove( CHAIN_FILE );
 }
 
 /* The program that runs: an Unreal game's bootstrapper is the game beside it. */
@@ -7432,6 +7433,8 @@ static void runtime_chain_next( int still_lent )
     const char *why = NULL;
 
     pthread_mutex_lock( &chain_mutex );
+    /* Used up once the program has run; written again below for the next step. */
+    if (chain_owner[0] && code != ~0u) remove( CHAIN_FILE );
     if (!chain_child[0]) why = "";
     else if (code == ~0u) why = "the program did not end by itself";
     else if ((code & 0xc0000000) == 0xc0000000) why = "the program ended with an error";

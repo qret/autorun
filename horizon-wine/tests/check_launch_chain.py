@@ -181,7 +181,14 @@ int main(void)
     assert( chain_depth == 1 && !strcmp( chain_owner, kane ) && !strcmp( chain_args, "-x \"a b\"" ) );
     assert( strstr( last_log(), "[CHAIN] step 1: launcher.exe, started by KANE.EXE" ) );
     start( launcher );
-    assert( access( CHAIN_FILE, F_OK ) && !strcmp( runtime_chain_owner_or( launcher ), kane ) );
+    assert( !access( CHAIN_FILE, F_OK ) && !strcmp( runtime_chain_owner_or( launcher ), kane ) );
+    /* Started again before it ran (a new process for its layout, Autorun 32-bit): still a step. */
+    runtime_chain_next( 0 );
+    assert( !access( CHAIN_FILE, F_OK ) );
+    chain_owner[0] = chain_args[0] = 0;
+    runtime_chain_resume( launcher );
+    start( launcher );
+    assert( chain_depth == 1 && !strcmp( runtime_chain_owner_or( launcher ), kane ) );
     /* It asks for the game back: step 2, still the game's settings. */
     assert( wine_nx_note_child_program( game, "", 1 ) );
     wine_nx_program_exit_code = 1;
@@ -192,7 +199,15 @@ int main(void)
         assert( file_is( CHAIN_FILE, want ) && file_is( next, game ) );
     }
     remove( next );
-    remove( CHAIN_FILE );
+    /* The game, step 2, draws and ends: the chain is used up. */
+    reset();
+    runtime_chain_resume( game );
+    start( game );
+    assert( chain_depth == 2 && !strcmp( runtime_chain_owner_or( game ), kane ) );
+    wine_nx_gl_swaps = 100;
+    wine_nx_program_exit_code = 0;
+    runtime_chain_next( 0 );
+    assert( access( CHAIN_FILE, F_OK ) && access( next, F_OK ) );
 
     /* Refused: itself, drawing, the third step, the switch off. */
     reset();
@@ -356,7 +371,8 @@ runtime_mutants = {
     'a waiting program pushed out': ('    else if (!access( WINE_NX_RUNTIME_ROOT "/run-next.txt", F_OK )) why = "another program waits in run-next.txt";\n', ''),
     'a file for another taken': ('    if (strcmp( child, target ) || strlen', '    if (strlen'),
     'the asker forgotten': ('    return chain_owner[0] ? chain_owner : target;', '    return target;'),
-    'the chain file kept': ('    else if (chain_owner[0]) remove( CHAIN_FILE );\n', ''),
+    'the chain file kept': ('    if (chain_owner[0] && code != ~0u) remove( CHAIN_FILE );\n', ''),
+    'the chain file gone before the program ran': ('chain_owner[0] && code != ~0u) remove(', 'chain_owner[0]) remove('),
     'the setup takes the chain': ('    if (chain_owner[0] && strcmp( chain_for, target ))\n', '    if (0)\n'),
     'the next step not counted': ('"%u\\t%s\\t%s\\t%s", chain_depth + 1,', '"%u\\t%s\\t%s\\t%s", chain_depth,'),
 }
