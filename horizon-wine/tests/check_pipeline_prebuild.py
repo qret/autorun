@@ -16,7 +16,10 @@ horizon-wine/source/pipeline_prebuild.c with the real codec and lavapipe.
    the built ones built; a driver crash or prebuild-crash-at restarts into
    the game with the key in the journal, and the next prebuild black-lists
    it; a hang is caught by the watch and leaves the process to be closed;
-   three unfinished prebuilds stop them until the game's clean exit; Mesa's
+   three unfinished prebuilds stop them until the game's clean exit; a
+   journal no prebuild wrote (a new file of the card's old bytes, which the
+   host's journal_set_size gives as the console's card does; an old-format one) puts
+   nothing in the black list, and an old-format mark is not read; Mesa's
    queue holds the workers back; FastLoad by its own rules;
    the memory line; the screen only for 8 cold or more.
 2. Mutants of the prebuild, each of which must fail.
@@ -49,7 +52,7 @@ ENV = dict(os.environ, VK_ICD_FILENAMES=str(icd), ASAN_OPTIONS='detect_leaks=0',
 
 # Each scenario, and the second run of those a restart separates.
 SCENARIOS = ['layout', 'cold', 'passes', 'many', 'libs', 'warm', 'tail', 'flags2', 'skips', 'devices', 'identifier', 'oom', 'cancel', ['crash'], ['crash-at'],
-             ['hang'], 'slow', ['cancel-hang'], ['crash-innocent'], ['device-crash'], ['object-crash'], ['close-crash'], 'attempts', 'clean', 'clean-first', 'clean-b', 'restarted', 'torn', 'nothing', 'backpressure', 'boost-on', 'boost-high', 'boost-lower',
+             ['hang'], 'slow', ['cancel-hang'], ['crash-innocent'], ['device-crash'], ['object-crash'], ['close-crash'], 'attempts', 'clean', 'clean-first', 'clean-b', 'restarted', 'torn', 'nothing', 'foreign', 'backpressure', 'boost-on', 'boost-high', 'boost-lower',
              'boost-refused', 'boost-off', 'boost-home', 'boost-cancel', 'memory', 'quiet']
 
 
@@ -119,8 +122,15 @@ MUTANTS = {
                                  '1)\n            return PREBUILD_START;'),
     'everything probed again': ('    from = ctx->cold_mesa ? 0 : ctx->mark.length;', '    from = 0;'),
     'mark over what is not built': ('        if (!pb_job_done( &ctx->jobs[i] ))\n', '        if (0)\n'),
-    'journal not folded': ('        folded = pb_journal_fold( ctx->journal, &ctx->mark, &attempts, &devices );\n',
-                           '        folded = devices = 0;\n'),
+    'journal not folded': ('        folded = pb_journal_fold( ctx->journal, &ctx->mark, &attempts, &devices, &foreign );\n',
+                           '        folded = devices = foreign = 0;\n'),
+    'journal not zeroed': ('pb_platform->journal_write( journal, now, zeros + now, PB_JOURNAL_SIZE - now )', '0'),
+    'journal of any bytes folded': ('    if (memcmp( &words[0], PB_JOURNAL_MAGIC, 8 ) || !words[PB_ATTEMPTS_WORD] ||\n'
+                                    '        words[PB_ATTEMPTS_WORD] > PREBUILD_ATTEMPTS_MAX)\n',
+                                    '    if (0)\n'),
+    'journal attempts not checked': (' || !words[PB_ATTEMPTS_WORD] ||\n        words[PB_ATTEMPTS_WORD] > PREBUILD_ATTEMPTS_MAX)\n',
+                                     ')\n'),
+    'old mark read': ('strncmp( line, "nxpipe-prebuilt 2", 17 )', 'strncmp( line, "nxpipe-prebuilt ", 16 )'),
     'no journal slot': ('    pb_journal_set( ctx, w->index, rec->key );\n', ''),
     'attempts not counted': ('    if (attempts >= PREBUILD_ATTEMPTS_MAX)', '    if (0)'),
     'out of memory taken as refused': ('    else if (vr == VK_ERROR_OUT_OF_HOST_MEMORY || vr == VK_ERROR_OUT_OF_DEVICE_MEMORY) '
@@ -176,8 +186,8 @@ MUTANTS = {
                               'stop < ctx->nrecs ? ctx->recs[stop].offset : ctx->file_size,'),
     'clean exit over what was not built': ('        else if (mark.length < start_size) why', '        else if (0) why'),
     'clean exit without the start': ('    if (!known) why = "Autorun did not see', '    if (0) why = "Autorun did not see'),
-    'clean exit keeps the journal': ('        pb_platform->journal_close( journal, 1 );\n    }\n    /* Everything',
-                                     '        pb_platform->journal_close( journal, 0 );\n    }\n    /* Everything'),
+    'clean exit keeps the journal': ('        pb_platform->journal_close( journal, 1 );\n        if (foreign)',
+                                     '        pb_platform->journal_close( journal, 0 );\n        if (foreign)'),
 }
 
 

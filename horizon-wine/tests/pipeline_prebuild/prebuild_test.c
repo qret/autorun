@@ -1062,6 +1062,15 @@ static void mark_text( char *out, size_t size )
     fclose( file );
 }
 
+static char *mark_path_of( char *out, size_t size )
+{
+    char tag_file[NXP_TAG_MAX];
+
+    nxp_tag_file( tag_file, tag );
+    CHECK( pipeline_prebuild_mark_path( out, size, mesa_dir, game, tag_file ) );
+    return out;
+}
+
 static unsigned long long mark_length( void )
 {
     char mark[2048];
@@ -1162,9 +1171,12 @@ static void scenario_cold( void )
     CHECK( log_find( " threads=3+1 cores=0,1,2@59+3@63 built=17 nak=n/a0 " ) );
     CHECK( log_find( " disk_puts=17 written=17 queued_max=0 " ) );
     CHECK( !log_find( "(so far)" ) || time_scale > 1 );
+    /* the new journal grew by the card's old bytes (the host's are "[BUILD] "):
+     * written with zeros before it is read */
+    CHECK( !log_find( "not one a prebuild wrote" ) );
     CHECK( !journal_exists() );
     mark_text( mark, sizeof(mark) );
-    CHECK( !strncmp( mark, "nxpipe-prebuilt 1\nlength ", 25 ) );
+    CHECK( !strncmp( mark, "nxpipe-prebuilt 2\nlength ", 25 ) );
     CHECK( !strstr( mark, "blacklist" ) );
 
     /* again: nothing to do, not even an instance */
@@ -1693,25 +1705,111 @@ static void scenario_close_crash( int second )
     CHECK( log_find( "not made for 2 more start(s)" ) );
 }
 
-/* Three prebuilds that never ended: none until the game ends cleanly. */
-static void scenario_attempts( void )
+/* The journal's format (pipeline_prebuild.c, PB_JOURNAL_*): its name,
+ * attempts, the workers' and the main thread's slots, the device. */
+#define JOURNAL_MAGIC "NXPBJRN2"
+#define JOURNAL_WORDS (2 + PREBUILD_THREADS_MAX + 1 + 1)
+
+static void journal_write( const void *data, size_t size )
 {
-    struct nxp_prebuild_result r;
     char path[1024], tag_file[NXP_TAG_MAX], dir[800];
-    uint64_t words[1 + PREBUILD_THREADS_MAX + 1] = { 3 };
     FILE *file;
 
-    write_file( &plain );
     nxp_tag_file( tag_file, tag );
     snprintf( dir, sizeof(dir), "%s/prebuilt", mesa_dir );
     mkdir( dir, 0777 );
     CHECK( pipeline_prebuild_journal_path( path, sizeof(path), mesa_dir, game, tag_file ) );
     CHECK( (file = fopen( path, "wb" )) );
-    fwrite( words, 1, sizeof(words), file );
+    CHECK_EQ( fwrite( data, 1, size, file ), size );
     fclose( file );
+}
+
+/* A mark ("nxpipe-prebuilt 1") over the whole file, with a key of it
+ * in the black list. */
+static void mark_v1_write( void )
+{
+    char path[1024], tag_file[NXP_TAG_MAX], dir[800];
+    FILE *file;
+
+    nxp_tag_file( tag_file, tag );
+    snprintf( dir, sizeof(dir), "%s/prebuilt", mesa_dir );
+    mkdir( dir, 0777 );
+    CHECK( pipeline_prebuild_mark_path( path, sizeof(path), mesa_dir, game, tag_file ) );
+    CHECK( (file = fopen( path, "w" )) );
+    fprintf( file, "nxpipe-prebuilt 1\nlength %llu\nmesa-index 0\nbuilt 1\nblacklist %016llx\n",
+             records_size(), (unsigned long long)compute_keys[0] );
+    fclose( file );
+}
+
+/* Journals no prebuild wrote (seen on the console: a new file of the card's
+ * old bytes): nothing of them goes to the black list or holds
+ * the device back, the prebuild builds, the clean exit removes them. An earlier
+ * mark is not read. */
+static void scenario_foreign( void )
+{
+    static const char line[] = "[BUILD] nx-amd64-fex-2640 commit=5903a9fbb8 [BUILD] nx-amd64-fex-2640 ";
+    struct nxp_prebuild_result r;
+    uint64_t words[JOURNAL_WORDS];
+    char mark[2048];
+
+    /* The journal: 7 words of a log line */
+    write_file( &plain );
+    mark_v1_write();
+    journal_write( line, 56 );
+    CHECK_EQ( run( &r ), PREBUILD_START );
+    CHECK( log_find( "the journal on the card is not one a prebuild wrote (" ) );
+    CHECK( log_find( "nothing of it taken, written afresh" ) );
+    CHECK( !log_find( "black list" ) );
+    CHECK( !log_find( "kept back" ) );
+    CHECK( !log_find( "did not finish" ) );
+    CHECK_EQ( r.built, 17 );
+    CHECK_EQ( r.skipped_blacklist, 0 );
+    CHECK_EQ( r.skipped_device, 0 );
+    CHECK_EQ( compiled( compute_keys[0] ), 1 );
+    CHECK( !journal_exists() );
+    mark_text( mark, sizeof(mark) );
+    CHECK( !strncmp( mark, "nxpipe-prebuilt 2\n", 18 ) );
+    CHECK( !strstr( mark, "blacklist" ) && !strstr( mark, "device-block" ) );
+
+    /* the format's name, attempts no prebuild writes */
+    log_clear();
+    unlink( mark_path_of( mark, sizeof(mark) ) );
+    memset( words, 0x5b, sizeof(words) );
+    memcpy( &words[0], JOURNAL_MAGIC, 8 );
+    words[1] = 87091576832ull;
+    journal_write( words, sizeof(words) );
+    CHECK_EQ( run( &r ), PREBUILD_START );
+    CHECK( log_find( "the journal on the card is not one a prebuild wrote (" ) );
+    CHECK( !log_find( "black list" ) );
+    CHECK( !log_find( "did not finish" ) );
+    CHECK_EQ( r.skipped_blacklist, 0 );
+    CHECK( !journal_exists() );
+
+    /* the clean exit: removed, nothing in the black list */
+    log_clear();
+    journal_write( line, 64 );
+    pipeline_prebuild_note_start( game );
+    pipeline_prebuild_mark_clean_exit( game, tag );
+    CHECK( !journal_exists() );
+    CHECK( log_find( "nothing of it taken, removed" ) );
+    CHECK( !log_find( "went to the black list" ) );
+    mark_text( mark, sizeof(mark) );
+    CHECK( !strstr( mark, "blacklist" ) && !strstr( mark, "device-block" ) );
+}
+
+/* Three prebuilds that never ended: none until the game ends cleanly. */
+static void scenario_attempts( void )
+{
+    struct nxp_prebuild_result r;
+    uint64_t words[JOURNAL_WORDS] = { 0, 3 };
+
+    write_file( &plain );
+    memcpy( &words[0], JOURNAL_MAGIC, 8 );
+    journal_write( words, sizeof(words) );
     CHECK_EQ( run( &r ), PREBUILD_START );
     CHECK_EQ( instances_made, 0 );
     CHECK( log_find( "3 earlier prebuilds did not finish; none until the game ends cleanly" ) );
+    CHECK( !log_find( "not one a prebuild wrote" ) );
     /* the game ends cleanly: the journal goes, and prebuilds again; the file
      * is not marked built -- no prebuild built it, and the game made only
      * what it made */
@@ -2057,6 +2155,7 @@ int main( int argc, char **argv )
     else if (!strcmp( name, "cancel-hang" )) scenario_cancel_hang( second );
     else if (!strcmp( name, "crash-innocent" )) scenario_crash_innocent( second );
     else if (!strcmp( name, "attempts" )) scenario_attempts();
+    else if (!strcmp( name, "foreign" )) scenario_foreign();
     else if (!strcmp( name, "clean" )) scenario_clean();
     else if (!strcmp( name, "clean-first" )) scenario_clean_first();
     else if (!strcmp( name, "clean-b" )) scenario_clean_b();

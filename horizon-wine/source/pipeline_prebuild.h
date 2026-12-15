@@ -144,9 +144,14 @@ struct prebuild_platform
     int  (*memory)( long *free_mb, long *largest_mb );
     /* The journal: a small file written past every buffer of this process,
      * so a write is on its way to the card when the call returns. open makes
-     * it (size bytes of zeros) when create is set, else NULL when missing;
-     * close removes it when remove_it is set. read/write: 0 = done. */
-    void *(*journal_open)( const char *path, size_t size, int create );
+     * it empty when create is set, else NULL when missing; close removes it
+     * when remove_it is set. set_size grows it, and what it grows by holds
+     * whatever the card had there: Horizon's FAT does not clear a file's new
+     * clusters, the prebuild writes them (pb_journal_open). The host's does
+     * the same with a log line's bytes. size/set_size/read/write: 0 = done. */
+    void *(*journal_open)( const char *path, int create );
+    int  (*journal_size)( void *journal, uint64_t *size );
+    int  (*journal_set_size)( void *journal, uint64_t size );
     int  (*journal_read)( void *journal, uint64_t offset, void *data, size_t size );
     int  (*journal_write)( void *journal, uint64_t offset, const void *data, size_t size );
     void (*journal_close)( void *journal, int remove_it );

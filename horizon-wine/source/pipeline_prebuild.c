@@ -63,11 +63,16 @@ extern unsigned long long wine_nx_sd_lock_wait_ns __attribute__((weak));
 #define PB_LIBS_MAX     64          /* GPL libraries a worker keeps for LTO links */
 #define PB_SLOTS        (PREBUILD_THREADS_MAX + 1)  /* the workers', then the device's objects' */
 #define PB_MAIN_SLOT    PREBUILD_THREADS_MAX
-/* The journal: attempts, the slots (keys of records the black list takes),
- * then the device being made or closed (it is only kept back for a while). */
-#define PB_DEVICE_WORD  (1 + PB_SLOTS)
+/* The journal: its format's name (PB_JOURNAL_MAGIC), attempts, the slots
+ * (keys of records the black list takes), then the device being made or
+ * closed (it is only kept back for a while). */
+#define PB_JOURNAL_MAGIC "NXPBJRN2"
+#define PB_ATTEMPTS_WORD 1
+#define PB_SLOT_WORD    2
+#define PB_DEVICE_WORD  (PB_SLOT_WORD + PB_SLOTS)
 #define PB_DEVICE_SLOT  PB_SLOTS        /* pb_journal_set's slot of that word */
-#define PB_JOURNAL_SIZE ((PB_DEVICE_WORD + 1) * 8)
+#define PB_JOURNAL_WORDS (PB_DEVICE_WORD + 1)
+#define PB_JOURNAL_SIZE (PB_JOURNAL_WORDS * 8)
 #define PB_DEVBLOCK_MAX 8
 /* The device steps on the helper (pb_on_helper): longer than this is a hang. */
 #define PB_HELPER_MIN_MS 10000
@@ -328,10 +333,11 @@ struct nx_journal
     char path[FS_MAX_PATH];
 };
 
-static void *nx_journal_open( const char *path, size_t size, int create )
+/* Made empty: a size at creation, as SetSize's, gives the file the card's old
+ * bytes (a log line's "[BUILD] " read as 2.3e18 attempts). */
+static void *nx_journal_open( const char *path, int create )
 {
     struct nx_journal *j = calloc( 1, sizeof(*j) );
-    s64 now = 0;
 
     if (!j) return NULL;
     if (fsdevTranslatePath( path, &j->fs, j->path ))
@@ -339,14 +345,30 @@ static void *nx_journal_open( const char *path, size_t size, int create )
         free( j );
         return NULL;
     }
-    if (create) fsFsCreateFile( j->fs, j->path, size, 0 );
+    if (create) fsFsCreateFile( j->fs, j->path, 0, 0 );
     if (R_FAILED( fsFsOpenFile( j->fs, j->path, FsOpenMode_Read | FsOpenMode_Write, &j->file ) ))
     {
         free( j );
         return NULL;
     }
-    if (R_SUCCEEDED( fsFileGetSize( &j->file, &now ) ) && now < (s64)size) fsFileSetSize( &j->file, size );
     return j;
+}
+
+static int nx_journal_size( void *journal, uint64_t *size )
+{
+    struct nx_journal *j = journal;
+    s64 now = 0;
+
+    if (R_FAILED( fsFileGetSize( &j->file, &now ) ) || now < 0) return -1;
+    *size = (uint64_t)now;
+    return 0;
+}
+
+static int nx_journal_set_size( void *journal, uint64_t size )
+{
+    struct nx_journal *j = journal;
+
+    return R_SUCCEEDED( fsFileSetSize( &j->file, (s64)size ) ) ? 0 : -1;
 }
 
 static int nx_journal_read( void *journal, uint64_t offset, void *data, size_t size )
@@ -385,8 +407,9 @@ static const struct prebuild_platform pb_default_platform =
     .thread_exit_self = nx_thread_exit_self, .now_us = nx_now_us, .sleep_ms = nx_sleep_ms,
     .read_clocks = nx_read_clocks, .perf_config = nx_perf_config, .set_boost = nx_set_boost,
     .in_focus = nx_in_focus, .model = nx_model, .memory = nx_memory,
-    .journal_open = nx_journal_open, .journal_read = nx_journal_read, .journal_write = nx_journal_write,
-    .journal_close = nx_journal_close, .crash = nx_crash,
+    .journal_open = nx_journal_open, .journal_size = nx_journal_size, .journal_set_size = nx_journal_set_size,
+    .journal_read = nx_journal_read, .journal_write = nx_journal_write, .journal_close = nx_journal_close,
+    .crash = nx_crash,
 };
 
 #else /* the host: what the tests do not replace */
@@ -492,10 +515,9 @@ struct host_journal
     char path[1024];
 };
 
-static void *host_journal_open( const char *path, size_t size, int create )
+static void *host_journal_open( const char *path, int create )
 {
     struct host_journal *j = calloc( 1, sizeof(*j) );
-    struct stat st;
 
     if (!j) return NULL;
     snprintf( j->path, sizeof(j->path), "%s", path );
@@ -504,8 +526,31 @@ static void *host_journal_open( const char *path, size_t size, int create )
         free( j );
         return NULL;
     }
-    if (!fstat( j->fd, &st ) && st.st_size < (off_t)size && ftruncate( j->fd, (off_t)size )) { /* reads fail */ }
     return j;
+}
+
+static int host_journal_size( void *journal, uint64_t *size )
+{
+    struct host_journal *j = journal;
+    struct stat st;
+
+    if (fstat( j->fd, &st )) return -1;
+    *size = (uint64_t)st.st_size;
+    return 0;
+}
+
+/* As the console's card: what the file grows by is old bytes, not zeros --
+ * here the start of a log line, what the old journal held. */
+static int host_journal_set_size( void *journal, uint64_t size )
+{
+    static const char old[] = "[BUILD] ";
+    struct host_journal *j = journal;
+    uint64_t now;
+
+    if (host_journal_size( journal, &now )) return -1;
+    for (; now < size; now++)
+        if (pwrite( j->fd, &old[now % (sizeof(old) - 1)], 1, (off_t)now ) != 1) return -1;
+    return ftruncate( j->fd, (off_t)size ) ? -1 : 0;
 }
 
 static int host_journal_read( void *journal, uint64_t offset, void *data, size_t size )
@@ -542,8 +587,9 @@ static const struct prebuild_platform pb_default_platform =
     .thread_exit_self = host_thread_exit_self, .now_us = host_now_us, .sleep_ms = host_sleep_ms,
     .read_clocks = host_read_clocks, .perf_config = host_perf_config, .set_boost = host_set_boost,
     .in_focus = host_in_focus, .model = host_model, .memory = host_memory,
-    .journal_open = host_journal_open, .journal_read = host_journal_read, .journal_write = host_journal_write,
-    .journal_close = host_journal_close, .crash = host_crash,
+    .journal_open = host_journal_open, .journal_size = host_journal_size, .journal_set_size = host_journal_set_size,
+    .journal_read = host_journal_read, .journal_write = host_journal_write, .journal_close = host_journal_close,
+    .crash = host_crash,
 };
 
 #endif
@@ -637,6 +683,8 @@ struct pb_mark
     unsigned devblock_left[PB_DEVBLOCK_MAX];
 };
 
+/* "nxpipe-prebuilt 2": a mark of 1 is not read -- its black list and
+ * devices came from journals of the card's old bytes. */
 static void pb_mark_read( const char *path, struct pb_mark *mark )
 {
     char line[128];
@@ -644,7 +692,7 @@ static void pb_mark_read( const char *path, struct pb_mark *mark )
 
     memset( mark, 0, sizeof(*mark) );
     if (!(file = fopen( path, "r" ))) return;
-    if (!fgets( line, sizeof(line), file ) || strncmp( line, "nxpipe-prebuilt 1", 17 ))
+    if (!fgets( line, sizeof(line), file ) || strncmp( line, "nxpipe-prebuilt 2", 17 ))
     {
         fclose( file );
         return;
@@ -695,7 +743,7 @@ static int pb_mark_write( const char *path, const struct pb_mark *mark )
         mkdir( dir, 0777 );
     }
     if (!(file = fopen( path, "w" ))) return 0;
-    ok = fprintf( file, "nxpipe-prebuilt 1\nlength %llu\nmesa-index %llu\nbuilt %llu\n",
+    ok = fprintf( file, "nxpipe-prebuilt 2\nlength %llu\nmesa-index %llu\nbuilt %llu\n",
                   (unsigned long long)mark->length, (unsigned long long)mark->mesa_index,
                   (unsigned long long)mark->built ) > 0;
     if (mark->head_known)
@@ -941,19 +989,53 @@ static void pb_start_sound( const char *game, const char *tag_file, uint64_t sou
         if (!strcmp( pb_start.files[i].tag_file, tag_file )) pb_start.files[i].size = sound;
 }
 
+/* The journal, PB_JOURNAL_SIZE bytes. What a file grows by holds the card's
+ * old bytes (journal_set_size), so that part is written with zeros here: a
+ * journal of zeros is one no prebuild has written to. */
+static void *pb_journal_open( const char *path, int create )
+{
+    static const unsigned char zeros[PB_JOURNAL_SIZE];
+    uint64_t now = 0;
+    void *journal;
+
+    if (!(journal = pb_platform->journal_open( path, create ))) return NULL;
+    if (pb_platform->journal_size( journal, &now ) ||
+        (now < PB_JOURNAL_SIZE &&
+         (pb_platform->journal_set_size( journal, PB_JOURNAL_SIZE ) ||
+          pb_platform->journal_write( journal, now, zeros + now, PB_JOURNAL_SIZE - now ))))
+    {
+        pb_platform->journal_close( journal, 0 );
+        return NULL;
+    }
+    return journal;
+}
+
 /* What an earlier prebuild left in the journal: the slots' keys were being
  * built when it stopped -- into the black list; attempts counts prebuilds
- * that never reached their end. Returns the keys taken in. */
-static unsigned pb_journal_fold( void *journal, struct pb_mark *mark, uint64_t *attempts, unsigned *devices )
+ * that never reached their end. A journal without the format's name, or
+ * with attempts no prebuild writes, is not a prebuild's (the card's old
+ * bytes, an older Autorun's): nothing of it is taken and *foreign is set.
+ * Returns the keys taken in. */
+static unsigned pb_journal_fold( void *journal, struct pb_mark *mark, uint64_t *attempts, unsigned *devices,
+                                 uint64_t *foreign )
 {
-    uint64_t words[PB_DEVICE_WORD + 1];
-    unsigned i, added = 0;
+    uint64_t words[PB_JOURNAL_WORDS];
+    unsigned i, added = 0, empty = 1;
 
     *attempts = 0;
     *devices = 0;
+    *foreign = 0;
     if (pb_platform->journal_read( journal, 0, words, sizeof(words) )) return 0;
-    *attempts = words[0];
-    for (i = 1; i <= PB_SLOTS; i++) added += pb_blacklist_add( mark, words[i] );
+    for (i = 0; i < PB_JOURNAL_WORDS; i++) if (words[i]) empty = 0;
+    if (empty) return 0;
+    if (memcmp( &words[0], PB_JOURNAL_MAGIC, 8 ) || !words[PB_ATTEMPTS_WORD] ||
+        words[PB_ATTEMPTS_WORD] > PREBUILD_ATTEMPTS_MAX)
+    {
+        *foreign = words[0] ? words[0] : ~0ull;
+        return 0;
+    }
+    *attempts = words[PB_ATTEMPTS_WORD];
+    for (i = 0; i < PB_SLOTS; i++) added += pb_blacklist_add( mark, words[PB_SLOT_WORD + i] );
     *devices = pb_device_block( mark, words[PB_DEVICE_WORD] );
     return added;
 }
@@ -1219,7 +1301,8 @@ static void pb_journal_set( struct pb_ctx *ctx, unsigned slot, uint64_t key )
 {
     if (!ctx->journal) return;
     pthread_mutex_lock( &ctx->journal_lock );
-    if (!(ctx->journal_frozen & (1u << slot))) pb_platform->journal_write( ctx->journal, 8 + slot * 8, &key, 8 );
+    if (!(ctx->journal_frozen & (1u << slot)))
+        pb_platform->journal_write( ctx->journal, (PB_SLOT_WORD + slot) * 8, &key, 8 );
     pthread_mutex_unlock( &ctx->journal_lock );
 }
 
@@ -1234,7 +1317,7 @@ static void pb_journal_acquit( struct pb_ctx *ctx, unsigned slot )
     if (!ctx->journal) return;
     pthread_mutex_lock( &ctx->journal_lock );
     ctx->journal_frozen |= 1u << slot;
-    pb_platform->journal_write( ctx->journal, 8 + slot * 8, &zero, 8 );
+    pb_platform->journal_write( ctx->journal, (PB_SLOT_WORD + slot) * 8, &zero, 8 );
     pthread_mutex_unlock( &ctx->journal_lock );
 }
 
@@ -2546,11 +2629,15 @@ int pipeline_prebuild_run( const struct nxp_prebuild_ui *ui, const char *game, c
         mkdir( prebuilt, 0777 );
     }
     pthread_mutex_init( &ctx->journal_lock, NULL );
-    if ((ctx->journal = pb_platform->journal_open( ctx->journal_path, PB_JOURNAL_SIZE, 1 )))
+    if ((ctx->journal = pb_journal_open( ctx->journal_path, 1 )))
     {
+        uint64_t foreign;
         unsigned devices;
 
-        folded = pb_journal_fold( ctx->journal, &ctx->mark, &attempts, &devices );
+        folded = pb_journal_fold( ctx->journal, &ctx->mark, &attempts, &devices, &foreign );
+        if (foreign)
+            pb_log( "[PREBUILD] %s tag %s: the journal on the card is not one a prebuild wrote (%016llx): nothing "
+                    "of it taken, written afresh", game, ctx->tag_file, (unsigned long long)foreign );
         if (folded)
             pb_log( "[PREBUILD] %s tag %s: %u pipeline(s) an earlier prebuild stopped at go to the black list",
                     game, ctx->tag_file, folded );
@@ -2567,7 +2654,10 @@ int pipeline_prebuild_run( const struct nxp_prebuild_ui *ui, const char *game, c
             return PREBUILD_START;
         }
         {
-            uint64_t words[PB_DEVICE_WORD + 1] = { attempts + 1 };
+            uint64_t words[PB_JOURNAL_WORDS] = { 0 };
+
+            memcpy( &words[0], PB_JOURNAL_MAGIC, 8 );
+            words[PB_ATTEMPTS_WORD] = attempts + 1;
             pb_platform->journal_write( ctx->journal, 0, words, sizeof(words) );
         }
     }
@@ -2769,11 +2859,16 @@ void pipeline_prebuild_mark_clean_exit( const char *game, const char *tag )
         !pipeline_prebuild_journal_path( journal_path, sizeof(journal_path), mesa, game, tag_file ))
         return;
     pb_mark_read( mark_path, &mark );
-    if ((journal = pb_platform->journal_open( journal_path, PB_JOURNAL_SIZE, 0 )))
+    if ((journal = pb_journal_open( journal_path, 0 )))
     {
-        folded = pb_journal_fold( journal, &mark, &attempts, &devices );
+        uint64_t foreign;
+
+        folded = pb_journal_fold( journal, &mark, &attempts, &devices, &foreign );
         folded += devices;
         pb_platform->journal_close( journal, 1 );
+        if (foreign)
+            pb_log( "[PREBUILD] %s tag %s: the journal on the card is not one a prebuild wrote (%016llx): nothing "
+                    "of it taken, removed", game, tag_file, (unsigned long long)foreign );
     }
     /* Everything the game wrote this run is in Mesa's cache now; what was in
      * the file before only when the mark covered it all at the start -- a B,
