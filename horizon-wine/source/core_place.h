@@ -512,6 +512,7 @@ enum nx_place_open_event
     NX_PLACE_OPEN_CALMED,  /* the others' work fits the shared cores again: closed */
     NX_PLACE_OPEN_OWNED,   /* the owner busy enough for the whole core: closed */
     NX_PLACE_OPEN_GONE,    /* the owner lost its core, or the placement pins: closed */
+    NX_PLACE_OPEN_REFUSED, /* the owner picked could not be raised to 58: not opened */
 };
 
 struct nx_place_open
@@ -677,6 +678,26 @@ static inline enum nx_place_open_event nx_place_open_round( struct nx_place_open
     return NX_PLACE_OPEN_OPENED;
 }
 
+/* The owner nx_place_open_round just opened a core of could not be raised to
+ * 58 (a lock boost held it, or the program set its priority): not opened
+ * after all. Nothing moved, so the frames closed still hold; none is opened
+ * for NX_PLACE_GAP rounds. Before, the line said it opened, and the next
+ * round closed it with the closed frames forgotten. */
+static inline enum nx_place_open_event nx_place_open_refused( struct nx_place_open *o, struct nx_place_thread *threads,
+                                                              unsigned int count )
+{
+    unsigned int i;
+
+    for (i = 0; i < count; i++) threads[i].open = 0;
+    o->was = o->core;
+    o->core = -1;
+    o->busy = o->calm = 0;
+    o->settle = 0;
+    o->since = 0;
+    if (o->mode != NX_PLACE_OPEN_OFF) o->mode = NX_PLACE_OPEN_SHUT;
+    return NX_PLACE_OPEN_REFUSED;
+}
+
 /* The open core, as a mask: the shared threads' masks get it. */
 static inline unsigned int nx_place_open_cores( const struct nx_place_thread *threads, unsigned int count )
 {
@@ -718,6 +739,10 @@ static inline int nx_place_open_line( char *line, size_t size, enum nx_place_ope
     case NX_PLACE_OPEN_GONE:
         return snprintf( line, size, "[PLACE] own core %d of %uw%s%s closed: taken back, pinned, or not at 59 to "
                          "raise", o->was, o->id, sep, name );
+    case NX_PLACE_OPEN_REFUSED:
+        return snprintf( line, size, "[PLACE] own core %d of %uw%s%s not opened: it is not at 59 to raise to 58 "
+                         "(a lock or the program has it); none opened for %u rounds", o->was, o->id, sep, name,
+                         NX_PLACE_GAP );
     default:
         return 0;
     }

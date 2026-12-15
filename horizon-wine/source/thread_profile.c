@@ -3231,8 +3231,9 @@ static void place_round_locked( const unsigned int *loads, char *line, char *own
                               allowed & ~nx_place_owned( threads, count ) );
     }
     /* An idle own core opened, or closed; its owner at 58 for it, or back at
-     * 59. One whose priority could not be raised is not opened: closed the
-     * next round, and none opened for a minute. */
+     * 59. One whose priority could not be raised is not opened: just picked,
+     * not opened at all (nx_place_open_refused, its own line); open already,
+     * closed the next round. None opened for a minute either way. */
     open_event = nx_place_open_round( &place_open_state, now, spread_cores, allowed, place_frames, place_ticks,
                                       threads, count );
     for (i = 0; i < count; i++)
@@ -3242,8 +3243,13 @@ static void place_round_locked( const unsigned int *loads, char *line, char *own
         if (threads[i].open != thread->place_raised && !place_priority_locked( thread, threads[i].open ) &&
             threads[i].open)
         {
-            threads[i].open = 0;
-            place_open_state.since = 0;
+            if (open_event == NX_PLACE_OPEN_OPENED && threads[i].id == place_open_state.id)
+                open_event = nx_place_open_refused( &place_open_state, threads, count );
+            else
+            {
+                threads[i].open = 0;
+                place_open_state.since = 0;
+            }
         }
         if (open_event != NX_PLACE_OPEN_NONE && threads[i].id == place_open_state.id)
             nx_place_open_line( opening, size, open_event, &place_open_state, thread->name );

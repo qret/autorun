@@ -696,6 +696,20 @@ static void open_own( void )
     assert( open_until( &o, NX_PLACE_OPEN_GUARD, 850, 950, 850, 26, threads, count, 20 ) == 6 );
     assert( o.fails == 2 && o.mode == NX_PLACE_OPEN_OFF );
     assert( !open_until( &o, NX_PLACE_OPEN_OPENED, 908, 599, 902, 30, threads, count, 100 ) );
+    /* Picked, its owner not raised to 58: not opened, the frames closed
+     * kept, none opened for 60 s; then opened, the frames closed measured
+     * meanwhile (a build said opened, closed it the next round). */
+    mafia( threads, &count );
+    nx_place_open_reset( &o, 1 );
+    assert( open_until( &o, NX_PLACE_OPEN_OPENED, 908, 599, 902, 30, threads, count, 20 ) == 5 );
+    assert( nx_place_open_refused( &o, threads, count ) == NX_PLACE_OPEN_REFUSED );
+    assert( !threads[1].open && o.core < 0 && o.was == 1 && o.mode == NX_PLACE_OPEN_SHUT && o.closed == 300 );
+    assert( !nx_place_open_cores( threads, count ) && !o.fails );
+    open_line_is( NX_PLACE_OPEN_REFUSED, &o, "RenderThread",
+                  "[PLACE] own core 1 of 108w:RenderThread not opened: it is not at 59 to raise to 58 (a lock or the "
+                  "program has it); none opened for 30 rounds" );
+    assert( open_until( &o, NX_PLACE_OPEN_OPENED, 908, 599, 902, 30, threads, count, 40 ) == NX_PLACE_GAP );
+    assert( threads[1].open && o.core == 1 && o.mode == NX_PLACE_OPEN_TRIAL );
     /* Rounds without frames while open restart the guard's window. */
     mafia( threads, &count );
     nx_place_open_reset( &o, 1 );

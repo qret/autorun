@@ -198,6 +198,12 @@ place_mutants = {
     'an unknown open kept': ('if (threads[i].open && owner < 0 && o->core >= 0) owner = (int)i;', 'if (threads[i].open && owner < 0) owner = (int)i;'),
     'the open core not shared': ('if (threads[i].open && threads[i].own >= 0 && threads[i].own < NX_PLACE_CORES) return 1u << threads[i].own;',
                                  'if (0) return 1;'),
+    'refused: still open': ('    o->was = o->core;\n    o->core = -1;\n    o->busy = o->calm = 0;\n    o->settle = 0;\n',
+                            '    o->was = o->core;\n    o->busy = o->calm = 0;\n    o->settle = 0;\n'),
+    'refused: tried again at once': ('    o->settle = 0;\n    o->since = 0;\n', '    o->settle = 0;\n'),
+    'refused: as a close': ('    o->settle = 0;\n    o->since = 0;\n', '    o->settle = 0;\n    o->since = 0;\n    o->closed = 0;\n'),
+    'refused: still on trial': ('    o->since = 0;\n    if (o->mode != NX_PLACE_OPEN_OFF) o->mode = NX_PLACE_OPEN_SHUT;\n    return NX_PLACE_OPEN_REFUSED;',
+                                '    o->since = 0;\n    return NX_PLACE_OPEN_REFUSED;'),
 }
 spread_mutants = {
     'shared: moved over anyway': ('            if (shared) continue;  /* the kernel takes it there */\n', ''),
@@ -445,18 +451,20 @@ int main(int argc, char **argv)
         assert(logged("[PLACE] guard: own core 0 open 26.0 fps, under 90% of closed: closed again (1 of 2"));
         assert(h_prio[0] == 57 && h_mask[1] == 6 && h_mask[2] == 6 && !registry[0].place_open);
         assert(!registry[0].place_raised && wine_nx_thread_shared_cores() == 6);
-        /* Its priority set by the program meanwhile: opened, not raised,
-         * closed the next round, and a minute before the next try. */
+        /* Its priority set by the program meanwhile: picked, not raised, so
+         * not opened -- no line says it opened, none says it closed -- and a
+         * minute before the next try. */
         h_prio[0] = 60;
-        for (r = 0; r < 60 && !logged("of 4w:GameMain closed: taken back"); r++) round_of(30, 650, 920, 920, 300);
-        assert(counted("opened to the other threads: it ran") == 2 && logged("of 4w:GameMain closed: taken back, pinned, or not at 59"));
+        for (r = 0; r < 60 && !logged("of 4w:GameMain not opened"); r++) round_of(30, 650, 920, 920, 300);
+        assert(logged("[PLACE] own core 0 of 4w:GameMain not opened: it is not at 59 to raise to 58"));
+        assert(counted("opened to the other threads: it ran") == 1 && !logged("closed: taken back"));
         assert(h_prio[0] == 60 && h_mask[1] == 6 && !registry[0].place_open && !registry[0].place_raised);
         for (r = 0; r < 20; r++) round_of(30, 650, 920, 920, 300);
-        assert(counted("opened to the other threads: it ran") == 2);
+        assert(counted("opened to the other threads: it ran") == 1 && counted("not opened") == 1);
         /* At 59 again: opened. Filled by its owner while it waits for a lock
          * at 58: closed, its 59 given back the round after the wait. */
         h_prio[0] = 59;
-        for (r = 0; r < 60 && counted("opened to the other threads: it ran") < 3; r++) round_of(30, 650, 920, 920, 300);
+        for (r = 0; r < 60 && counted("opened to the other threads: it ran") < 2; r++) round_of(30, 650, 920, 920, 300);
         assert(h_prio[0] == 58 && h_mask[1] == 7);
         registry[0].boost = NX_LOCK_BOOST_WAITING;
         load[0] = 950;
@@ -595,10 +603,16 @@ profile_mutants = {
                                          '    if (R_SUCCEEDED( svcGetThreadPriority( &priority, thread->handle ) ))\n    {\n        if (!raise)'),
     'open: raised from another priority': ('else if (priority == NX_LOCK_BOOST_FROM && !thread->helper &&', 'else if (!thread->helper &&'),
     'open: lowered from another priority': ('if (priority == NX_PLACE_OPEN_PRIORITY && !thread->helper)\n', 'if (!thread->helper)\n'),
-    'open: kept open unraised': ('            threads[i].open = 0;\n            place_open_state.since = 0;\n',
-                                 '            place_open_state.since = 0;\n'),
-    'open: tried again at once': ('            threads[i].open = 0;\n            place_open_state.since = 0;\n',
-                                  '            threads[i].open = 0;\n'),
+    # Not raised as it is picked (the only way one is open unraised since
+    # a review; the branch after it is a guard): not opened, a minute.
+    'open: kept open unraised': ('                open_event = nx_place_open_refused( &place_open_state, threads, count );\n',
+                                 '                place_open_state.since = 0;\n'),
+    'open: tried again at once': ('                open_event = nx_place_open_refused( &place_open_state, threads, count );\n',
+                                  '                threads[i].open = 0;\n'),
+    'open: said opened when not raised': (
+        '            if (open_event == NX_PLACE_OPEN_OPENED && threads[i].id == place_open_state.id)\n'
+        '                open_event = nx_place_open_refused( &place_open_state, threads, count );\n            else\n',
+        '            if (0) ;\n            else\n'),
     'open: not kept': ('        thread->place_open = t->open;\n', ''),
     'open: not read': ('        t->open = thread->place_open;\n', ''),
     'open: no line': ('            nx_place_open_line( opening, size, open_event, &place_open_state, thread->name );\n', '            ;\n'),
