@@ -2335,6 +2335,8 @@ static void runtime_report_interpreter(void)
         extern int wine_nx_gl_pinned_memory __attribute__((weak));
         extern unsigned int wine_nx_syscall_counts[] __attribute__((weak));
         extern unsigned long long wine_nx_syscall_ticks[] __attribute__((weak));
+        extern unsigned long long wine_nx_syscall_work_calls __attribute__((weak));
+        extern unsigned long long wine_nx_syscall_work_ticks __attribute__((weak));
         extern int wine_nx_fex_stats_total( uint64_t *total, unsigned int *refused ) __attribute__((weak));
         static unsigned int calls, last_reads = ~0u, last_frames = ~0u;
         static unsigned int last_usb_reads = ~0u, last_usb_hits = ~0u;
@@ -2351,7 +2353,7 @@ static void runtime_report_interpreter(void)
         unsigned long long read_ms = &wine_nx_file_read_100ns
                                      ? __atomic_load_n( &wine_nx_file_read_100ns, __ATOMIC_RELAXED ) / 10000 : 0;
         unsigned int syscalls = &wine_nx_syscalls ? __atomic_load_n( &wine_nx_syscalls, __ATOMIC_RELAXED ) : 0;
-        char native[384] = "", gl[512] = "", vk[256] = "", clk[48] = "", audio[32] = "", systop[128] = "", usb[128] = "";
+        char native[384] = "", gl[512] = "", vk[256] = "", clk[48] = "", audio[32] = "", systop[160] = "", usb[128] = "";
         char sd[288] = "", pace[80] = "";
 
         if (!start) start = now;
@@ -2413,6 +2415,32 @@ static void runtime_report_interpreter(void)
                     len += snprintf( systop + len, sizeof(systop) - len, "@%llu.%lluus", tenths / 10, tenths % 10 );
             }
             if (!best_n[0]) systop[0] = 0;
+        }
+        /* Before it, what a call that does not wait costs by itself, in
+         * tenths of a microsecond (signal_arm64.c, wine_nx_syscall_work_calls):
+         * the waits last as long as what they wait for. */
+        if (&wine_nx_syscall_work_calls && &wine_nx_syscall_work_ticks)
+        {
+            static unsigned long long last_work_calls, last_work_ticks;
+            unsigned long long work_calls = __atomic_load_n( &wine_nx_syscall_work_calls, __ATOMIC_RELAXED );
+            unsigned long long work_ticks = __atomic_load_n( &wine_nx_syscall_work_ticks, __ATOMIC_RELAXED );
+            unsigned long long n = work_calls - last_work_calls, ticks = work_ticks - last_work_ticks;
+
+            last_work_calls = work_calls;
+            last_work_ticks = work_ticks;
+            if (n)
+            {
+                unsigned long long tenths = ticks * 100 / 192 / n;
+                char head[40];
+                size_t used = strlen( systop ), size;
+
+                size = snprintf( head, sizeof(head), " sys_us=%llu.%llu", tenths / 10, tenths % 10 );
+                if (size < sizeof(head) && used + size < sizeof(systop))
+                {
+                    memmove( systop + size, systop, used + 1 );
+                    memcpy( systop, head, size );
+                }
+            }
         }
 #ifdef WINE_NX_BOX64_DYNAREC
         {

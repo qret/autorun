@@ -111,6 +111,10 @@ struct nx_prof_thread
     uint64_t core_looked;       /* system tick of its last look at its core (core_note) */
     unsigned int core_seen[NX_PROF_CORES];      /* its looks by core: written by the thread alone */
     unsigned int core_reported[NX_PROF_CORES];  /* core_seen at the last [THREADS] line */
+    /* Its system calls, sampled 1 in 64 by 64 (signal_arm64.c,
+     * wine_nx_do_syscall, through wine_nx_thread_syscalls), and the count at
+     * the last [THREADS] line: sc=. Written by the thread alone. */
+    unsigned int syscalls, syscalls_reported;
     unsigned int core_measured[NX_PROF_CORES];  /* ... and at the last round of spread_measure */
     uint64_t cores_ticks;       /* its tick count at the last round of spread_measure */
     int seen_core;              /* the core it was seen on most in the last round, -1 (spread_ours) */
@@ -141,6 +145,7 @@ struct nx_prof_row
     s32 core;
     u64 mask;
     unsigned int seen[NX_PROF_CORES];  /* looks by core over the interval (core_note) */
+    unsigned int syscalls;             /* its system calls over the interval, sampled */
     char name[32];
     uint64_t start;
     uint64_t teb;
@@ -170,6 +175,7 @@ static int profiling;
 static uintptr_t runtime_base, runtime_end;
 
 __thread volatile int *wine_nx_stop_word;
+__thread unsigned int *wine_nx_thread_syscalls;
 __thread const void *wine_nx_kernel_frame;
 static __thread struct nx_prof_thread *self_thread;
 
@@ -608,6 +614,7 @@ void wine_nx_thread_register( char kind, unsigned int tid, void *teb )
         registry[slot].stack = nx_thread_own_stack();
         if (kind == 'w' && !main_registered) registry[slot].main = main_registered = 1;
         wine_nx_stop_word = registry[slot].stop;
+        wine_nx_thread_syscalls = &registry[slot].syscalls;
         self_thread = &registry[slot];
         if (kind == 'c')
         {
@@ -716,6 +723,7 @@ void wine_nx_thread_unregister( void )
             registry[i].handle = 0;
         }
     wine_nx_stop_word = NULL;
+    wine_nx_thread_syscalls = NULL;
     self_thread = NULL;
     pthread_mutex_unlock( &registry_mutex );
     pthread_mutex_lock( &profile_mutex );
@@ -2506,6 +2514,12 @@ void wine_nx_thread_report( void )
             row.seen[c] = looks - thread->core_reported[c];
             thread->core_reported[c] = looks;
         }
+        {
+            unsigned int calls = __atomic_load_n( &thread->syscalls, __ATOMIC_RELAXED );
+
+            row.syscalls = calls - thread->syscalls_reported;
+            thread->syscalls_reported = calls;
+        }
         thread->last_ticks = ticks;
         for (j = count++; j > 0 && rows[j - 1].permille < row.permille; j--) rows[j] = rows[j - 1];
         rows[j] = row;
@@ -2521,22 +2535,27 @@ void wine_nx_thread_report( void )
     /* tid, w (Wine) or s (server connection), @core, share of that core. The
      * core is the ideal one the kernel keeps; a Wine thread that may run on
      * more than one, or was seen off its one, has the cores it was seen on
-     * after it: @-1[0+2] (thread_profile.h, nx_prof_seen_cores). */
+     * after it: @-1[0+2] (thread_profile.h, nx_prof_seen_cores). Then its
+     * system calls a second, in thousands, from 100 a second: sc=12.5k
+     * (which thread makes them, and so what a cheaper call or a
+     * call fewer would give it). */
     len = appendf( line, 0, "[THREADS] %u threads use %u.%02u cores:", count, total / 1000, total % 1000 / 10 );
     for (i = 0; i < count && i < 12 && rows[i].permille >= 5; i++)
     {
         int shown = rows[i].kind == 'w' && nx_prof_seen_cores( seen, sizeof(seen), rows[i].seen, rows[i].mask );
-        char module[48] = "", export[24];
+        char module[48] = "", export[24], calls[24] = "";
+        unsigned long long rate = (unsigned long long)rows[i].syscalls * 1000000000ull / armTicksToNs( interval );
         void *base;
 
         /* Unnamed: "<module+offset>", the offset telling apart threads of one module. */
         if (!rows[i].name[0] && rows[i].start && image_at( rows[i].start, &base, export, sizeof(export) ))
             snprintf( module, sizeof(module), "<%s+%llx>", export[0] ? export : "exe",
                       (unsigned long long)(rows[i].start - (uintptr_t)base) );
-        len = appendf( line, len, " %u%c%s%s%s@%d%s%s%s %u.%u%%", rows[i].tid, rows[i].kind,
+        if (rate >= 100) snprintf( calls, sizeof(calls), " sc=%llu.%lluk", rate / 1000, rate % 1000 / 100 );
+        len = appendf( line, len, " %u%c%s%s%s@%d%s%s%s %u.%u%%%s", rows[i].tid, rows[i].kind,
                        rows[i].name[0] || module[0] ? ":" : "", rows[i].name, module, (int)rows[i].core,
                        shown ? "[" : "",
-                       shown ? seen : "", shown ? "]" : "", rows[i].permille / 10, rows[i].permille % 10 );
+                       shown ? seen : "", shown ? "]" : "", rows[i].permille / 10, rows[i].permille % 10, calls );
     }
     wine_nx_runtime_trace( line );
     physx_report( rows, count );
