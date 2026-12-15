@@ -65,13 +65,17 @@ static void log_clear( void )
 /* The runtime's counters (weak in the prebuild): Mesa's queue. */
 unsigned int wine_nx_mesa_cache_puts, wine_nx_mesa_cache_done;
 static unsigned fake_queued;
+static int queue_full_seen;                  /* a worker found it past the limit */
 static unsigned long long first_queued_us;   /* the first look at the queue: a build began */
 static unsigned long long real_us( void );
 unsigned int wine_nx_mesa_cache_queued( void )
 {
     unsigned long long zero = 0, now = real_us();
+    unsigned queued = __atomic_load_n( &fake_queued, __ATOMIC_ACQUIRE );
+
     __atomic_compare_exchange_n( &first_queued_us, &zero, now, 0, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE );
-    return __atomic_load_n( &fake_queued, __ATOMIC_ACQUIRE );
+    if (queued > PREBUILD_QUEUE_JOBS) __atomic_store_n( &queue_full_seen, 1, __ATOMIC_RELEASE );
+    return queued;
 }
 
 /* ---- Time ------------------------------------------------------------------ */
@@ -489,6 +493,11 @@ static PFN_vkCreateDevice real_create_device;
 /* What the scenario does to the Nth compile (1-based); 0 = nothing. */
 static unsigned crash_compile, hang_compile, oom_compile, fail_compile, hang_ms = 10000;
 static int hang_started;
+/* The first LTO link fills Mesa's queue, lets the other worker come to wait on
+ * it, then crashes; what the driver is asked for after that is counted. */
+static int crash_wait_lto, crash_wait_taken;
+static int crashed_now;
+static unsigned after_crash_calls, after_crash_destroys;
 static unsigned long long first_compile_us;
 
 static PFN_vkGetInstanceProcAddr real_gipa;
@@ -632,6 +641,7 @@ static VkResult cache_call( uint64_t key, uint64_t flags, int lto, VkResult (*ma
     VkResult vr;
 
     *pipeline = VK_NULL_HANDLE;
+    if (__atomic_load_n( &crashed_now, __ATOMIC_ACQUIRE )) __atomic_add_fetch( &after_crash_calls, 1, __ATOMIC_RELAXED );
     pthread_mutex_lock( &cache_lock );
     if (!cache_loaded) cache_load();
     at = cache_entry( key );
@@ -660,6 +670,26 @@ static VkResult cache_call( uint64_t key, uint64_t flags, int lto, VkResult (*ma
 
     if (seq)
     {
+        if (crash_wait_lto && lto && !__atomic_exchange_n( &crash_wait_taken, 1, __ATOMIC_ACQ_REL ))
+        {
+            unsigned long long until = real_us() + 3000000;
+            unsigned done = 0;
+
+            /* the other worker's link ends (its libraries kept), it takes the
+             * next one and waits on the full queue; then the crash */
+            while (done < seq && real_us() < until)
+            {
+                usleep( 1000 );
+                pthread_mutex_lock( &cache_lock );
+                done = norder;
+                pthread_mutex_unlock( &cache_lock );
+            }
+            __atomic_store_n( &fake_queued, 1000, __ATOMIC_RELEASE );
+            while (!__atomic_load_n( &queue_full_seen, __ATOMIC_ACQUIRE ) && real_us() < until) usleep( 1000 );
+            usleep( 50000 );
+            __atomic_store_n( &crashed_now, 1, __ATOMIC_RELEASE );
+            crash_now();
+        }
         if (seq == crash_compile) crash_now();
         if (seq == hang_compile)
         {
@@ -806,6 +836,7 @@ static void VKAPI_CALL my_destroy_pipeline( VkDevice device, VkPipeline pipeline
 {
     unsigned i;
 
+    if (__atomic_load_n( &crashed_now, __ATOMIC_ACQUIRE )) __atomic_add_fetch( &after_crash_destroys, 1, __ATOMIC_RELAXED );
     pthread_mutex_lock( &cache_lock );
     for (i = 0; i < nlive; i++)
         if (live[i].pipeline == (uint64_t)(uintptr_t)pipeline)
@@ -1616,6 +1647,28 @@ static void scenario_crash_innocent( int second )
     CHECK_EQ( r.built + r.warm, 11 );
 }
 
+/* A crash while the other worker waits on Mesa's queue with the libraries of
+ * its last link kept: it makes no pipeline after the wait and destroys none
+ * of them -- nothing of Vulkan after a crash. Four GPL sets on two
+ * workers: the libraries are warm from the first pass; the first LTO link
+ * fills the queue, waits for the other one's link to end and that worker to
+ * wait on the queue for its next, then crashes. */
+static void scenario_crash_wait( void )
+{
+    struct file_spec spec = { .gpl = 4 };
+    struct nxp_prebuild_result r;
+
+    options.threads = 2;
+    crash_wait_lto = 1;
+    write_file( &spec );
+    CHECK_EQ( run( &r ), PREBUILD_RESTART );
+    CHECK( pipeline_prebuild_threads_ended() );
+    CHECK( log_find( "the graphics driver crashed in a worker" ) );
+    CHECK( queue_full_seen );
+    CHECK_EQ( after_crash_calls, 0 );
+    CHECK_EQ( after_crash_destroys, 0 );
+}
+
 /* The driver crashes in vkCreateDevice: the launcher's thread goes on and
  * restarts into the game; the device is kept back for 3 starts, then tried
  * again -- and its pipelines built then. */
@@ -2154,6 +2207,7 @@ int main( int argc, char **argv )
     else if (!strcmp( name, "close-crash" )) scenario_close_crash( second );
     else if (!strcmp( name, "cancel-hang" )) scenario_cancel_hang( second );
     else if (!strcmp( name, "crash-innocent" )) scenario_crash_innocent( second );
+    else if (!strcmp( name, "crash-wait" )) scenario_crash_wait();
     else if (!strcmp( name, "attempts" )) scenario_attempts();
     else if (!strcmp( name, "foreign" )) scenario_foreign();
     else if (!strcmp( name, "clean" )) scenario_clean();

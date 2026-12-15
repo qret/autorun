@@ -52,7 +52,7 @@ ENV = dict(os.environ, VK_ICD_FILENAMES=str(icd), ASAN_OPTIONS='detect_leaks=0',
 
 # Each scenario, and the second run of those a restart separates.
 SCENARIOS = ['layout', 'cold', 'passes', 'many', 'libs', 'warm', 'tail', 'flags2', 'skips', 'devices', 'identifier', 'oom', 'cancel', ['crash'], ['crash-at'],
-             ['hang'], 'slow', ['cancel-hang'], ['crash-innocent'], ['device-crash'], ['object-crash'], ['close-crash'], 'attempts', 'clean', 'clean-first', 'clean-b', 'restarted', 'torn', 'nothing', 'foreign', 'backpressure', 'boost-on', 'boost-high', 'boost-lower',
+             ['hang'], 'slow', ['cancel-hang'], ['crash-innocent'], 'crash-wait',['device-crash'], ['object-crash'], ['close-crash'], 'attempts', 'clean', 'clean-first', 'clean-b', 'restarted', 'torn', 'nothing', 'foreign', 'backpressure', 'boost-on', 'boost-high', 'boost-lower',
              'boost-refused', 'boost-off', 'boost-home', 'boost-cancel', 'memory', 'quiet']
 
 
@@ -138,7 +138,10 @@ MUTANTS = {
     'core 3 at 59': ('        layout->priority[base] = PREBUILD_PRIORITY_CORE3;', '        layout->priority[base] = PREBUILD_PRIORITY;'),
     'no core 3 by default': ('        extra = !!options->core3;', '        extra = 0;'),
     'small stacks': ('PREBUILD_STACK, pb_worker_main', '65536 * 4, pb_worker_main'),
-    'no back pressure': ('    if (!probe) pb_back_pressure( w );\n', ''),
+    'no back pressure': ('        pb_back_pressure( w );\n', ''),
+    'a pipeline after the stop': ('        if (__atomic_load_n( &ctx->stop, __ATOMIC_ACQUIRE )) return;\n    }\n', '    }\n'),
+    'libraries destroyed after a crash': ('        if (!__atomic_load_n( &ctx->crashed, __ATOMIC_ACQUIRE ) && '
+                                          '!__atomic_load_n( &ctx->restart, __ATOMIC_ACQUIRE ))\n', ''),
     'boost at once': ('now - ctx->build_started_us >= PREBUILD_BOOST_AFTER_MS * 1000ull', '1'),
     'boost above FastLoad': ('        if (watch->clk_load[0] >= PREBUILD_BOOST_MHZ) watch->boost = BOOST_NOT_NEEDED;\n        else ',
                              '        '),
@@ -164,7 +167,8 @@ MUTANTS = {
     'no screen after B': ('                               "Starting the game: finishing the shader being made" );',
                           '                               "" );'),
     'innocent blamed': ('                pb_journal_acquit( ctx, w->index );\n', ''),
-    'crash not noted': ('    __atomic_store_n( &ctx->crashed, 1, __ATOMIC_RELEASE );\n    return 1;', '    return 0;'),
+    'crash not noted': ('    __atomic_store_n( &ctx->crashed, 1, __ATOMIC_RELEASE );\n    __atomic_store_n( &ctx->stop, 1, __ATOMIC_RELEASE );\n    return 1;',
+                        '    return 0;'),
     'crashed worker not ended': ('    pb_platform->thread_exit_self();\n', ''),
     'B ignored': ('                return WAIT_CANCELLED;\n', ''),
     'screen for few': ('(ctx->phase != PHASE_PROBE && ctx->cold_total >= PREBUILD_SCREEN_MIN)', '(ctx->phase != PHASE_PROBE)'),

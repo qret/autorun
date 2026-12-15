@@ -1211,6 +1211,7 @@ struct pb_ctx
     unsigned next;
     int stop;                    /* B, a crash or a hang: no new pipeline */
     int crashed;
+    int restart;                 /* the run restarts into the game: Vulkan is not touched */
     unsigned crashed_worker;     /* the first that crashed, index + 1 */
     unsigned crash_count;        /* prebuild-crash-at */
 
@@ -1666,7 +1667,13 @@ static void pb_run_job( struct pb_worker *w, struct pb_job *job )
     unsigned long long from;
     VkResult vr;
 
-    if (!probe) pb_back_pressure( w );
+    if (!probe)
+    {
+        pb_back_pressure( w );
+        /* B, a crash or a hang came while it waited: no new pipeline -- after
+         * a crash the driver's locks are in doubt. */
+        if (__atomic_load_n( &ctx->stop, __ATOMIC_ACQUIRE )) return;
+    }
     w->libs_old = w->libs;   /* what is kept now was made for earlier pipelines */
     w->current = rec->key;
     pb_journal_set( ctx, w->index, rec->key );
@@ -1736,7 +1743,11 @@ static void pb_worker_main( void *arg )
             pb_run_job( w, &ctx->jobs[ctx->items[i]] );
             __atomic_add_fetch( &ctx->done, 1, __ATOMIC_RELEASE );
         }
-        pb_libs_flush( w );
+        /* After a crash or on the way to a restart nothing of Vulkan is
+         * touched (pipeline_prebuild_run): the libraries stay with the device,
+         * which is never closed then. */
+        if (!__atomic_load_n( &ctx->crashed, __ATOMIC_ACQUIRE ) && !__atomic_load_n( &ctx->restart, __ATOMIC_ACQUIRE ))
+            pb_libs_flush( w );
         __atomic_sub_fetch( &ctx->running, 1, __ATOMIC_RELEASE );
     }
     pb_self = NULL;
@@ -2708,6 +2719,7 @@ int pipeline_prebuild_run( const struct nxp_prebuild_ui *ui, const char *game, c
         unsigned crashed_worker;
         unsigned long long now;
 
+        __atomic_store_n( &ctx->restart, 1, __ATOMIC_RELEASE );
         __atomic_store_n( &ctx->stop, 1, __ATOMIC_RELEASE );
         pb_ended_all = pb_stop_workers( ctx, PB_STOP_WAIT_MS ) && !ctx->helper_alive;
         crashed_worker = __atomic_load_n( &ctx->crashed_worker, __ATOMIC_ACQUIRE );
@@ -2823,8 +2835,10 @@ int pipeline_prebuild_native_crash( void )
 
     if (!w || !ctx || w->ctx != ctx) return 0;
     __atomic_compare_exchange_n( &ctx->crashed_worker, &none, w->index + 1, 0, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE );
-    __atomic_store_n( &ctx->stop, 1, __ATOMIC_RELEASE );
+    /* crashed before stop: a worker the stop lets go reads crashed next and
+     * leaves Vulkan alone (pb_worker_main). */
     __atomic_store_n( &ctx->crashed, 1, __ATOMIC_RELEASE );
+    __atomic_store_n( &ctx->stop, 1, __ATOMIC_RELEASE );
     return 1;
 }
 
