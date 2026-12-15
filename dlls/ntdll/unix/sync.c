@@ -3652,6 +3652,114 @@ static union tid_alert_entry *get_tid_alert_entry( HANDLE tid )
 }
 
 
+#ifdef __SWITCH__
+/* A critical section's wait, looked at while it lasts (horizon_cs_wait.h). */
+#include "horizon_cs_wait.h"
+
+extern void *wine_nx_window_address( const void *addr );  /* virtual.c */
+extern void wine_nx_runtime_trace( const char *msg ) __attribute__((weak));
+
+/* Set by the runtime for the game (runtime.c, cs-wait-slices), 0 before it:
+ * a section's wait sleeps in slices and returns once its flag was given and
+ * no alert came. The line of a section's wait that timed out is said either
+ * way. */
+int horizon_cs_wait_slices;
+/* Alerts by thread, for the line: how many reached a waiter during its wait.
+ * Thread ids 4 apart; a slot shared by two threads 4096 apart adds both. */
+static unsigned int horizon_cs_wait_alerts[1024];
+static unsigned int horizon_cs_wait_lines;
+
+static unsigned int *horizon_cs_wait_alert_count( HANDLE tid )
+{
+    return &horizon_cs_wait_alerts[(HandleToULong( tid ) >> 2) % ARRAY_SIZE(horizon_cs_wait_alerts)];
+}
+
+static int horizon_cs_wait_readable( uint64_t address, uint64_t size )
+{
+    if (address < 0x10000 || address + size < address) return 0;
+    return virtual_check_buffer_for_read( wine_nx_window_address( (const void *)(ULONG_PTR)address ), size );
+}
+
+static uint32_t horizon_cs_wait_read32( uint64_t address )
+{
+    return *(volatile const uint32_t *)wine_nx_window_address( (const void *)(ULONG_PTR)address );
+}
+
+static uint64_t horizon_cs_wait_read64( uint64_t address )
+{
+    return *(volatile const uint64_t *)wine_nx_window_address( (const void *)(ULONG_PTR)address );
+}
+
+static const struct horizon_cs_wait_memory horizon_cs_wait_memory =
+{
+    horizon_cs_wait_readable, horizon_cs_wait_read32, horizon_cs_wait_read64
+};
+
+/* A wait of 5, 60 or 300 s with no address: a section's, maybe. Its entry
+ * is looked for now, while it is surely queued (a waker that takes it out
+ * clears its address): every contended section that sleeps comes this way,
+ * so only memory and the clock, a few hundred words of the waiter's stack. */
+static void horizon_cs_wait_begin( struct horizon_cs_wait_look *look, const void *address,
+                                   const LARGE_INTEGER *timeout )
+{
+    look->seconds = 0;
+    look->on = 0;
+    if (address || !timeout || !(look->seconds = horizon_cs_wait_seconds( timeout->QuadPart ))) return;
+    look->looked = look->found = 0;
+    look->time = (ULONG_PTR)timeout;
+    look->tid = get_thread_data()->tid;
+    look->wow64 = NtCurrentTeb()->WowTebOffset != 0;
+    look->alerts = __atomic_load_n( horizon_cs_wait_alert_count( ULongToHandle( look->tid ) ), __ATOMIC_RELAXED );
+    look->start = monotonic_counter();
+    horizon_cs_wait_find( &horizon_cs_wait_memory, look );
+    look->on = look->found && __atomic_load_n( &horizon_cs_wait_slices, __ATOMIC_RELAXED );
+}
+
+static void horizon_cs_wait_report( enum horizon_cs_wait_end end, const struct horizon_cs_wait_look *look,
+                                    const struct horizon_cs_wait_state *state )
+{
+    unsigned int number = __atomic_add_fetch( &horizon_cs_wait_lines, 1, __ATOMIC_RELAXED );
+    unsigned int alerts = __atomic_load_n( horizon_cs_wait_alert_count( ULongToHandle( look->tid ) ),
+                                           __ATOMIC_RELAXED ) - look->alerts;
+    const char *note = !__atomic_load_n( &horizon_cs_wait_slices, __ATOMIC_RELAXED )
+                       ? "not looked at (cs-wait-slices=0)"
+                       : look->found ? "looked at every 50 ms (cs-wait-slices=0 turns it off)"
+                                     : "not looked at: its entry was not found";
+    char line[480];
+
+    if (!horizon_cs_wait_said( number ) || !&wine_nx_runtime_trace) return;
+    horizon_cs_wait_format( line, sizeof(line), end, look, state, number,
+                            (monotonic_counter() - look->start) / 10000, alerts, note );
+    wine_nx_runtime_trace( line );
+}
+
+/* A slice of a section's wait is over: 1 if the flag was given and no alert
+ * came, and the wait returns as a spurious wake, which wait_semaphore takes
+ * as one: it takes the flag, or waits again if another thread was first. */
+static int horizon_cs_wait_given( struct horizon_cs_wait_look *look )
+{
+    struct horizon_cs_wait_state state;
+
+    horizon_cs_wait_read( &horizon_cs_wait_memory, look, &state );
+    if (state.flag != 1) return 0;
+    horizon_cs_wait_report( HORIZON_CS_WAIT_GIVEN, look, &state );
+    return 1;
+}
+
+/* The whole wait is over: what the section and the entry say, before
+ * ntdll's ERR. */
+static void horizon_cs_wait_timed_out( struct horizon_cs_wait_look *look )
+{
+    struct horizon_cs_wait_state state = { 0 };
+
+    if (!look->seconds) return;
+    if (!look->looked) horizon_cs_wait_find( &horizon_cs_wait_memory, look );
+    if (look->found) horizon_cs_wait_read( &horizon_cs_wait_memory, look, &state );
+    horizon_cs_wait_report( HORIZON_CS_WAIT_TIMED_OUT, look, &state );
+}
+#endif
+
+
 /***********************************************************************
  *             NtAlertMultipleThreadByThreadId (NTDLL.@)
  */
@@ -3685,6 +3793,9 @@ NTSTATUS WINAPI NtAlertThreadByThreadId( HANDLE tid )
 #ifdef USE_FUTEX
     {
         LONG *futex = &entry->futex;
+#ifdef __SWITCH__
+        __atomic_add_fetch( horizon_cs_wait_alert_count( tid ), 1, __ATOMIC_RELAXED );
+#endif
         if (!InterlockedExchange( futex, 1 ))
             futex_wake_one( futex );
         return STATUS_SUCCESS;
@@ -3836,6 +3947,9 @@ NTSTATUS WINAPI NtWaitForAlertByThreadId( const void *address, const LARGE_INTEG
         LONG *futex = &entry->futex;
         ULONGLONG end;
         int ret;
+#ifdef __SWITCH__
+        struct horizon_cs_wait_look look;
+#endif
 
         if (timeout)
         {
@@ -3846,6 +3960,7 @@ NTSTATUS WINAPI NtWaitForAlertByThreadId( const void *address, const LARGE_INTEG
         }
 
 #ifdef __SWITCH__
+        horizon_cs_wait_begin( &look, address, timeout );
         horizon_address_wait = horizon_address_wait_of( address );
 #define return_wait( status ) return horizon_address_wait_left( status )
 #else
@@ -3855,17 +3970,34 @@ NTSTATUS WINAPI NtWaitForAlertByThreadId( const void *address, const LARGE_INTEG
         {
             if (timeout)
             {
-                LONGLONG timeleft = update_timeout( end );
+                LONGLONG timeleft = update_timeout( end ), slice = timeleft;
                 struct timespec timespec;
 
-                timespec.tv_sec = timeleft / (ULONGLONG)TICKSPERSEC;
-                timespec.tv_nsec = (timeleft % TICKSPERSEC) * 100;
+#ifdef __SWITCH__
+                slice = horizon_cs_wait_slice( &look, timeleft );
+#endif
+                timespec.tv_sec = slice / (ULONGLONG)TICKSPERSEC;
+                timespec.tv_nsec = (slice % TICKSPERSEC) * 100;
                 ret = futex_wait( futex, 0, &timespec );
+#ifdef __SWITCH__
+                /* A slice of a section's wait: its flag looked at. */
+                if (ret == -1 && errno == ETIMEDOUT && slice < timeleft)
+                {
+                    if (horizon_cs_wait_given( &look )) return_wait( STATUS_ALERTED );
+                    continue;
+                }
+#endif
             }
             else
                 ret = futex_wait( futex, 0, NULL );
 
-            if (ret == -1 && errno == ETIMEDOUT) return_wait( STATUS_TIMEOUT );
+            if (ret == -1 && errno == ETIMEDOUT)
+            {
+#ifdef __SWITCH__
+                horizon_cs_wait_timed_out( &look );
+#endif
+                return_wait( STATUS_TIMEOUT );
+            }
         }
         return_wait( STATUS_ALERTED );
 #undef return_wait

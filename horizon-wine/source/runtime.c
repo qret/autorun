@@ -1369,6 +1369,11 @@ static int runtime_sock_poll_unlocked = 1;
  * (dlls/ntdll/unix/horizon_sync_fast.h, horizon_sync_fast_enabled). On by
  * default. */
 static int runtime_fast_waits = 1;
+/* cs-wait-slices=0 in the game's settings: a critical section's wait sleeps
+ * its 5 s whole again, as before, when its flag was given and no wake
+ * came (dlls/ntdll/unix/horizon_cs_wait.h, horizon_cs_wait_slices; DmC's
+ * 5 s pauses). On by default. */
+static int runtime_cs_wait_slices = 1;
 /* own-core-open=0 in the game's settings: an own core under 70% busy is not
  * opened to the other threads while the shared cores are full
  * (core_place.h, nx_place_open_round). On by default. */
@@ -9527,6 +9532,7 @@ int main( int argc, char **argv )
         runtime_audio_linear_resample_from = "settings.json";
         runtime_sock_poll_unlocked = 1;
         runtime_fast_waits = 1;
+        runtime_cs_wait_slices = 1;
         runtime_own_core_open = 1;
         runtime_audio_core3 = 1;
         runtime_allow_1080p = 0;
@@ -9659,6 +9665,8 @@ int main( int argc, char **argv )
                     runtime_sock_poll_unlocked = strcmp( value, "0" ) && strcasecmp( value, "off" );
                 if (launcher_kv_get( &kv, "fast-waits", value, sizeof(value) ))
                     runtime_fast_waits = strcmp( value, "0" ) && strcasecmp( value, "off" );
+                if (launcher_kv_get( &kv, "cs-wait-slices", value, sizeof(value) ))
+                    runtime_cs_wait_slices = strcmp( value, "0" ) && strcasecmp( value, "off" );
                 if (launcher_kv_get( &kv, "own-core-open", value, sizeof(value) ))
                     runtime_own_core_open = strcmp( value, "0" ) && strcasecmp( value, "off" );
                 if (launcher_kv_get( &kv, "audio-core3", value, sizeof(value) ))
@@ -10166,6 +10174,15 @@ int main( int argc, char **argv )
                                    "server's lock when nothing else waits for them there; fast-waits=0 turns it off"
                                  : "off: every event, semaphore and mutex request takes the server's lock "
                                    "(fast-waits=0)" );
+    /* Only now, for the game, as the fast waits: the launcher's waits are
+     * left as they were. */
+    horizon_cs_wait_slices = runtime_cs_wait_slices;
+    log_line( "[INIT] a critical section's wait (cs-wait-slices): %s",
+              runtime_cs_wait_slices
+                  ? "on: looked at every 50 ms, and a section given without a wake is taken within 50 ms, not after "
+                    "5 s; a [CSWAIT] line says it, cs-wait-slices=0 turns it off"
+                  : "off: a section given without a wake is taken after 5 s, as before; a [CSWAIT] line still says "
+                    "it (cs-wait-slices=0)" );
     /* Only now, for the game: the launcher's views went where libnx put
      * them, and the map of reservations starts from what is there. */
     {
