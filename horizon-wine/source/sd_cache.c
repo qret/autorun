@@ -593,21 +593,27 @@ static long long sd_cache_write_out( void *ctx, void *key, long long offset, con
 
 static void sd_cache_send_locked( struct _reent *r, struct sd_write_buffer *wb );
 
-/* Before an index of the shader cache goes to the card: what is held of the
- * shader files, whose entries it names (sd_shader_folder). Called with the
- * lock held. */
-static void sd_cache_shaders_before_index_locked( struct _reent *r, struct sd_write_buffer *wb )
+/* Before bytes of the file under key go to the card, if it is an index of
+ * the shader cache: what is held of the shader files, whose entries it names
+ * (sd_shader_folder). Called with the lock held. */
+static void sd_cache_shaders_before_key_locked( struct _reent *r, void *key )
 {
-    const struct sd_cache_file *file = sd_cache_find( sd_cache_files, wb->key ), *other;
+    const struct sd_cache_file *file = sd_cache_find( sd_cache_files, key ), *other;
     struct sd_write_buffer *data;
 
     if (!file || !file->shader_index) return;
     for (data = sd_write_buffers; data; data = data->next)
     {
-        if (data == wb || !sd_write_dirty( data )) continue;
+        if (data->key == key || !sd_write_dirty( data )) continue;
         if ((other = sd_cache_find( sd_cache_files, data->key )) && other->shader_cache && !other->shader_index)
             sd_cache_send_locked( r, data );
     }
+}
+
+/* Before what is held for an index of the shader cache goes to the card. */
+static void sd_cache_shaders_before_index_locked( struct _reent *r, struct sd_write_buffer *wb )
+{
+    sd_cache_shaders_before_key_locked( r, wb->key );
 }
 
 /* Sends what is held for one file. Called with the lock held. The failure of
@@ -1203,10 +1209,17 @@ static ssize_t sd_cache_write_file( struct _reent *r, void *fd, const char *ptr,
 
             if (card != -1)
             {
+                int jump;
+
                 at = file->append && wb && wb->len ? wb->start + (long long)wb->len : sd_write_position( wb, card );
-                if (wb && wb->len && (len >= SD_WRITE_DIRECT || at < wb->start || at > wb->start + (long long)wb->len ||
-                                      at - wb->start + (long long)len > SD_WRITE_BUFFER_SIZE))
-                    wine_nx_sd_flush_jump++;
+                jump = wb && wb->len && (len >= SD_WRITE_DIRECT || at < wb->start || at > wb->start + (long long)wb->len ||
+                                         at - wb->start + (long long)len > SD_WRITE_BUFFER_SIZE);
+                if (jump) wine_nx_sd_flush_jump++;
+                /* sd_write_take sends the window itself when the write
+                 * leaves it (1 MB of an index is ~16 000 shaders): an index
+                 * after the shaders it names, as at every other send
+                 * */
+                if (jump && file->shader_index) sd_cache_shaders_before_key_locked( r, fd );
                 held = sd_write_take( &sd_write_buffers, fd, at, ptr, len, sd_cache_write_out, r );
                 if (held == -1)
                 {
@@ -1218,7 +1231,8 @@ static ssize_t sd_cache_write_file( struct _reent *r, void *fd, const char *ptr,
         }
     }
     /* What is held has to reach the card before these bytes do, which then go
-     * where the program's position is. */
+     * where the program's position is; for an index, the shaders' first. */
+    if (!held && file && file->shader_index) sd_cache_shaders_before_key_locked( r, fd );
     if (!held && sd_cache_flush_locked( r, wb ))
     {
         pthread_mutex_unlock( &sd_cache_mutex );
