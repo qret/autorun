@@ -25819,8 +25819,12 @@ static size_t cmem_probe_locked( size_t budget, uint64_t min_age, uint64_t now, 
                                    (window - map_start), now );
             if (plan == CM_WINDOW_SKIP)
             {
+                /* Passed over to the mapping's end, not the window's: a
+                 * mapping beside it may begin inside this window (one split
+                 * by a put back, a neighbouring view), and for it the window
+                 * is one to take as before. */
                 cmem->st.windows_skipped++;
-                cmem_cursor = window + CMEM_WINDOW;
+                cmem_cursor = min( window + CMEM_WINDOW, map_end );
                 continue;
             }
         }

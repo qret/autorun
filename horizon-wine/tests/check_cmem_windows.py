@@ -19,7 +19,10 @@ Three parts, with mutants that must fail:
     horizon_pages_alloc_dedicated gives them, smaller ones in 2 MB arenas;
     chunks cold, touched or incompressible. Four runs -- views on 64 KB or
     on 2 MB, windows off or on -- take the same amount out; what they leave
-    is measured: windows split, source blocks given up whole, calls.
+    is measured: windows split, source blocks given up whole, calls. And a
+    mapping beginning inside the last window of the one before, which a
+    whole sweep passes over: its part of that window is taken in the same
+    sweep.
  2. horizon_large_view_aligned of virtual.c on the host: only a 64-bit
     program's view of 2 MB and more that Wine places, and only when on; and
     in map_view only in the free space above 4 GB, back to 64 KB when there
@@ -332,6 +335,48 @@ static void run( int aligned, int windows, size_t need, size_t budget, int acute
     sweep( need, budget, acute, r );
 }
 
+/* A mapping beginning inside the last window of the one before it (one split
+ * by a put back, a neighbouring view). A whole sweep passes that window over
+ * for the first, as it ends inside it; for the second the window begins
+ * before it, so its part is taken as before, in the same sweep. */
+static void beside( void )
+{
+    static struct cm_store store;
+    uintptr_t x = (BASE + CMEM_WINDOW - 1) & ~(CMEM_WINDOW - 1), mb = (uintptr_t)1 << 20;
+    size_t i;
+
+    cm_store_init( &store, NULL, NULL );
+    store.hold_ns = UINT64_C(1) << 50;
+    store.windows = 1;
+    cmem = &store;
+    cmem_cursor = 0;
+    calls = samples = 0;
+    memset( kind, NONE, sizeof(kind) );
+    memset( taken, 0, sizeof(taken) );
+    /* [x, x + 3 MB) and [x + 3 MB, x + 5 MB): one backing on 2 MB, split in two. */
+    map_count = 2;
+    backings[0].heap_addr = (char *)SOURCE;
+    backings[0].born = 0;
+    for (i = 0; i < 2; i++)
+    {
+        maps[i].addr = (void *)(x + i * 3 * mb);
+        maps[i].size = (3 - i) * mb;
+        maps[i].backing = &backings[0];
+        maps[i].source_offset = i * 3 * mb;
+    }
+    for (i = index_of( x ); i < index_of( x + 5 * mb ); i++) kind[i] = COLD;
+    assert( !store.window_part );
+    cmem_probe_locked( (size_t)64 << 20, 0, now, ~(u64)0 );
+    /* A whole sweep: the first window whole, the first mapping's last one passed over, */
+    for (i = index_of( x ); i < index_of( x + 2 * mb ); i++) assert( taken[i] );
+    for (i = index_of( x + 2 * mb ); i < index_of( x + 3 * mb ); i++) assert( !taken[i] );
+    /* the second's part of it taken all the same, and its own last one passed over. */
+    for (i = index_of( x + 3 * mb ); i < index_of( x + 4 * mb ); i++) assert( taken[i] );
+    for (i = index_of( x + 4 * mb ); i < index_of( x + 5 * mb ); i++) assert( !taken[i] );
+    assert( store.st.windows_skipped == 2 && store.window_part );
+    puts( "a mapping inside the window passed over for the one before: its part taken in the same sweep" );
+}
+
 int main( void )
 {
     static const char *names[4] = { "64K views, windows off", "64K views, windows on",
@@ -342,6 +387,7 @@ int main( void )
     int k;
 
     setvbuf( stdout, NULL, _IONBF, 0 );   /* what was measured, before an assert stops it */
+    beside();
     /* The same 512 MB out, 8 MB a call (min( 2 * budget, CMEM_PROBE_BYTES )). */
     for (k = 0; k < 4; k++)
     {
@@ -361,14 +407,16 @@ int main( void )
     assert( r[1].whole_source >= r[0].whole_source && r[3].whole_source > r[2].whole_source );
     assert( r[1].split_dest <= r[0].split_dest && r[3].split_dest < r[2].split_dest );
     /* A window passed over costs the reads of its chunks before the one that stopped
-     * it, once: 15 % more at most (13.5 % in an earlier build; 18.6 % when a touched one is found
-     * only by reading up to it). */
-    assert( r[3].samples * 20 <= r[0].samples * 23 );
+     * it, once, and a mapping beside it its own part of the window: 16 % more at most
+     * (15.4 %; 13.5 % in an earlier build, when the part beside was passed over too; 18.6 %
+     * when a touched one is found only by reading up to it). */
+    assert( r[3].samples * 50 <= r[0].samples * 58 );
     /* Views on 2 MB give whole windows where 64 KB views gave none to take. */
     assert( r[3].whole_source > r[1].whole_source && r[3].whole_dest > r[1].whole_dest );
     assert( r[3].split_dest < r[1].split_dest && r[3].calls < r[0].calls );
     /* Whole first, then the rest: nine tenths in whole blocks, a quarter of the splits
-     * (95 % and 21 of 161 in an earlier build; a mapping's last window taken in a whole sweep, 85 % and 49). */
+     * (94.6 % and 29 of 129; 96.5 % and 14 in an earlier build, which passed over the part beside too
+     * a mapping's last window taken in a whole sweep, 85 % and 49). */
     assert( r[3].whole_source * 2 * 10 >= r[3].taken_mb * 9 && r[3].split_dest * 4 <= r[0].split_dest );
     /* Memory running out now: windows in part as readily, the same as off. */
     run( 1, 1, need, (size_t)8 << 20, 1, &acute );
@@ -425,6 +473,9 @@ sim_mutants = {
                                  '        i = CM_WINDOW_CHUNKS;')],
     # the budget cuts a whole window short
     'budget cuts a window': [('horizon', '        if (plan == CM_WINDOW_WHOLE && room < CMEM_WINDOW) room = CMEM_WINDOW;\n', '')],
+    # a window passed over to its end, past the start of a mapping beside
+    'passed over to the window\'s end': [('horizon', '                cmem_cursor = min( window + CMEM_WINDOW, map_end );\n',
+                                         '                cmem_cursor = window + CMEM_WINDOW;\n')],
     # off: the switch not obeyed
     'switch ignored': [('header', '    if (!store->windows || window < map_start', '    if (window < map_start')],
 }

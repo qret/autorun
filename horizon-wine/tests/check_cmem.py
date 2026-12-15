@@ -1789,6 +1789,7 @@ typedef int BOOL;
 #define Perm_R 1
 #define MemAttr_IsIpcMapped 4
 #define max( a, b ) ((a) > (b) ? (a) : (b))
+#define min( a, b ) ((a) < (b) ? (a) : (b))
 typedef struct { u64 addr, size; u32 type, attr, perm; } MemoryInfo;
 typedef struct { struct { u64 x; } cpu_gprs[29], pc, far; u32 esr; } ThreadExceptionDump;
 #include "horizon_cmem.h"
