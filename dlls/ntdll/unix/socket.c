@@ -45,6 +45,7 @@
 #endif
 #ifdef __SWITCH__
 # include <arpa/inet.h> /* htons/htonl live here on newlib */
+# include <stdio.h>
 # include "horizon_sockaddr.h"
 /* The family the program opened a socket with (horizon.c): Horizon's sockets
  * are all IPv4, and an AF_INET6 one is IPv4 underneath. */
