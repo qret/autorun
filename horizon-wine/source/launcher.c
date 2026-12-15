@@ -59,6 +59,7 @@
 #include "games/profiles.h"
 #include "low_memory.h"
 #include "d3d12_mark.h"
+#include "carafe_dxvk.h"
 #ifdef WINE_NX_SWAP_POC
 #include "launcher_swap.h"
 #include "swap_store.h"
@@ -2490,12 +2491,14 @@ static void fex_options_menu( struct launcher *l, struct program *p )
 }
 
 /* What the runtime puts over the DXVK chosen here, so the row shows the one
- * the game gets: a profile's DXVK (runtime.c, runtime_profile_dxvk), or ours
- * with smaller textures after a run that ran out of memory
- * (runtime_low_memory_dxvk, low_memory.h), each only when it is on the card
- * and game-fix=0 does not leave it out. 0 none, 1 the profile's, 2 the
- * low-memory mark's; version gets the DXVK taken. */
-enum { DXVK_OVER_NONE, DXVK_OVER_PROFILE, DXVK_OVER_LOW_MEMORY };
+ * the game gets: a profile's DXVK (runtime.c, runtime_profile_dxvk), ours
+ * with Carafe's patches by a profile or carafe-dxvk=1 (runtime_carafe_dxvk,
+ * carafe_dxvk.h), or ours with smaller textures after a run that ran out of
+ * memory (runtime_low_memory_dxvk, low_memory.h), which goes over Carafe's,
+ * each only when it is on the card and its switches do not leave it out.
+ * 0 none, 1 the profile's, 2 the low-memory mark's, 3 carafe-dxvk=1's;
+ * version gets the DXVK taken. */
+enum { DXVK_OVER_NONE, DXVK_OVER_PROFILE, DXVK_OVER_LOW_MEMORY, DXVK_OVER_CARAFE };
 
 /* The Direct3D 12 mark an earlier run left (d3d12_mark.h): path gets it,
  * beside the game's settings file; 0 without a settings path. */
@@ -2549,7 +2552,7 @@ static int dxvk_taken_over( const struct launcher *l, const struct program *p, c
     struct launcher_kv kv;
     char settings[768], mark[800], path[768], value[8];
     size_t length;
-    int game_fix = 1, low = 1, n;
+    int game_fix = 1, low = 1, carafe = CARAFE_DXVK_SETTING_PROFILE, carafe_off, over = DXVK_OVER_NONE, own = 0, n;
 
     *version = NULL;
     /* With VKD3D the game draws through Direct3D 12 and keeps the DXVK
@@ -2562,14 +2565,38 @@ static int dxvk_taken_over( const struct launcher *l, const struct program *p, c
         if (launcher_kv_get( &kv, "game-fix", value, sizeof(value) ))
             game_fix = strcmp( value, "0" ) && strcasecmp( value, "off" );
         if (launcher_kv_get( &kv, LOW_MEMORY_SETTING, value, sizeof(value) )) low = low_memory_setting( value );
+        if (launcher_kv_get( &kv, CARAFE_DXVK_SETTING, value, sizeof(value) )) carafe = carafe_dxvk_setting( value );
     }
-    if (!game_fix) return DXVK_OVER_NONE;
-    if (profile && profile->dxvk_version &&
+    snprintf( path, sizeof(path), "%s", p->path );
+    parent_dir( path );
+    length = strlen( path );
+    n = snprintf( path + length, sizeof(path) - length, "%s" CARAFE_DXVK_OFF_FILE,
+                  length && path[length - 1] == '/' ? "" : "/" );
+    carafe_off = n > 0 && (size_t)n < sizeof(path) - length && file_exists( path );
+    /* The profile's own DXVK, then Carafe's over it, as the runtime takes
+     * them; the memory mark only when the profile's own is not taken. */
+    if (game_fix && profile && profile->dxvk_version && !carafe_dxvk_build( profile->dxvk_version ) &&
         dxvk_release_installed( DXVK_SOURCE_OFFICIAL, runtime_dir, p->machine, profile->dxvk_version ))
     {
         *version = profile->dxvk_version;
-        return DXVK_OVER_PROFILE;
+        over = DXVK_OVER_PROFILE;
+        own = 1;
     }
+    switch (carafe_dxvk_step( profile && profile->dxvk_version && carafe_dxvk_build( profile->dxvk_version ),
+                              carafe, carafe_off, game_fix, 0,
+                              dxvk_release_installed( DXVK_SOURCE_OFFICIAL, runtime_dir, p->machine,
+                                                      CARAFE_DXVK_VERSION ) ))
+    {
+    case CARAFE_DXVK_PROFILE:
+        *version = CARAFE_DXVK_VERSION;
+        over = DXVK_OVER_PROFILE;
+        break;
+    case CARAFE_DXVK_ASKED:
+        *version = CARAFE_DXVK_VERSION;
+        over = DXVK_OVER_CARAFE;
+        break;
+    }
+    if (!game_fix || own) return over;
     snprintf( path, sizeof(path), "%s", p->path );
     parent_dir( path );
     length = strlen( path );
@@ -2579,7 +2606,7 @@ static int dxvk_taken_over( const struct launcher *l, const struct program *p, c
     if (!low || !low_memory_machine_taken( p->machine ) ||
         !low_memory_mark_path( settings, mark, sizeof(mark) ) || !file_exists( mark ) ||
         !dxvk_release_installed( DXVK_SOURCE_OFFICIAL, runtime_dir, p->machine, LOW_MEMORY_DXVK_VERSION ))
-        return DXVK_OVER_NONE;
+        return over;
     *version = LOW_MEMORY_DXVK_VERSION;
     return DXVK_OVER_LOW_MEMORY;
 }
@@ -2856,6 +2883,13 @@ static int program_menu_run( struct launcher *l, struct program *p, char *target
                          "Memory ran out on an earlier run: the game starts on Autorun's DXVK with smaller textures "
                          "over the release chosen here. low-memory=0 in its settings, no-low-memory.txt beside it "
                          "or deleting its .wine-nx-lowmem.txt turns it off." :
+                         over == DXVK_OVER_PROFILE && carafe_dxvk_build( over_version ) ?
+                         "This game's profile starts it on Autorun's DXVK with Carafe's Direct3D 9 patches over the "
+                         "release chosen here. carafe-dxvk=0 in its settings or " CARAFE_DXVK_OFF_FILE " beside it "
+                         "turns it off." :
+                         over == DXVK_OVER_CARAFE ?
+                         "carafe-dxvk=1 in its settings starts it on Autorun's DXVK with Carafe's Direct3D 9 patches "
+                         "over the release chosen here." :
                          over == DXVK_OVER_PROFILE ?
                          "This game's profile starts it on Autorun's DXVK with smaller textures over the release "
                          "chosen here. game-fix=0 in its settings turns it off." :
@@ -2875,7 +2909,8 @@ static int program_menu_run( struct launcher *l, struct program *p, char *target
 
                     snprintf( chosen, sizeof(chosen), "%s", row->value );
                     snprintf( row->value, sizeof(row->value), "Official %s (%s; chosen: %.80s)", over_version,
-                              over == DXVK_OVER_LOW_MEMORY ? "low memory" : "game profile", chosen );
+                              over == DXVK_OVER_LOW_MEMORY ? "low memory" :
+                              over == DXVK_OVER_CARAFE ? "carafe-dxvk" : "game profile", chosen );
                 }
                 ADD_ROW( ROW_DXVK_HUD, SECTION_GRAPHICS, "DXVK HUD",
                          "FPS shows only the frame rate. Compact shows the DirectX version, FPS and frame times. "

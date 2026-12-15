@@ -14,6 +14,7 @@
 #include <string.h>
 #include <strings.h>
 #include <sys/stat.h>
+#include "../carafe_dxvk.h"
 #include "../fex_options.h"
 
 struct game_profile
@@ -30,9 +31,12 @@ struct game_profile
      * our builds (LAUNCHER_DXVK_OWN_SUFFIX), taken over the game's choice if
      * it is on the card, and lines for dxvk.conf, which go with it before the
      * game's own dxvk.conf, so that one can still turn them off. NULL: the
-     * game's choice and nothing more. */
+     * game's choice and nothing more. The build with Carafe's patches
+     * (CARAFE_DXVK_VERSION) is taken by runtime_carafe_dxvk instead, which
+     * carafe-dxvk=0 turns off (carafe_dxvk.h). */
     const char *dxvk_version;
     const char *dxvk_conf;
+    const char *dxvk_why; /* for the log, when the DXVK has a reason of its own; NULL: why */
 };
 
 static const struct game_profile game_profiles[] =
@@ -40,20 +44,26 @@ static const struct game_profile game_profiles[] =
     /* Box64 runs it; on FEX the guest's stack overflows as the opening video
      * ends. */
     { "The Witcher", "witcher.exe", "System", "Data", 1, NULL, NULL,
-      "the game's stack overflows on FEX after the opening video", NULL, NULL },
+      "the game's stack overflows on FEX after the opening video", NULL, NULL, NULL },
     /* Its Unreal Engine 3 rendering thread reads through a null pointer
      * (exe+0x274b26) or calls a pure virtual function on the way to a level
      * with FEX_TSOENABLED=0, on our runtime and on Carafe's alike: every such
      * run fell, Carafe's three at 85-106 s. With 1 Carafe ran it nine times
      * for 3 to 25 minutes and another build once for 9. One earlier build
-     * run with 1 fell before the logo; the game's settings can still say 0. */
+     * run with 1 fell before the logo; the game's settings can still say 0.
+     * Direct3D 9: walking, its rendering thread took 92-99 % of a core in
+     * DXVK's calls, and fights ran at 7-16 FPS where Carafe's runtime, with
+     * the Direct3D 9 front end on a thread of its own, ran 19-23
+     * The test builds run it on our DXVK with Carafe's patches
+     * carafe-dxvk=0 in its settings turns that off. */
     { "DmC: Devil May Cry", "DMC-DevilMayCry.exe", "Binaries/Win32", "DevilGame", 0,
-      "FEX_TSOENABLED", "1", "Unreal Engine 3's rendering thread needs x86 store order", NULL, NULL },
+      "FEX_TSOENABLED", "1", "Unreal Engine 3's rendering thread needs x86 store order", CARAFE_DXVK_VERSION, NULL,
+      "its Direct3D 9 calls took a core of the rendering thread; Carafe's front end and effect threads take them off it" },
     /* The same engine's rendering thread reads through a null pointer, at
      * exe+0x402a9b, as the splash screen ends with FEX_TSOENABLED=0, and
      * loads its menu with 1. */
     { "Styx: Master of Shadows", "StyxGame.exe", "Binaries/Win64", "Engine", 0,
-      "FEX_TSOENABLED", "1", "Unreal Engine 3's rendering thread needs x86 store order", NULL, NULL },
+      "FEX_TSOENABLED", "1", "Unreal Engine 3's rendering thread needs x86 store order", NULL, NULL, NULL },
     /* Unity 6, IL2CPP, Direct3D 11, no quality settings. "New Game" ran out
      * of memory on the console with about 3 GB taken, 1.1 GB of it Vulkan's
      * Our DXVK 3.1.1 makes its static textures of 512
@@ -64,7 +74,7 @@ static const struct game_profile game_profiles[] =
      * (dxvk.maxChunkSize). */
     { "Replaced", "Replaced.exe", "", "Replaced_Data", 0, NULL, NULL,
       "its textures and DXVK's memory chunks did not fit the console's memory",
-      "3.1.1-autorun", "d3d11.downscaleTextures = 512\nd3d11.downscaleLevels = 2\ndxvk.maxChunkSize = 32\n" },
+      "3.1.1-autorun", "d3d11.downscaleTextures = 512\nd3d11.downscaleLevels = 2\ndxvk.maxChunkSize = 32\n", NULL },
     /* Resident Evil 2 (2019), RE Engine, Direct3D 11. Twice in two runs it
      * reached its menu and ran out of memory as the first load began, about
      * 2.94 GB taken, 1.13 GB of it Vulkan's, two chunks of 256 MB among
@@ -75,12 +85,12 @@ static const struct game_profile game_profiles[] =
      * what stands beside it. */
     { "Resident Evil 2", "re2.exe", "", "", 0, NULL, NULL,
       "its textures and DXVK's memory chunks did not fit the console's memory",
-      "3.1.1-autorun", "d3d11.downscaleTextures = 512\nd3d11.downscaleLevels = 2\ndxvk.maxChunkSize = 32\n" },
+      "3.1.1-autorun", "d3d11.downscaleTextures = 512\nd3d11.downscaleLevels = 2\ndxvk.maxChunkSize = 32\n", NULL },
     /* Any Unity game whose scripts Mono compiles as it runs: with page
      * tracking FEX ran BALDI at 42-52 FPS instead of 3-7 and CloverPit at 28
      * instead of 1. Last, so a game's own profile wins. */
     { "Unity on Mono", NULL, NULL, NULL, 0, "FEX_SMCCHECKS", "mtrack",
-      "Mono's compiled code ran several times faster with page tracking", NULL, NULL },
+      "Mono's compiled code ran several times faster with page tracking", NULL, NULL, NULL },
 };
 
 /* A file, not a folder, at <directory><name>. */

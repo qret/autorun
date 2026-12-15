@@ -1150,7 +1150,8 @@ int dxvk_newest_own_build( enum dxvk_source source, const char *runtime_dir, uns
 
     for (i = 0; i < count; i++)
     {
-        if (!launcher_dxvk_own_build( versions[i] )) continue;
+        /* A variant with patches of others (3.1.1-carafe-autorun) only by name. */
+        if (!launcher_dxvk_own_build( versions[i] ) || launcher_dxvk_own_variant( versions[i] )) continue;
         strcpy( version, versions[i] );
         return 1;
     }

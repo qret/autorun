@@ -190,6 +190,19 @@ int main(void)
         expect( DXVK_SOURCE_OFFICIAL, 0x8664, "3.1.1-autorun", DXVK_STAND_IN_RELEASE, DXVK_SOURCE_OFFICIAL, "3.1.1" );
     }
     dll( "dxvk64/versions/3.1.1-autorun", 0x8664 );
+    /* Our build with Carafe's patches beside it, which sorts after ours: never
+     * the newest of ours that stands in, only taken by name; gone, the
+     * release it was built from. */
+    dll( "dxvk64/versions/3.1.1-carafe-autorun", 0x8664 );
+    assert( dxvk_newest_own_build( DXVK_SOURCE_OFFICIAL, card, 0x8664, own ) && !strcmp( own, "3.1.1-autorun" ) );
+    expect( DXVK_SOURCE_SAREK, 0x8664, "1.14.1-autorun", DXVK_STAND_IN_AUTORUN, DXVK_SOURCE_OFFICIAL, "3.1.1-autorun" );
+    expect( DXVK_SOURCE_OFFICIAL, 0x8664, "3.1.1-carafe-autorun", DXVK_STAND_IN_NONE, DXVK_SOURCE_OFFICIAL,
+            "3.1.1-carafe-autorun" );
+    gone( "dxvk64/versions/3.1.1-carafe-autorun" );
+    assert( dxvk_own_build_gone( DXVK_SOURCE_OFFICIAL, card, 0x8664, "3.1.1-carafe-autorun", release ) &&
+            !strcmp( release, "3.1.1" ) );
+    expect( DXVK_SOURCE_OFFICIAL, 0x8664, "3.1.1-carafe-autorun", DXVK_STAND_IN_RELEASE, DXVK_SOURCE_OFFICIAL, "3.1.1" );
+    dll( "dxvk64/versions/3.1.1-carafe-autorun", 0x8664 );
 
     /* The runtime: says it once and runs the game with it. */
     runtime_dxvk_source = DXVK_SOURCE_SAREK;
@@ -224,7 +237,9 @@ mutants = [
     ('the bundled release missed', 'STAND',
      '    dxvk_resolve_version( *source, runtime_dir, machine, release, &selected );\n    if (selected.installed)',
      '    if (dxvk_release_installed( *source, runtime_dir, machine, release ))'),
-    ('a release of DXVK taken as ours', 'STAND', '        if (!launcher_dxvk_own_build( versions[i] )) continue;\n', ''),
+    ('a release of DXVK taken as ours', 'STAND',
+     '        if (!launcher_dxvk_own_build( versions[i] ) || launcher_dxvk_own_variant( versions[i] )) continue;\n', ''),
+    ('a variant of ours stands in', 'STAND', ' || launcher_dxvk_own_variant( versions[i] )) continue;', ') continue;'),
     ('the runtime keeps the gone build', 'SAID',
      '    memcpy( runtime_dxvk_version, version, sizeof(runtime_dxvk_version) );\n', ''),
     ('the runtime keeps Sarek', 'SAID', '    runtime_dxvk_source = source;\n', ''),

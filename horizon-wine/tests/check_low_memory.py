@@ -212,7 +212,7 @@ def runtime_checks(text, launcher_text):
     over_fn = block(launcher_text, 'static int dxvk_taken_over(')
     assert 'if (p->settings.d3d == LAUNCHER_D3D_WINE || p->settings.d3d == LAUNCHER_D3D_DXVK_VKD3D ||' in over_fn
     assert over_fn.index('if (launcher_kv_get( &kv, "game-fix", value, sizeof(value) ))') < \
-        over_fn.index('    if (!game_fix) return DXVK_OVER_NONE;\n')
+        over_fn.index('    if (!game_fix || own) return over;\n')
     assert 'if (launcher_kv_get( &kv, LOW_MEMORY_SETTING, value, sizeof(value) )) low = low_memory_setting( value );' \
         in over_fn
     assert '"%s" LOW_MEMORY_OFF_FILE' in over_fn
@@ -223,7 +223,9 @@ def runtime_checks(text, launcher_text):
         in over_fn
     row = launcher_text.index('                int over = dxvk_taken_over( l, p, &over_version );\n')
     version_row = launcher_text.index('ADD_ROW( ROW_DXVK_VERSION, SECTION_GRAPHICS, "DXVK version",', row)
-    shown = launcher_text.index('over == DXVK_OVER_LOW_MEMORY ? "low memory" : "game profile", chosen );', version_row)
+    shown = launcher_text.index('over == DXVK_OVER_LOW_MEMORY ? "low memory" :\n'
+                                '                              over == DXVK_OVER_CARAFE ? "carafe-dxvk" : "game profile", '
+                                'chosen );', version_row)
     assert shown - row < 3000
 
 
@@ -232,7 +234,7 @@ print(result.stdout, end='')
 assert result.returncode == 0, result.stdout + result.stderr
 runtime_checks(runtime, launcher)
 # The mark's DXVK and lines are those of the profiles of Replaced and Resident Evil 2.
-profile_line = '"3.1.1-autorun", "d3d11.downscaleTextures = 512\\nd3d11.downscaleLevels = 2\\ndxvk.maxChunkSize = 32\\n" },'
+profile_line = '"3.1.1-autorun", "d3d11.downscaleTextures = 512\\nd3d11.downscaleLevels = 2\\ndxvk.maxChunkSize = 32\\n", NULL },'
 assert profiles.count(profile_line) == 2
 assert '#define LOW_MEMORY_DXVK_VERSION    "3.1.1-autorun"\n' in header
 assert '#define LOW_MEMORY_DXVK_CONF       "d3d11.downscaleTextures = 512\\nd3d11.downscaleLevels = 2\\n' \
