@@ -142,11 +142,16 @@ static ssize_t card_read( struct _reent *r, void *fd, char *buf, size_t len )
     return len;
 }
 
+/* The files the card's writes went to, the first 16 since reset. */
+static void *write_order[16];
+static unsigned int write_order_count;
+
 static ssize_t card_write( struct _reent *r, void *fd, const char *buf, size_t len )
 {
     struct test_file *file = fd;
 
     if ((file->flags & O_ACCMODE) == O_RDONLY) { r->_errno = EBADF; return -1; }
+    if (write_order_count < 16) write_order[write_order_count++] = fd;
     if (during_write) during_write();
     if (file->flags & O_APPEND) file->pos = data_size;
     assert( file->pos >= 0 && file->pos + len <= sizeof(data) );
@@ -443,6 +448,7 @@ static void reset(void)
     during_write = NULL;
     during_open = NULL;
     during_read = NULL;
+    write_order_count = 0;
     memset( handles, 0, sizeof(handles) );
     handles[7].device = 1;
     handles[7].fileStruct = &other;
@@ -1732,6 +1738,195 @@ static void test_lock_counted(void)
 #endif
 }
 
+/* Mesa's way of adding shaders to its cache file (fossilize_db.c,
+ * foz_write_entry, through newlib's 1 KB buffer): a seek to the end, the
+ * position asked for, the entry in pieces of up to 1 KB. The runtime's send
+ * comes every ticks_every entries (DmC compiled about 65 shaders a second,
+ * 13 between sends 200 ms apart), and every 500th entry a shader is read
+ * back, as a cache hit does. Returns the requests the card got. */
+#define SHADER_ENTRIES 3000
+static unsigned char shader_byte( unsigned int entry, size_t i )
+{
+    return (unsigned char)(entry * 131u + i * 7u + (i >> 8));
+}
+
+static size_t shader_size( unsigned int entry )
+{
+    return 1500 + (entry * 2654435761u) % 4500;
+}
+
+static unsigned int shader_cache_run( const char *path, unsigned int ticks_every )
+{
+    static unsigned char piece[1024], back[6000];
+    unsigned int writes = wine_nx_sd_writes, entry;
+    long long end = 0, starts[SHADER_ENTRIES];
+
+    data_size = 0;
+    assert( !sd_cache_open( &test_reent, &writer, path, O_RDWR | O_APPEND | O_CREAT, 0 ) );
+    for (entry = 0; entry < SHADER_ENTRIES; entry++)
+    {
+        size_t size = shader_size( entry ), done, i;
+
+        assert( sd_cache_seek( &test_reent, &writer, 0, SEEK_END ) == end );
+        assert( sd_cache_seek( &test_reent, &writer, 0, SEEK_CUR ) == end );
+        starts[entry] = end;
+        for (done = 0; done < size; done += i)
+        {
+            size_t n = size - done < sizeof(piece) ? size - done : sizeof(piece);
+
+            for (i = 0; i < n; i++) piece[i] = shader_byte( entry, done + i );
+            assert( sd_cache_write_file( &test_reent, &writer, (const char *)piece, n ) == (ssize_t)n );
+        }
+        end += (long long)size;
+        if (entry % ticks_every == ticks_every - 1) wine_nx_sd_cache_tick();
+        if (entry % 500 == 499)
+        {
+            unsigned int old = entry - 250;
+
+            assert( sd_cache_seek( &test_reent, &writer, starts[old], SEEK_SET ) == starts[old] );
+            assert( sd_cache_read_file( &test_reent, &writer, (char *)back, shader_size( old ) ) ==
+                    (ssize_t)shader_size( old ) );
+            for (i = 0; i < shader_size( old ); i++) assert( back[i] == shader_byte( old, i ) );
+        }
+    }
+    assert( !sd_cache_close( &test_reent, &writer ) );
+    /* Every byte on the card, where Mesa's positions said. */
+    assert( (long long)data_size == end );
+    for (entry = 0; entry < SHADER_ENTRIES; entry++)
+    {
+        size_t i;
+
+        for (i = 0; i < shader_size( entry ); i++) assert( data[starts[entry] + i] == shader_byte( entry, i ) );
+    }
+    return wine_nx_sd_writes - writes;
+}
+
+/* The shader cache's files: held through Mesa's seeks to the end, sent
+ * by the runtime's periodic send in chunks of 256 KB or after 10 sends, all
+ * of it at a read, a second open, the close; as before with
+ * shader-cache-writes-held false and for files elsewhere. */
+static void test_shader_chunks(void)
+{
+    unsigned int before, after, calls, writes, kept, flushes;
+    unsigned long long bytes;
+    char byte;
+
+    assert( wine_nx_sd_cache_shader_folder( "sdmc:/switch/autorun-cache/mesa-1234//" ) );
+    /* As before: the setting off, or a file outside the folder. */
+    sd_shader_hold = 0;
+    before = shader_cache_run( "sdmc:/switch/autorun-cache/mesa-1234/sf/nvk/foz_cache.foz", 13 );
+    sd_shader_hold = 1;
+    assert( shader_cache_run( "sdmc:/switch/autorun-cache/mesa-12345/foz_cache.foz", 13 ) == before );
+    assert( !wine_nx_sd_shader_calls && !wine_nx_sd_shader_writes && !wine_nx_sd_shader_end_kept );
+    /* Held in chunks: requests by the chunk, not by the shader. */
+    flushes = wine_nx_sd_flush_end;
+    after = shader_cache_run( "sdmc:/SWITCH/autorun-cache/mesa-1234/sf/nvk/foz_cache.foz", 13 );
+    calls = wine_nx_sd_shader_calls;
+    writes = wine_nx_sd_shader_writes;
+    kept = wine_nx_sd_shader_end_kept;
+    bytes = wine_nx_sd_shader_bytes;
+    printf( "Mesa's cache, %u shaders: %u requests to the card instead of %u, for %u write calls; "
+            "%u seeks to the end kept what was held\n", SHADER_ENTRIES, after, before, calls, kept );
+    assert( before >= SHADER_ENTRIES && after * 20 < before );
+    /* Every seek to the end but where nothing was held: the first, and after
+     * each read back but the last, which sent the window. */
+    assert( writes == after && kept == SHADER_ENTRIES - SHADER_ENTRIES / 500 && wine_nx_sd_flush_end == flushes );
+    assert( bytes == data_size && calls > 2 * SHADER_ENTRIES );
+    /* Fewer than a chunk: nothing for 9 sends, all of it at the 10th. */
+    data_size = 0;
+    assert( !sd_cache_open( &test_reent, &writer, "sdmc:/switch/autorun-cache/mesa-1234/x/foz_cache_idx.foz",
+                            O_RDWR | O_APPEND | O_CREAT, 0 ) );
+    assert( sd_cache_write_file( &test_reent, &writer, "abc", 3 ) == 3 );
+    writes = wine_nx_sd_writes;
+    for (before = 0; before < 9; before++) wine_nx_sd_cache_tick();
+    assert( wine_nx_sd_writes == writes && data_size == 0 );
+    wine_nx_sd_cache_tick();
+    assert( wine_nx_sd_writes == writes + 1 && data_size == 3 && !memcmp( data, "abc", 3 ) );
+    /* Sent, it waits its 10 sends again. */
+    assert( sd_cache_write_file( &test_reent, &writer, "d", 1 ) == 1 );
+    for (before = 0; before < 9; before++) wine_nx_sd_cache_tick();
+    assert( wine_nx_sd_writes == writes + 1 && data_size == 3 );
+    /* The exit's send takes what waits at once; the window stays. */
+    wine_nx_sd_cache_flush();
+    assert( data_size == 4 && data[3] == 'd' );
+    assert( sd_cache_seek( &test_reent, &writer, -1, SEEK_END ) == 3 );
+    assert( sd_cache_seek( &test_reent, &writer, -5, SEEK_END ) == -1 && test_reent._errno == EINVAL );
+    /* A second open sends it, and from then on nothing is held. */
+    assert( sd_cache_write_file( &test_reent, &writer, "e", 1 ) == 1 && data_size == 4 );
+    assert( !sd_cache_open( &test_reent, &reader, "sdmc:/switch/autorun-cache/mesa-1234/x/foz_cache_idx.foz",
+                            O_RDONLY, 0 ) );
+    assert( data_size == 5 && data[4] == 'e' );
+    writes = wine_nx_sd_writes;
+    assert( sd_cache_write_file( &test_reent, &writer, "f", 1 ) == 1 && data_size == 6 );
+    assert( wine_nx_sd_writes == writes + 1 );
+    assert( sd_cache_seek( &test_reent, &reader, 5, SEEK_SET ) == 5 );
+    assert( sd_cache_read_file( &test_reent, &reader, &byte, 1 ) == 1 && byte == 'f' );
+    assert( !sd_cache_close( &test_reent, &reader ) && !sd_cache_close( &test_reent, &writer ) );
+    /* A chunk's worth goes at the next send, without waiting. */
+    {
+        static char kb[1024];
+        unsigned int i;
+
+        data_size = 0;
+        assert( !sd_cache_open( &test_reent, &writer, "sdmc:/switch/autorun-cache/mesa-1234/x/foz_cache.foz",
+                                O_RDWR | O_APPEND, 0 ) );
+        memset( kb, 'k', sizeof(kb) );
+        for (i = 0; i < 256; i++) assert( sd_cache_write_file( &test_reent, &writer, kb, sizeof(kb) ) == sizeof(kb) );
+        writes = wine_nx_sd_writes;
+        assert( !data_size );
+        wine_nx_sd_cache_tick();
+        assert( wine_nx_sd_writes == writes + 1 && data_size == 256 * 1024 );
+        assert( !sd_cache_close( &test_reent, &writer ) );
+    }
+    /* Not appending: what is held need not end where the file does, so a
+     * seek to the end sends it and asks the card. */
+    data_size = 100;
+    assert( !sd_cache_open( &test_reent, &writer, "sdmc:/switch/autorun-cache/mesa-1234/x/other", O_RDWR, 0 ) );
+    assert( sd_cache_write_file( &test_reent, &writer, "xy", 2 ) == 2 && data[0] != 'x' );
+    assert( sd_cache_seek( &test_reent, &writer, 0, SEEK_END ) == 100 && data[0] == 'x' && data[1] == 'y' );
+    assert( !sd_cache_close( &test_reent, &writer ) );
+    /* An index after the shader file it names, whichever was due: at the
+     * periodic send, at the exit's, and at its close. (One card in memory
+     * for both: only the order is looked at.) */
+    {
+        static const char *const ways[] = { "tick", "flush", "close" };
+        unsigned int way, i;
+
+        for (way = 0; way < 3; way++)
+        {
+            assert( !sd_cache_open( &test_reent, &writer, "sdmc:/switch/autorun-cache/mesa-1234/sf/foz_cache.foz",
+                                    O_RDWR | O_APPEND, 0 ) );
+            assert( !sd_cache_open( &test_reent, &reader, "sdmc:/switch/autorun-cache/mesa-1234/sf/FOZ_CACHE_IDX.foz",
+                                    O_RDWR | O_APPEND, 0 ) );
+            assert( sd_cache_find( sd_cache_files, &reader )->shader_index &&
+                    !sd_cache_find( sd_cache_files, &writer )->shader_index );
+            assert( sd_cache_write_file( &test_reent, &writer, "S", 1 ) == 1 );
+            assert( sd_cache_write_file( &test_reent, &reader, "I", 1 ) == 1 );
+            write_order_count = 0;
+            if (way == 0) for (i = 0; i < 10; i++) wine_nx_sd_cache_tick();
+            else if (way == 1) wine_nx_sd_cache_flush();
+            else assert( !sd_cache_close( &test_reent, &reader ) );
+            if (write_order_count != 2 || write_order[0] != &writer || write_order[1] != &reader)
+            {
+                printf( "the index went before its shaders at the %s\n", ways[way] );
+                assert( 0 );
+            }
+            if (way != 2) assert( !sd_cache_close( &test_reent, &reader ) );
+            assert( !sd_cache_close( &test_reent, &writer ) );
+        }
+    }
+    /* Read-only opens of the folder are not the cache's writer. */
+    assert( !sd_cache_open( &test_reent, &reader, "sdmc:/switch/autorun-cache/mesa-1234/x/foz_cache_idx.foz",
+                            O_RDONLY, 0 ) );
+    assert( !sd_cache_find( sd_cache_files, &reader )->shader_cache );
+    assert( !sd_cache_close( &test_reent, &reader ) );
+    /* The folder compared as FAT compares names. */
+    assert( sd_cache_path_under( "/Switch/Autorun-Cache/MESA-1234", "sdmc:/switch/autorun-cache/mesa-1234/" ) );
+    assert( !sd_cache_path_under( "sdmc:/switch/autorun-cache/mesa-123", "sdmc:/switch/autorun-cache/mesa-1234" ) );
+    assert( !sd_cache_path_under( "sdmc:/switch/autorun-cache", "" ) );
+    wine_nx_sd_cache_shader_folder( "" );
+}
+
 int main( int argc, char **argv )
 {
     static const struct { const char *name; void (*run)(void); } tests[] = {
@@ -1749,7 +1944,7 @@ int main( int argc, char **argv )
         { "dir-listing", test_dir_listing }, { "dir-names-made", test_dir_names_made },
         { "dir-made-during-listing", test_dir_made_during_listing }, { "dir-too-big", test_dir_too_big },
         { "dir-read-fails", test_dir_read_fails }, { "dir-absent", test_dir_absent },
-        { "lock-counted", test_lock_counted },
+        { "lock-counted", test_lock_counted }, { "shader-chunks", test_shader_chunks },
         { "ahead-in-order", test_ahead_in_order }, { "ahead-wait", test_ahead_wait },
         { "ahead-close", test_ahead_close }, { "ahead-write", test_ahead_write },
         { "ahead-random", test_ahead_random }, { "ahead-off", test_ahead_off },

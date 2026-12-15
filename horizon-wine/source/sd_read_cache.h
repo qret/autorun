@@ -234,6 +234,8 @@ struct sd_cache_file
     int write_only;    /* opened O_WRONLY: a read is the card's to refuse */
     int append;        /* opened with O_APPEND: every write lands at the end */
     int shared;        /* the path was open more than once at some point */
+    int shader_cache;  /* in the shader cache's folder (sd_cache_path_under): held to the end */
+    int shader_index;  /* and an index of the others (*_idx.foz): on the card after them */
     unsigned int direct_writes;  /* writes that went straight to the card */
     int cacheable;
     unsigned int window;     /* the size of the last fill, 0 before the first */
@@ -679,6 +681,47 @@ static inline int sd_cache_same_path( const char *a, const char *b )
         a++;
         b++;
     }
+}
+
+/* Whether path is folder or inside it, compared as sd_cache_same_path does. */
+static inline int sd_cache_path_under( const char *path, const char *folder )
+{
+    if (!folder || !folder[0]) return 0;
+    if (!strncmp( path, "sdmc:", 5 )) path += 5;
+    if (!strncmp( folder, "sdmc:", 5 )) folder += 5;
+    for (;;)
+    {
+        char cp, cf;
+
+        while (path[0] == '/' && (path[1] == '/' || !path[1])) path++;
+        while (folder[0] == '/' && (folder[1] == '/' || !folder[1])) folder++;
+        if (!*folder) return !*path || *path == '/';
+        cp = *path;
+        cf = *folder;
+        if (cp >= 'A' && cp <= 'Z') cp += 'a' - 'A';
+        if (cf >= 'A' && cf <= 'Z') cf += 'a' - 'A';
+        if (cp != cf) return 0;
+        path++;
+        folder++;
+    }
+}
+
+/* Whether path names a Fossilize index, which Mesa's cache keeps beside each
+ * file of shaders (foz_cache_idx.foz beside foz_cache.foz). */
+static inline int sd_cache_foz_index( const char *path )
+{
+    static const char suffix[] = "_idx.foz";
+    size_t length = strlen( path ), n = sizeof(suffix) - 1, i;
+
+    if (length < n) return 0;
+    for (i = 0; i < n; i++)
+    {
+        char c = path[length - n + i];
+
+        if (c >= 'A' && c <= 'Z') c += 'a' - 'A';
+        if (c != suffix[i]) return 0;
+    }
+    return 1;
 }
 
 static inline struct sd_cache_file *sd_cache_find( struct sd_cache_file *list, void *key )

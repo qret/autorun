@@ -281,6 +281,8 @@ def run(name, header_text, setup_text, report_text):
               '#define SHADER_CACHE_CARD CARD\n#define SHADER_CACHE_WINE WINE\n'
               '#include "shader_cache.h"\n'
               'static void log_line( const char *fmt, ... );\n'
+              '/* sd_cache.c (check_sd_shader_chunks.py). */\n'
+              'static int wine_nx_sd_cache_shader_folder( const char *folder ) { (void)folder; return 1; }\n'
               + setup_text + '\n' + report_text + '\n' + CASES)
     (tree / 'test.c').write_text(source)
     built = subprocess.run([cc, '-std=gnu11', '-Wall', '-Wextra', '-Werror', '-Wno-unused-function',

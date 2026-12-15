@@ -163,6 +163,9 @@ static void log_flushed( const char *fmt, ... )
 #define RUNTIME_MESA_CACHE_DRAIN_MS 400
 #define CHECK( what, cond ) do { if (!(cond)) { printf( "FAIL %s\n%s", what, lines ); exit( 1 ); } } while (0)
 
+/* runtime.c's report of the card's writes (check_sd_shader_chunks.py). */
+static void report_mesa_cache_writes( void ) {}
+
 %(write_out)s
 
 int main( void )

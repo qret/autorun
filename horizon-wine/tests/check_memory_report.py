@@ -125,6 +125,7 @@ void wine_nx_thread_balance( void ) {}
 void wine_nx_thread_name_self( const char *name ) { (void)name; }
 void wine_nx_threads_report_ending( void ) {}
 void wine_nx_sd_cache_flush( void ) {}
+void wine_nx_sd_cache_tick( void ) {}
 static int wine_mono_missing_line( const char *line ) { (void)line; return 0; }
 static void runtime_wine_mono_missing( void ) {}
 ''' + lines_from(runtime, 'static int runtime_memory_refused;', 'static int runtime_memory_report_due(') + '\n' \

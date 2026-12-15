@@ -218,6 +218,10 @@ static char runtime_cmem_memory_path[540];
 static unsigned long long runtime_cmem_need_kept;
 
 extern void wine_nx_sd_cache_flush(void);
+extern void wine_nx_sd_cache_tick(void);
+extern int wine_nx_sd_cache_shader_folder( const char *folder );
+extern unsigned int wine_nx_sd_shader_calls, wine_nx_sd_shader_writes, wine_nx_sd_shader_end_kept;
+extern unsigned long long wine_nx_sd_shader_bytes, wine_nx_sd_shader_write_ns;
 extern int wine_nx_sd_cache_idle( unsigned int ms );
 #ifdef WINE_NX_USB_STORAGE
 extern int wine_nx_usb_list( struct wine_nx_launcher_usb_volume *volumes, int max );
@@ -678,7 +682,7 @@ static void *log_flusher( void *arg )
         /* Writes held back from the card, the log's own among them: they
          * reach it as soon as they did when every write went straight out. */
         log_flusher_at( WATCH_PHASE_SD_FLUSH );
-        wine_nx_sd_cache_flush();
+        wine_nx_sd_cache_tick();
     }
     return NULL;
 }
@@ -3982,6 +3986,12 @@ static void runtime_shader_cache_setup( int on_card )
                   older, files, kept ? ", some left for the next start" : "" );
     setenv( "MESA_SHADER_CACHE_DIR", shader_cache_dir( SHADER_CACHE_MESA ), 1 );
     setenv( "MESA_SHADER_CACHE_MAX_SIZE", "256M", 1 );
+    /* sd_cache.c: Mesa's cache files go to the card in chunks, not a shader
+     * or two at a time (shader-cache-writes-held). */
+    log_line( "[INIT] Mesa's shader cache written to the card %s (shader-cache-writes-held)",
+              wine_nx_sd_cache_shader_folder( shader_cache_dir( SHADER_CACHE_MESA ) )
+                  ? "in chunks of 256 KB or what waited 2 s, held through Mesa's seeks to the end"
+                  : "as before, held writes sent at each seek to the end" );
     log_line( "[INIT] shader caches of Mesa, DXVK and VKD3D %s (shader-cache-outside-wine)",
               on_card ? "in " SHADER_CACHE_CARD ", kept when switch/wine is installed afresh; Mesa's in "
                         SHADER_CACHE_MESA_NAME
@@ -6875,6 +6885,25 @@ extern unsigned int wine_nx_mesa_cache_drain( unsigned int limit_ms, unsigned in
  * workers are ended below and the queue with them: they are the next run's
  * (mesa_cache_queue.c). The program's threads are gone, so the disk$
  * workers have the cores; a few seconds at most. */
+/* What Mesa's cache files cost the card this run (sd_cache.c), once
+ * what is held for them is on it: the write calls the cache made, each a
+ * request before; the requests that reached the card; and the seeks to
+ * the end that each sent what was held before. */
+static void report_mesa_cache_writes( void )
+{
+    unsigned int calls, writes, kept;
+
+    wine_nx_sd_cache_flush();
+    calls = __atomic_load_n( &wine_nx_sd_shader_calls, __ATOMIC_RELAXED );
+    writes = __atomic_load_n( &wine_nx_sd_shader_writes, __ATOMIC_RELAXED );
+    kept = __atomic_load_n( &wine_nx_sd_shader_end_kept, __ATOMIC_RELAXED );
+    if (!calls && !writes) return;
+    log_flushed( "[MESA] shader cache on the card this run: %u write call(s) made %u request(s) to the card, %llu KB "
+                 "in %llu ms; %u seek(s) to the end kept what was held (shader-cache-writes-held)", calls, writes,
+                 __atomic_load_n( &wine_nx_sd_shader_bytes, __ATOMIC_RELAXED ) / 1024,
+                 __atomic_load_n( &wine_nx_sd_shader_write_ns, __ATOMIC_RELAXED ) / 1000000ull, kept );
+}
+
 static void write_out_mesa_cache( void )
 {
     unsigned int waited, left, given;
@@ -6882,6 +6911,7 @@ static void write_out_mesa_cache( void )
     if (!&wine_nx_mesa_cache_drain) return;
     given = __atomic_load_n( &wine_nx_mesa_cache_puts, __ATOMIC_RELAXED );
     left = wine_nx_mesa_cache_drain( RUNTIME_MESA_CACHE_DRAIN_MS, &waited );
+    report_mesa_cache_writes();
     if (!wine_nx_mesa_cache_write_out)
     {
         if (left)

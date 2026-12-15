@@ -93,23 +93,40 @@ unsigned int wine_nx_mesa_cache_drain( unsigned int limit_ms, unsigned int *wait
 
 /* For [PROGRESS]: the shaders Mesa was given to keep since the last line and
  * what it still has to write, only when there is either. */
+/* sd_cache.c: the shader cache's write calls, the requests that reached the
+ * card and their time. Weak: tests build this file alone. */
+extern unsigned int wine_nx_sd_shader_calls __attribute__((weak));
+extern unsigned int wine_nx_sd_shader_writes __attribute__((weak));
+extern unsigned long long wine_nx_sd_shader_write_ns __attribute__((weak));
+
 int wine_nx_mesa_cache_progress( char *buffer, size_t size )
 {
-    static unsigned int last_puts;
+    static unsigned int last_puts, last_calls, last_writes;
+    static unsigned long long last_ns;
     unsigned int puts = __atomic_load_n( &wine_nx_mesa_cache_puts, __ATOMIC_RELAXED );
     unsigned int queued = wine_nx_mesa_cache_queued(), given = puts - last_puts;
+    unsigned int calls = &wine_nx_sd_shader_calls ? __atomic_load_n( &wine_nx_sd_shader_calls, __ATOMIC_RELAXED ) : 0;
+    unsigned int writes = &wine_nx_sd_shader_writes ? __atomic_load_n( &wine_nx_sd_shader_writes, __ATOMIC_RELAXED ) : 0;
+    unsigned long long ns = &wine_nx_sd_shader_write_ns ?
+                            __atomic_load_n( &wine_nx_sd_shader_write_ns, __ATOMIC_RELAXED ) : 0;
     int len = 0;
 
     if (size) buffer[0] = 0;
     last_puts = puts;
     if ((given || queued) && size)
-    {
         len = snprintf( buffer, size, " mesa_puts=%u mesa_queued=%u", given, queued );
-        if (len < 0 || (size_t)len >= size)
-        {
-            buffer[0] = 0;
-            len = 0;
-        }
+    /* What the cache's files cost the card: the calls made to them, the
+     * requests that reached it, their time. */
+    if ((calls != last_calls || writes != last_writes) && size && len >= 0 && (size_t)len < size)
+        len += snprintf( buffer + len, size - len, " mesa_sd_calls=%u mesa_sd_writes=%u mesa_sd_ms=%llu",
+                         calls - last_calls, writes - last_writes, (ns - last_ns) / 1000000ull );
+    last_calls = calls;
+    last_writes = writes;
+    last_ns = ns;
+    if (len < 0 || (size_t)len >= size)
+    {
+        if (size) buffer[0] = 0;
+        len = 0;
     }
     return len;
 }

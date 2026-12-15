@@ -39,6 +39,7 @@ struct sd_write_buffer
     size_t dirty_from;       /* the part not on the card yet, */
     size_t dirty_to;         /* from data + dirty_from to data + dirty_to */
     long long pos;           /* the file position the program sees, while len */
+    unsigned int age;        /* the runtime's sends passed by while dirty (sd_write_chunk_due) */
     char *data;              /* SD_WRITE_BUFFER_SIZE bytes */
     struct sd_write_buffer *next;
 };
@@ -86,11 +87,23 @@ static inline int sd_write_flush( struct sd_write_buffer *wb, sd_write_out_fn ou
         if (ret <= 0)
         {
             wb->dirty_from = wb->dirty_to = 0;
+            wb->age = 0;
             return -1;
         }
         done += (size_t)ret;
     }
     wb->dirty_from = wb->dirty_to = 0;
+    wb->age = 0;
+    return 0;
+}
+
+/* For a file whose writes go out in chunks (the shader cache's, sd_cache.c):
+ * whether the runtime's periodic send takes what is dirty now -- chunk bytes
+ * of it, or it waited ticks sends -- or counts one more send passed by. */
+static inline int sd_write_chunk_due( struct sd_write_buffer *wb, size_t chunk, unsigned int ticks )
+{
+    if (!sd_write_dirty( wb )) return 0;
+    if (wb->dirty_to - wb->dirty_from >= chunk || ++wb->age >= ticks) return 1;
     return 0;
 }
 
@@ -100,6 +113,7 @@ static inline void sd_write_drop( struct sd_write_buffer *wb )
     if (!wb) return;
     wb->len = 0;
     wb->dirty_from = wb->dirty_to = 0;
+    wb->age = 0;
 }
 
 /* Takes a write of len bytes at pos, the file's position, for the file under
