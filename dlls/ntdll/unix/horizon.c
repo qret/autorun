@@ -9451,6 +9451,45 @@ static void horizon_server_window_screen_rects_locked( const struct horizon_user
                                                        struct horizon_rectangle *window_rect,
                                                        struct horizon_rectangle *client_rect );
 
+/* settings.json paint-children (runtime.c). The controls of a Win32 window
+ * (settings windows, launchers made as dialogs) were not drawn until input
+ * came: a child got its WM_PAINT before its parent, whose painting then went
+ * over it; a parent's painting did not mark the children it covered; and new
+ * paint work changed no wake bit when the queue had one already, so a thread
+ * waiting for messages did not look. Now a pending parent paints first, a
+ * parent taking its paint or erase region marks its children under it again,
+ * and new paint work wakes the window's thread (Carafe 0178, 0179, 0183, 0184,
+ * LGPL-2.1). Off: as before. */
+int wine_nx_paint_children = 1;
+
+/* Whether a parent of window, below stop, visible and of thread tid, waits to
+ * paint: it paints first, as Wine's find_child_to_repaint goes parent first. */
+static int horizon_server_parent_paints_first_locked( const struct horizon_user_window *window,
+                                                      const struct horizon_user_window *stop, unsigned int tid )
+{
+    const struct horizon_user_window *parent;
+
+    if (!wine_nx_paint_children) return 0;
+    for (parent = window->parent ? horizon_server_find_window_locked( window->parent ) : NULL;
+         parent && parent != stop;
+         parent = parent->parent ? horizon_server_find_window_locked( parent->parent ) : NULL)
+        if ((parent->style & HORIZON_WS_VISIBLE) && parent->tid == tid &&
+            (parent->has_update_rect || parent->has_internal_paint))
+            return 1;
+    return 0;
+}
+
+/* The window's thread looks at its queue again; fresh: new paint work, which
+ * sets the paint bit even where it was set. */
+static void horizon_server_publish_window_paint_locked( const struct horizon_user_window *window, int fresh )
+{
+    struct horizon_msgq *queue;
+
+    if (!wine_nx_paint_children || !(queue = horizon_msgq_find( &horizon_msg_queues, window->tid ))) return;
+    if (fresh && (window->style & HORIZON_WS_VISIBLE)) horizon_msgq_touch( queue, HORIZON_MSGQ_QS_PAINT );
+    horizon_server_refresh_queue_locked( queue, horizon_server_timer_clock() );
+}
+
 static void horizon_server_mark_window_update_locked( struct horizon_user_window *window,
                                                       struct horizon_rectangle dirty,
                                                       int erase )
@@ -9463,6 +9502,7 @@ static void horizon_server_mark_window_update_locked( struct horizon_user_window
         window->update_rect = dirty;
     window->has_update_rect = 1;
     if (erase) window->needs_erase = 1;
+    horizon_server_publish_window_paint_locked( window, 1 );
 }
 
 static void horizon_server_redraw_children_locked( struct horizon_user_window *parent,
@@ -10127,6 +10167,8 @@ static int horizon_server_handle_set_window_pos( struct horizon_server_connectio
                            window->handle, win_screen.left, win_screen.top,
                            win_screen.right, win_screen.bottom, !was_visible );
         }
+        if (geometry_changed || (request->swp_flags & (HORIZON_SWP_SHOWWINDOW | HORIZON_SWP_HIDEWINDOW)))
+            horizon_server_publish_window_paint_locked( window, 0 );
     }
     pthread_mutex_unlock( &horizon_server_objects_mutex );
     return horizon_server_write_reply( connection->reply_fd, &reply, sizeof(reply), NULL, 0 );
@@ -11683,6 +11725,7 @@ static int horizon_server_handle_redraw_window( struct horizon_server_connection
                        window->has_internal_paint, window->needs_erase, window->needs_nonclient,
                        window->update_rect.left, window->update_rect.top,
                        window->update_rect.right, window->update_rect.bottom, status );
+        horizon_server_publish_window_paint_locked( window, !!(request->flags & HORIZON_RDW_INTERNALPAINT) );
     }
     pthread_mutex_unlock( &horizon_server_objects_mutex );
     return horizon_server_write_status( connection->reply_fd, status );
@@ -11899,6 +11942,10 @@ static int horizon_server_handle_get_update_region( struct horizon_server_connec
             reply.header.reply_size = data_size;
             if (!(request->flags & HORIZON_UPDATE_NOREGION))
             {
+                /* The parent paints over the children it does not clip: they paint after it. */
+                if (wine_nx_paint_children && target->has_update_rect &&
+                    (update_flags & (HORIZON_UPDATE_PAINT | HORIZON_UPDATE_ERASE)))
+                    horizon_server_redraw_children_locked( target, rect, 0 );
                 if (update_flags & (HORIZON_UPDATE_PAINT | HORIZON_UPDATE_INTERNALPAINT))
                 {
                     target->has_update_rect = 0;
@@ -11911,6 +11958,7 @@ static int horizon_server_handle_get_update_region( struct horizon_server_connec
                     if (update_flags & HORIZON_UPDATE_ERASE) target->needs_erase = 0;
                     if (update_flags & HORIZON_UPDATE_NONCLIENT) target->needs_nonclient = 0;
                 }
+                horizon_server_publish_window_paint_locked( target, 0 );
             }
         }
         horizon_trace( "[HZPAINT] get_update hwnd=%08x from=%08x req=%x child=%08x flags=%x size=%u has=%u internal=%u erase=%u nc=%u rect=%d,%d-%d,%d err=%08x\n",
@@ -12570,6 +12618,8 @@ static int horizon_server_handle_get_message( struct horizon_server_connection *
     {
         for (window = horizon_windows; window; window = window->next)
         {
+            struct horizon_user_window *stop = NULL;
+
             if (window->tid != connection->tid || !(window->style & HORIZON_WS_VISIBLE)) continue;
             if (!window->has_update_rect && !window->has_internal_paint) continue;
             if (request->get_win)
@@ -12577,7 +12627,9 @@ static int horizon_server_handle_get_message( struct horizon_server_connection *
                 for (parent = window; parent && parent->handle != request->get_win; )
                     parent = parent->parent ? horizon_server_find_window_locked( parent->parent ) : NULL;
                 if (!parent) continue;
+                stop = parent->parent ? horizon_server_find_window_locked( parent->parent ) : NULL;
             }
+            if (horizon_server_parent_paints_first_locked( window, stop, connection->tid )) continue;
             reply.win = window->handle;
             reply.msg = HORIZON_WM_PAINT;
             reply.type = HORIZON_MSG_POSTED;

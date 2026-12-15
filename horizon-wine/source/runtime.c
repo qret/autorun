@@ -1436,6 +1436,8 @@ extern int wine_nx_object_id_from_path __attribute__((weak));
 extern int wine_nx_dir_names_wine __attribute__((weak));
 /* dlls/ntdll/unix/horizon.c: WindowFromPoint under the desktop, the mouse to a child window's thread (mouse-windows-wine). */
 extern int wine_nx_mouse_windows_wine __attribute__((weak));
+/* dlls/ntdll/unix/horizon.c: a parent paints before its child controls, new paint work wakes the thread (paint-children). */
+extern int wine_nx_paint_children __attribute__((weak));
 /* dlls/ntdll/unix/signal_arm64.c: a fault in a unix call returns its status (unix-call-faults-return). */
 extern int wine_nx_unix_call_faults_return __attribute__((weak));
 
@@ -8254,6 +8256,13 @@ int main( int argc, char **argv )
                   wine_nx_mouse_windows_wine ? "is found from the desktop down, and a child window of another "
                                                "thread gets the mouse, as Wine"
                                              : "is the top-level one, WindowFromPoint finds none, as before" );
+    }
+    if (&wine_nx_paint_children)
+    {
+        wine_nx_paint_children = wine_nx_config_bool( &runtime_config, "paint-children", 1 );
+        log_line( "[INIT] a window's child controls %s (paint-children)",
+                  wine_nx_paint_children ? "paint after their parent, and new paint work wakes the window's thread"
+                                         : "may paint before their parent, as before" );
     }
     if (&wine_nx_dir_names_wine)
     {
