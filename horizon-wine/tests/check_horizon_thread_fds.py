@@ -37,8 +37,10 @@ struct horizon_server_request_header { int req; unsigned request_size, reply_siz
 struct horizon_server_reply_header { unsigned error, reply_size; };
 #include "horizon_completion.h"
 enum { HORIZON_SERVER_OBJECT_THREAD, HORIZON_SERVER_OBJECT_FILE, HORIZON_SERVER_OBJECT_TIMER,
-       HORIZON_SERVER_OBJECT_MSG_QUEUE };
+       HORIZON_SERVER_OBJECT_MSG_QUEUE, HORIZON_SERVER_OBJECT_DEVICE };
 struct horizon_user_apc { struct horizon_user_apc *next; };
+struct context_data;
+struct horizon_pe_version;
 struct horizon_server_object {
     unsigned id, refs, queue_tid;
     int type, file_fd, file_peer_fd;
@@ -46,9 +48,22 @@ struct horizon_server_object {
     struct horizon_server_object *thread_next, *wait_port, *file_completion, *mapping_shared_file;
     struct horizon_user_apc *apc_first, *apc_last;
     struct horizon_completion_queue completion;
-    void *reg_key;
+    struct context_data *frozen_context, *held_contexts;
+    struct horizon_pe_version *mapping_version;
+    void *reg_key, *device_file;
     char *file_name, *dir_mask, *name;
+    unsigned short *dir_mask_wide;
 };
+/* A file's byte-range locks and directory stream go with it (63281adf, d8addc0d);
+   a HID device file is the runtime's (1f8b7385), weak and absent here. */
+static unsigned file_locks_released, dir_streams_dropped;
+static void horizon_file_locks_release_locked(struct horizon_server_object *o) {
+    assert(o->type == HORIZON_SERVER_OBJECT_FILE); file_locks_released++;
+}
+static void horizon_dir_stream_drop(struct horizon_server_object *o) {
+    assert(o->type == HORIZON_SERVER_OBJECT_FILE); dir_streams_dropped++;
+}
+extern void wine_nx_hid_close(void *file) __attribute__((weak));
 static struct horizon_server_object *horizon_server_threads;
 static unsigned horizon_server_running_threads;
 static struct { unsigned thread_objects; } horizon_lifecycle;
@@ -123,6 +138,7 @@ int main(void) {
     file->file_fd = 0;
     file->file_peer_fd = pipefd[1];
     horizon_server_free_object(file);
+    assert(file_locks_released == 1 && dir_streams_dropped == 1);
     assert(fcntl(0, F_GETFD) == -1 && errno == EBADF);
     assert(fcntl(pipefd[1], F_GETFD) == -1 && errno == EBADF);
     puts("Horizon thread/queue destruction: unrelated descriptor survives; owned descriptors close");
