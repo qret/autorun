@@ -518,14 +518,17 @@ int wine_nx_home_flush_start( const struct home_flush_hooks *hooks, unsigned int
         hf_log( "[HOME] no thread to watch with: closing from HOME stays as it was" );
         goto fail;
     }
+    /* Held before the lock: an exit request may come the moment it is, and
+     * the watch lets go only what it knows is held. */
+    __atomic_store_n( &hf.locked, 1, __ATOMIC_RELEASE );
     if (!hf_applet_lock())
     {
+        __atomic_store_n( &hf.locked, 0, __ATOMIC_RELEASE );
         hf_log( "[HOME] the exit could not be held: closing from HOME stays as it was" );
         hf_event_signal( &hf.stop );
         hf_thread_join( &hf.watch, HOME_FLUSH_JOIN_MS );
         goto fail;
     }
-    __atomic_store_n( &hf.locked, 1, __ATOMIC_RELEASE );
     return 1;
 
 fail:

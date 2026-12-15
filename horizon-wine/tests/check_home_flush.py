@@ -94,6 +94,9 @@ MUTANTS = (
      'if ((__atomic_exchange_n( &hf.locked, 0, __ATOMIC_ACQ_REL ) || 1) && !hf_applet_unlock())'),
     ('an empty wake spins', '        if (!got) hf_sleep_ms( HOME_FLUSH_IDLE_WAKE_MS );\n', ''),
     ('a refused lock ignored', '    if (!hf_applet_lock())\n', '    if (!hf_applet_lock() && 0)\n'),
+    ('held only after the lock', '    __atomic_store_n( &hf.locked, 1, __ATOMIC_RELEASE );\n    if (!hf_applet_lock())\n',
+     "    if (!hf_applet_lock() || (__atomic_store_n( &hf.locked, 1, __ATOMIC_RELEASE ), 0))\n"),
+
     ('Mesa\'s queue waited for on the runtime\'s way out',
      ' && !__atomic_load_n( &hf.quitting, __ATOMIC_ACQUIRE ))', ')'),
     ('nothing written as the focus leaves', 'hf_post( HF_JOB_LIGHT ))', '0)'),

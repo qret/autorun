@@ -25,7 +25,7 @@ static unsigned long long event_ms[MAX_EVENTS];
 static int event_count;
 static unsigned int queue[16];
 static int queue_head, queue_tail;
-static volatile int spurious, lock_fails, card_hang, focus_value = 1, receive_delay_ms;
+static volatile int spurious, lock_fails, card_hang, focus_value = 1, receive_delay_ms, exit_at_lock;
 static volatile unsigned int empty_receives, mesa_limit = ~0u, mesa_sleep_ms = 50;
 static int failures;
 
@@ -119,10 +119,19 @@ static void post( unsigned int msg )
 }
 
 /* The applet. */
+static int wait_for( const char *what, unsigned int ms );
+
 int hf_host_lock( void )
 {
     if (lock_fails) return 0;
     record( "lock" );
+    /* The exit asked for the moment it is held, handled before the lock
+     * returns. */
+    if (exit_at_lock)
+    {
+        post( 4 );
+        wait_for( "exit", 3000 );
+    }
     return 1;
 }
 
@@ -314,6 +323,17 @@ int main( void )
     lock_fails = 0;
     CHECK( wine_nx_home_flush_start( &hooks, BUDGET ) == 1, "no start after a refused one" );
     wine_nx_home_flush_stop( "test" );
+
+    /* An exit request the moment the exit is held: let go before the end. */
+    scenario = "exit at the lock";
+    reset();
+    exit_at_lock = 1;
+    CHECK( wine_nx_home_flush_start( &hooks, BUDGET ) == 1, "start refused" );
+    exit_at_lock = 0;
+    CHECK( find( "exit" ) >= 0 && find( "unlock" ) >= 0 && find( "unlock" ) < find( "exit" ),
+           "the exit not let go before the process ended" );
+    wine_nx_home_flush_stop( "test" );
+    CHECK( count( "unlock" ) == 1, "the exit let go %d times", count( "unlock" ) );
 
     /* On the runtime's own way out, Mesa's queue is its own. */
     scenario = "quitting";
