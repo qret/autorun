@@ -56,6 +56,7 @@ void wine_nx_runtime_trace( const char *msg );
 #include "games/unreal.h"
 #include "first_run.h"
 #include "low_memory.h"
+#include "dxvk_shader_defaults.h"
 #include "d3d12_mark.h"
 #include "launcher_pe.h"
 #include "horizon_registry_fill.h"
@@ -82,6 +83,8 @@ void wine_nx_runtime_trace( const char *msg );
 #include "horizon_dlls.h"
 #include "horizon_dll_features.h"
 #include "autorun_version.h"
+/* After autorun_version.h: Mesa's folder is named after its revision. */
+#include "shader_cache.h"
 #ifdef WINE_NX_SWAP_POC
 #include "swap_file.h"
 #include "horizon_swap.h"
@@ -214,6 +217,10 @@ static char runtime_cmem_memory_path[540];
 static unsigned long long runtime_cmem_need_kept;
 
 extern void wine_nx_sd_cache_flush(void);
+extern void wine_nx_sd_cache_tick(void);
+extern int wine_nx_sd_cache_shader_folder( const char *folder );
+extern unsigned int wine_nx_sd_shader_calls, wine_nx_sd_shader_writes, wine_nx_sd_shader_end_kept;
+extern unsigned long long wine_nx_sd_shader_bytes, wine_nx_sd_shader_write_ns;
 extern int wine_nx_sd_cache_idle( unsigned int ms );
 #ifdef WINE_NX_USB_STORAGE
 extern int wine_nx_usb_list( struct wine_nx_launcher_usb_volume *volumes, int max );
@@ -674,7 +681,7 @@ static void *log_flusher( void *arg )
         /* Writes held back from the card, the log's own among them: they
          * reach it as soon as they did when every write went straight out. */
         log_flusher_at( WATCH_PHASE_SD_FLUSH );
-        wine_nx_sd_cache_flush();
+        wine_nx_sd_cache_tick();
     }
     return NULL;
 }
@@ -2347,6 +2354,7 @@ static void runtime_report_interpreter(void)
         extern unsigned long long wine_nx_vk_shader_module_ns __attribute__((weak));
         extern unsigned int wine_nx_nak_shaders __attribute__((weak));
         extern unsigned long long wine_nx_nak_shader_ns __attribute__((weak));
+        extern int wine_nx_mesa_cache_progress( char *buffer, size_t size ) __attribute__((weak));
         static struct runtime_vk_counts last_vk;
         struct runtime_vk_counts vk_now = {0};
         extern unsigned int wine_nx_gl_persistent_failures __attribute__((weak));
@@ -2386,7 +2394,7 @@ static void runtime_report_interpreter(void)
         unsigned long long read_ms = &wine_nx_file_read_100ns
                                      ? __atomic_load_n( &wine_nx_file_read_100ns, __ATOMIC_RELAXED ) / 10000 : 0;
         unsigned int syscalls = &wine_nx_syscalls ? __atomic_load_n( &wine_nx_syscalls, __ATOMIC_RELAXED ) : 0;
-        char native[384] = "", gl[512] = "", vk[256] = "", clk[48] = "", audio[32] = "", systop[160] = "", usb[128] = "";
+        char native[384] = "", gl[512] = "", vk[320] = "", clk[48] = "", audio[32] = "", systop[160] = "", usb[128] = "";
         char sd[288] = "", pace[80] = "";
 
         if (!start) start = now;
@@ -2570,6 +2578,8 @@ static void runtime_report_interpreter(void)
             vk_now.shader_ns = __atomic_load_n( &wine_nx_nak_shader_ns, __ATOMIC_RELAXED );
         }
         runtime_format_vk( vk, sizeof(vk), &vk_now, &last_vk );
+        /* Mesa's shader cache: given to keep and not written yet. */
+        if (&wine_nx_mesa_cache_progress) wine_nx_mesa_cache_progress( vk + strlen( vk ), sizeof(vk) - strlen( vk ) );
         runtime_format_clocks( clk, sizeof(clk) );
         /* The card's requests by size, how many went out together, waits for
          * the cache's lock and reading ahead (sd_cache.c). */
@@ -3258,8 +3268,10 @@ static void put_process_string( WCHAR **cursor, UNICODE_STRING *string, const ch
 
 /* Minimal environment (sorted, NUL-separated; the literal's own terminator
  * ends the block). Console programs and Wine's DLLs look these up. The user
- * profile is where programs keep saves and settings, and where DXVK keeps
- * its shader cache (LOCALAPPDATA); its directories are made at start-up.
+ * profile is where programs keep saves and settings; its directories are made
+ * at start-up. DXVK's and VKD3D-Proton's shader caches are where
+ * shader-cache-outside-wine puts them (shader_cache.h): the entries naming
+ * them have their values put in by runtime_put_environment.
  * This and what runtime_put_environment adds to it is all of the program's
  * environment: nothing of the runtime's own unix one reaches it, so SDL's
  * hints are here too (sdl_hints.h). */
@@ -3269,6 +3281,8 @@ static const char runtime_environment[] =
     "DXVK_ASYNC=1\0"
     "DXVK_CONFIG_FILE=C:\\users\\steamuser\\AppData\\Local\\Autorun\\dxvk.conf\0"
     "DXVK_HUD=0\0"
+    "DXVK_SHADER_CACHE_PATH=\0"
+    "DXVK_STATE_CACHE_PATH=\0"
     "HOMEDRIVE=C:\0"
     "HOMEPATH=\\users\\steamuser\0"
     "LOCALAPPDATA=C:\\users\\steamuser\\AppData\\Local\0"
@@ -3283,14 +3297,15 @@ static const char runtime_environment[] =
     "USERNAME=steamuser\0"
     "WINEUSERNAME=steamuser\0"
     "USERPROFILE=C:\\users\\steamuser\0"
-    "VKD3D_SHADER_CACHE_PATH=C:\\users\\steamuser\\AppData\\Local\\Autorun\0"
+    "VKD3D_SHADER_CACHE_PATH=\0"
     "windir=C:\\windows\0"
     "WINE_D3D_CONFIG=cs_spin_count=64,explicit_buffer_flush=1\0"
     "WINE_NX_GRAPHICS_PATH=\0";
 
 /* The program's environment block at cursor: runtime_environment, less
  * DXVK's entries under Wine's Direct3D and DXVK_ASYNC unless the GPL-async
- * DXVK is there, with the HUD and the graphics DLLs' folder filled in; then
+ * DXVK is there, with the HUD, the graphics DLLs' folder and the shader
+ * cache folders filled in (a cache's left out where it has none); then
  * FEX's options, the game's setup folder and Left 4 Dead's Steam ids; then
  * the empty entry that ends it. runtime_create_process_params counts room
  * for all of it. Returns where the block ends. */
@@ -3302,9 +3317,15 @@ static WCHAR *runtime_put_environment( WCHAR *cursor, int wine_d3d, int dxvk_asy
 
     for (const char *entry = runtime_environment; *entry; entry += strlen( entry ) + 1)
     {
-        const char *value = entry;
+        const char *value = entry, *cache;
 
         if (wine_d3d && !strncmp( entry, "DXVK_", 5 )) continue;
+        if (shader_cache_environment( entry, &cache ))
+        {
+            if (!cache) continue;
+            do *cursor++ = (unsigned char)*value; while (*value++ != '=');
+            value = cache;
+        }
         if (!strncmp( entry, "DXVK_ASYNC=", 11 ) && !dxvk_async) continue;
         if (!strncmp( entry, "DXVK_HUD=", 9 ))
         {
@@ -3775,6 +3796,56 @@ static int runtime_dxvk_chunk_default( const char *version, char *conf, size_t s
               "of 32 MB at most, not up to 256; a dxvk.conf beside the game can choose another", version );
     return 1;
 }
+
+/* dxvk-pipeline-libraries-only and dxvk-shader-cache-keep-entries in
+ * settings.json (main): our DXVK 3.x build's shader options
+ * (dxvk_shader_defaults.h). */
+static int runtime_dxvk_pipeline_libraries_only = 1, runtime_dxvk_cache_keep = 1;
+
+/* After the chunk line and before the launcher's options and the game's
+ * dxvk.conf, either of which can choose another. Returns 0 when a line
+ * does not fit. */
+static int runtime_dxvk_shader_defaults( const char *version, char *conf, size_t size )
+{
+    int official = runtime_dxvk_source == DXVK_SOURCE_OFFICIAL;
+
+    switch (dxvk_shader_default( runtime_dxvk_pipeline_libraries_only, official, version, conf, DXVK_GPL_OPTION ))
+    {
+    case DXVK_SHADER_NOT_OURS:
+        return 1;
+    case DXVK_SHADER_OFF:
+        log_line( "[DXVK] %s: dxvk.enableGraphicsPipelineLibrary left to DXVK, optimized pipelines compiled again in "
+                  "the background (dxvk-pipeline-libraries-only off)", version );
+        break;
+    case DXVK_SHADER_CHOSEN:
+        log_line( "[DXVK] %s: dxvk.enableGraphicsPipelineLibrary as the game's profile chose", version );
+        break;
+    case DXVK_SHADER_ADD:
+        if (!launcher_dxvk_config_add( conf, size, DXVK_GPL_LINE, sizeof(DXVK_GPL_LINE) - 1 )) return 0;
+        log_line( "[DXVK] %s: dxvk.enableGraphicsPipelineLibrary = True -- pipelines linked from shader libraries, "
+                  "none compiled again optimized in the background (dxvk-pipeline-libraries-only; a dxvk.conf beside "
+                  "the game or the launcher's DXVK option can choose another)", version );
+        break;
+    }
+    /* The cache's line only turns it off: our patch keeps entries unless told. */
+    switch (dxvk_shader_default( !runtime_dxvk_cache_keep, official, version, conf, DXVK_CACHE_KEEP_OPTION ))
+    {
+    case DXVK_SHADER_ADD:
+        if (!launcher_dxvk_config_add( conf, size, DXVK_CACHE_KEEP_OFF_LINE, sizeof(DXVK_CACHE_KEEP_OFF_LINE) - 1 ))
+            return 0;
+        log_line( "[DXVK] %s: shader cache written in batches of 32 and dropped at a broken entry, as upstream "
+                  "(dxvk-shader-cache-keep-entries off)", version );
+        break;
+    case DXVK_SHADER_CHOSEN:
+        log_line( "[DXVK] %s: dxvk.shaderCacheKeepEntries as the game's profile chose", version );
+        break;
+    default:
+        log_line( "[DXVK] %s: shader cache entries kept -- written whenever its queue is empty, a broken last entry "
+                  "cut off (dxvk-shader-cache-keep-entries)", version );
+        break;
+    }
+    return 1;
+}
 #endif
 
 /* low-memory=0 is read with the game's settings; here the file that turns it
@@ -3805,95 +3876,151 @@ static void runtime_low_memory_prepare( const char *target, const char *settings
         low_memory_mark_path( settings, runtime_low_memory_mark, sizeof(runtime_low_memory_mark) );
 }
 
-/* Whether DXVK finds its state cache, and if not, why: a game that compiles
- * its pipelines again stutters for its first minutes, and DXVK's own "No state
- * cache file found" leaves a fresh install, a first run and a cache removed by
- * hand looking the same. DXVK keeps it as <LOCALAPPDATA>/dxvk/<exe name>.dxvk-cache
- * (DxvkStateCache::getCacheDir; no DXVK_STATE_CACHE_PATH here), the version
- * not in the path. */
+/* The shader caches' folders (shader_cache.h), set before Mesa
+ * starts (the Vulkan probe, the launcher) and before a program's environment
+ * is made: on the card outside switch/wine unless shader-cache-outside-wine
+ * is false, each moved there from where the other setting kept it, and
+ * Mesa's caches of another Mesa removed. MESA_SHADER_CACHE_MAX_SIZE is no
+ * cap here: Mesa's one-file cache (MESA_DISK_CACHE_SINGLE_FILE, set by
+ * mesa-switch's EGL) evicts nothing; it stays for the
+ * multi-file kind a player may choose. */
+static void runtime_shader_cache_setup( int on_card )
+{
+    struct shader_cache_moved moved;
+    struct stat st;
+    unsigned int older, files, kept;
+    int which;
+
+    if (on_card)
+    {
+        mkdir( SHADER_CACHE_CARD, 0777 );
+        if (stat( SHADER_CACHE_CARD, &st ) || !S_ISDIR( st.st_mode ))
+        {
+            log_line( "[INIT] shader caches: could not make " SHADER_CACHE_CARD "; they stay in switch/wine" );
+            on_card = 0;
+        }
+    }
+    shader_cache_on_card = on_card;
+    for (which = 0; which < SHADER_CACHE_COUNT; which++)
+    {
+        const char *name = shader_cache_places[which].name, *to = shader_cache_dir( which );
+
+        shader_cache_move( which, &moved );
+        if (moved.whole) log_line( "[INIT] shader caches: %s's folder moved to %s", name, to );
+        else if (moved.moved || moved.dropped || moved.left > 0)
+            log_line( "[INIT] shader caches: %s's -- %u moved to %s, %u older removed, %d left where they were",
+                      name, moved.moved, to, moved.dropped, moved.left > 0 ? moved.left : 0 );
+        /* DXVK makes its folder when it first writes, as before. */
+        if (on_card || which != SHADER_CACHE_DXVK) mkdir( to, 0777 );
+    }
+    if (on_card && ((older = shader_cache_remove_older_mesa( &files, &kept )) || kept))
+        log_line( "[INIT] shader caches: %u folder(s) of another Mesa removed from " SHADER_CACHE_CARD " (%u file(s))"
+                  "%s -- NVK names its shaders by Mesa's version only, this Mesa's are in " SHADER_CACHE_MESA_NAME,
+                  older, files, kept ? ", some left for the next start" : "" );
+    setenv( "MESA_SHADER_CACHE_DIR", shader_cache_dir( SHADER_CACHE_MESA ), 1 );
+    setenv( "MESA_SHADER_CACHE_MAX_SIZE", "256M", 1 );
+    /* sd_cache.c: Mesa's cache files go to the card in chunks, not a shader
+     * or two at a time (shader-cache-writes-held). */
+    log_line( "[INIT] Mesa's shader cache written to the card %s (shader-cache-writes-held)",
+              wine_nx_sd_cache_shader_folder( shader_cache_dir( SHADER_CACHE_MESA ) )
+                  ? "in chunks of 256 KB or what waited 2 s, held through Mesa's seeks to the end"
+                  : "as before, held writes sent at each seek to the end" );
+    log_line( "[INIT] shader caches of Mesa, DXVK and VKD3D %s (shader-cache-outside-wine)",
+              on_card ? "in " SHADER_CACHE_CARD ", kept when switch/wine is installed afresh; Mesa's in "
+                        SHADER_CACHE_MESA_NAME
+                      : "in switch/wine's AppData/Local, as before: a fresh switch/wine takes them" );
+}
+
+/* Whether DXVK finds this game's cache from earlier runs, and if not, why: a
+ * game that compiles its pipelines again stutters for its first minutes, and
+ * DXVK's own "No state cache file found" leaves a first run and a cache
+ * removed by hand looking the same. In the DXVK folder of shader_cache.h,
+ * the version not in either name: DXVK before 2.7, Sarek and GPL-async keep
+ * <exe name>.dxvk-cache (DxvkStateCache::getCacheFileName); 3.x keeps
+ * <hash>.dxvk.lut and .dxvk.bin, the hash FNV-1a 64 of the exe's name with
+ * the backslash before it (DxvkShaderCache::getDefaultFilePaths: its second
+ * find_last_of starts at the backslash the first one found, so the folder
+ * is not hashed, whatever its comment says). */
 static void runtime_report_dxvk_state_cache( const char *target )
 {
-    char path[512], name[160];
-    const char *base = strrchr( target, '/' ), *dot;
+    char path[512], name[160], bin[40];
+    const char *dir = shader_cache_dir( SHADER_CACHE_DXVK ), *base = target, *dot, *p;
+    unsigned long long hash = (0xcbf29ce484222325ull ^ '\\') * 0x100000001b3ull;
     struct stat st;
-    int entries, mesa;
+    int entries, mesa, found = 0;
 
-    base = base ? base + 1 : target;
+    for (p = target; *p; p++) if (*p == '/' || *p == '\\') base = p + 1;
+    for (p = base; *p; p++) hash = (hash ^ (unsigned char)*p) * 0x100000001b3ull;
+    snprintf( bin, sizeof(bin), "%016llx.dxvk.bin", hash );
     dot = strrchr( base, '.' );
     snprintf( name, sizeof(name), "%.*s", dot ? (int)(dot - base) : (int)strlen( base ), base );
-    snprintf( path, sizeof(path), WINE_USER_DIR "/AppData/Local/dxvk/%s.dxvk-cache", name );
+    snprintf( path, sizeof(path), "%s/%s.dxvk-cache", dir, name );
     if (!stat( path, &st ))
     {
         if (st.st_size) log_line( "[DXVK] state cache %s.dxvk-cache: %lld KB from earlier runs", name,
                                   (long long)st.st_size >> 10 );
         else log_line( "[DXVK] state cache %s.dxvk-cache: an empty file, the last run wrote nothing to it", name );
-        return;
+        found = 1;
     }
-    entries = runtime_folder_entries( WINE_USER_DIR "/AppData/Local/dxvk" );
-    mesa = runtime_folder_entries( WINE_USER_DIR "/AppData/Local/mesa-shader-cache" );
-    if (entries <= 0 && mesa <= 0)
-        log_line( "[DXVK] state cache %s.dxvk-cache: none -- no game's DXVK cache and Mesa's shader cache empty too: "
-                  "switch/wine installed afresh or its AppData/Local removed; shaders compile again for the first "
-                  "minutes and the cache builds up over the next runs", name );
-    else if (entries < 0)
-        log_line( "[DXVK] state cache %s.dxvk-cache: none -- no DXVK cache folder yet: no game has run with DXVK "
-                  "here, or the folder was removed", name );
-    else if (!entries)
-        log_line( "[DXVK] state cache %s.dxvk-cache: none -- the cache folder is there but empty: its files were "
-                  "removed", name );
-    else
-        log_line( "[DXVK] state cache %s.dxvk-cache: none -- other games have theirs: this one has not run with "
-                  "DXVK here before, or its file was removed", name );
-}
-
-/* Mesa's shader cache on the card (MESA_SHADER_CACHE_DIR, runtime setup), for a
- * game on OpenGL: whether its shaders come from earlier runs or compile on this
- * one. Mesa keeps <dir>/mesa_shader_cache/<xx>/<file> (or a database in one
- * folder): files and bytes, three folders deep, RUNTIME_MESA_CACHE_MAX entries
- * at most -- a stat each on the card, before the game starts. */
-#define RUNTIME_MESA_CACHE_DIR WINE_USER_DIR "/AppData/Local/mesa-shader-cache"
-#define RUNTIME_MESA_CACHE_MAX 1024
-static void runtime_mesa_cache_walk( const char *path, int depth, unsigned int *files, unsigned long long *bytes,
-                                     unsigned int *seen )
-{
-    DIR *dir = opendir( path );
-    struct dirent *entry;
-    struct stat st;
-    char child[512];
-
-    if (!dir) return;
-    while (*seen < RUNTIME_MESA_CACHE_MAX && (entry = readdir( dir )))
+    snprintf( path, sizeof(path), "%s/%s", dir, bin );
+    if (!stat( path, &st ))
     {
-        if (!strcmp( entry->d_name, "." ) || !strcmp( entry->d_name, ".." )) continue;
-        ++*seen;
-        if (snprintf( child, sizeof(child), "%s/%s", path, entry->d_name ) >= (int)sizeof(child) ||
-            stat( child, &st ))
-            continue;
-        if (S_ISDIR( st.st_mode ))
-        {
-            if (depth < 2) runtime_mesa_cache_walk( child, depth + 1, files, bytes, seen );
-        }
-        else
-        {
-            ++*files;
-            *bytes += (unsigned long long)st.st_size;
-        }
+        log_line( "[DXVK] shader cache %s (DXVK 3, %s): %lld KB from earlier runs", bin, base,
+                  (long long)st.st_size >> 10 );
+        found = 1;
     }
-    closedir( dir );
+    if (found) return;
+    entries = runtime_folder_entries( dir );
+    mesa = runtime_folder_entries( shader_cache_dir( SHADER_CACHE_MESA ) );
+    if (entries <= 0 && mesa <= 0)
+        log_line( "[DXVK] state cache %s.dxvk-cache, shader cache %s: none -- no game's DXVK cache and Mesa's "
+                  "shader cache empty too: %s; shaders compile again for the first minutes and the cache builds up "
+                  "over the next runs", name, bin,
+                  shader_cache_on_card ? "the first runs with the caches in " SHADER_CACHE_CARD ", or that folder "
+                                         "was removed"
+                                       : "switch/wine installed afresh or its AppData/Local removed" );
+    else if (entries < 0)
+        log_line( "[DXVK] state cache %s.dxvk-cache, shader cache %s: none -- no DXVK cache folder yet: no game "
+                  "has run with DXVK here, or the folder was removed", name, bin );
+    else if (!entries)
+        log_line( "[DXVK] state cache %s.dxvk-cache, shader cache %s: none -- the cache folder %s is empty: no "
+                  "game has kept a DXVK cache there yet, or its files were removed", name, bin, dir );
+    else
+        log_line( "[DXVK] state cache %s.dxvk-cache, shader cache %s: none -- other games have theirs: this one "
+                  "has not run with DXVK here before, or its file was removed", name, bin );
 }
 
+/* Mesa's shader cache (MESA_SHADER_CACHE_DIR, runtime_shader_cache_setup),
+ * for every game: whether its shaders come from earlier runs or compile on
+ * this one, Vulkan's (NVK) and OpenGL's (nvc0) apart -- a game draws with one
+ * of them, and the other's files say only that other games ran
+ * (shader_cache_mesa_count). A few stats on the card before the game starts. */
 static void runtime_report_mesa_shader_cache(void)
 {
-    unsigned long long bytes = 0;
-    unsigned int files = 0, seen = 0;
+    struct shader_cache_mesa_files count;
+    char parts[SHADER_CACHE_MESA_KINDS][64];
+    int kind;
 
-    runtime_mesa_cache_walk( RUNTIME_MESA_CACHE_DIR, 0, &files, &bytes, &seen );
-    if (!files)
-        log_line( "[MESA] shader cache: none -- this run compiles every shader and keeps them for the next "
-                  "(AppData/Local/mesa-shader-cache)" );
-    else
-        log_line( "[MESA] shader cache: %u file(s), %llu KB from earlier runs%s", files, bytes >> 10,
-                  seen >= RUNTIME_MESA_CACHE_MAX ? " (counted up to the first 1024 entries)" : "" );
+    shader_cache_mesa_count( shader_cache_dir( SHADER_CACHE_MESA ), &count );
+    if (!count.files[SHADER_CACHE_NVK] && !count.files[SHADER_CACHE_OPENGL] && !count.files[SHADER_CACHE_OTHER])
+    {
+        log_line( "[MESA] shader cache: none -- this run compiles every shader and keeps them for the next (%s)",
+                  shader_cache_dir( SHADER_CACHE_MESA ) );
+        return;
+    }
+    for (kind = 0; kind < SHADER_CACHE_MESA_KINDS; kind++)
+    {
+        if (count.files[kind])
+            snprintf( parts[kind], sizeof(parts[kind]), "%u file(s), %llu KB", count.files[kind],
+                      count.bytes[kind] >> 10 );
+        else snprintf( parts[kind], sizeof(parts[kind]), "none" );
+    }
+    log_line( "[MESA] shader cache: Vulkan (NVK) %s, OpenGL (nvc0) %s%s%s from earlier runs%s (%s)",
+              parts[SHADER_CACHE_NVK], parts[SHADER_CACHE_OPENGL],
+              count.files[SHADER_CACHE_OTHER] ? ", other " : "",
+              count.files[SHADER_CACHE_OTHER] ? parts[SHADER_CACHE_OTHER] : "",
+              count.seen >= SHADER_CACHE_MESA_MAX ? " (counted up to the first 1024 entries)" : "",
+              shader_cache_dir( SHADER_CACHE_MESA ) );
 }
 
 /* A game known to draw with OpenGL (games/mewgenics.h, Tyler Glaiel's engine):
@@ -3903,8 +4030,7 @@ static void runtime_report_mesa_shader_cache(void)
  * source and the compiler's log of such a shader; a release Mesa writes
  * nothing of it unless MESA_DEBUG is set (mesa_log_if_debug), and then to its
  * stderr, which this log does not get: MESA_LOG_FILE puts it in logs/mesa.txt,
- * made only when Mesa has something to say. The player's own values win.
- * Then the shader cache, beside DXVK's state cache line. */
+ * made only when Mesa has something to say. The player's own values win. */
 static void runtime_opengl_diagnostics( const char *target )
 {
     if (!glaiel_target( target )) return;
@@ -3913,7 +4039,6 @@ static void runtime_opengl_diagnostics( const char *target )
     setenv( "MESA_LOG_FILE", RUNTIME_LOGS "/mesa.txt", 0 );
     log_line( "[MESA] OpenGL game: shaders that fail to compile or link written by Mesa to "
               RUNTIME_LOGS "/mesa.txt (MESA_GLSL=%s MESA_DEBUG=%s)", getenv( "MESA_GLSL" ), getenv( "MESA_DEBUG" ) );
-    runtime_report_mesa_shader_cache();
 }
 
 /* dxvk.conf is the one file DXVK reads (DXVK_CONFIG_FILE in
@@ -4160,6 +4285,7 @@ static RTL_USER_PROCESS_PARAMETERS *runtime_create_process_params( const char *t
     chars += strlen( dos_path ) + 1;
     chars += strlen( nt_path ) + 1;
     chars += sizeof(runtime_environment) + 2 * strlen( graphics_path ) + strlen( dxvk_hud ) - 1;
+    chars += shader_cache_environment_chars();
     chars += fex_environment_size + runtime_extra_environment_size;
     if (left4dead) chars += sizeof(LEFT4DEAD_ENVIRONMENT) - 1;
     size = sizeof(*params) + chars * sizeof(WCHAR);
@@ -6681,6 +6807,62 @@ static void close_graphics_driver( void )
     for (i = 0; i < 16; i++) nvExit();
 }
 
+/* mesa_cache_queue.c: what Mesa's shader cache still has to write. */
+extern int wine_nx_mesa_cache_write_out __attribute__((weak));
+extern unsigned int wine_nx_mesa_cache_puts __attribute__((weak));
+extern unsigned int wine_nx_mesa_cache_failed __attribute__((weak));
+extern unsigned int wine_nx_mesa_cache_drain( unsigned int limit_ms, unsigned int *waited_ms ) __attribute__((weak));
+#define RUNTIME_MESA_CACHE_DRAIN_MS 15000
+
+/* The shaders Mesa's cache queue still holds, written to the card before its
+ * workers are ended below and the queue with them: they are the next run's
+ * (mesa_cache_queue.c). The program's threads are gone, so the disk$
+ * workers have the cores; a few seconds at most. */
+/* What Mesa's cache files cost the card this run (sd_cache.c), once
+ * what is held for them is on it: the write calls the cache made, each a
+ * request before; the requests that reached the card; and the seeks to
+ * the end that each sent what was held before. */
+static void report_mesa_cache_writes( void )
+{
+    unsigned int calls, writes, kept;
+
+    wine_nx_sd_cache_flush();
+    calls = __atomic_load_n( &wine_nx_sd_shader_calls, __ATOMIC_RELAXED );
+    writes = __atomic_load_n( &wine_nx_sd_shader_writes, __ATOMIC_RELAXED );
+    kept = __atomic_load_n( &wine_nx_sd_shader_end_kept, __ATOMIC_RELAXED );
+    if (!calls && !writes) return;
+    log_flushed( "[MESA] shader cache on the card this run: %u write call(s) made %u request(s) to the card, %llu KB "
+                 "in %llu ms; %u seek(s) to the end kept what was held (shader-cache-writes-held)", calls, writes,
+                 __atomic_load_n( &wine_nx_sd_shader_bytes, __ATOMIC_RELAXED ) / 1024,
+                 __atomic_load_n( &wine_nx_sd_shader_write_ns, __ATOMIC_RELAXED ) / 1000000ull, kept );
+}
+
+static void write_out_mesa_cache( void )
+{
+    unsigned int waited, left, given;
+
+    if (!&wine_nx_mesa_cache_drain) return;
+    given = __atomic_load_n( &wine_nx_mesa_cache_puts, __ATOMIC_RELAXED );
+    left = wine_nx_mesa_cache_drain( RUNTIME_MESA_CACHE_DRAIN_MS, &waited );
+    report_mesa_cache_writes();
+    if (!wine_nx_mesa_cache_write_out)
+    {
+        if (left)
+            log_flushed( "[MESA] shader cache: %u of the %u shader(s) given to it still queued, left to Mesa's "
+                         "workers being ended (shader-cache-written-at-exit off, as before)", left, given );
+        return;
+    }
+    if (!waited)
+        log_flushed( "[MESA] shader cache: all %u shader(s) given to it written before the exit (%u of them there "
+                     "already or refused)", given, __atomic_load_n( &wine_nx_mesa_cache_failed, __ATOMIC_RELAXED ) );
+    else if (!left)
+        log_flushed( "[MESA] shader cache: the last of the %u shader(s) given to it written in %u ms before Mesa's "
+                     "workers end (shader-cache-written-at-exit)", given, waited );
+    else
+        log_flushed( "[MESA] shader cache: %u of the %u shader(s) given to it still queued after %u ms; Mesa's "
+                     "workers end without them (shader-cache-written-at-exit)", left, given, waited );
+}
+
 /* mesa-switch (u_queue.c): Mesa's worker threads, which take 8 MB stacks of
  * heap on this platform (u_thread.c), and are ended and joined the way its own
  * atexit handler ends them. */
@@ -7595,7 +7777,9 @@ static int return_to_launcher( void )
     }
 #endif
     release_thread_local_pages();
-    /* Mesa's worker threads outlive the program that made work for them. */
+    /* Mesa's worker threads outlive the program that made work for them;
+     * their shader cache's queue is written out first. */
+    write_out_mesa_cache();
     run_closing_step( stop_mesa_workers, 5, "ending the graphics library's worker threads" );
     for (i = 0; i < 200 && wine_nx_threads_other(); i++) svcSleepThread( 10000000LL );
     /* A thread that has unregistered is not finished: it still runs its own
@@ -8359,14 +8543,6 @@ int main( int argc, char **argv )
     mkdir( WINE_USER_DIR "/AppData/LocalLow", 0777 );
     mkdir( WINE_USER_DIR "/AppData/Local/Autorun", 0777 );
     mkdir( WINE_USER_DIR "/AppData/Roaming", 0777 );
-    /* Mesa keeps its compiled shaders in $HOME/.cache/mesa_shader_cache, and
-     * there is no $HOME here: named beside the program's own data, after the
-     * folders above are made and before Mesa starts, they can outlive the run
-     * instead of being compiled again on the next one. Capped, so a long game
-     * cannot fill the card with them. */
-    mkdir( WINE_USER_DIR "/AppData/Local/mesa-shader-cache", 0777 );
-    setenv( "MESA_SHADER_CACHE_DIR", WINE_USER_DIR "/AppData/Local/mesa-shader-cache", 1 );
-    setenv( "MESA_SHADER_CACHE_MAX_SIZE", "256M", 1 );
     /* SHGetFolderPath refuses a folder that is not there unless the caller
      * asked for it to be created, and a game that ignores that failure reads
      * its settings from the drive root instead. These are the per-user folders
@@ -8476,6 +8652,13 @@ int main( int argc, char **argv )
     runtime_loader_anyway = config_bool( "hand-the-process-back-anyway", 0, "loader-anyway.txt", 0 );
     runtime_reopen_launcher = config_bool( "reopen-the-launcher-on-exit", 1, "reload-launcher.txt", 0 );
     runtime_dxvk_on_add = wine_nx_config_bool( &runtime_config, "dxvk-for-new-games", 1 );
+#ifdef WINE_NX_MESA_SWITCH
+    runtime_dxvk_pipeline_libraries_only = wine_nx_config_bool( &runtime_config, "dxvk-pipeline-libraries-only", 1 );
+    runtime_dxvk_cache_keep = wine_nx_config_bool( &runtime_config, "dxvk-shader-cache-keep-entries", 1 );
+    log_line( "[INIT] our DXVK 3 build: pipeline libraries only %s (dxvk-pipeline-libraries-only), shader cache "
+              "entries kept %s (dxvk-shader-cache-keep-entries)", runtime_dxvk_pipeline_libraries_only ? "on" : "off",
+              runtime_dxvk_cache_keep ? "on" : "off" );
+#endif
     wine_nx_swkbd_auto_enabled = config_bool( "keyboard-on-text-focus", 1, "no-swkbd-auto.txt", 1 );
     log_line( "[INIT] on-screen keyboard opens on text focus: %s", wine_nx_swkbd_auto_enabled ? "yes" : "no" );
     if (&wine_nx_sleep_without_yield)
@@ -8571,6 +8754,14 @@ int main( int argc, char **argv )
     wine_nx_xinput_vibration = wine_nx_config_bool( &runtime_config, "controller-vibration", 1 );
     log_line( "[INIT] a game's XInput rumble %s (controller-vibration)",
               wine_nx_xinput_vibration ? "goes to the controller's HD Rumble" : "is not sent, as before" );
+    runtime_shader_cache_setup( wine_nx_config_bool( &runtime_config, "shader-cache-outside-wine", 1 ) );
+    if (&wine_nx_mesa_cache_write_out)
+    {
+        wine_nx_mesa_cache_write_out = wine_nx_config_bool( &runtime_config, "shader-cache-written-at-exit", 1 );
+        log_line( "[INIT] Mesa's shader cache queue %s (shader-cache-written-at-exit)",
+                  wine_nx_mesa_cache_write_out ? "written to the card before Mesa's workers end at the exit"
+                                               : "left to Mesa's workers being ended at the exit, as before" );
+    }
     runtime_fork_dlls = config_bool( "fork-dlls", 1, "no-fork-dlls.txt", 1 );
     log_line( "[INIT] the fork's own Windows modules and FEX (fork-dlls): %s", runtime_fork_dlls ? "on" : "off" );
     if (runtime_config_moved && wine_nx_config_save( &runtime_config, CONFIG_FILE ))
@@ -9034,6 +9225,12 @@ int main( int argc, char **argv )
                         !runtime_dxvk_chunk_default( selected.version, graphics.text, sizeof(graphics.text) ))
                     {
                         log_line( "[DXVK] the chunk size line exceeds the configuration limit" );
+                        return return_to_launcher();
+                    }
+                    if (selected.installed &&
+                        !runtime_dxvk_shader_defaults( selected.version, graphics.text, sizeof(graphics.text) ))
+                    {
+                        log_line( "[DXVK] the shader option lines exceed the configuration limit" );
                         return return_to_launcher();
                     }
                     if (selected.installed && !dxvk_options_apply( &kv, runtime_dxvk_source, selected.version,
@@ -9867,6 +10064,7 @@ int main( int argc, char **argv )
         runtime_registry_fill_prepare( target );
         runtime_first_run( target );
         runtime_mewgenics_settings( target );
+        runtime_report_mesa_shader_cache();
         runtime_opengl_diagnostics( target );
         runtime_re2_settings( target );
 

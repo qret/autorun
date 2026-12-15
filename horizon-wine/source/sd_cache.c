@@ -68,6 +68,13 @@ unsigned long long wine_nx_sd_lock_wait_ns;
 unsigned long long wine_nx_sd_lock_held_ns;  /* how long the lock was held, in all */
 unsigned int wine_nx_sd_read_at_failed;
 static unsigned int sd_card_inflight;
+/* The shader cache's files (wine_nx_sd_cache_shader_folder): the write calls
+ * the program made to them, each a request to the card before and a
+ * 1 KB piece of newlib's buffer for Mesa's; the requests that reached the
+ * card, their bytes and time; and the seeks to a file's end answered without
+ * sending what is held, each of which sent it before. */
+unsigned int wine_nx_sd_shader_calls, wine_nx_sd_shader_writes, wine_nx_sd_shader_end_kept;
+unsigned long long wine_nx_sd_shader_bytes, wine_nx_sd_shader_write_ns;
 
 extern void wine_nx_runtime_trace( const char *msg );
 
@@ -214,6 +221,29 @@ static int sd_write_hold;  /* every way of seeing a file sends held writes first
  * A log a game writes a line at a time through fopen( "a" ) went to the card
  * a request a line, which is what Fallout 4's own logs did. */
 static int sd_write_append = 1;
+/* The shader cache's folder (Mesa's, MESA_SHADER_CACHE_DIR), under
+ * sd_cache_mutex; shader-cache-writes-held in settings.json, on unless false.
+ * Mesa adds a shader to its cache file (foz_write_entry) with a seek to the
+ * end, a few writes newlib's 1 KB buffer cuts in pieces and a flush, then the
+ * same for the index: the seek sent what was held, and DmC's first minutes of
+ * compiling were 7212 such sends of a shader or two, with the cache's lock
+ * held through each. A file in the folder
+ * opened for appending and open once keeps what is held through a seek to its
+ * end, which the window's end is, and the runtime's periodic send takes it in
+ * chunks: SD_SHADER_CHUNK bytes or what waited SD_SHADER_TICKS sends. A read
+ * of the file, a second open, its close and the exit send it all, as for any
+ * file. An index goes to the card after the shader files beside it: Mesa
+ * takes a shader its index names for one already there and never writes it
+ * again (foz_write_entry), so an index entry whose shader a run ended from
+ * HOME never wrote would keep that shader compiled at every start. Not done: making the file longer ahead of its data, so that FAT need
+ * not add clusters at each chunk -- a run ended from HOME would leave the
+ * extra bytes, Mesa's index reader stops at the first entry it cannot parse
+ * (update_foz_index), and every shader added after them would be lost for
+ * good. Chunks of 256 KB already grow the file by whole clusters. */
+#define SD_SHADER_CHUNK (256 * 1024)
+#define SD_SHADER_TICKS 10
+static char sd_shader_folder[256];
+static int sd_shader_hold = 1;
 static unsigned int sd_cache_shared_files;        /* open files marked shared, under sd_cache_mutex */
 static struct sd_stat_cache sd_stat_cache;        /* under sd_cache_mutex */
 static unsigned int sd_stat_generation;           /* moves on every change, under sd_cache_mutex */
@@ -534,13 +564,20 @@ static long long sd_cache_fill( void *ctx, long long offset, char *buf, size_t s
     return sd_cache_card_read_at( fill->r, fill->fd, offset, buf, size );
 }
 
-static ssize_t sd_cache_base_write( struct _reent *r, void *fd, const char *ptr, size_t len )
+static ssize_t sd_cache_base_write( struct _reent *r, void *fd, const char *ptr, size_t len, int shader )
 {
     u64 start = armGetSystemTick();
     ssize_t ret = sd_cache_base->write_r( r, fd, ptr, len );
+    u64 ns = armTicksToNs( armGetSystemTick() - start );
 
     __atomic_add_fetch( &wine_nx_sd_writes, 1, __ATOMIC_RELAXED );
-    __atomic_add_fetch( &wine_nx_sd_write_ns, armTicksToNs( armGetSystemTick() - start ), __ATOMIC_RELAXED );
+    __atomic_add_fetch( &wine_nx_sd_write_ns, ns, __ATOMIC_RELAXED );
+    if (shader)
+    {
+        __atomic_add_fetch( &wine_nx_sd_shader_writes, 1, __ATOMIC_RELAXED );
+        __atomic_add_fetch( &wine_nx_sd_shader_write_ns, ns, __ATOMIC_RELAXED );
+        if (ret > 0) __atomic_add_fetch( &wine_nx_sd_shader_bytes, (unsigned long long)ret, __ATOMIC_RELAXED );
+    }
     return ret;
 }
 
@@ -551,7 +588,26 @@ static long long sd_cache_write_out( void *ctx, void *key, long long offset, con
 
     sd_stat_changed( file ? file->path : NULL );
     if (sd_cache_base->seek_r( ctx, key, offset, SEEK_SET ) == -1) return -1;
-    return sd_cache_base_write( ctx, key, buf, size );
+    return sd_cache_base_write( ctx, key, buf, size, file && file->shader_cache );
+}
+
+static void sd_cache_send_locked( struct _reent *r, struct sd_write_buffer *wb );
+
+/* Before an index of the shader cache goes to the card: what is held of the
+ * shader files, whose entries it names (sd_shader_folder). Called with the
+ * lock held. */
+static void sd_cache_shaders_before_index_locked( struct _reent *r, struct sd_write_buffer *wb )
+{
+    const struct sd_cache_file *file = sd_cache_find( sd_cache_files, wb->key ), *other;
+    struct sd_write_buffer *data;
+
+    if (!file || !file->shader_index) return;
+    for (data = sd_write_buffers; data; data = data->next)
+    {
+        if (data == wb || !sd_write_dirty( data )) continue;
+        if ((other = sd_cache_find( sd_cache_files, data->key )) && other->shader_cache && !other->shader_index)
+            sd_cache_send_locked( r, data );
+    }
 }
 
 /* Sends what is held for one file. Called with the lock held. The failure of
@@ -562,6 +618,7 @@ static int sd_cache_flush_locked( struct _reent *r, struct sd_write_buffer *wb )
     long long pos;
 
     if (!wb || !wb->len) return 0;
+    if (sd_write_dirty( wb )) sd_cache_shaders_before_index_locked( r, wb );
     pos = wb->pos;
     r->_errno = 0;
     failed = sd_write_flush( wb, sd_cache_write_out, r );
@@ -583,6 +640,7 @@ static void sd_cache_send_locked( struct _reent *r, struct sd_write_buffer *wb )
     int err = r->_errno;
 
     if (!sd_write_dirty( wb )) return;
+    sd_cache_shaders_before_index_locked( r, wb );
     wine_nx_sd_flush_timer++;
     if (sd_write_flush( wb, sd_cache_write_out, r ))
         wine_nx_runtime_trace( "[FS] held writes to a file on the card failed" );
@@ -612,6 +670,37 @@ static void sd_cache_flush_all( struct _reent *r )
     pthread_mutex_lock( &sd_cache_mutex );
     sd_cache_flush_all_locked( r );
     pthread_mutex_unlock( &sd_cache_mutex );
+}
+
+/* The runtime's periodic send: every file's held bytes, the shader cache's
+ * once they make a chunk or have waited (sd_shader_folder). */
+void wine_nx_sd_cache_tick(void)
+{
+    struct sd_write_buffer *wb;
+    const struct sd_cache_file *file;
+    struct _reent *r = _REENT;
+
+    if (!sd_cache_base || !__atomic_load_n( &sd_write_buffers, __ATOMIC_RELAXED )) return;
+    pthread_mutex_lock( &sd_cache_mutex );
+    for (wb = sd_write_buffers; wb; wb = wb->next)
+    {
+        if (!sd_write_dirty( wb )) continue;
+        if ((file = sd_cache_find( sd_cache_files, wb->key )) && file->shader_cache &&
+            !sd_write_chunk_due( wb, SD_SHADER_CHUNK, SD_SHADER_TICKS ))
+            continue;
+        sd_cache_send_locked( r, wb );
+    }
+    pthread_mutex_unlock( &sd_cache_mutex );
+}
+
+/* The shader cache's folder, before anything opens a file in it: returns
+ * whether its writes are held to chunks (shader-cache-writes-held). */
+int wine_nx_sd_cache_shader_folder( const char *folder )
+{
+    pthread_mutex_lock( &sd_cache_mutex );
+    snprintf( sd_shader_folder, sizeof(sd_shader_folder), "%s", folder ? folder : "" );
+    pthread_mutex_unlock( &sd_cache_mutex );
+    return sd_shader_hold && sd_cache_base && sd_write_hold;
 }
 
 /* Sends what is held for a path, from every open of it. Called with the lock
@@ -727,6 +816,8 @@ static int sd_cache_open( struct _reent *r, void *fd, const char *path, int flag
 
         file->append = !!(flags & O_APPEND);
         file->write_only = (flags & O_ACCMODE) == O_WRONLY;
+        file->shader_cache = sd_shader_hold && writable && sd_cache_path_under( path, sd_shader_folder );
+        file->shader_index = file->shader_cache && sd_cache_foz_index( path );
         /* Held writes stay one file's own business only while nothing else has
          * the path open: another open reads and writes at positions of its own.
          * Settled here, as a check on every write cost the main thread of
@@ -1091,7 +1182,7 @@ static ssize_t sd_cache_write_file( struct _reent *r, void *fd, const char *ptr,
     struct sd_cache_file *file;
     ssize_t ret;
     long long at = -1;
-    int held = 0;
+    int held = 0, shader = 0;
 
     /* Nothing to write is nothing to ask the card: F.E.A.R. does it often. */
     if (!len) return 0;
@@ -1099,6 +1190,7 @@ static ssize_t sd_cache_write_file( struct _reent *r, void *fd, const char *ptr,
     wb = sd_write_find( sd_write_buffers, fd );
     if ((file = sd_cache_find( sd_cache_files, fd )))
     {
+        if ((shader = file->shader_cache)) __atomic_add_fetch( &wine_nx_sd_shader_calls, 1, __ATOMIC_RELAXED );
         /* Open once, only this open can hold chunks of the path. */
         if (file->shared) sd_cache_written( sd_cache_files, &sd_cache_pool, file->path );
         else sd_cache_drop( file, &sd_cache_pool );
@@ -1151,7 +1243,7 @@ static ssize_t sd_cache_write_file( struct _reent *r, void *fd, const char *ptr,
         __atomic_add_fetch( &wine_nx_sd_writes_held, 1, __ATOMIC_RELAXED );
         return (ssize_t)len;
     }
-    ret = sd_cache_base_write( r, fd, ptr, len );
+    ret = sd_cache_base_write( r, fd, ptr, len, shader );
     pthread_mutex_lock( &sd_cache_mutex );
     /* A reader may have refilled the cache while the write was in flight. */
     if ((file = sd_cache_find( sd_cache_files, fd )))
@@ -1188,6 +1280,29 @@ static off_t sd_cache_seek( struct _reent *r, void *fd, off_t pos, int dir )
                 return -1;
             }
             return (off_t)to;
+        }
+        /* The shader cache's files only append: what is held ends where the
+         * file does, so the seek need not send it (sd_shader_folder). */
+        if (dir == SEEK_END)
+        {
+            const struct sd_cache_file *file = sd_cache_find( sd_cache_files, fd );
+
+            if (file && file->shader_cache && file->append && !file->shared)
+            {
+                to = wb->start + (long long)wb->len + (long long)pos;
+                if (to >= 0)
+                {
+                    sd_write_seek( wb, to );
+                    __atomic_add_fetch( &wine_nx_sd_shader_end_kept, 1, __ATOMIC_RELAXED );
+                }
+                pthread_mutex_unlock( &sd_cache_mutex );
+                if (to < 0)
+                {
+                    r->_errno = EINVAL;
+                    return -1;
+                }
+                return (off_t)to;
+            }
         }
         wine_nx_sd_flush_end++;
         if (sd_cache_flush_locked( r, wb ))
@@ -1520,6 +1635,7 @@ static int sd_ahead_setting(void)
     {
         on = wine_nx_config_bool( config, "sd-readahead", 1 );
         sd_write_append = wine_nx_config_bool( config, "sd-write-append", 1 );
+        sd_shader_hold = wine_nx_config_bool( config, "shader-cache-writes-held", 1 );
     }
     free( config );
     return on;

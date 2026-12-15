@@ -1020,6 +1020,10 @@ if(WINE_NX_MESA_SWITCH_DIR)
     target_sources(wine-nx-runtime PRIVATE source/vulkan_probe.c)
     set_source_files_properties(source/vulkan_probe.c PROPERTIES
         INCLUDE_DIRECTORIES "${WINE_NX_MESA_SWITCH_DIR}/../include")
+    # What Mesa's shader cache still has to write, waited for before its
+    # workers end (source/mesa_cache_queue.c).
+    target_sources(wine-nx-runtime PRIVATE source/mesa_cache_queue.c)
+    target_link_options(wine-nx-runtime PRIVATE -Wl,--wrap=disk_cache_put -Wl,--wrap=foz_write_entry)
 
     # Vulkan for Windows programs: win32u's Vulkan over NVK, the display driver's
     # VK_NN_vi_surface (dlls/win32u/winnx_vulkan.c), and winevulkan's unix side

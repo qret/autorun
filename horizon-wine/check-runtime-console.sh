@@ -51,6 +51,8 @@ job '"${CC:-clang}" $flags -pthread -Wno-deprecated-declarations -Wno-sign-compa
 job 'TMPDIR="$build" python3 "$root/horizon-wine/tests/check_sd_dir_listing.py"'
 # Reading the card ahead in the background (sd_ahead_main), against mutants.
 job 'TMPDIR="$build" python3 "$root/horizon-wine/tests/check_sd_readahead.py"'
+# Mesa's shader cache to the card in chunks, not a shader at a time.
+job 'TMPDIR="$build" python3 "$root/horizon-wine/tests/check_sd_shader_chunks.py"'
 # Every take of the cache's lock counted (sd_lock_counted), against mutants.
 job 'TMPDIR="$build" python3 "$root/horizon-wine/tests/check_sd_cache_lock.py"'
 job '"${CC:-clang}" $flags "$root/horizon-wine/tests/box64_code_arena.c" -o "$build/box64_code_arena" && "$build/box64_code_arena"'
@@ -214,6 +216,10 @@ job 'WINE_NX_FEX_DIR="$root/horizon-wine/toolchains/fex-2611-fork" TMPDIR="$buil
 job 'TMPDIR="$build" python3 "$root/horizon-wine/tests/check_fex_build_options.py"'
 job 'TMPDIR="$build" python3 "$root/horizon-wine/tests/check_memory_report.py"'
 job 'TMPDIR="$build" python3 "$root/horizon-wine/tests/check_dxvk_state_cache.py"'
+# The shader caches outside switch/wine, moved there, an older Mesa's removed; Mesa's line
+job 'TMPDIR="$build" python3 "$root/horizon-wine/tests/check_shader_cache.py"'
+# Mesa's shader cache queue written out before its workers end, [PROGRESS] mesa_queued=
+job 'TMPDIR="$build" python3 "$root/horizon-wine/tests/check_mesa_cache_queue.py"'
 job 'python3 "$root/horizon-wine/tests/check_open_fs_result.py"'
 job 'python3 "$root/horizon-wine/tests/check_file_fd_cache.py"'
 job 'TMPDIR="$build" python3 "$root/horizon-wine/tests/check_find_file_in_dir.py"'
@@ -233,6 +239,10 @@ job 'python3 "$root/horizon-wine/tests/check_d3dkmt_resources.py"'
 job 'python3 "$root/horizon-wine/tests/check_package_amd64.py"'
 job 'python3 "$root/horizon-wine/tests/check_dxvk_sarek_package.py"'
 job 'TMPDIR="$build" python3 "$root/horizon-wine/tests/check_dxvk_downscale.py"'
+# Our DXVK's shader cache keeps its entries: written when idle, a broken tail cut.
+job 'TMPDIR="$build" python3 "$root/horizon-wine/tests/check_dxvk_shader_cache_keep.py"'
+# Our DXVK 3.x build's shader options: pipeline libraries only, the cache's switch.
+job 'TMPDIR="$build" python3 "$root/horizon-wine/tests/check_dxvk_shader_defaults.py"'
 job 'if [ -f "$root/horizon-wine/vendor/dxvk/src/dxvk/dxvk_device_info.cpp" ]; then python3 "$root/horizon-wine/tests/check_dxvk_requirements.py"; fi'
 
 export root build flags
