@@ -2356,6 +2356,7 @@ static void runtime_report_interpreter(void)
         extern unsigned long long wine_nx_vk_shader_module_ns __attribute__((weak));
         extern unsigned int wine_nx_nak_shaders __attribute__((weak));
         extern unsigned long long wine_nx_nak_shader_ns __attribute__((weak));
+        extern int wine_nx_mesa_cache_progress( char *buffer, size_t size ) __attribute__((weak));
         static struct runtime_vk_counts last_vk;
         struct runtime_vk_counts vk_now = {0};
         extern unsigned int wine_nx_gl_persistent_failures __attribute__((weak));
@@ -2395,7 +2396,7 @@ static void runtime_report_interpreter(void)
         unsigned long long read_ms = &wine_nx_file_read_100ns
                                      ? __atomic_load_n( &wine_nx_file_read_100ns, __ATOMIC_RELAXED ) / 10000 : 0;
         unsigned int syscalls = &wine_nx_syscalls ? __atomic_load_n( &wine_nx_syscalls, __ATOMIC_RELAXED ) : 0;
-        char native[384] = "", gl[512] = "", vk[256] = "", clk[48] = "", audio[32] = "", systop[160] = "", usb[128] = "";
+        char native[384] = "", gl[512] = "", vk[320] = "", clk[48] = "", audio[32] = "", systop[160] = "", usb[128] = "";
         char sd[288] = "", pace[80] = "";
 
         if (!start) start = now;
@@ -2579,6 +2580,8 @@ static void runtime_report_interpreter(void)
             vk_now.shader_ns = __atomic_load_n( &wine_nx_nak_shader_ns, __ATOMIC_RELAXED );
         }
         runtime_format_vk( vk, sizeof(vk), &vk_now, &last_vk );
+        /* Mesa's shader cache: given to keep and not written yet. */
+        if (&wine_nx_mesa_cache_progress) wine_nx_mesa_cache_progress( vk + strlen( vk ), sizeof(vk) - strlen( vk ) );
         runtime_format_clocks( clk, sizeof(clk) );
         /* The card's requests by size, how many went out together, waits for
          * the cache's lock and reading ahead (sd_cache.c). */
@@ -6810,6 +6813,42 @@ static void close_graphics_driver( void )
     for (i = 0; i < 16; i++) nvExit();
 }
 
+/* mesa_cache_queue.c: what Mesa's shader cache still has to write. */
+extern int wine_nx_mesa_cache_write_out __attribute__((weak));
+extern unsigned int wine_nx_mesa_cache_puts __attribute__((weak));
+extern unsigned int wine_nx_mesa_cache_failed __attribute__((weak));
+extern unsigned int wine_nx_mesa_cache_drain( unsigned int limit_ms, unsigned int *waited_ms ) __attribute__((weak));
+#define RUNTIME_MESA_CACHE_DRAIN_MS 15000
+
+/* The shaders Mesa's cache queue still holds, written to the card before its
+ * workers are ended below and the queue with them: they are the next run's
+ * (mesa_cache_queue.c). The program's threads are gone, so the disk$
+ * workers have the cores; a few seconds at most. */
+static void write_out_mesa_cache( void )
+{
+    unsigned int waited, left, given;
+
+    if (!&wine_nx_mesa_cache_drain) return;
+    given = __atomic_load_n( &wine_nx_mesa_cache_puts, __ATOMIC_RELAXED );
+    left = wine_nx_mesa_cache_drain( RUNTIME_MESA_CACHE_DRAIN_MS, &waited );
+    if (!wine_nx_mesa_cache_write_out)
+    {
+        if (left)
+            log_flushed( "[MESA] shader cache: %u of the %u shader(s) given to it still queued, left to Mesa's "
+                         "workers being ended (shader-cache-written-at-exit off, as before)", left, given );
+        return;
+    }
+    if (!waited)
+        log_flushed( "[MESA] shader cache: all %u shader(s) given to it written before the exit (%u of them there "
+                     "already or refused)", given, __atomic_load_n( &wine_nx_mesa_cache_failed, __ATOMIC_RELAXED ) );
+    else if (!left)
+        log_flushed( "[MESA] shader cache: the last of the %u shader(s) given to it written in %u ms before Mesa's "
+                     "workers end (shader-cache-written-at-exit)", given, waited );
+    else
+        log_flushed( "[MESA] shader cache: %u of the %u shader(s) given to it still queued after %u ms; Mesa's "
+                     "workers end without them (shader-cache-written-at-exit)", left, given, waited );
+}
+
 /* mesa-switch (u_queue.c): Mesa's worker threads, which take 8 MB stacks of
  * heap on this platform (u_thread.c), and are ended and joined the way its own
  * atexit handler ends them. */
@@ -7724,7 +7763,9 @@ static int return_to_launcher( void )
     }
 #endif
     release_thread_local_pages();
-    /* Mesa's worker threads outlive the program that made work for them. */
+    /* Mesa's worker threads outlive the program that made work for them;
+     * their shader cache's queue is written out first. */
+    write_out_mesa_cache();
     run_closing_step( stop_mesa_workers, 5, "ending the graphics library's worker threads" );
     for (i = 0; i < 200 && wine_nx_threads_other(); i++) svcSleepThread( 10000000LL );
     /* A thread that has unregistered is not finished: it still runs its own
@@ -8693,6 +8734,13 @@ int main( int argc, char **argv )
     log_line( "[INIT] a game's XInput rumble %s (controller-vibration)",
               wine_nx_xinput_vibration ? "goes to the controller's HD Rumble" : "is not sent, as before" );
     runtime_shader_cache_setup( wine_nx_config_bool( &runtime_config, "shader-cache-outside-wine", 1 ) );
+    if (&wine_nx_mesa_cache_write_out)
+    {
+        wine_nx_mesa_cache_write_out = wine_nx_config_bool( &runtime_config, "shader-cache-written-at-exit", 1 );
+        log_line( "[INIT] Mesa's shader cache queue %s (shader-cache-written-at-exit)",
+                  wine_nx_mesa_cache_write_out ? "written to the card before Mesa's workers end at the exit"
+                                               : "left to Mesa's workers being ended at the exit, as before" );
+    }
     runtime_fork_dlls = config_bool( "fork-dlls", 1, "no-fork-dlls.txt", 1 );
     log_line( "[INIT] the fork's own Windows modules and FEX (fork-dlls): %s", runtime_fork_dlls ? "on" : "off" );
     if (runtime_config_moved && wine_nx_config_save( &runtime_config, CONFIG_FILE ))
