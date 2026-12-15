@@ -22039,6 +22039,7 @@ static void write_fd_at( int fd, const void *buffer, size_t size, off_t offset )
 
 int wine_nx_file_pages_verify;          /* debugging: compare with the file byte for byte as well */
 int wine_nx_cmem_no_shift;              /* no-cmem-shift.txt: segments never moved down in place */
+int wine_nx_cmem_no_windows;            /* no-cmem-windows.txt: 2 MB windows taken in part as readily */
 int wine_nx_page_out_no_retry;          /* no-refill-retry.txt: a range with no room to come back fails at once */
 unsigned long long horizon_file_pages_freed_bytes;  /* given up now, of every kind; read without a lock */
 static unsigned long long page_out_bytes[PAGE_OUT_KINDS];  /* given up now, by kind */
@@ -25254,7 +25255,9 @@ static void cmem_raw_verify_locked( uintptr_t addr )
  * address order from where the last probe stopped, in runs within one 2 MB
  * window (cmem_window_end): the chunks of one block go together, and so
  * empty its arenas together. A chunk the sample says will not compress ends
- * the run and is left mapped (cm_note_raw). */
+ * the run and is left mapped (cm_note_raw). A window that can go whole is
+ * taken whole or passed over, and in part only by every other sweep
+ * (cm_window_plan). */
 static size_t cmem_probe_locked( size_t budget, uint64_t min_age, uint64_t now, u64 deadline )
 {
     u64 young = armNsToTicks( min_age ), tick = armGetSystemTick();
@@ -25272,6 +25275,8 @@ static size_t cmem_probe_locked( size_t budget, uint64_t min_age, uint64_t now, 
     {
         struct horizon_mapping *mapping;
         uintptr_t map_start, map_end, at, run, limit;
+        enum cm_window_plan plan;
+        size_t room;
         BOOL raw = FALSE;
 
         /* Once round: past where it began, it would look at the same chunks
@@ -25283,6 +25288,7 @@ static size_t cmem_probe_locked( size_t budget, uint64_t min_age, uint64_t now, 
             if (wrapped || !cmem_cursor) break;
             wrapped = TRUE;
             cmem_cursor = 0;
+            cm_window_sweep_end( cmem );
             continue;
         }
         map_start = (uintptr_t)mapping->addr;
@@ -25311,8 +25317,29 @@ static size_t cmem_probe_locked( size_t budget, uint64_t min_age, uint64_t now, 
             at += CM_CHUNK;
         }
         limit = at + CM_CHUNK <= map_end ? cmem_window_end( mapping, at ) : at;
+        /* A window that can go whole goes whole, or waits (cm_window_plan);
+         * whole, it may run past the budget by up to a window. By the
+         * mapping's own end: one cut short where the sweep began is not
+         * taken in part for that. */
+        plan = CM_WINDOW_ANY;
+        if (at + CM_CHUNK <= map_end)
+        {
+            uintptr_t window = at & ~(CMEM_WINDOW - 1);
+
+            plan = cm_window_plan( cmem, at, map_start, map_start + mapping->size,
+                                   (uintptr_t)mapping->backing->heap_addr + mapping->source_offset +
+                                   (window - map_start), now );
+            if (plan == CM_WINDOW_SKIP)
+            {
+                cmem->st.windows_skipped++;
+                cmem_cursor = window + CMEM_WINDOW;
+                continue;
+            }
+        }
+        room = budget - probed;
+        if (plan == CM_WINDOW_WHOLE && room < CMEM_WINDOW) room = CMEM_WINDOW;
         for (run = at; run + CM_CHUNK <= map_end && run < limit && run - at < CMEM_PROBE_RUN &&
-                       run - at < budget - probed && cm_candidate( cmem, run, now ); run += CM_CHUNK)
+                       run - at < room && cm_candidate( cmem, run, now ); run += CM_CHUNK)
         {
             int sample = cmem_sample_raw_locked( run );
 
@@ -25341,6 +25368,16 @@ static size_t cmem_probe_locked( size_t budget, uint64_t min_age, uint64_t now, 
             cmem_cursor = raw ? at + CM_CHUNK : map_end;
             continue;
         }
+        if (plan == CM_WINDOW_WHOLE && run - at < CMEM_WINDOW && !cm_window_part_ok( cmem ))
+        {
+            /* A chunk of it does not compress, or is lent: the window waits
+             * for a sweep that takes windows in part. */
+            cmem->st.windows_skipped++;
+            cmem_cursor = (at & ~(CMEM_WINDOW - 1)) + CMEM_WINDOW;
+            continue;
+        }
+        if (plan == CM_WINDOW_WHOLE && run - at == CMEM_WINDOW) cmem->st.windows_whole++;
+        else if (plan != CM_WINDOW_ANY) cmem->st.windows_part++;
         probed += cmem_take_out_locked( mapping, (char *)at, run - at, now );
         cmem_cursor = run;
     }
@@ -26102,6 +26139,7 @@ int horizon_cmem_configure( int on, char *line, size_t size )
         pthread_mutex_lock( &mapping_mutex );
         cm_store_init( cmem, &cmem_segment_ops, NULL );
         cmem->no_shift = wine_nx_cmem_no_shift;
+        cmem->windows = !wine_nx_cmem_no_windows;
         cm_pace_init( &cmem_policy, file_pages_now(), cmem_learned_t_hi_ns );
         cmem_policy.learned = cmem_learned_need > CMEM_LEARN_MAX ? CMEM_LEARN_MAX : cmem_learned_need;
         cmem_refill_locked();
@@ -26141,15 +26179,16 @@ int horizon_cmem_configure( int on, char *line, size_t size )
         __atomic_store_n( &horizon_file_pages_armed, 1, __ATOMIC_RELEASE );
         snprintf( line, size, "[INIT] compressed memory (compress-memory): on=1 algo=zstd-1 chunk=64K "
                   "bench_comp_mbs=%llu bench_decomp_mbs=%llu bench_ratio=%llu.%llu contexts_kb=%llu reserve_mb=%u "
-                  "spare_mb=%u low_mb=%u direct_mb=%u t_hi_s=%llu learned_need_mb=%llu helper_core=%d fast_level=%s shift=%d refill_retry=%d: only as memory is about to "
-                  "run short, memory the game has not touched for a while is compressed, as fast as it grows, and "
+                  "spare_mb=%u low_mb=%u direct_mb=%u t_hi_s=%llu learned_need_mb=%llu helper_core=%d fast_level=%s shift=%d windows=%d refill_retry=%d: only as memory is "
+                  "about to run short, memory the game has not touched for a while is compressed, as fast as it grows, and "
                   "unpacked when touched; nothing is written to the card",
                   cmem_profile.bench_comp_mbs, cmem_profile.bench_decomp_mbs, cmem_profile.bench_ratio10 / 10,
                   cmem_profile.bench_ratio10 % 10, (unsigned long long)context_bytes >> 10,
                   (unsigned int)((cmem_reserve_count * CM_CHUNK) >> 20), cmem->spare ? 2 : 0,
                   (unsigned int)(CM_LOW_MIN >> 20), (unsigned int)(CM_DIRECT_BELOW >> 20),
                   (unsigned long long)(cmem_policy.t_hi_ns / CM_SECOND_NS), cmem_learned_need >> 20,
-                  cmem_helper_core, cmem_fast_ok ? "-3" : "off", !cmem->no_shift, !wine_nx_page_out_no_retry );
+                  cmem_helper_core, cmem_fast_ok ? "-3" : "off", !cmem->no_shift, cmem->windows,
+                  !wine_nx_page_out_no_retry );
     }
     else snprintf( line, size, "[INIT] compressed memory (compress-memory): off%s%s", why ? ": " : "", why ? why : "" );
     return on;
@@ -26263,9 +26302,12 @@ int horizon_page_history( uintptr_t addr, char *line, size_t size )
  * and handed out once after it: what never compresses by source, what the
  * raw verify found by entropy, the pool's arenas and the store's segments by
  * how full they are -- quarters, the emptiest first -- segments moved down in
- * place, and probe reads given up. ~300 bytes, 510 with every count at
- * its widest. */
-static char horizon_memory_detail[640];
+ * place, probe reads given up, 2 MB windows the probe took whole, took in
+ * part and passed over (cm_window_plan), and views put on a 2 MB boundary
+ * and those with no room for one (map_view). ~340 bytes, 620 with every
+ * count at its widest. */
+extern unsigned int wine_nx_large_views[2];
+static char horizon_memory_detail[704];
 static int horizon_memory_detail_ready;
 
 int horizon_memory_detail_report( char *line, size_t size )
@@ -26286,6 +26328,7 @@ int horizon_memory_map_report( char *line, size_t size )
 {
     static u64 last;
     unsigned long long keep_stack = 0, keep_device = 0, raw_tested_by[4], raw_fit_by[4], shifts = 0, shifted = 0;
+    unsigned long long windows_whole = 0, windows_part = 0, windows_skipped = 0;
     unsigned int arenas_by_use[4] = { 0 }, segments_by_use[4] = { 0 };
     size_t k;
     unsigned long long prog = 0, keep = 0, untracked = 0, untracked_ro = 0, code = 0, section = 0, file = 0;
@@ -26374,17 +26417,24 @@ int horizon_memory_map_report( char *line, size_t size )
             if (cmem->segments[k].base) segments_by_use[horizon_quarter( cmem->segments[k].live, CM_SEGMENT )]++;
         shifts = cmem->st.shifts;
         shifted = cmem->st.shifted_bytes;
+        windows_whole = cmem->st.windows_whole;
+        windows_part = cmem->st.windows_part;
+        windows_skipped = cmem->st.windows_skipped;
     }
     pthread_mutex_unlock( &mapping_mutex );
     snprintf( horizon_memory_detail, sizeof(horizon_memory_detail),
               "[MEMDETAIL] keep_stack_mb=%llu keep_device_mb=%llu keep_other_mb=%llu "
               "raw_by_entropy=%llu/%llu,%llu/%llu,%llu/%llu,%llu/%llu arenas_by_use=%u,%u,%u,%u "
-              "segments_by_use=%u,%u,%u,%u shifts=%llu shifted_mb=%llu probe_reads_given_up=%u",
+              "segments_by_use=%u,%u,%u,%u shifts=%llu shifted_mb=%llu probe_reads_given_up=%u "
+              "windows=%llu/%llu/%llu views_2mb=%u/%u",
               keep_stack >> 20, keep_device >> 20, (keep - keep_stack - keep_device) >> 20,
               raw_fit_by[0], raw_tested_by[0], raw_fit_by[1], raw_tested_by[1], raw_fit_by[2], raw_tested_by[2],
               raw_fit_by[3], raw_tested_by[3], arenas_by_use[0], arenas_by_use[1], arenas_by_use[2],
               arenas_by_use[3], segments_by_use[0], segments_by_use[1], segments_by_use[2], segments_by_use[3],
-              shifts, shifted >> 20, __atomic_load_n( &horizon_locked_read_gave_up, __ATOMIC_RELAXED ) );
+              shifts, shifted >> 20, __atomic_load_n( &horizon_locked_read_gave_up, __ATOMIC_RELAXED ),
+              windows_whole, windows_part, windows_skipped,
+              __atomic_load_n( &wine_nx_large_views[0], __ATOMIC_RELAXED ),
+              __atomic_load_n( &wine_nx_large_views[1], __ATOMIC_RELAXED ) );
     __atomic_store_n( &horizon_memory_detail_ready, 1, __ATOMIC_RELEASE );
     /* Faults on threads FEX has not taken, on threads with no slot, and
      * probe reads that waited for a page (horizon_count_fault_slot). */

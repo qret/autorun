@@ -3052,6 +3052,32 @@ static inline BOOL horizon_view_goes_high( ULONG_PTR limit_low, ULONG_PTR limit_
     if ((ULONG_PTR)host_addr_space_limit <= limit_4g) return FALSE;
     return is_win64 && !is_wow64() && use_aslr();
 }
+
+/* After Carafe's 0078: a view of 2 MB or more that a 64-bit program
+ * lets Wine place in the free space -- above 4 GB, not in the area below it
+ * that Wine keeps reserved (map_reserved_area) -- starts on a 2 MB boundary,
+ * and on Wine's 64 KB as before when there is no room for one. Its backing
+ * comes in pieces of up to 16 MB from the view's start, each a block on a
+ * 2 MB boundary (map_anonymous_backings, horizon_pages_alloc_dedicated), so a
+ * 2 MB window of the view and its source line up: the kernel maps it with
+ * one entry rather than a page table each side, a probe's run is not cut in
+ * two at the source's boundary, and compressed memory takes the window out
+ * and gives its block back whole (cm_window_plan). Not in the area below
+ * 4 GB: up to 2 MB less 64 KB lost to each view would fill the 2 GB that
+ * what needs an address there (zero_bits) shares. Not a 32-bit program's:
+ * its views are there only. Set by the runtime for the game, off with
+ * no-large-views-2mb.txt; [MEMDETAIL] views_2mb= says how many went on a
+ * boundary and how many found no room for one. */
+int wine_nx_large_views_2mb;
+unsigned int wine_nx_large_views[2];
+#define HORIZON_LARGE_VIEW ((size_t)2 << 20)
+
+static inline BOOL horizon_large_view_aligned( const void *base, size_t size, size_t align_mask )
+{
+    if (base || align_mask || size < HORIZON_LARGE_VIEW) return FALSE;
+    if (!__atomic_load_n( &wine_nx_large_views_2mb, __ATOMIC_RELAXED )) return FALSE;
+    return is_win64 && !is_wow64();
+}
 #endif
 
 /***********************************************************************
@@ -3068,6 +3094,10 @@ static NTSTATUS map_view( struct file_view **view_ret, void *base, size_t size,
     void *ptr;
     int unix_prot = get_unix_prot( vprot );
     NTSTATUS status;
+
+#ifdef __SWITCH__
+    BOOL large = horizon_large_view_aligned( base, size, align_mask );
+#endif
 
     if (!align_mask) align_mask = granularity_mask;
     assert( align_mask >= host_page_mask );
@@ -3115,13 +3145,18 @@ static NTSTATUS map_view( struct file_view **view_ret, void *base, size_t size,
         void *start = address_space_start;
         void *end = min( user_space_limit, host_addr_space_limit );
         size_t host_size = ROUND_SIZE( 0, size, host_page_mask );
-        size_t unmap_size, view_size = host_size + align_mask + 1;
+        size_t unmap_size, view_size = host_size + align_mask + 1, free_mask = align_mask;
         BOOL high = FALSE;
 
         if (limit_low && (void *)limit_low > start) start = (void *)limit_low;
         if (limit_high && (void *)limit_high < end) end = (char *)limit_high + 1;
 #ifdef __SWITCH__
         high = horizon_view_goes_high( limit_low, limit_high, top_down, host_size );
+        if (large)
+        {
+            free_mask = HORIZON_LARGE_VIEW - 1;
+            view_size = host_size + free_mask + 1;
+        }
 #endif
 
         if (!high && (ptr = map_reserved_area( start, end, host_size, top_down, unix_prot, align_mask )))
@@ -3144,6 +3179,16 @@ static NTSTATUS map_view( struct file_view **view_ret, void *base, size_t size,
             {
                 int err = errno;
 
+#ifdef __SWITCH__
+                if (free_mask != align_mask)
+                {
+                    /* no room for one on 2 MB: on 64 KB, as before */
+                    __atomic_add_fetch( &wine_nx_large_views[1], 1, __ATOMIC_RELAXED );
+                    free_mask = align_mask;
+                    view_size = host_size + align_mask + 1;
+                    continue;
+                }
+#endif
                 if (high && (ptr = map_reserved_area( start, end, host_size, top_down, unix_prot, align_mask )))
                 {
                     TRACE( "no room above 4 GB, got mem in reserved area %p-%p\n", ptr, (char *)ptr + size );
@@ -3161,7 +3206,10 @@ static NTSTATUS map_view( struct file_view **view_ret, void *base, size_t size,
             unmap_size = unmap_area_above_user_limit( ptr, view_size );
             if (unmap_size) munmap( ptr, unmap_size );
         }
-        ptr = unmap_extra_space( ptr, view_size, host_size, align_mask );
+#ifdef __SWITCH__
+        if (free_mask != align_mask) __atomic_add_fetch( &wine_nx_large_views[0], 1, __ATOMIC_RELAXED );
+#endif
+        ptr = unmap_extra_space( ptr, view_size, host_size, free_mask );
     }
 done:
     status = create_view( view_ret, ptr, size, vprot );

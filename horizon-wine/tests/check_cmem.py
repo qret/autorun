@@ -880,7 +880,8 @@ for field in ('[CMEM] on=1', 'active=', 'active_s=', 'first_active_s=', 'free_mb
     assert field in report, field
 # [MEMDETAIL] fits its buffer and a log line with every count at its widest
 memmap = function(horizon, 'int horizon_memory_map_report(')
-detail = memmap[memmap.index('"[MEMDETAIL]'):memmap.index('probe_reads_given_up=%u"') + len('probe_reads_given_up=%u"')]
+# to its last field: windows and views on 2 MB
+detail = memmap[memmap.index('"[MEMDETAIL]'):memmap.index('views_2mb=%u/%u"') + len('views_2mb=%u/%u"')]
 detail = ''.join(re.findall(r'"([^"]*)"', detail))
 widest = detail.replace('%llu', '1' * 20).replace('%u', '1' * 10)
 size = int(re.search(r'static char horizon_memory_detail\[(\d+)\];', horizon).group(1))
@@ -1212,6 +1213,7 @@ static struct horizon_page_pool backing_pages;
 static pthread_mutex_t mapping_mutex = PTHREAD_MUTEX_INITIALIZER;
 static int horizon_file_pages_armed;
 static int wine_nx_cmem_no_shift;
+static int wine_nx_cmem_no_windows;     /* no-cmem-windows.txt (check_cmem_windows.py) */
 static int wine_nx_page_out_no_retry;   /* no-refill-retry.txt (check_refill_retry.py) */
 static u64 ticks;
 static u64 armGetSystemTick( void ) { return ticks += 1000; }

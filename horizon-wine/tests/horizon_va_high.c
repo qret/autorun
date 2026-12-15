@@ -5,7 +5,11 @@
  *
  * Mewgenics with 64 MB pools would fill the 2 GB Wine keeps
  * reserved below 4 GB for a 64-bit high-entropy ASLR program, and leave
- * nothing there for zero_bits. */
+ * nothing there for zero_bits.
+ *
+ * A 64-bit program's view of 2 MB and more (large, from
+ * horizon_large_view_aligned) goes on 2 MB in the free space above, never
+ * below 4 GB, and on 64 KB when there is no room for one on 2 MB. */
 #define __SWITCH__ 1
 #include <assert.h>
 #include <errno.h>
@@ -41,7 +45,12 @@ static void *address_space_start = (void *)0x10000;
 static void *host_addr_space_limit = (void *)0x8000000000ULL;
 static void *user_space_limit = (void *)0x8000000000ULL;
 static int reserved_room, high_room;
+static size_t high_most = ~(size_t)0;   /* the largest anon_mmap_alloc that finds room */
+static size_t reserved_align, anon_size, trim_align;
 static unsigned int reserved_calls, free_calls, anon_calls;
+#define HORIZON_LARGE_VIEW ((size_t)2 << 20)
+static BOOL large;
+unsigned int wine_nx_large_views[2];
 
 static BOOL is_wow64(void) { return wow64; }
 static BOOL use_aslr(void) { return aslr; }
@@ -51,8 +60,9 @@ static void *map_reserved_area(void *start, void *end, size_t size, int top_down
     uintptr_t low = (uintptr_t)start > 0x7ffe0000 ? (uintptr_t)start : 0x7ffe0000;
     uintptr_t high = (uintptr_t)end < limit_4g ? (uintptr_t)end : limit_4g;
 
-    (void)top_down; (void)prot; (void)align;
+    (void)top_down; (void)prot;
     reserved_calls++;
+    reserved_align = align;
     if (!reserved_room || high <= low || high - low < size)
     {
         errno = EINVAL;   /* as anon_mmap_fixed refusing, or anything else on the way */
@@ -70,9 +80,10 @@ static void *map_free_area(void *start, void *end, size_t size, int top_down, in
 
 static void *anon_mmap_alloc(size_t size, int prot)
 {
-    (void)size; (void)prot;
+    (void)prot;
     anon_calls++;
-    if (high_room) return HIGH_AT;
+    anon_size = size;
+    if (high_room && size <= high_most) return HIGH_AT;
     errno = ENOMEM;
     return MAP_FAILED;
 }
@@ -85,7 +96,8 @@ static BOOL is_beyond_limit(const void *addr, size_t size, const void *limit)
 static size_t unmap_area_above_user_limit(void *addr, size_t size) { (void)addr; (void)size; return 0; }
 static void *unmap_extra_space(void *ptr, size_t total, size_t wanted, size_t align)
 {
-    (void)total; (void)wanted; (void)align;
+    (void)total; (void)wanted;
+    trim_align = align;
     return ptr;
 }
 
@@ -162,6 +174,27 @@ int main(void)
     assert(placed(64 * MB, 0, 0) == HIGH_AT && reserved_calls == 1);
     (void)free_calls;
 
-    printf("map_view: large views of a 64-bit ASLR program above 4 GB, the rest as before\n");
+    /* A view of 2 MB and more of a 64-bit program, on 2 MB above 4 GB. */
+    reserved_room = high_room = 1;
+    horizon_virtmem_large_high = 1;
+    large = 1;
+    assert(placed(64 * MB, 0, 0) == HIGH_AT && anon_size == 66 * MB && trim_align == 2 * MB - 1 &&
+           wine_nx_large_views[0] == 1 && !wine_nx_large_views[1]);
+    /* Below 4 GB it keeps Wine's 64 KB: the area is not filled with gaps. */
+    assert(placed(4 * MB, 0, 0) == RESERVED_AT && reserved_align == 0xffff && wine_nx_large_views[0] == 1);
+    /* Below full: above on 2 MB. */
+    reserved_room = 0;
+    assert(placed(4 * MB, 0, 0) == HIGH_AT && anon_size == 6 * MB && trim_align == 2 * MB - 1 &&
+           wine_nx_large_views[0] == 2);
+    /* No room for one on 2 MB: on 64 KB, counted, not a failure. */
+    high_most = 64 * MB + 64 * 1024;
+    assert(placed(64 * MB, 0, 0) == HIGH_AT && anon_calls == 2 && anon_size == 64 * MB + 64 * 1024 &&
+           trim_align == 0xffff && wine_nx_large_views[0] == 2 && wine_nx_large_views[1] == 1);
+    high_most = ~(size_t)0;
+    large = 0;
+    assert(placed(64 * MB, 0, 0) == HIGH_AT && anon_size == 64 * MB + 64 * 1024 && trim_align == 0xffff);
+
+    printf("map_view: large views of a 64-bit ASLR program above 4 GB, the rest as before; views of 2 MB and "
+           "more on 2 MB above 4 GB only, on 64 KB when there is no room\n");
     return 0;
 }

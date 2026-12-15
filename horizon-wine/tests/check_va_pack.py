@@ -159,7 +159,7 @@ def run_high(name, text):
     (tree / 'high.inc').write_text(text[start:text.index('\n}\n', start) + 3])
     view = function(text, 'static NTSTATUS map_view(')
     start = view.index('        void *start = address_space_start;')
-    end_text = 'ptr = unmap_extra_space( ptr, view_size, host_size, align_mask );\n'
+    end_text = 'ptr = unmap_extra_space( ptr, view_size, host_size, free_mask );\n'
     (tree / 'branch.inc').write_text(view[start:view.index(end_text, start) + len(end_text)])
     built = subprocess.run([cc, '-std=gnu11', '-Wall', '-Wextra', '-Werror', '-Wno-unused-function', '-Wno-unused-parameter',
                             '-fsanitize=address,undefined', '-fno-omit-frame-pointer',
@@ -185,6 +185,12 @@ for name, (old, new) in {
     'large views still below first': ('if (!high && (ptr = map_reserved_area(', 'if ((ptr = map_reserved_area('),
     'no last resort below when above is full': ('if (high && (ptr = map_reserved_area(', 'if (0 && high && (ptr = map_reserved_area('),
     'errno of the way below kept': ('                errno = err;   /* out of address space above', '                (void)err;   /* out of address space above'),
+    # views on 2 MB (horizon_large_view_aligned) above 4 GB only, on 64 KB when there is no room
+    '2 MB below 4 GB too': ('if (!high && (ptr = map_reserved_area( start, end, host_size, top_down, unix_prot, align_mask )))',
+                            'if (!high && (ptr = map_reserved_area( start, end, host_size, top_down, unix_prot, free_mask )))'),
+    'no room on 2 MB fails': ('                    continue;\n                }\n#endif\n', '                }\n#endif\n'),
+    '2 MB not asked of the free space': ('            view_size = host_size + free_mask + 1;\n        }', '        }'),
+    'views on 2 MB not counted': ('        if (free_mask != align_mask) __atomic_add_fetch( &wine_nx_large_views[0], 1, __ATOMIC_RELAXED );\n', ''),
 }.items():
     assert virtual.count(old) == 1, name
     result = run_high(re.sub(r'\W+', '-', name), virtual.replace(old, new))
