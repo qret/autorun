@@ -248,6 +248,10 @@ int wine_nx_thread_where_brief( unsigned int handle, char *buf, size_t size );
  * (wine_nx_thread_describe), as it starts; those named, for the report. */
 void wine_nx_thread_name_self( const char *name );
 unsigned int wine_nx_threads_named_list( unsigned int *handles, unsigned int max );
+/* Their ticks since the last call, for the second [CORES] line (core_spread.h,
+ * nx_spread_native_line). */
+struct nx_spread_native;
+unsigned int wine_nx_threads_named_ticks( struct nx_spread_native *out, unsigned int max );
 /* A lock the watch file's report names when a thread waits for it: the
  * address of its word (pthread_mutex_t's .normal, a libnx Mutex). */
 void wine_nx_lock_note( const void *word, const char *name );

@@ -431,6 +431,40 @@ static void diagnostics( void )
     nx_spread_other_line( line, sizeof(line), len, cores, span, &ours, 3, ten, -1 );
     assert( !strcmp( line, "[CORES] busy over 10 s: 0 60.0% 1 5.0% 2 90.0%; thread spread off; "
                            "other 0 20.0% 1 0.0% 2 20.0%; ours unplaced 10.0%" ) );
+    /* The runtime's own threads not in the list: the compression helper on
+     * core 3 at 6%, the flusher free on 0-2, a thread at 0.0% left out;
+     * "system" is other less them, by the core each is on alone. Mafia II's
+     * core 3: 90% busy, dxvk-cs 35% of it. */
+    {
+        struct nx_spread_native natives[4] =
+        {
+            { "cmem-helper", ten * 60 / 1000, 8 }, { "flusher", ten * 4 / 1000, 7 },
+            { "watch", ten / 5000, 1 }, { "sd-ahead", ten * 12 / 1000, 2 },
+        };
+
+        ours_from_threads_line( &ours, "[THREADS] 2 threads use 0.65 cores: 4w@0 30.0% 108w:dxvk-cs@3 35.0%", ten );
+        from_cores_line( cores, "[CORES] busy over 10 s: 0 60.0% 1 5.0% 2 90.0% 3 90.0%" );
+        assert( nx_spread_native_line( line, sizeof(line), natives, 4, cores, span, &ours, 4, ten, 10 ) > 0 );
+        assert( !strcmp( line, "[CORES] runtime threads over 10 s: cmem-helper@3 6.0% flusher@0+1+2 0.4% "
+                               "sd-ahead@1 1.2%; system 0 30.0% 1 3.8% 2 90.0% 3 49.0%" ) );
+        /* Four-cores off and core 2 not read. */
+        cores[2].known = 0;
+        nx_spread_native_line( line, sizeof(line), natives, 4, cores, span, &ours, 3, ten, 10 );
+        assert( !strcmp( line, "[CORES] runtime threads over 10 s: cmem-helper@3 6.0% flusher@0+1+2 0.4% "
+                               "sd-ahead@1 1.2%; system 0 30.0% 1 3.8% 2 ?" ) );
+        /* None ran: no line. A thread whose cores are unknown: "?". */
+        assert( !nx_spread_native_line( line, sizeof(line), natives + 2, 1, cores, span, &ours, 4, ten, 10 ) &&
+                !line[0] );
+        natives[0].mask = 0;
+        nx_spread_native_line( line, sizeof(line), natives, 1, cores, span, &ours, 2, ten, 10 );
+        assert( !strcmp( line, "[CORES] runtime threads over 10 s: cmem-helper@? 6.0%; system 0 30.0% 1 5.0%" ) );
+        /* Busier than its core read over the same 10 s (readings apart): 0, not below. */
+        natives[3].ticks = ten * 80 / 1000;
+        nx_spread_native_line( line, sizeof(line), natives + 3, 1, cores, span, &ours, 2, ten, 10 );
+        assert( !strcmp( line, "[CORES] runtime threads over 10 s: sd-ahead@1 8.0%; system 0 30.0% 1 0.0%" ) );
+        cores[2].known = 1;
+    }
+
     /* The parser of [THREADS] lines takes the seen cores in its stride. */
     from_threads_line( &w, 1, "[THREADS] 2 threads use 0.90 cores: 4w@-1[0+2] 80.0% 68w:RenderingThread@2 10.0%" );
     assert( w.count == 2 && w.threads[0].core == -1 && w.threads[0].load == 800 && w.threads[1].load == 100 );

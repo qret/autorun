@@ -6120,8 +6120,11 @@ static void *usd_clock_thread( void *arg )
 {
     extern volatile int wine_nx_quit_requested __attribute__((weak));
     extern void wine_nx_quit_point( void ) __attribute__((weak));
+    extern void wine_nx_thread_name_self( const char *name ) __attribute__((weak));
 
     (void)arg;
+    /* A wake a millisecond: in the runtime's second [CORES] line. */
+    if (&wine_nx_thread_name_self) wine_nx_thread_name_self( "usd-clock" );
     for (;;)
     {
         usleep( 1000 );

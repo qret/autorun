@@ -127,6 +127,16 @@ header_mutants = {
                                       'if (0 && threads[i].main && threads[i].core >= 0'),
     'apart to the main thread\'s core': ('if (c == from || (led & (1u << c)) || !cores[c].known ||',
                                          'if (c == from || !cores[c].known ||'),
+    # [CORES] runtime threads: diagnostics only.
+    'runtime threads not less from system': ('mine = (ours->ticks[c] + on[c]) * 1000 / span[c];',
+                                             'mine = ours->ticks[c] * 1000 / span[c];'),
+    'runtime threads free on cores put on one': ('if (cores && !(cores & (cores - 1))) on[__builtin_ctzll( cores )]',
+                                                  'if (cores) on[__builtin_ctzll( cores )]'),
+    'idle runtime threads named': ('        if (!share) continue;\n', ''),
+    'a line with no runtime thread': ('    if (!named || len < 0 || (size_t)len >= size)\n',
+                                      '    if ((!named && 0) || len < 0 || (size_t)len >= size)\n'),
+    'system below zero wraps': ('left = mine >= shown[c].busy ? 0 : shown[c].busy - (unsigned int)mine;',
+                                'left = shown[c].busy - (unsigned int)mine;'),
     # [CORES] other, unplaced and fps: diagnostics only.
     'other not less ours': ('other = mine >= shown[c].busy ? 0 : shown[c].busy - (unsigned int)mine;',
                             'other = shown[c].busy;'),
@@ -294,6 +304,12 @@ static struct nx_prof_thread registry[NX_PROF_MAX_THREADS];
 static int four_cores_enabled = 1;
 static int spread_enabled = 1;
 int wine_nx_balance_enabled = 1;
+/* The runtime's named threads: tests/core_spread.c has their line. */
+unsigned int wine_nx_threads_named_ticks(struct nx_spread_native *out, unsigned int max)
+{
+    (void)out; (void)max;
+    return 0;
+}
 '''
 scenarios = r'''
 /* runtime.c's count of frames drawn. */

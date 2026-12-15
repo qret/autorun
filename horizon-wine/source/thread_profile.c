@@ -1270,6 +1270,7 @@ static void sampler( void *arg )
     int translated, way;
 
     (void)arg;
+    wine_nx_thread_name_self( "sampler" );
     for (;;)
     {
         svcSleepThread( NX_PROF_PERIOD_NS );
@@ -1919,6 +1920,39 @@ static const char *thread_named( Handle handle )
     for (i = 0; handle && i < NX_ENDED_THREADS; i++)
         if (__atomic_load_n( &ended_threads[i].handle, __ATOMIC_ACQUIRE ) == handle) return ended_threads[i].name;
     return NULL;
+}
+
+/* spread_measure's second [CORES] line (core_spread.h, nx_spread_native_line):
+ * each named thread's ticks since the last call and its cores now, at most
+ * max. A slot whose handle changed starts over; one whose thread is gone
+ * (its tick count refused) is left out. Only the flusher calls this. */
+unsigned int wine_nx_threads_named_ticks( struct nx_spread_native *out, unsigned int max )
+{
+    static Handle handles[NX_NAMED_THREADS];
+    static uint64_t last[NX_NAMED_THREADS];
+    unsigned int i, n = 0;
+    uint64_t ticks;
+    u64 mask;
+    s32 core;
+
+    for (i = 0; i < NX_NAMED_THREADS && n < max; i++)
+    {
+        Handle handle = __atomic_load_n( &named_threads[i].handle, __ATOMIC_ACQUIRE );
+
+        if (!handle || !(ticks = thread_ticks( handle ))) continue;
+        if (handles[i] != handle)
+        {
+            handles[i] = handle;
+            last[i] = ticks;
+        }
+        if (R_FAILED( svcGetThreadCoreMask( &core, &mask, handle ) )) mask = 0;
+        snprintf( out[n].name, sizeof(out[n].name), "%s", named_threads[i].name );
+        out[n].ticks = ticks > last[i] ? ticks - last[i] : 0;
+        out[n].mask = mask;
+        last[i] = ticks;
+        n++;
+    }
+    return n;
 }
 
 /* The runtime's own threads that named themselves, at most max. */
@@ -2854,6 +2888,14 @@ static void spread_measure( void )
                          mode, __atomic_load_n( &place_shared_mask, __ATOMIC_RELAXED ),
                          __atomic_load_n( &place_owned_mask, __ATOMIC_RELAXED ) );
     wine_nx_runtime_trace( line );
+    {
+        struct nx_spread_native natives[NX_SPREAD_NATIVES];
+        unsigned int n = wine_nx_threads_named_ticks( natives, NX_SPREAD_NATIVES );
+
+        if (nx_spread_native_line( line, sizeof(line), natives, n, shown, sum_span, &ours, count, window,
+                                   NX_SPREAD_LOG_ROUNDS * 2 ) > 0)
+            wine_nx_runtime_trace( line );
+    }
     memset( &ours, 0, sizeof(ours) );
     for (c = 0; c < NX_SPREAD_CORES; c++) sum_idle[c] = sum_span[c] = 0;
 }

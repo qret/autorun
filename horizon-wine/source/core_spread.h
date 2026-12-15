@@ -568,4 +568,69 @@ static inline int nx_spread_other_line( char *line, size_t size, int len, const 
     return len;
 }
 
+/* A second [CORES] line: what of "other" was the runtime's own threads that
+ * are not in the thread list -- the log's flusher, the socket poller, the
+ * compression worker and its helper, the card's read-ahead, the watches
+ * (thread_profile.c, wine_nx_thread_name_self) -- and what is left: the
+ * system's, the GPU driver's. Mafia II's core 3 was 64-93% busy with 34-43%
+ * of it "other": whose, nothing said. A thread free on
+ * several cores is named but put on none. Only diagnostics. */
+#define NX_SPREAD_NATIVES 24
+
+struct nx_spread_native
+{
+    char name[16];
+    unsigned long long ticks;  /* over the window */
+    unsigned long long mask;   /* the cores it may run on */
+};
+
+static inline int nx_spread_native_line( char *line, size_t size, const struct nx_spread_native *natives,
+                                         unsigned int n, const struct nx_spread_core *shown,
+                                         const unsigned long long *span, const struct nx_spread_ours *ours,
+                                         unsigned int count, unsigned long long window, unsigned int seconds )
+{
+    unsigned long long on[NX_SPREAD_CORES] = {0}, mine;
+    unsigned int i, c, share, left;
+    int len, named = 0;
+
+    if (!size) return 0;
+    line[0] = 0;
+    if (!window) return 0;
+    len = snprintf( line, size, "[CORES] runtime threads over %u s:", seconds );
+    for (i = 0; i < n && len >= 0 && (size_t)len < size; i++)
+    {
+        const struct nx_spread_native *t = &natives[i];
+        unsigned long long cores = t->mask & ((1ull << NX_SPREAD_CORES) - 1);
+        char where[16];
+        int w = 0;
+
+        if (cores && !(cores & (cores - 1))) on[__builtin_ctzll( cores )] += t->ticks;
+        share = (unsigned int)(t->ticks * 1000 / window);
+        if (!share) continue;
+        for (c = 0; c < NX_SPREAD_CORES; c++)
+            if (cores & (1ull << c)) w += snprintf( where + w, sizeof(where) - w, "%s%u", w ? "+" : "", c );
+        if (!cores) snprintf( where, sizeof(where), "?" );
+        len += snprintf( line + len, size - len, " %s@%s %u.%u%%", t->name, where, share / 10, share % 10 );
+        named++;
+    }
+    if (!named || len < 0 || (size_t)len >= size)
+    {
+        line[0] = 0;
+        return 0;
+    }
+    len += snprintf( line + len, size - len, "; system" );
+    for (c = 0; c < count && (size_t)len < size; c++)
+    {
+        if (!shown[c].known || !span[c])
+        {
+            len += snprintf( line + len, size - len, " %u ?", c );
+            continue;
+        }
+        mine = (ours->ticks[c] + on[c]) * 1000 / span[c];
+        left = mine >= shown[c].busy ? 0 : shown[c].busy - (unsigned int)mine;
+        len += snprintf( line + len, size - len, " %u %u.%u%%", c, left / 10, left % 10 );
+    }
+    return len;
+}
+
 #endif
