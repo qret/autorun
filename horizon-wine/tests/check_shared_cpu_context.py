@@ -1,6 +1,8 @@
 #!/usr/bin/env python3
 from pathlib import Path
 import os
+import platform
+import shutil
 import subprocess
 import tempfile
 
@@ -20,6 +22,20 @@ def function(source, signature):
     return source[start:end] + '\n'
 
 
+def aarch64_build():
+    """The code is aarch64's: built for the host on an aarch64 one, under ASan
+    and UBSan; on another (the x86_64 stand) by clang for aarch64, static, run
+    under qemu-aarch64, with UBSan's checks as traps: ASan's shadow does not
+    map under qemu's user mode, and there is no aarch64 sanitizer runtime."""
+    host_cc = os.environ.get('WINE_NX_HOST_CC', '/usr/bin/clang')
+    if platform.machine() in ('aarch64', 'arm64'):
+        return [host_cc, '-fsanitize=address,undefined'], []
+    qemu = shutil.which('qemu-aarch64-static') or shutil.which('qemu-aarch64')
+    if not (qemu and shutil.which('aarch64-linux-gnu-ld')):
+        raise SystemExit('FAIL: no aarch64 host, nor aarch64 binutils and qemu-aarch64 to build and run on')
+    return [host_cc, '--target=aarch64-linux-gnu', '-static', '-fsanitize=undefined', '-fsanitize-trap=all'], [qemu]
+
+
 fixture = r'''
 #include <assert.h>
 #include <pthread.h>
@@ -35,13 +51,16 @@ fixture = r'''
 #undef CONTEXT_XSTATE
 #define CONTEXT_XSTATE CONTEXT_AMD64_XSTATE
 #include "unwind.h"
+#include "wine/horizon_qpc.h"
 #undef linux
 #undef __linux__
 #define HAS_FEATURE(...) TRUE
 #define TRACE(...) ((void)0)
 #define FIXME(...) ((void)0)
 #define ERR(...) assert(0)
-static KUSER_SHARED_DATA shared_data;
+/* KUSER_SHARED_DATA's page: the QPC block lies after the structure, in it */
+static union { KUSER_SHARED_DATA data; unsigned char page[0x1000]; } shared_page;
+#define shared_data shared_page.data
 static KUSER_SHARED_DATA *user_shared_data = &shared_data;
 static USHORT native_machine = IMAGE_FILE_MACHINE_ARM64;
 static USHORT supported_machines[] = {IMAGE_FILE_MACHINE_ARM64, IMAGE_FILE_MACHINE_I386, IMAGE_FILE_MACHINE_AMD64};
@@ -53,6 +72,14 @@ static void virtual_get_system_info(SYSTEM_BASIC_INFORMATION *info, BOOL wow64) 
     info->MmNumberOfPhysicalPages = 0x100000;
 }
 static unsigned horizon_get_processor_count(void) { return 3; }
+#define TICKSPERSEC 10000000
+/* horizon.c's armTicksToNs( ticks ) / 100, for a counter of the rate it runs
+ * at here (libnx's 19.2 MHz on the Switch, another under qemu). */
+static unsigned long long horizon_ticks_to_interrupt_time(unsigned long long ticks) {
+    unsigned long long frequency;
+    __asm__ __volatile__("mrs %0, cntfrq_el0" : "=r" (frequency));
+    return (unsigned long long)((unsigned __int128)ticks * 10000000 / frequency);
+}
 static void usd_update_time(void) { ++clocks; }
 static void *usd_clock_thread(void *arg) { return arg; }
 static int start_clock(pthread_t *thread, const pthread_attr_t *attr, void *(*entry)(void *), void *arg) {
@@ -64,6 +91,14 @@ static int start_clock(pthread_t *thread, const pthread_attr_t *attr, void *(*en
 
 code = function(system[system.rindex('void init_shared_data_cpuinfo('):],
                 'void init_shared_data_cpuinfo(')
+# The clock's start fills QueryPerformanceCounter's fields too (fast-qpc,
+# cdb4a802): usd_init_qpc and its switches, as virtual.c has them.
+code += virtual[virtual.index('int wine_nx_fast_qpc = 1;'):virtual.index('static void usd_init_qpc(')]
+qpc = function(virtual, 'static void usd_init_qpc(')
+# Horizon reads the physical counter at EL0; Linux and qemu's user mode give a
+# program the virtual one, the same counter at the same rate there.
+assert qpc.count('cntpct_el0') == 1, 'usd_init_qpc reads the system counter once'
+code += qpc.replace('cntpct_el0', 'cntvct_el0')
 code += function(virtual, 'void wine_nx_start_user_shared_data_clock(')
 code += function(exception, 'ULONG64 WINAPI RtlGetEnabledExtendedFeatures(')
 code += exception[exception.index('struct context_copy_range\n'):
@@ -86,6 +121,14 @@ int main(void) {
     assert(shared_data.ProcessorFeatures[PF_SSE4_2_INSTRUCTIONS_AVAILABLE]);
     assert(shared_data.XState.EnabledFeatures == 7);
     assert(shared_data.XState.Features[XSTATE_AVX].Size == sizeof(YMMCONTEXT));
+    {
+        const struct horizon_qpc *qpc = (const void *)((const char *)&shared_data + HORIZON_QPC_OFFSET);
+        assert(HORIZON_QPC_OFFSET >= sizeof(shared_data));
+        assert(shared_data.QpcFrequency == TICKSPERSEC && !shared_data.QpcShift && !shared_data.QpcBias);
+        assert(shared_data.QpcBypassEnabled == HORIZON_QPC_BYPASS);
+        assert(qpc->magic == HORIZON_QPC_MAGIC && qpc->multiplier == horizon_qpc_multiplier(qpc->frequency));
+        assert(qpc->page == (ULONG_PTR)&shared_data && strstr(wine_nx_fast_qpc_note, "no system call"));
+    }
 
     for (unsigned offset = 0; offset < 64; offset += 16) {
         context = (void *)(buffer + offset);
@@ -116,12 +159,14 @@ int main(void) {
 }
 '''
 
+# unwind.h's context helpers and CNTPCT_EL0 are aarch64's.
+cc, run = aarch64_build()
+
 with tempfile.TemporaryDirectory(prefix='wine-nx-shared-context-') as directory:
     path = Path(directory)
     (path / 'test.c').write_text(fixture + code + tests)
-    subprocess.run([os.environ.get('WINE_NX_HOST_CC', '/usr/bin/clang'), '-std=gnu11', '-g', '-O2',
-                    '-fms-extensions', '-fshort-wchar', '-fsanitize=address,undefined',
-                    '-D__WINESRC__', '-D_WIN64', '-D__SWITCH__',
-                    '-I' + str(root / 'include'), '-I' + str(root / 'dlls/ntdll'),
-                    str(path / 'test.c'), '-o', str(path / 'test')], check=True)
-    subprocess.run([str(path / 'test')], check=True, timeout=30)
+    subprocess.run(cc + ['-std=gnu11', '-g', '-O2', '-fms-extensions', '-fshort-wchar',
+                         '-fno-sanitize-recover=all', '-D__WINESRC__', '-D_WIN64', '-D__SWITCH__',
+                         '-I' + str(root / 'include'), '-I' + str(root / 'dlls/ntdll'),
+                         str(path / 'test.c'), '-o', str(path / 'test')], check=True)
+    subprocess.run(run + [str(path / 'test')], check=True, timeout=120)
