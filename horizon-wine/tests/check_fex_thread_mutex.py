@@ -20,7 +20,7 @@ patch's mutex lets its holder take it again, counts it, says it in [FEXLOG] at
    and is let go whole; four threads that take it twice over keep a count
    that is not atomic right; with the switch off it waits as FEX's did; the
    notes come at 1 and 16. Mutants must fail.
-3. With FEX's source (WINE_NX_FEX_DIR; said and skipped without it): the
+3. With FEX's source (WINE_NX_FEX_DIR; fails without it): the
    patch applies after horizon-2611.patch and the fixes before it in the
    list, as tools/build-fex-window.sh applies them."""
 from pathlib import Path
@@ -235,7 +235,7 @@ else:
 
 # 3. The patch where the build puts it.
 if not (fex / '.git').exists() or not shutil.which('git'):
-    print(f'FEX\'s source is not at {fex} (WINE_NX_FEX_DIR): the patch not applied to it')
+    raise SystemExit(f'FAIL: FEX\'s source is not at {fex} (WINE_NX_FEX_DIR): the patch not applied to it')
 else:
     clone = work / 'fex'
     subprocess.run(['git', 'clone', '-q', '--shared', '--no-checkout', str(fex), str(clone)], check=True)

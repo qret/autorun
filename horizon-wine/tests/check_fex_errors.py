@@ -13,8 +13,8 @@ game's folder) installs none.
 1. Static: the patch is in every FEX-2611 build; its parts are there; the
    runtime reads the mark, says it in [INIT] and sets the variable. Mutants
    must fail.
-2. Host, with FEX's source (WINE_NX_FEX_DIR, as check_fex_stats.py; said and
-   skipped without it): the patched LogManager.cpp, from the revision's own
+2. Host, with FEX's source (WINE_NX_FEX_DIR, as check_fex_stats.py; without it
+   the check fails: a part not run is no pass): the patched LogManager.cpp, from the revision's own
    file, run with and without FEX_HORIZON -- errors and ERROR_AND_DIE's on,
    debug and info not, a long message cut at 511 bytes, and no heap of FEX's
    linked in; upstream as it was.
@@ -161,7 +161,7 @@ def host_run(name, source, horizon=True):
 
 
 if not (fex / 'FEXCore/include/FEXCore/Utils/LogManager.h').exists() or not shutil.which(cxx):
-    print(f'FEX\'s source is not at {fex} (WINE_NX_FEX_DIR): LogMan not run on the host')
+    raise SystemExit(f'FAIL: FEX\'s source is not at {fex} (WINE_NX_FEX_DIR): LogMan not run on the host')
 else:
     # The revision's own file, the patch's part of it applied.
     tree = work / 'pristine'
