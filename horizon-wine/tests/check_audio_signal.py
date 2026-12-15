@@ -92,8 +92,13 @@ with tempfile.TemporaryDirectory() as tmp:
 
     # The resampler: linear between frames, a frame late, across writes.
     backend_mutants = [
-        ('nearest frame again', '                    if (s->source_rate != NX_RATE)\n',
+        ('nearest frame again', '                    if (s->linear)\n',
          '                    if (0)\n'),
+        ('the switch ignored', 's->linear = s->source_rate != NX_RATE && nx_linear_resample_wanted();',
+         's->linear = s->source_rate != NX_RATE;'),
+        ('48 kHz resampled too', 's->linear = s->source_rate != NX_RATE && nx_linear_resample_wanted();',
+         's->linear = nx_linear_resample_wanted();'),
+        ('the stream line without the resampler', '" resample=linear"', '""'),
         ('the frame before forgotten across writes',
          'int before = src_frame ? nx_source_sample(s, src - s->source_frame_bytes, c) : s->last[c];',
          'int before = src_frame ? nx_source_sample(s, src - s->source_frame_bytes, c) : 0;'),
@@ -113,4 +118,13 @@ assert 'static int runtime_audio_signal_thread = 1;' in runtime
 assert 'launcher_kv_get( &kv, "audio-signal-thread", value, sizeof(value) )' in runtime
 assert 'setenv( "WINE_NX_AUDIO_SIGNAL_THREAD", runtime_audio_signal_thread ? "1" : "0", 1 );' in runtime
 assert 'runtime_audio_signal_thread = 1;\n' in runtime.split('runtime_async_key_poll = 1;', 1)[1][:200]
+# audio-linear-resample: settings.json, then the game's,
+# kept over the per-game defaults, handed over and said.
+assert 'wine_nx_config_bool( &runtime_config, "audio-linear-resample", 1 );' in runtime
+assert 'runtime_audio_linear_resample = runtime_audio_linear_resample_all;\n' in \
+    runtime.split('runtime_async_key_poll = 1;', 1)[1][:300]
+assert 'launcher_kv_get( &kv, "audio-linear-resample", value, sizeof(value) )' in runtime
+handed = runtime.index('setenv( "WINE_NX_AUDIO_LINEAR_RESAMPLE", runtime_audio_linear_resample ? "1" : "0", 1 );')
+assert runtime.index('launcher_kv_get( &kv, "audio-linear-resample"') < handed < \
+    runtime.index('(audio-linear-resample, %s)', handed)
 print('Audio signal thread: all cases and mutants pass')

@@ -1142,6 +1142,34 @@ int dxvk_find_installed( const char *runtime_dir, unsigned short machine, enum d
     return 0;
 }
 
+int dxvk_remove_retired( const char *runtime_dir, char *removed, size_t size )
+{
+    static const unsigned short machines[] = { 0x014c, 0x8664 };
+    const char *build;
+    char path[896];
+    struct stat st;
+    size_t i, m, used = 0;
+    int found = 0, gone = 0;
+
+    if (size) removed[0] = 0;
+    for (i = 0; (build = launcher_dxvk_retired_at( i, NULL )); i++)
+        for (m = 0; m < sizeof(machines) / sizeof(machines[0]); m++)
+        {
+            if (!payload_path( &dxvk_backend, runtime_dir, machines[m], build, path, sizeof(path) ) ||
+                lstat( path, &st ) || !S_ISDIR( st.st_mode )) continue;
+            found++;
+            if (remove_tree( path )) gone++;
+            if (used < size)
+            {
+                int n = snprintf( removed + used, size - used, "%s%s/versions/%s%s", used ? ", " : "",
+                                  machines[m] == 0x8664 ? dxvk_backend.x64 : dxvk_backend.x32, build,
+                                  lstat( path, &st ) ? "" : " (not all of it)" );
+                used = n < 0 ? size : used + (size_t)n;
+            }
+        }
+    return found && !gone ? -1 : gone;
+}
+
 int dxvk_newest_own_build( enum dxvk_source source, const char *runtime_dir, unsigned short machine,
                            char version[32] )
 {

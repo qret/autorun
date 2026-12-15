@@ -1886,13 +1886,18 @@ static void test_shader_chunks(void)
     assert( sd_cache_seek( &test_reent, &writer, 0, SEEK_END ) == 100 && data[0] == 'x' && data[1] == 'y' );
     assert( !sd_cache_close( &test_reent, &writer ) );
     /* An index after the shader file it names, whichever was due: at the
-     * periodic send, at the exit's, and at its close. (One card in memory
-     * for both: only the order is looked at.) */
+     * periodic send, at the exit's, at its close, when its window of 1 MB is
+     * full, and before a large write of its own that goes out at once,
+     * with something of it held or not. (One card in memory for both: only the order is looked
+     * at.) */
     {
-        static const char *const ways[] = { "tick", "flush", "close" };
+        static const char *const ways[] = { "tick", "flush", "close", "full window", "large write",
+                                            "large write alone" };
+        static char big[SD_WRITE_DIRECT];
         unsigned int way, i;
 
-        for (way = 0; way < 3; way++)
+        memset( big, 'i', sizeof(big) );
+        for (way = 0; way < 6; way++)
         {
             assert( !sd_cache_open( &test_reent, &writer, "sdmc:/switch/autorun-cache/mesa-1234/sf/foz_cache.foz",
                                     O_RDWR | O_APPEND, 0 ) );
@@ -1901,12 +1906,17 @@ static void test_shader_chunks(void)
             assert( sd_cache_find( sd_cache_files, &reader )->shader_index &&
                     !sd_cache_find( sd_cache_files, &writer )->shader_index );
             assert( sd_cache_write_file( &test_reent, &writer, "S", 1 ) == 1 );
-            assert( sd_cache_write_file( &test_reent, &reader, "I", 1 ) == 1 );
+            if (way != 5) assert( sd_cache_write_file( &test_reent, &reader, "I", 1 ) == 1 );
             write_order_count = 0;
             if (way == 0) for (i = 0; i < 10; i++) wine_nx_sd_cache_tick();
             else if (way == 1) wine_nx_sd_cache_flush();
-            else assert( !sd_cache_close( &test_reent, &reader ) );
-            if (write_order_count != 2 || write_order[0] != &writer || write_order[1] != &reader)
+            else if (way == 2) assert( !sd_cache_close( &test_reent, &reader ) );
+            else if (way == 3)
+                for (i = 0; i < SD_WRITE_BUFFER_SIZE / 1024; i++)
+                    assert( sd_cache_write_file( &test_reent, &reader, big, 1024 ) == 1024 );
+            else assert( sd_cache_write_file( &test_reent, &reader, big, sizeof(big) ) == sizeof(big) );
+            if (write_order_count != (way == 4 ? 3u : 2u) || write_order[0] != &writer || write_order[1] != &reader ||
+                write_order[write_order_count - 1] != &reader)
             {
                 printf( "the index went before its shaders at the %s\n", ways[way] );
                 assert( 0 );

@@ -1352,6 +1352,13 @@ static int runtime_async_key_poll;
  * DmC's sound broke up twice while the socket poller held that lock 54 and
  * 71 ms. */
 static int runtime_audio_signal_thread = 1;
+/* audio-linear-resample=0 in settings.json or the game's settings: sound at
+ * another rate than 48 kHz (44.1 kHz: most older games) picked to the
+ * nearest earlier frame, as before, not resampled linearly
+ * (audio_unix.c, nx_release_render_buffer; WINE_NX_AUDIO_LINEAR_RESAMPLE;
+ * On by default. */
+static int runtime_audio_linear_resample = 1, runtime_audio_linear_resample_all = 1;
+static const char *runtime_audio_linear_resample_from = "settings.json";
 /* sock-poll-unlocked=0 in the game's settings: the socket poller asks the
  * bsd service about every socket under the server's object lock, as before
  * (dlls/ntdll/unix/horizon.c, horizon_sock_poller_thread;
@@ -3941,8 +3948,10 @@ static void runtime_low_memory_prepare( const char *target, const char *settings
  * is false, each moved there from where the other setting kept it, and
  * Mesa's caches of another Mesa removed. MESA_SHADER_CACHE_MAX_SIZE is no
  * cap here: Mesa's one-file cache (MESA_DISK_CACHE_SINGLE_FILE, set by
- * mesa-switch's EGL) evicts nothing; it stays for the
- * multi-file kind a player may choose. */
+ * mesa-switch's EGL, and mesa-switch's kind on Switch when none of the three
+ * kinds is set: disk_cache.c, disk_cache_switch_single_file_default) evicts
+ * nothing; it stays for the multi-file kind a player may
+ * choose. */
 static void runtime_shader_cache_setup( int on_card )
 {
     struct shader_cache_moved moved;
@@ -6929,6 +6938,7 @@ static void close_graphics_driver( void )
 extern int wine_nx_mesa_cache_write_out __attribute__((weak));
 extern unsigned int wine_nx_mesa_cache_puts __attribute__((weak));
 extern unsigned int wine_nx_mesa_cache_failed __attribute__((weak));
+extern int wine_nx_mesa_cache_stalled __attribute__((weak));
 extern unsigned int wine_nx_mesa_cache_drain( unsigned int limit_ms, unsigned int *waited_ms ) __attribute__((weak));
 #define RUNTIME_MESA_CACHE_DRAIN_MS 15000
 
@@ -6977,8 +6987,10 @@ static void write_out_mesa_cache( void )
         log_flushed( "[MESA] shader cache: the last of the %u shader(s) given to it written in %u ms before Mesa's "
                      "workers end (shader-cache-written-at-exit)", given, waited );
     else
-        log_flushed( "[MESA] shader cache: %u of the %u shader(s) given to it still queued after %u ms; Mesa's "
-                     "workers end without them (shader-cache-written-at-exit)", left, given, waited );
+        log_flushed( "[MESA] shader cache: %u of the %u shader(s) given to it still queued after %u ms%s; Mesa's "
+                     "workers end without them (shader-cache-written-at-exit)", left, given, waited,
+                     &wine_nx_mesa_cache_stalled && wine_nx_mesa_cache_stalled ?
+                     ", none written in the last 3 s -- Mesa's workers are not writing" : "" );
 }
 
 /* mesa-switch (u_queue.c): Mesa's worker threads, which take 8 MB stacks of
@@ -9141,9 +9153,22 @@ int main( int argc, char **argv )
     log_line( "[INIT] a program that asks for another and ends without drawing %s (launch-chain)",
               runtime_launch_chain ? "is followed by that one" : "ends there, as before" );
     wine_nx_xinput_vibration = wine_nx_config_bool( &runtime_config, "controller-vibration", 1 );
+    runtime_audio_linear_resample = runtime_audio_linear_resample_all =
+        wine_nx_config_bool( &runtime_config, "audio-linear-resample", 1 );
     log_line( "[INIT] a game's XInput rumble %s (controller-vibration)",
               wine_nx_xinput_vibration ? "goes to the controller's HD Rumble" : "is not sent, as before" );
     runtime_shader_cache_setup( wine_nx_config_bool( &runtime_config, "shader-cache-outside-wine", 1 ) );
+    {
+        /* Builds of DXVK the package brought and no longer does: unpacking
+         * A new build over an old one leaves them, and they were listed and stood in as ours
+         * */
+        char removed[256];
+        int gone = dxvk_remove_retired( RUNTIME_DIR, removed, sizeof(removed) );
+
+        if (gone)
+            log_line( "[INIT] DXVK: %s of an earlier Autorun %s; a game that chose it runs Autorun's own DXVK of "
+                      "the same release", removed, gone > 0 ? "removed from the card" : "could not be removed" );
+    }
     if (&wine_nx_mesa_cache_write_out)
     {
         wine_nx_mesa_cache_write_out = wine_nx_config_bool( &runtime_config, "shader-cache-written-at-exit", 1 );
@@ -9414,6 +9439,8 @@ int main( int argc, char **argv )
         runtime_screen_fit_from = "default";
         runtime_async_key_poll = 1;
         runtime_audio_signal_thread = 1;
+        runtime_audio_linear_resample = runtime_audio_linear_resample_all;
+        runtime_audio_linear_resample_from = "settings.json";
         runtime_sock_poll_unlocked = 1;
         runtime_fast_waits = 1;
         runtime_own_core_open = 1;
@@ -9539,6 +9566,11 @@ int main( int argc, char **argv )
 
                 if (launcher_kv_get( &kv, "audio-signal-thread", value, sizeof(value) ))
                     runtime_audio_signal_thread = strcmp( value, "0" ) && strcasecmp( value, "off" );
+                if (launcher_kv_get( &kv, "audio-linear-resample", value, sizeof(value) ))
+                {
+                    runtime_audio_linear_resample = strcmp( value, "0" ) && strcasecmp( value, "off" );
+                    runtime_audio_linear_resample_from = "the game's settings";
+                }
                 if (launcher_kv_get( &kv, "sock-poll-unlocked", value, sizeof(value) ))
                     runtime_sock_poll_unlocked = strcmp( value, "0" ) && strcasecmp( value, "off" );
                 if (launcher_kv_get( &kv, "fast-waits", value, sizeof(value) ))
@@ -9957,6 +9989,12 @@ int main( int argc, char **argv )
      * (horizon_sock_poll_unlocked). */
     setenv( "WINE_NX_AUDIO_SIGNAL_THREAD", runtime_audio_signal_thread ? "1" : "0", 1 );
     setenv( "WINE_NX_SOCK_POLL_UNLOCKED", runtime_sock_poll_unlocked ? "1" : "0", 1 );
+    /* Read by audio_unix.c (nx_linear_resample_wanted). */
+    setenv( "WINE_NX_AUDIO_LINEAR_RESAMPLE", runtime_audio_linear_resample ? "1" : "0", 1 );
+    log_line( "[AUDIO] sound at another rate than 48 kHz %s (audio-linear-resample, %s)",
+              runtime_audio_linear_resample ? "resampled linearly between two frames"
+                                            : "picked to the nearest earlier frame, as before",
+              runtime_audio_linear_resample_from );
     log_line( "[SERVERLOCK] audio events: %s; socket poller: %s",
               runtime_audio_signal_thread ? "set by their own thread (audio-signal-thread=0: by the pump)"
                                           : "set by the pump (audio-signal-thread=0)",

@@ -46,6 +46,9 @@ struct nx_audio_stream
     /* The last source frame of the last write, decoded: a rate other than
      * 48 kHz is resampled between it and the next (nx_release_render_buffer). */
     short last[NX_MAX_CHANNELS];
+    /* Resampled linearly; off (audio-linear-resample=0), or at 48 kHz, the
+     * nearest earlier source frame, as before. */
+    BOOL linear;
     unsigned int scratch_bytes, ring_channels;
     UINT64 told_ns;  /* when a played buffer was signalled and not yet answered, for [AUDIO] */
     BOOL running, failed, direct_stereo;
@@ -103,6 +106,7 @@ extern void wine_nx_runtime_trace(const char *message) __attribute__((weak));
 /* thread_profile.c: the calling thread writes to the device ([THREADS] ~audio). */
 extern void wine_nx_thread_note_audio(void) __attribute__((weak));
 static unsigned int nx_source_capacity(const struct nx_audio_stream *s);
+static BOOL nx_linear_resample_wanted(void);
 
 static NTSTATUS nx_not_implemented(void *args) { (void)args; return STATUS_NOT_IMPLEMENTED; }
 static NTSTATUS nx_process_attach(void *args) { (void)args; return STATUS_SUCCESS; }
@@ -266,6 +270,7 @@ static NTSTATUS nx_create_stream(void *args)
     s->capacity = (p->duration * NX_RATE + 9999999) / 10000000;
     if (s->capacity < 2 * NX_BUFFERS * NX_CHUNK) s->capacity = 2 * NX_BUFFERS * NX_CHUNK;
     s->source_rate = p->fmt->nSamplesPerSec;
+    s->linear = s->source_rate != NX_RATE && nx_linear_resample_wanted();
     s->source_channels = p->fmt->nChannels;
     s->source_bits = p->fmt->wBitsPerSample;
     s->source_tag = nx_format_tag(p->fmt);
@@ -300,12 +305,14 @@ done:
     if (p->result == S_OK && wine_nx_runtime_trace)
     {
         char line[200];
-        snprintf(line, sizeof(line), "[AUDIO] stream rate=%u ch=%u bits=%u %s event=%u buffer=%u period=%u",
+        snprintf(line, sizeof(line), "[AUDIO] stream rate=%u ch=%u bits=%u %s event=%u buffer=%u period=%u%s",
                  p->fmt->nSamplesPerSec, p->fmt->nChannels, p->fmt->wBitsPerSample,
                  nx_format_tag(p->fmt) == WAVE_FORMAT_IEEE_FLOAT ? "float" : "pcm",
                  !!(p->flags & AUDCLNT_STREAMFLAGS_EVENTCALLBACK),
                  buffer_frames,
-                 (unsigned int)((UINT64)NX_CHUNK * p->fmt->nSamplesPerSec / NX_RATE));
+                 (unsigned int)((UINT64)NX_CHUNK * p->fmt->nSamplesPerSec / NX_RATE),
+                 p->fmt->nSamplesPerSec == NX_RATE ? "" :
+                 nx_linear_resample_wanted() ? " resample=linear" : " resample=nearest (audio-linear-resample=0)");
         wine_nx_runtime_trace(line);
     }
     return STATUS_SUCCESS;
@@ -477,6 +484,15 @@ static void nx_pump(void)
 {
     nx_reap();
     nx_fill(TRUE);
+}
+
+/* audio-linear-resample=0 in settings.json or the game's settings
+ * (runtime.c): another rate than 48 kHz picked to the nearest earlier frame,
+ * as before. */
+static BOOL nx_linear_resample_wanted(void)
+{
+    const char *value = getenv("WINE_NX_AUDIO_LINEAR_RESAMPLE");
+    return !value || value[0] != '0';
 }
 
 static BOOL nx_signal_thread_wanted(void)
@@ -916,7 +932,8 @@ static NTSTATUS nx_release_render_buffer(void *args)
          * next write's first frame is never needed -- the one before the
          * first written kept from the last write. 44.1 kHz picked to the
          * nearest earlier frame repeated one frame in twelve: distortion
-         * on high tones. 48 kHz is copied as it was. */
+         * on high tones, and still does with
+         * audio-linear-resample=0. 48 kHz is copied as it was. */
         for (i = 0; i < out_frames; i++)
         {
             short *dst = (short *)s->ring + ((s->read + s->held + i) % s->capacity) * s->ring_channels;
@@ -929,7 +946,7 @@ static NTSTATUS nx_release_render_buffer(void *args)
                 for (c = 0; c < s->source_channels; c++)
                 {
                     int sample = nx_source_sample(s, src, c);
-                    if (s->source_rate != NX_RATE)
+                    if (s->linear)
                     {
                         int before = src_frame ? nx_source_sample(s, src - s->source_frame_bytes, c) : s->last[c];
                         sample = before + (int)((INT64)(sample - before) * frac / NX_RATE);

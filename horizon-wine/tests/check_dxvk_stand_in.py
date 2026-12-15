@@ -12,6 +12,13 @@ place of the build, offers to download it, falls back to our build, and
 writes the release into the game's settings once it is there
 (launcher_graphics.c, own_build_gone; launcher.c).
 
+A build of ours the package no longer brings (3.1.1-carafe-autorun)
+is no build of ours: <release>-autorun only
+(launcher_settings.h, launcher_dxvk_own_build), so it is neither listed,
+nor the newest of ours, nor stood in; its folders are removed at the start
+(dxvk_releases.c, dxvk_remove_retired; runtime.c), and a game's settings
+that name it take 3.1.1-autorun (launcher_settings_read).
+
 Then each of a few mutants of that code must fail the same test."""
 from pathlib import Path
 import os
@@ -24,6 +31,7 @@ source = root / 'horizon-wine/source'
 releases = (source / 'dxvk_releases.c').read_text()
 runtime = (source / 'runtime.c').read_text(encoding='utf-8')
 graphics = (source / 'launcher_graphics.c').read_text()
+settings_h = (source / 'launcher_settings.h').read_text()
 launcher = (source / 'launcher.c').read_text()
 
 
@@ -70,6 +78,9 @@ stand_in = function(releases, 'int dxvk_newest_own_build') + '\n\n' + \
 said = function(runtime, 'static const char *runtime_dxvk_source_name') + '\n\n' + \
     function(runtime, 'static void runtime_dxvk_stand_in')
 assert stand_in in releases
+assert 'int gone = dxvk_remove_retired( RUNTIME_DIR, removed, sizeof(removed) );' in \
+    runtime[runtime.index('    runtime_shader_cache_setup( wine_nx_config_bool('):][:900], \
+    'the retired builds are not removed at the start'
 
 fixture = r'''
 #include <assert.h>
@@ -203,7 +214,46 @@ int main(void)
     strcpy( runtime_dxvk_version, "1.14.1-autorun" );
     runtime_dxvk_stand_in( 0x8664 );
     assert( lines == 1 && runtime_dxvk_source == DXVK_SOURCE_SAREK );
-    puts( "DXVK stand-in for our builds gone from the card: order, machines and the runtime's line passed" );
+
+    /* Only <release>-autorun is ours. */
+    assert( launcher_dxvk_own_build( "3.1.1-autorun" ) && launcher_dxvk_own_build( "1.10-autorun" ) );
+    assert( !launcher_dxvk_own_build( "3.1.1-carafe-autorun" ) && !launcher_dxvk_own_build( "3-autorun" ) &&
+            !launcher_dxvk_own_build( "3.1.1.1-autorun" ) && !launcher_dxvk_own_build( "3.1.1" ) &&
+            !launcher_dxvk_own_build( "3.1.1-autorunx" ) && !launcher_dxvk_own_build( "a.1-autorun" ) );
+    /* A previous variant left on the card beside ours, sorted before it: not
+     * ours, not the newest of ours, not what stands in. */
+    dll( "dxvk64/versions/3.1.1-carafe-autorun", 0x8664 );
+    dll( "dxvk/versions/3.1.1-carafe-autorun", 0x014c );
+    assert( dxvk_newest_own_build( DXVK_SOURCE_OFFICIAL, card, 0x8664, own ) && !strcmp( own, "3.1.1-autorun" ) );
+    expect( DXVK_SOURCE_SAREK, 0x8664, "1.13.0-autorun", DXVK_STAND_IN_AUTORUN, DXVK_SOURCE_OFFICIAL, "3.1.1-autorun" );
+    {
+        /* Removed from the card at the start, both machines; ours stays. */
+        char removed[256], path[1024];
+        struct stat st;
+
+        assert( dxvk_remove_retired( card, removed, sizeof(removed) ) == 2 );
+        assert( !strcmp( removed, "dxvk/versions/3.1.1-carafe-autorun, dxvk64/versions/3.1.1-carafe-autorun" ) );
+        snprintf( path, sizeof(path), "%s/drive_c/dxvk64/versions/3.1.1-carafe-autorun", card );
+        assert( stat( path, &st ) );
+        snprintf( path, sizeof(path), "%s/drive_c/dxvk/versions/3.1.1-carafe-autorun", card );
+        assert( stat( path, &st ) );
+        assert( dxvk_release_installed( DXVK_SOURCE_OFFICIAL, card, 0x8664, "3.1.1-autorun" ) );
+        assert( dxvk_remove_retired( card, removed, sizeof(removed) ) == 0 && !removed[0] );
+    }
+    {
+        /* A game's settings that name it: our build of the release. */
+        struct launcher_kv kv = {0};
+        struct launcher_settings settings;
+
+        assert( launcher_kv_set( &kv, "dxvk-version", "3.1.1-carafe-autorun" ) );
+        launcher_settings_read( &kv, &settings );
+        assert( !strcmp( settings.dxvk_version, "3.1.1-autorun" ) );
+        assert( launcher_kv_set( &kv, "dxvk-version", "2.7.1" ) );
+        launcher_settings_read( &kv, &settings );
+        assert( !strcmp( settings.dxvk_version, "2.7.1" ) );
+    }
+    puts( "DXVK stand-in for our builds gone from the card: order, machines and the runtime's line passed; "
+          "a retired build neither ours nor kept" );
     return 0;
 }
 '''
@@ -229,6 +279,16 @@ mutants = [
      '    memcpy( runtime_dxvk_version, version, sizeof(runtime_dxvk_version) );\n', ''),
     ('the runtime keeps Sarek', 'SAID', '    runtime_dxvk_source = source;\n', ''),
     ('the runtime says it on every call', 'SAID', '    if (done) return;\n', ''),
+    # At first any name ending in -autorun was ours.
+    ('a variant taken as ours', 'SETTINGS',
+     "    return parts >= 2 && parts <= 3 && !strcmp( (const char *)p, LAUNCHER_DXVK_OWN_SUFFIX );",
+     "    return parts && !!strstr( (const char *)p, LAUNCHER_DXVK_OWN_SUFFIX );"),
+    ('a fourth part taken as ours', 'SETTINGS', 'parts >= 2 && parts <= 3 &&', 'parts >= 2 &&'),
+    ('the retired build kept in settings', 'SETTINGS',
+     '        if (instead) snprintf( value, sizeof(value), "%s", instead );\n', ''),
+    ('the retired build not removed', 'STAND', '            if (remove_tree( path )) gone++;\n', '            gone++;\n'),
+    ('one machine only removed', 'STAND',
+     '        for (m = 0; m < sizeof(machines) / sizeof(machines[0]); m++)', '        for (m = 1; m < 2; m++)'),
 ]
 
 compiler = os.environ.get('CC', 'cc')
@@ -239,6 +299,7 @@ with tempfile.TemporaryDirectory() as temp:
         folder = temp / name
         folder.mkdir()
         (folder / 'dxvk_releases.c').write_text(text['STAND'])
+        (folder / 'launcher_settings.h').write_text(text['SETTINGS'])
         (folder / 'test.c').write_text(build_source(text))
         exe = folder / 'test'
         built = subprocess.run([compiler, '-std=gnu11', '-Wall', '-O1', '-g', '-fsanitize=address,undefined',
@@ -250,7 +311,7 @@ with tempfile.TemporaryDirectory() as temp:
         ran = subprocess.run([str(exe)], capture_output=True, text=True, cwd=folder)
         return ran.returncode, ran.stdout + ran.stderr
 
-    parts = {'STAND': releases, 'SAID': said}
+    parts = {'STAND': releases, 'SAID': said, 'SETTINGS': settings_h}
     rc, out = run(parts, 'stand_in')
     print(out.strip())
     if rc != 0:

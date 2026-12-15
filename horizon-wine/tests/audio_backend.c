@@ -269,6 +269,7 @@ static unsigned int model_gaps(unsigned int seconds, unsigned int min_us, unsign
     timed = TRUE; sim_event = FALSE; last_end = 0;
     nx_create_stream(&create); assert(create.result == S_OK);
     assert(strstr(traced, "[AUDIO] stream rate=48000 ch=2 bits=32 float event=1"));
+    assert(!strstr(traced, "resample="));
     event.stream = start.stream = release.stream = handle;
     nx_set_event_handle(&event); assert(event.result == S_OK);
     nx_start(&start); assert(start.result == S_OK);
@@ -372,6 +373,7 @@ static void test_resample(void)
     struct nx_audio_stream *s;
     unsigned int i, j, w;
     nx_create_stream(&create); assert(create.result == S_OK && handle);
+    assert(strstr(traced, "[AUDIO] stream rate=44100 ch=1 bits=16 pcm ") && strstr(traced, " resample=linear"));
     s = nx_stream(handle);
     get.stream = put.stream = resetp.stream = release.stream = handle;
     for (w = 0; w < 2; w++)
@@ -410,6 +412,25 @@ static void test_resample(void)
     assert(((const short *)s->ring)[1440 * 2] == 0);
     nx_reset(&resetp); assert(resetp.result == S_OK && !s->last[0]);
     nx_release_stream(&release); assert(release.result == S_OK);
+
+    /* audio-linear-resample=0: the nearest earlier frame, as before. */
+    setenv("WINE_NX_AUDIO_LINEAR_RESAMPLE", "0", 1);
+    handle = 0;
+    nx_create_stream(&create); assert(create.result == S_OK && handle);
+    assert(strstr(traced, " resample=nearest (audio-linear-resample=0)"));
+    s = nx_stream(handle);
+    get.stream = put.stream = resetp.stream = release.stream = handle;
+    get.frames = put.written_frames = 441;
+    nx_get_render_buffer(&get); assert(get.result == S_OK);
+    for (i = 0; i < 441; i++) ((short *)data)[i] = (short)(i * 64 - 30000);
+    nx_release_render_buffer(&put); assert(put.result == S_OK && s->held == 480);
+    for (j = 0; j < 480; j++)
+    {
+        int want = (int)((UINT64)j * 44100 / NX_RATE) * 64 - 30000;
+        assert(((const short *)s->ring)[j * 2] == want);
+    }
+    nx_release_stream(&release); assert(release.result == S_OK);
+    unsetenv("WINE_NX_AUDIO_LINEAR_RESAMPLE");
 }
 
 int main(void)

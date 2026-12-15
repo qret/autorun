@@ -10,7 +10,8 @@ a shader read back every 500: before this change each shader was a request to th
 (the seek to the end sent what was held), now the requests go by the chunk.
 Every byte lands where Mesa's positions said; less than a chunk goes after 10
 sends, a chunk at the next; an index reaches the card after the shader file
-it names (Mesa never writes again a shader its index has); a read, a second open, the close and the exit's
+it names (Mesa never writes again a shader its index has), also when its
+window of 1 MB is full or a write of its own is large; a read, a second open, the close and the exit's
 send take all of it; a file not appended to, a file outside the folder, a
 read-only open and shader-cache-writes-held false are as before. Mutants of
 each safeguard must fail, and the runtime's calls are checked in its text."""
@@ -139,6 +140,10 @@ mutants = {
         '    if (!sd_write_dirty( wb )) return;\n')]},
     'an index closed before its shaders': {'sd_cache.c': [(
         '    if (sd_write_dirty( wb )) sd_cache_shaders_before_index_locked( r, wb );\n', '')]},
+    'an index sent by its full window before its shaders': {'sd_cache.c': [(
+        '                if (jump && file->shader_index) sd_cache_shaders_before_key_locked( r, fd );\n', '')]},
+    'an index written straight before its shaders': {'sd_cache.c': [(
+        '    if (!held && file && file->shader_index) sd_cache_shaders_before_key_locked( r, fd );\n', '')]},
     'an index taken for shaders': {'sd_cache.c': [(
         'file->shader_index = file->shader_cache && sd_cache_foz_index( path );', 'file->shader_index = 0;')]},
     'every file of the folder an index': {'sd_read_cache.h': [(

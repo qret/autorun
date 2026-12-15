@@ -73,6 +73,13 @@ int dxvk_find_installed( const char *runtime_dir, unsigned short machine, enum d
  * the card, which no release server lists. 1 when there is one. */
 int dxvk_newest_own_build( enum dxvk_source source, const char *runtime_dir, unsigned short machine,
                            char version[32] );
+/* The folders of our builds the package no longer brings
+ * (launcher_dxvk_retired: 3.1.1-carafe-autorun), for either machine,
+ * removed from the card: the unpacked package never takes them away, and
+ * another build of ours does not run in their place. removed gets the
+ * folders, those not removed whole said so. The count removed, -1 when
+ * there were some and none could be. */
+int dxvk_remove_retired( const char *runtime_dir, char *removed, size_t size );
 /* A game's settings name one of our builds the card does not have: the
  * package once brought Sarek's 1.13.0-autorun and 1.14.1-autorun, and
  * the games that chose one keep its name. release gets the release it was

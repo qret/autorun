@@ -1030,7 +1030,8 @@ if(WINE_NX_MESA_SWITCH_DIR)
     # What Mesa's shader cache still has to write, waited for before its
     # workers end (source/mesa_cache_queue.c).
     target_sources(wine-nx-runtime PRIVATE source/mesa_cache_queue.c)
-    target_link_options(wine-nx-runtime PRIVATE -Wl,--wrap=disk_cache_put -Wl,--wrap=foz_write_entry)
+    target_link_options(wine-nx-runtime PRIVATE -Wl,--wrap=disk_cache_put -Wl,--wrap=util_queue_add_job
+        -Wl,--wrap=foz_write_entry)
     # The shader prebuild before a game: the recorded pipelines
     # made again on NVK from the launcher, with win32u's codec.
     target_sources(wine-nx-runtime PRIVATE source/pipeline_prebuild.c)
