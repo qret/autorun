@@ -7918,24 +7918,34 @@ static void runtime_prebuild_predict_tag( const char *target, char *tag, size_t 
         tag[0] = 0;
 }
 
-/* Which record file to build: the predicted release's when the game has one,
- * else the last start's, else none (pipeline_prebuild_run takes the newest). */
+/* Which record file to build: the predicted release's when the game has one;
+ * when the release it will start with is known and has none, nothing -- the
+ * records of another DXVK or VKD3D are pipelines this start never asks for,
+ * built for minutes into Mesa's cache (it built the last start's then,
+ * a review); when it is not known, the last start's, else the newest
+ * (pipeline_prebuild_run). NULL: no prebuild. */
 static const char *runtime_prebuild_tag( const char *target, const char *game, char *tag, size_t size )
 {
     char file[NXP_TAG_MAX], path[1024], last[NXP_TAG_MAX];
+    int known_last;
 
     runtime_prebuild_predict_tag( target, tag, size );
+    known_last = runtime_prebuild_tag_path( path, sizeof(path), game ) &&
+                 read_first_line( path, last, sizeof(last) ) && last[0];
     if (tag[0])
     {
         nxp_tag_file( file, tag );
         snprintf( path, sizeof(path), "%s/%s/%s" NXP_FILE_SUFFIX, NXP_PIPELINES_DIR, game, file );
         if (!access( path, F_OK )) return "the game's settings";
+        if (known_last && strcmp( tag, last ))
+            log_line( "[PREBUILD] %s: nothing recorded yet with %s, which the settings choose; the records of the "
+                      "last start are %s's, which this start does not use: no prebuild", game, tag, last );
+        else
+            log_line( "[PREBUILD] %s: nothing recorded yet with %s, which the settings choose: no prebuild", game, tag );
+        return NULL;
     }
-    if (runtime_prebuild_tag_path( path, sizeof(path), game ) && read_first_line( path, last, sizeof(last) ) && last[0])
+    if (known_last)
     {
-        if (tag[0] && strcmp( tag, last ))
-            log_line( "[PREBUILD] %s: nothing recorded yet with %s, which the settings choose; built: %s, of the "
-                      "last start", game, tag, last );
         snprintf( tag, size, "%s", last );
         return "the last start";
     }
@@ -7967,7 +7977,11 @@ static void runtime_prebuild( const char *target,
         if (&pipeline_prebuild_note_start) pipeline_prebuild_note_start( game );
         return;
     }
-    from = runtime_prebuild_tag( target, game, tag, sizeof(tag) );
+    if (!(from = runtime_prebuild_tag( target, game, tag, sizeof(tag) )))
+    {
+        if (&pipeline_prebuild_note_start) pipeline_prebuild_note_start( game );
+        return;
+    }
     if (tag[0]) log_line( "[PREBUILD] %s: tag %s, by %s", game, tag, from );
     runtime_report_memory( NULL, NULL );
     log_lent_memory( "the launcher, before the shader prebuild" );

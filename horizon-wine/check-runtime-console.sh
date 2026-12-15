@@ -263,6 +263,8 @@ alone 'TMPDIR="$build" python3 "$root/horizon-wine/tests/check_pipeline_prebuild
 job 'TMPDIR="$build" python3 "$root/horizon-wine/tests/check_prebuild_clean_exit.py"'
 # The settings that were files: an empty no-*.txt turns its thing off.
 job 'TMPDIR="$build" python3 "$root/horizon-wine/tests/check_config_markers.py"'
+# The record file the launcher builds: none of another release.
+job 'TMPDIR="$build" python3 "$root/horizon-wine/tests/check_prebuild_tag.py"'
 
 export root build flags
 [ -z "${CC:-}" ] || export CC
