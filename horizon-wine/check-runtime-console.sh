@@ -237,6 +237,8 @@ job 'python3 "$root/horizon-wine/tests/check_d3dkmt_resources.py"'
 job 'python3 "$root/horizon-wine/tests/check_package_amd64.py"'
 job 'python3 "$root/horizon-wine/tests/check_dxvk_sarek_package.py"'
 job 'TMPDIR="$build" python3 "$root/horizon-wine/tests/check_dxvk_downscale.py"'
+# Our DXVK's shader cache keeps its entries: written when idle, a broken tail cut.
+job 'TMPDIR="$build" python3 "$root/horizon-wine/tests/check_dxvk_shader_cache_keep.py"'
 # Our DXVK with Carafe's patches: build, profile, switch, log lines, with mutants.
 job 'TMPDIR="$build" python3 "$root/horizon-wine/tests/check_carafe_dxvk.py"'
 job 'if [ -f "$root/horizon-wine/vendor/dxvk/src/dxvk/dxvk_device_info.cpp" ]; then python3 "$root/horizon-wine/tests/check_dxvk_requirements.py"; fi'

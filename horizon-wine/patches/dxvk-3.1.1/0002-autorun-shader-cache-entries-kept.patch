@@ -1,0 +1,222 @@
+Autorun: shader cache entries kept -- written when idle, a broken tail cut
+
+dxvk.shaderCacheKeepEntries = True (the default here; False as upstream):
+the cache writer (DxvkShaderCache::runWriter) writes what it has collected
+whenever its queue is empty, not only in batches of 32 and when the device
+is destroyed -- a game closed from the HOME menu or crashed lost up to 31
+shaders. The look-up table's parser (parseLut) cuts the table back to its
+last whole entry when the one after it is cut short or names a shader past
+the binary file's end, instead of dropping the whole cache ("Failed to
+parse cache look-up table" and the files truncated on the next start,
+Queen's Domain). util::File gains truncate (SetEndOfFile; false
+without Win32, where the cache is dropped as before). The pure tests are in
+src/dxvk/dxvk_shader_cache_autorun.h. One line at the cache's start says
+which way it writes.
+
+Applied by horizon-wine/tools/build-dxvk.sh on v3.1.1 (b1a1c99a) after
+0001; the build logs its version as v3.1.1-autorun.
+
+diff --git a/src/dxvk/dxvk_shader_cache.cpp b/src/dxvk/dxvk_shader_cache.cpp
+index 0bec8399..bcd7fdb8 100644
+--- a/src/dxvk/dxvk_shader_cache.cpp
++++ b/src/dxvk/dxvk_shader_cache.cpp
+@@ -2,8 +2,10 @@
+ #include <version.h>
+ 
+ #include "dxvk_shader_cache.h"
++#include "dxvk_shader_cache_autorun.h"
+ 
+ #include "../util/util_time.h"
++#include "../util/config/config.h"
+ 
+ namespace dxvk {
+ 
+@@ -11,7 +13,18 @@ namespace dxvk {
+ 
+   DxvkShaderCache::DxvkShaderCache()
+   : m_filePaths(getDefaultFilePaths()) {
+-
++    // Autorun: on a console the game can be closed from the HOME menu or
++    // crash at any time, and only a whole batch of 32 shaders was written,
++    // the rest when the device went away; a look-up table cut short by
++    // that dropped the whole cache on the next start ("Failed to parse
++    // cache look-up table", Queen's Domain). With this on, the writer
++    // writes whenever its queue is empty, and a broken entry at the end is
++    // cut off instead. dxvk.shaderCacheKeepEntries = False: as upstream.
++    m_keepEntries = Config::getUserConfig().getOption<bool>("dxvk.shaderCacheKeepEntries", true);
++
++    Logger::info(str::format("Shader cache: ", m_keepEntries
++      ? "written whenever its queue is empty, a broken entry at the end cut off (Autorun)"
++      : "written in batches of 32, dropped if an entry is broken (dxvk.shaderCacheKeepEntries = False)"));
+   }
+ 
+ 
+@@ -215,11 +228,27 @@ namespace dxvk {
+       return false;
+     }
+ 
++    size_t binSize = m_binFile.size();
++
+     while (offset < size) {
+       LutKey k;
+       LutEntry e;
+ 
+-      if (!readShaderLutEntry(k, e, offset)) {
++      size_t entryStart = offset;
++      bool whole = readShaderLutEntry(k, e, offset);
++
++      // Autorun: an entry whose shader is not all in the binary file is as
++      // broken as one cut short; written last, as both files only grow.
++      if (whole && m_keepEntries)
++        whole = autorun::shaderCacheEntryInBinary(e.offset, e.binarySize, e.metadataSize, binSize);
++
++      if (!whole) {
++        if (m_keepEntries && m_lutFile.truncate(entryStart)) {
++          Logger::warn(str::format("Shader cache: cut off a broken entry at the end of the look-up table, ",
++            size - entryStart, " bytes; ", m_lut.size(), " shaders kept (Autorun)"));
++          break;
++        }
++
+         Logger::warn("Failed to parse cache look-up table.");
+         return false;
+       }
+@@ -488,15 +517,19 @@ namespace dxvk {
+       auto entry = std::move(m_writeQueue.front());
+       m_writeQueue.pop();
+ 
++      // Autorun: nothing else waiting, so what was collected is written now
++      // rather than held for a batch that a closed game never finishes.
++      bool idle = m_writeQueue.empty();
++
+       lock.unlock();
+ 
+       stop = !entry;
+-      bool drain = stop;
+ 
+-      if (entry) {
++      if (entry)
+         localQueue.push_back(std::move(entry));
+-        drain = localQueue.size() == localQueue.capacity();
+-      }
++
++      bool drain = autorun::shaderCacheWriterDrains(stop, m_keepEntries,
++        idle, localQueue.size(), localQueue.capacity());
+ 
+       if (drain) {
+         std::unique_lock fileLock(m_fileMutex);
+diff --git a/src/dxvk/dxvk_shader_cache.h b/src/dxvk/dxvk_shader_cache.h
+index 2a5b0505..09536dc3 100644
+--- a/src/dxvk/dxvk_shader_cache.h
++++ b/src/dxvk/dxvk_shader_cache.h
+@@ -125,6 +125,9 @@ namespace dxvk {
+ 
+     std::atomic<Status>           m_status = { Status::Uninitialized };
+ 
++    // Autorun: dxvk.shaderCacheKeepEntries, read once
++    bool                          m_keepEntries = true;
++
+     std::unordered_map<LutKey, LutEntry, DxvkHash, DxvkEq> m_lut;
+ 
+     dxvk::mutex                   m_writeMutex;
+diff --git a/src/dxvk/dxvk_shader_cache_autorun.h b/src/dxvk/dxvk_shader_cache_autorun.h
+new file mode 100644
+index 00000000..3f801e96
+--- /dev/null
++++ b/src/dxvk/dxvk_shader_cache_autorun.h
+@@ -0,0 +1,32 @@
++#pragma once
++
++#include <cstddef>
++#include <cstdint>
++
++namespace dxvk::autorun {
++
++  /**
++   * \brief Whether a look-up table entry's shader is all in the binary file
++   *
++   * Both files only grow, the binary first; an entry whose shader runs
++   * past the binary's end was written by a run that ended before the
++   * binary was, and is as broken as one cut short.
++   */
++  inline bool shaderCacheEntryInBinary(uint64_t offset, uint32_t binarySize,
++      uint32_t metadataSize, uint64_t binaryFileSize) {
++    return offset <= binaryFileSize
++        && uint64_t(binarySize) + metadataSize <= binaryFileSize - offset;
++  }
++
++  /**
++   * \brief Whether the cache writer writes what it has collected
++   *
++   * Upstream writes batches of a full vector, the rest when it stops;
++   * with keepEntries also whenever its queue is empty.
++   */
++  inline bool shaderCacheWriterDrains(bool stop, bool keepEntries,
++      bool queueEmpty, size_t collected, size_t capacity) {
++    return stop || collected == capacity || (keepEntries && queueEmpty);
++  }
++
++}
+diff --git a/src/util/util_file.cpp b/src/util/util_file.cpp
+index 30bba97d..52c0d5fb 100644
+--- a/src/util/util_file.cpp
++++ b/src/util/util_file.cpp
+@@ -78,6 +78,10 @@ namespace dxvk::util {
+       return write(size, data);
+     }
+ 
++    bool truncate(size_t size) {
++      return seek(size, FILE_BEGIN) && SetEndOfFile(m_file);
++    }
++
+     size_t size() {
+       if (m_file == INVALID_HANDLE_VALUE)
+         return 0u;
+@@ -203,6 +207,11 @@ namespace dxvk::util {
+       return bool(m_file.write(reinterpret_cast<const char*>(data), size));
+     }
+ 
++    bool truncate(size_t) {
++      // std::fstream cannot; the caller drops the cache as before.
++      return false;
++    }
++
+     size_t size() {
+       if (status()) {
+         if (m_flags.test(FileFlag::AllowWrite)) {
+@@ -289,6 +298,10 @@ namespace dxvk::util {
+     return m_impl && m_impl->append(size, data);
+   }
+ 
++  bool File::truncate(size_t size) {
++    return m_impl && m_impl->truncate(size);
++  }
++
+   size_t File::size() {
+     if (!m_impl)
+       return 0u;
+diff --git a/src/util/util_file.h b/src/util/util_file.h
+index f4368711..5b54c3c2 100644
+--- a/src/util/util_file.h
++++ b/src/util/util_file.h
+@@ -39,6 +39,8 @@ namespace dxvk::util {
+ 
+     virtual bool append(size_t size, const void* data) = 0;
+ 
++    virtual bool truncate(size_t size) = 0;
++
+     virtual size_t size() = 0;
+ 
+     virtual bool status() const = 0;
+@@ -90,6 +92,12 @@ namespace dxvk::util {
+ 
+     bool append(size_t size, const void* data);
+ 
++    /**
++     * \brief Cuts the file back to size bytes
++     * \returns Whether it was cut; false where the platform cannot
++     */
++    bool truncate(size_t size);
++
+     size_t size();
+ 
+     bool flush();
