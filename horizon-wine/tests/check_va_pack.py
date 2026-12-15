@@ -75,7 +75,7 @@ def wired(horizon_text, runtime_text):
         return False
     marker = runtime_text.find('"%.*sno-va-pack.txt"')
     arm = runtime_text.find('horizon_virtmem_pack_arm( runtime_va_pack )')
-    game = runtime_text.rfind('Only now, for the game', 0, arm)
+    game = runtime_text.rfind("Only now, for the game: the launcher's views", 0, arm)
     return 0 <= marker < game < arm
 
 
@@ -145,7 +145,7 @@ for name, (horizon_text, runtime_text) in {
     'horizon_mmap_alloc asks libnx alone': (
         horizon.replace('horizon_virtmem_place ? horizon_virtmem_place( size, &how ) : ', ''), runtime),
     'no-va-pack.txt not read': (horizon, runtime.replace('"%.*sno-va-pack.txt"', '"%.*sno-va-pack-unread.txt"')),
-    'armed before the game': (horizon, runtime.replace('Only now, for the game: the launcher', 'Before the game: the launcher')),
+    'armed before the game': (horizon, runtime.replace("Only now, for the game: the launcher's views", "Before the game: the launcher's views")),
 }.items():
     assert (horizon_text, runtime_text) != (horizon, runtime), name
     assert not wired(horizon_text, runtime_text), f'mutant survived: {name}'
