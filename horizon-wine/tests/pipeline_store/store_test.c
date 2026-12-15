@@ -530,6 +530,44 @@ static int scenario_batch( int argc, char **argv )
     return 0;
 }
 
+/* The realtime clock refused, as newlib's is until the time service has set
+ * the boot time (linked with --wrap=clock_gettime); its calls counted. */
+static int realtime_fails, realtime_calls;
+int __real_clock_gettime( clockid_t id, struct timespec *ts );
+int __wrap_clock_gettime( clockid_t id, struct timespec *ts )
+{
+    if (id != CLOCK_REALTIME || !__atomic_load_n( &realtime_fails, __ATOMIC_SEQ_CST ))
+        return __real_clock_gettime( id, ts );
+    __atomic_add_fetch( &realtime_calls, 1, __ATOMIC_SEQ_CST );
+    errno = EINVAL;
+    return -1;
+}
+
+/* no-realtime PATH: the batch is still written after its time, the thread
+ * sleeping meanwhile, not spinning nor waiting for good. */
+static int scenario_no_realtime( int argc, char **argv )
+{
+    struct nxp_store_options options = {0};
+    struct nxp_store *store;
+    unsigned int i;
+    int calls;
+
+    CHECK( argc == 1 );
+    unlink( argv[0] );
+    options.write = counted_write;
+    __atomic_store_n( &realtime_fails, 1, __ATOMIC_SEQ_CST );
+    store = open_store( argv[0], TAG_A, &options );
+    for (i = 0; i < 100; i++) CHECK( add_record( store, i ) == NXP_OK );
+    sleep_ms( 300 );
+    CHECK( __atomic_load_n( &write_calls, __ATOMIC_SEQ_CST ) == 0 );
+    sleep_ms( 1300 );
+    calls = __atomic_load_n( &realtime_calls, __ATOMIC_SEQ_CST );
+    CHECK( __atomic_load_n( &write_calls, __ATOMIC_SEQ_CST ) >= 1 );
+    CHECK( calls >= 1 && calls < 200 );
+    nxp_store_close( store );
+    return 0;
+}
+
 static pthread_mutex_t read_gate_lock = PTHREAD_MUTEX_INITIALIZER;
 static pthread_cond_t read_gate_cond = PTHREAD_COND_INITIALIZER;
 static int read_gate_open;
@@ -849,6 +887,7 @@ static const struct { const char *name; int (*run)( int, char ** ); } scenarios[
     { "batch", scenario_batch },
     { "before-read", scenario_before_read },
     { "deep-pack", scenario_deep_pack },
+    { "no-realtime", scenario_no_realtime },
     { "rec-off", scenario_rec_off },
     { "rec-handles", scenario_rec_handles },
     { "rec-pipelines", scenario_rec_pipelines },

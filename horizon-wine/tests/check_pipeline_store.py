@@ -147,7 +147,8 @@ def build(where, changes, cache_root):
         (where / 'win32u' / name).write_text(text, encoding='utf-8')
     built = subprocess.run([cc, *FLAGS, *(MUTANT_FLAGS if changes else []), f'-DNXP_CACHE_ROOT="{cache_root}"', '-I' + str(where / 'win32u'),
                             '-I' + str(tests), *[str(where / 'win32u' / s) for s in SOURCES],
-                            str(tests / 'codec_stub.c'), str(tests / 'store_test.c'), '-o', str(where / 'store_test')],
+                            str(tests / 'codec_stub.c'), str(tests / 'store_test.c'), '-Wl,--wrap=clock_gettime', '-o',
+                            str(where / 'store_test')],
                            capture_output=True, text=True)
     assert built.returncode == 0, built.stderr
     return where / 'store_test'
@@ -254,6 +255,7 @@ def check_all(binary, work, cache_root):
     must(binary, 'batch', work / 'batch.nxpipe')
     must(binary, 'before-read', work / 'early.nxpipe')
     must(binary, 'deep-pack', work / 'deep.nxpipe')
+    must(binary, 'no-realtime', work / 'clock.nxpipe')
     early, _ = parse((work / 'early.nxpipe').read_bytes(), TAG_A)
     assert len(early) == 31 and early[-1][0] == REC_MODULE and early[-1][2][:2] == b'Z\x03'
     assert early[-1][1] == key_of(REC_MODULE, early[-1][2][2:]), 'a module\'s key is not the hash of its code'
@@ -318,6 +320,8 @@ MUTANTS = {
     'writing on after a failure': {STORE: [('        store_stop( store, 1 );\n    }\n    store->batch_size = 0;',
                                             '    }\n    store->batch_size = 0;')]},
     'a small stack for the store\'s thread': {STORE: [('pthread_attr_setstacksize( &attr, 256 * 1024 );', 'pthread_attr_setstacksize( &attr, 64 * 1024 );')]},
+    'a deadline of a refused clock waited for': {STORE: [('                if (clock_gettime( CLOCK_REALTIME, &deadline ))\n',
+                                                         '                clock_gettime( CLOCK_REALTIME, &deadline );\n                if (0)\n')]},
     'identifiers of the file not kept': {STORE: [('                entry->value = map.module_key;', '                ;')]},
     'destroyed handle kept': {RECORD: [('if ((entry = rec_handle_find( type, handle ))) rec_handle_remove( entry );',
                                         'if ((entry = rec_handle_find( type, handle ))) (void)entry;')]},

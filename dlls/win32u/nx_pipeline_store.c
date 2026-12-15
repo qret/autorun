@@ -525,10 +525,23 @@ static void *store_thread( void *arg )
 
             if (!due)
             {
-                struct timespec deadline;
+                struct timespec deadline = {0};
                 uint64_t wait = store->first_queued_ms + batch_ms - now;
 
-                clock_gettime( CLOCK_REALTIME, &deadline );
+                /* newlib's realtime clock fails until the time service has
+                 * set the boot time (horizon.c): a short sleep, unlocked,
+                 * rather than a wait to a deadline of whatever the stack
+                 * held -- over at once, again and again, or never.
+                 */
+                if (clock_gettime( CLOCK_REALTIME, &deadline ))
+                {
+                    struct timespec nap = { 0, (long)(wait < 20 ? wait : 20) * 1000000 };
+
+                    pthread_mutex_unlock( &store->lock );
+                    nanosleep( &nap, NULL );
+                    pthread_mutex_lock( &store->lock );
+                    continue;
+                }
                 deadline.tv_sec += wait / 1000;
                 deadline.tv_nsec += (wait % 1000) * 1000000;
                 if (deadline.tv_nsec >= 1000000000) { deadline.tv_sec++; deadline.tv_nsec -= 1000000000; }
