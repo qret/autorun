@@ -258,16 +258,34 @@ static void w_device( struct writer *w, int mode )
 
 #define H_DSL     0x1100
 #define H_LAYOUT  0x1200
+#define H_SAMPLER 0x1300
 #define H_GHOST   0x1300   /* a layout whose record is not in the file */
 #define H_LIB     0x2000
 
-static void w_layouts( struct writer *w )
+/* samplers: that many immutable ones in a second binding, each its own
+ * record, as VKD3D-Proton's static samplers. */
+static void w_layouts( struct writer *w, unsigned samplers )
 {
-    VkDescriptorSetLayoutBinding binding = { 0, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1, VK_SHADER_STAGE_ALL, NULL };
-    VkDescriptorSetLayoutCreateInfo dsl = { VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO, NULL, 0, 1, &binding };
+    VkDescriptorSetLayoutBinding bindings[2] = {
+        { 0, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1, VK_SHADER_STAGE_ALL, NULL },
+        { 1, VK_DESCRIPTOR_TYPE_SAMPLER, samplers, VK_SHADER_STAGE_ALL, NULL } };
+    VkDescriptorSetLayoutCreateInfo dsl = { VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO, NULL, 0,
+                                            samplers ? 2 : 1, bindings };
     VkDescriptorSetLayout set = (VkDescriptorSetLayout)(uintptr_t)H_DSL;
     VkPipelineLayoutCreateInfo layout = { VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO, NULL, 0, 1, &set, 0, NULL };
+    VkSampler handles[64];
+    unsigned i;
 
+    CHECK( samplers <= 64 );
+    for (i = 0; i < samplers; i++)
+    {
+        VkSamplerCreateInfo sampler = { VK_STRUCTURE_TYPE_SAMPLER_CREATE_INFO };
+
+        sampler.maxLod = (float)(i + 1);
+        handles[i] = (VkSampler)(uintptr_t)(H_SAMPLER + i);
+        w_object( w, NXP_REC_SAMPLER, &sampler, H_SAMPLER + i );
+    }
+    bindings[1].pImmutableSamplers = handles;
     w_object( w, NXP_REC_DSL, &dsl, H_DSL );
     w_object( w, NXP_REC_PLAYOUT, &layout, H_LAYOUT );
 }
@@ -419,6 +437,7 @@ struct file_spec
     int only_bogus;          /* the one device cannot be made here */
     unsigned base;           /* compute variants from base + 1: other pipelines, the same length */
     unsigned torn;           /* bytes of a torn record after the last one */
+    unsigned samplers;       /* immutable samplers in the set layout */
 };
 
 /* compute_keys: the layer's keys of the compute pipelines (variant_key). */
@@ -450,7 +469,7 @@ static void write_file( const struct file_spec *spec )
     w_instance( &w );
     if (spec->old_device_first) w_device( &w, 2 );
     w_device( &w, spec->only_bogus ? 1 : 0 );
-    w_layouts( &w );
+    w_layouts( &w, spec->samplers );
     CHECK( spec->gpl <= 64 );
     for (i = 0; i < spec->gpl; i++) gpl_lto[i] = w_gpl( &w, 100 + i, gpl_libs[i], NULL );
     for (i = 0; i < spec->compute; i++)
@@ -2170,6 +2189,21 @@ static void scenario_memory( void )
                      "before) -- the prebuild left it smaller" ) );
 }
 
+/* A set layout of 20 immutable samplers, as VKD3D-Proton's static ones: every
+ * sampler made, then the layout, then its pipelines (an earlier build took 16
+ * of what a record refers to). */
+static void scenario_samplers( void )
+{
+    struct file_spec spec = { .compute = 4, .samplers = 20 };
+    struct nxp_prebuild_result r;
+
+    write_file( &spec );
+    CHECK_EQ( run( &r ), PREBUILD_START );
+    CHECK_EQ( r.built, 4 );
+    CHECK_EQ( r.skipped_incomplete, 0 );
+    CHECK_EQ( r.failed, 0 );
+}
+
 /* Few cold ones: built without the screen. */
 static void scenario_quiet( void )
 {
@@ -2254,6 +2288,7 @@ int main( int argc, char **argv )
     else if (!strncmp( name, "boost-", 6 )) scenario_boost( name + 6 );
     else if (!strcmp( name, "memory" )) scenario_memory();
     else if (!strcmp( name, "quiet" )) scenario_quiet();
+    else if (!strcmp( name, "samplers" )) scenario_samplers();
     else
     {
         fprintf( stderr, "unknown scenario %s\n", name );

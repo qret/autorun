@@ -1396,23 +1396,46 @@ static int pb_module_code( void *user, uint64_t key, const uint32_t **code, size
     return 1;
 }
 
+/* What a record refers to, as many as it has: a set layout of VKD3D-Proton's
+ * static samplers names dozens. Before, the 17th on were dropped, and the
+ * layout and every pipeline on it were not made. */
 struct pb_deps
 {
-    uint32_t type[16];
-    uint64_t key[16];
-    unsigned count, more;
+    uint32_t *type;
+    uint64_t *key;
+    unsigned count, capacity;
+    int failed;   /* no memory for them all: the record is not made */
 };
 
 static void pb_collect_dep( void *user, uint32_t type, uint64_t key )
 {
     struct pb_deps *deps = user;
 
-    if (deps->count < 16)
+    if (deps->failed) return;
+    if (deps->count == deps->capacity)
     {
-        deps->type[deps->count] = type;
-        deps->key[deps->count++] = key;
+        unsigned capacity = deps->capacity ? deps->capacity * 2 : 16;
+        uint32_t *types = realloc( deps->type, capacity * sizeof(*types) );
+        uint64_t *keys;
+
+        if (types) deps->type = types;
+        if (!types || !(keys = realloc( deps->key, capacity * sizeof(*keys) )))
+        {
+            deps->failed = 1;
+            return;
+        }
+        deps->key = keys;
+        deps->capacity = capacity;
     }
-    else deps->more++;
+    deps->type[deps->count] = type;
+    deps->key[deps->count++] = key;
+}
+
+static void pb_deps_free( struct pb_deps *deps )
+{
+    free( deps->type );
+    free( deps->key );
+    memset( deps, 0, sizeof(*deps) );
 }
 
 static int pb_make_object( struct pb_ctx *ctx, uint32_t type, uint64_t key, int depth )
@@ -1435,6 +1458,9 @@ static int pb_make_object( struct pb_ctx *ctx, uint32_t type, uint64_t key, int 
         for (i = 0; i < deps.count; i++)
             if (deps.type[i] == NXP_REC_SAMPLER || deps.type[i] == NXP_REC_DSL || deps.type[i] == NXP_REC_PLAYOUT)
                 pb_make_object( ctx, deps.type[i], deps.key[i], depth + 1 );
+    i = deps.failed;
+    pb_deps_free( &deps );
+    if (i) return 0;
     nxp_arena_reset( &ctx->main_arena );
     if (nxp_decode_object( type, rec->payload, rec->size, &ctx->main_arena, &dctx, &create_info ) != NXP_OK) return 0;
     /* A crash here is this object's, not the device's: its key to the black list. */
@@ -1571,18 +1597,26 @@ static VkResult pb_make_pipeline( struct pb_worker *w, const struct pb_rec *rec,
     VkResult vr;
     unsigned i;
 
-    if (nxp_inspect( rec->type, rec->payload, rec->size, &info, pb_collect_dep, &deps ) != NXP_OK)
+    if (nxp_inspect( rec->type, rec->payload, rec->size, &info, pb_collect_dep, &deps ) != NXP_OK || deps.failed)
+    {
+        pb_deps_free( &deps );
         return PB_INCOMPLETE;
+    }
     for (i = 0; i < deps.count; i++)
     {
         if (deps.type[i] == NXP_REC_GFX)
-        {
-            if ((vr = pb_make_library( w, deps.key[i], probe )) != VK_SUCCESS) return vr;
-        }
+            vr = pb_make_library( w, deps.key[i], probe );
         else if ((deps.type[i] == NXP_REC_SAMPLER || deps.type[i] == NXP_REC_DSL || deps.type[i] == NXP_REC_PLAYOUT ||
                   deps.type[i] == NXP_REC_RPASS) && !pb_object( ctx, deps.type[i], deps.key[i] ))
-            return PB_INCOMPLETE;
+            vr = PB_INCOMPLETE;
+        else continue;
+        if (vr != VK_SUCCESS)
+        {
+            pb_deps_free( &deps );
+            return vr;
+        }
     }
+    pb_deps_free( &deps );
     nxp_arena_reset( arena );
     if (nxp_decode_object( rec->type, rec->payload, rec->size, arena, &dctx, &create_info ) != NXP_OK || !create_info)
         return PB_INCOMPLETE;
@@ -2320,10 +2354,11 @@ static void pb_helper_open( struct pb_ctx *ctx, void *arg )
         struct pb_deps deps = {0};
         unsigned d;
 
-        if (nxp_inspect( rec->type, rec->payload, rec->size, &info, pb_collect_dep, &deps ) != NXP_OK) continue;
-        for (d = 0; d < deps.count; d++)
-            if (deps.type[d] == NXP_REC_SAMPLER || deps.type[d] == NXP_REC_DSL || deps.type[d] == NXP_REC_PLAYOUT)
-                pb_make_object( ctx, deps.type[d], deps.key[d], 0 );
+        if (nxp_inspect( rec->type, rec->payload, rec->size, &info, pb_collect_dep, &deps ) == NXP_OK)
+            for (d = 0; d < deps.count; d++)
+                if (deps.type[d] == NXP_REC_SAMPLER || deps.type[d] == NXP_REC_DSL || deps.type[d] == NXP_REC_PLAYOUT)
+                    pb_make_object( ctx, deps.type[d], deps.key[d], 0 );
+        pb_deps_free( &deps );
     }
     pb_journal_set( ctx, PB_MAIN_SLOT, 0 );
 }
