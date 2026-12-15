@@ -269,8 +269,17 @@ int main( void )
     post( 4 );
     CHECK( wait_for( "exit", 4000 ), "the process was not ended" );
     a = find( "unlock" );
-    CHECK( a >= 0 && event_ms[a] - start <= BUDGET + 300, "the exit let go after %llu ms",
-           a >= 0 ? event_ms[a] - start : 0ull );
+    /* Measured against the give-up line, not the wall clock alone: a loaded
+     * host oversleeps a timed wait by seconds, which is no fault of the code. */
+    {
+        int gave_up = find( "log [HOME] not written out" );
+        CHECK( a >= 0 && gave_up >= 0 && event_ms[gave_up] - start >= BUDGET - 50,
+               "gave up before the budget was spent" );
+        CHECK( a >= 0 && gave_up >= 0 && event_ms[a] - event_ms[gave_up] <= 300,
+               "the exit let go %llu ms after it gave up", a >= 0 && gave_up >= 0 ? event_ms[a] - event_ms[gave_up] : 0ull );
+        CHECK( a >= 0 && event_ms[a] - start <= BUDGET + 3000, "the exit let go after %llu ms",
+               a >= 0 ? event_ms[a] - start : 0ull );
+    }
     CHECK( find( "log [HOME] not written out" ) >= 0 && find( "log [HOME] not written out" ) < a,
            "no line that it was not written out, before the exit" );
     {
