@@ -75,6 +75,7 @@ extern int horizon_server_receive_fd( unsigned int *handle );
 extern int horizon_fast_sync_enabled;
 extern int horizon_sync_targeted_wakes;
 extern int horizon_sync_fast_enabled;
+extern int horizon_cs_wait_slices;  /* sync.c, horizon_cs_wait.h */
 extern void horizon_thread_limit_counts( unsigned int *limit_reached, unsigned int *pool_refused );
 extern int horizon_server_profile_enabled;
 extern int horizon_server_sync_call( unsigned int tid, const void *request, const void *data,

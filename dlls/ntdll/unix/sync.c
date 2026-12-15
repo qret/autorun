@@ -3659,6 +3659,11 @@ static union tid_alert_entry *get_tid_alert_entry( HANDLE tid )
 extern void *wine_nx_window_address( const void *addr );  /* virtual.c */
 extern void wine_nx_runtime_trace( const char *msg ) __attribute__((weak));
 
+/* Set by the runtime for the game (runtime.c, cs-wait-slices), 0 before it:
+ * a section's wait sleeps in slices and returns once its flag was given and
+ * no alert came. The line of a section's wait that timed out is said either
+ * way. */
+int horizon_cs_wait_slices;
 /* Alerts by thread, for the line: how many reached a waiter during its wait.
  * Thread ids 4 apart; a slot shared by two threads 4096 apart adds both. */
 static unsigned int horizon_cs_wait_alerts[1024];
@@ -3707,6 +3712,7 @@ static void horizon_cs_wait_begin( struct horizon_cs_wait_look *look, const void
     look->alerts = __atomic_load_n( horizon_cs_wait_alert_count( ULongToHandle( look->tid ) ), __ATOMIC_RELAXED );
     look->start = monotonic_counter();
     horizon_cs_wait_find( &horizon_cs_wait_memory, look );
+    look->on = look->found && __atomic_load_n( &horizon_cs_wait_slices, __ATOMIC_RELAXED );
 }
 
 static void horizon_cs_wait_report( enum horizon_cs_wait_end end, const struct horizon_cs_wait_look *look,
@@ -3715,13 +3721,29 @@ static void horizon_cs_wait_report( enum horizon_cs_wait_end end, const struct h
     unsigned int number = __atomic_add_fetch( &horizon_cs_wait_lines, 1, __ATOMIC_RELAXED );
     unsigned int alerts = __atomic_load_n( horizon_cs_wait_alert_count( ULongToHandle( look->tid ) ),
                                            __ATOMIC_RELAXED ) - look->alerts;
-    const char *note = "said only, the wait as it was";
+    const char *note = !__atomic_load_n( &horizon_cs_wait_slices, __ATOMIC_RELAXED )
+                       ? "not looked at (cs-wait-slices=0)"
+                       : look->found ? "looked at every 50 ms (cs-wait-slices=0 turns it off)"
+                                     : "not looked at: its entry was not found";
     char line[480];
 
     if (!horizon_cs_wait_said( number ) || !&wine_nx_runtime_trace) return;
     horizon_cs_wait_format( line, sizeof(line), end, look, state, number,
                             (monotonic_counter() - look->start) / 10000, alerts, note );
     wine_nx_runtime_trace( line );
+}
+
+/* A slice of a section's wait is over: 1 if the flag was given and no alert
+ * came, and the wait returns as a spurious wake, which wait_semaphore takes
+ * as one: it takes the flag, or waits again if another thread was first. */
+static int horizon_cs_wait_given( struct horizon_cs_wait_look *look )
+{
+    struct horizon_cs_wait_state state;
+
+    horizon_cs_wait_read( &horizon_cs_wait_memory, look, &state );
+    if (state.flag != 1) return 0;
+    horizon_cs_wait_report( HORIZON_CS_WAIT_GIVEN, look, &state );
+    return 1;
 }
 
 /* The whole wait is over: what the section and the entry say, before
@@ -3948,12 +3970,23 @@ NTSTATUS WINAPI NtWaitForAlertByThreadId( const void *address, const LARGE_INTEG
         {
             if (timeout)
             {
-                LONGLONG timeleft = update_timeout( end );
+                LONGLONG timeleft = update_timeout( end ), slice = timeleft;
                 struct timespec timespec;
 
-                timespec.tv_sec = timeleft / (ULONGLONG)TICKSPERSEC;
-                timespec.tv_nsec = (timeleft % TICKSPERSEC) * 100;
+#ifdef __SWITCH__
+                slice = horizon_cs_wait_slice( &look, timeleft );
+#endif
+                timespec.tv_sec = slice / (ULONGLONG)TICKSPERSEC;
+                timespec.tv_nsec = (slice % TICKSPERSEC) * 100;
                 ret = futex_wait( futex, 0, &timespec );
+#ifdef __SWITCH__
+                /* A slice of a section's wait: its flag looked at. */
+                if (ret == -1 && errno == ETIMEDOUT && slice < timeleft)
+                {
+                    if (horizon_cs_wait_given( &look )) return_wait( STATUS_ALERTED );
+                    continue;
+                }
+#endif
             }
             else
                 ret = futex_wait( futex, 0, NULL );
