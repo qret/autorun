@@ -1125,6 +1125,7 @@ SOURCES = \
 	wine/gdi_driver.h \
 	wine/glu.h \
 	wine/hid.h \
+	wine/horizon_qpc.h \
 	wine/http.h \
 	wine/iaccessible2.idl \
 	wine/irot.idl \
