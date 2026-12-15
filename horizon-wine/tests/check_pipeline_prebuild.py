@@ -48,8 +48,8 @@ ENV = dict(os.environ, VK_ICD_FILENAMES=str(icd), ASAN_OPTIONS='detect_leaks=0',
            UBSAN_OPTIONS='print_stacktrace=1')
 
 # Each scenario, and the second run of those a restart separates.
-SCENARIOS = ['layout', 'cold', 'passes', 'many', 'warm', 'tail', 'flags2', 'skips', 'devices', 'identifier', 'oom', 'cancel', ['crash'], ['crash-at'],
-             ['hang'], 'attempts', 'nothing', 'backpressure', 'boost-on', 'boost-high', 'boost-lower',
+SCENARIOS = ['layout', 'cold', 'passes', 'many', 'libs', 'warm', 'tail', 'flags2', 'skips', 'devices', 'identifier', 'oom', 'cancel', ['crash'], ['crash-at'],
+             ['hang'], 'slow', ['cancel-hang'], ['crash-innocent'], ['device-crash'], ['object-crash'], ['close-crash'], 'attempts', 'clean', 'clean-first', 'clean-b', 'restarted', 'torn', 'nothing', 'backpressure', 'boost-on', 'boost-high', 'boost-lower',
              'boost-refused', 'boost-off', 'boost-home', 'boost-cancel', 'memory', 'quiet']
 
 
@@ -118,8 +118,9 @@ MUTANTS = {
     'Mesa index not looked at': ('index_size >= ctx->mark.mesa_index)\n            return PREBUILD_START;',
                                  '1)\n            return PREBUILD_START;'),
     'everything probed again': ('    from = ctx->cold_mesa ? 0 : ctx->mark.length;', '    from = 0;'),
-    'mark over what is not built': ('        if (!pb_job_done( &ctx->jobs[i] )) return rec->offset;\n', ''),
-    'journal not folded': ('        folded = pb_journal_fold( ctx->journal, &ctx->mark, &attempts );\n', ''),
+    'mark over what is not built': ('        if (!pb_job_done( &ctx->jobs[i] ))\n', '        if (0)\n'),
+    'journal not folded': ('        folded = pb_journal_fold( ctx->journal, &ctx->mark, &attempts, &devices );\n',
+                           '        folded = devices = 0;\n'),
     'no journal slot': ('    pb_journal_set( ctx, w->index, rec->key );\n', ''),
     'attempts not counted': ('    if (attempts >= PREBUILD_ATTEMPTS_MAX)', '    if (0)'),
     'out of memory taken as refused': ('    else if (vr == VK_ERROR_OUT_OF_HOST_MEMORY || vr == VK_ERROR_OUT_OF_DEVICE_MEMORY) '
@@ -133,9 +134,26 @@ MUTANTS = {
                              '        '),
     'boost kept when the clock fell': ('watch->clk_boost[0] < watch->clk_load[0])', '0)'),
     'boost kept at HOME': ('    if (watch->boost == BOOST_ON && !pb_platform->in_focus()) pb_boost_off( ctx, watch, BOOST_UNDONE );\n', ''),
-    'boost kept at the end': ('    if (watch.boost == BOOST_ON) pb_platform->set_boost( 0 );\n', ''),
-    'no watch': ('            if (started && now > started && now - started >= watchdog * 1000ull)',
-                 '            if (0)'),
+    'boost kept at the end': ('    pb_boost_end( watch );\n    if (result != WAIT_RESTART)', '    if (result != WAIT_RESTART)'),
+    'boost off after the close': ('    pb_boost_end( watch );\n    if (result != WAIT_RESTART)\n    {\n'
+                                  '        int closed = pb_on_helper( ctx, pb_helper_close, NULL );\n',
+                                  '    if (result != WAIT_RESTART)\n    {\n'
+                                  '        int closed = pb_on_helper( ctx, pb_helper_close, NULL );\n'
+                                  '        pb_boost_end( watch );\n'),
+    'device made on the launcher thread': ('    if (!(thread = pb_platform->thread_start( h->core,',
+                                           '    if (1 || !(thread = pb_platform->thread_start( h->core,'),
+    'device kept back for good': ('            if (ctx->mark.devblock_left[b] > 0)\n', '            if (1)\n'),
+    'device kept back taken as done': ('ctx->device_later ? JOB_DEVICE_LATER : JOB_DEVICE;', 'JOB_DEVICE;'),
+    'device blamed for its objects': ('            pb_journal_set( ctx, PB_DEVICE_SLOT, 0 );\n            return d;',
+                                      '            return d;'),
+    'device not blamed for its close': ('    pb_journal_set( ctx, PB_DEVICE_SLOT, device_key );\n', ''),
+    'no watch': ('    return started && now > started && now - started >= pb_watchdog_ms( ctx ) * 1000ull;',
+                 '    return 0;'),
+    'hung kept after the pipeline': ('    ctx->hung = hung;\n', '    ctx->hung |= hung;\n'),
+    'no watch after B': ('        if (pb_watch_tick( ctx, now )) return WAIT_RESTART;\n', ''),
+    'no screen after B': ('                               "Starting the game: finishing the shader being made" );',
+                          '                               "" );'),
+    'innocent blamed': ('                pb_journal_acquit( ctx, w->index );\n', ''),
     'crash not noted': ('    __atomic_store_n( &ctx->crashed, 1, __ATOMIC_RELEASE );\n    return 1;', '    return 0;'),
     'crashed worker not ended': ('    pb_platform->thread_exit_self();\n', ''),
     'B ignored': ('                return WAIT_CANCELLED;\n', ''),
@@ -147,10 +165,19 @@ MUTANTS = {
     'oldest device first': ('    for (d = (int)ctx->nrecs; d-- > 0;)\n    {\n        const struct pb_rec *rec = &ctx->recs[d];',
                             '    for (d = 0; d < (int)ctx->nrecs; d++)\n    {\n        const struct pb_rec *rec = &ctx->recs[d];'),
     'built by identifier': ('job->ident ? JOB_IDENT : JOB_COLD', 'JOB_COLD'),
+    'libraries flushed in a link': ('    if (w->libs == PB_LIBS_MAX && !pb_libs_evict( w )) return PB_LIBS_FULL;',
+                                    '    if (w->libs == PB_LIBS_MAX) pb_libs_flush( w );'),
+    'a held library not kept for its link': ('            if (i < w->libs_old)\n', '            if (0)\n'),
     'libraries not kept': ('    w->lib[w->libs++] = library;', '    ctx->destroy_pipeline( ctx->device, library, NULL );'),
     'memory line never': ('    if (watch.memory_known && watch.mem_after >= 0 &&', '    if (0 &&'),
-    'clean exit keeps the journal': ('        pb_platform->journal_close( journal, 1 );\n    }\n    mark.length',
-                                     '        pb_platform->journal_close( journal, 0 );\n    }\n    mark.length'),
+    'mark knows only the length': ('    if (!mark->found || !mark->head_known || mark->length < NXP_FILE_HEADER_SIZE) return 0;\n',
+                                   '    if (mark->found) return 1;\n'),
+    'mark over a torn tail': ('stop < ctx->nrecs ? ctx->recs[stop].offset : ctx->sound,',
+                              'stop < ctx->nrecs ? ctx->recs[stop].offset : ctx->file_size,'),
+    'clean exit over what was not built': ('        else if (mark.length < start_size) why', '        else if (0) why'),
+    'clean exit without the start': ('    if (!known) why = "Autorun did not see', '    if (0) why = "Autorun did not see'),
+    'clean exit keeps the journal': ('        pb_platform->journal_close( journal, 1 );\n    }\n    /* Everything',
+                                     '        pb_platform->journal_close( journal, 0 );\n    }\n    /* Everything'),
 }
 
 

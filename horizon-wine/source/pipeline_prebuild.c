@@ -61,9 +61,16 @@ extern unsigned long long wine_nx_sd_lock_wait_ns __attribute__((weak));
 #define PB_STYPE_FLAGS2 1000470005  /* VkPipelineCreateFlags2CreateInfo(KHR): flags there win */
 #define PB_FAIL_ON      0x100ull    /* FAIL_ON_PIPELINE_COMPILE_REQUIRED, the same bit in both */
 #define PB_LIBS_MAX     64          /* GPL libraries a worker keeps for LTO links */
-#define PB_SLOTS        (PREBUILD_THREADS_MAX + 1)  /* the workers', then this thread's */
+#define PB_SLOTS        (PREBUILD_THREADS_MAX + 1)  /* the workers', then the device's objects' */
 #define PB_MAIN_SLOT    PREBUILD_THREADS_MAX
-#define PB_JOURNAL_SIZE ((1 + PB_SLOTS) * 8)
+/* The journal: attempts, the slots (keys of records the black list takes),
+ * then the device being made or closed (it is only kept back for a while). */
+#define PB_DEVICE_WORD  (1 + PB_SLOTS)
+#define PB_DEVICE_SLOT  PB_SLOTS        /* pb_journal_set's slot of that word */
+#define PB_JOURNAL_SIZE ((PB_DEVICE_WORD + 1) * 8)
+#define PB_DEVBLOCK_MAX 8
+/* The device steps on the helper (pb_on_helper): longer than this is a hang. */
+#define PB_HELPER_MIN_MS 10000
 #define PB_BLACKLIST_MAX 256
 #define PB_FILE_LIMIT   ((size_t)NXP_FILE_MAX + (4u << 20))
 #define PB_TICK_MS      20
@@ -72,6 +79,8 @@ extern unsigned long long wine_nx_sd_lock_wait_ns __attribute__((weak));
 #define PB_SCREEN_AFTER_MS 1000
 #define PB_ESTIMATE_AFTER 20
 #define PB_STOP_WAIT_MS 3000
+#define PB_STR_( x ) #x
+#define PB_STR( x ) PB_STR_( x )
 
 static void pb_log( const char *format, ... ) __attribute__((format(printf, 1, 2)));
 static void pb_log( const char *format, ... )
@@ -601,14 +610,31 @@ static unsigned long long pb_index_size( const char *dir, int depth )
     return total;
 }
 
+/* The mark knows the record file it was made on by more than its length: the
+ * store starts a file anew (another format or release, a broken header) and
+ * cuts a torn tail before it appends, so the same length may be other
+ * records. It keeps the file header's crc and the last record before length
+ * -- where it starts, its number, crc and key; a file that has another one
+ * there is another file. */
 struct pb_mark
 {
     int      found;
-    uint64_t length;        /* of the record file, built up to there */
+    uint64_t length;        /* of the record file, built up to there: a record's start or the sound end */
     uint64_t mesa_index;    /* pb_index_size then */
     uint64_t built;         /* time() of the prebuild */
+    int      head_known;
+    uint32_t head_crc;      /* the file header's crc32c */
+    uint64_t tail_offset;   /* the record that ends at length; 0 = none (length is the header's end) */
+    uint32_t tail_seq, tail_crc;
+    uint64_t tail_key;
     unsigned blacklist_count;
     uint64_t blacklist[PB_BLACKLIST_MAX];
+    /* Devices the driver crashed on while they were made or closed: not made
+     * for so many more starts, then tried again (not for good, as a
+     * pipeline: the trouble may be another's, and every pipeline needs one). */
+    unsigned devblock_count;
+    uint64_t devblock_key[PB_DEVBLOCK_MAX];
+    unsigned devblock_left[PB_DEVBLOCK_MAX];
 };
 
 static void pb_mark_read( const char *path, struct pb_mark *mark )
@@ -626,13 +652,31 @@ static void pb_mark_read( const char *path, struct pb_mark *mark )
     mark->found = 1;
     while (fgets( line, sizeof(line), file ))
     {
-        unsigned long long value;
+        unsigned long long value, key;
+        unsigned seq, crc;
 
         if (sscanf( line, "length %llu", &value ) == 1) mark->length = value;
         else if (sscanf( line, "mesa-index %llu", &value ) == 1) mark->mesa_index = value;
         else if (sscanf( line, "built %llu", &value ) == 1) mark->built = value;
+        else if (sscanf( line, "head %x", &crc ) == 1)
+        {
+            mark->head_known = 1;
+            mark->head_crc = crc;
+        }
+        else if (sscanf( line, "tail %llu %u %x %llx", &value, &seq, &crc, &key ) == 4)
+        {
+            mark->tail_offset = value;
+            mark->tail_seq = seq;
+            mark->tail_crc = crc;
+            mark->tail_key = key;
+        }
         else if (sscanf( line, "blacklist %llx", &value ) == 1 && value && mark->blacklist_count < PB_BLACKLIST_MAX)
             mark->blacklist[mark->blacklist_count++] = value;
+        else if (sscanf( line, "device-block %llx %u", &key, &seq ) == 2 && key && mark->devblock_count < PB_DEVBLOCK_MAX)
+        {
+            mark->devblock_key[mark->devblock_count] = key;
+            mark->devblock_left[mark->devblock_count++] = seq;
+        }
     }
     fclose( file );
 }
@@ -654,8 +698,15 @@ static int pb_mark_write( const char *path, const struct pb_mark *mark )
     ok = fprintf( file, "nxpipe-prebuilt 1\nlength %llu\nmesa-index %llu\nbuilt %llu\n",
                   (unsigned long long)mark->length, (unsigned long long)mark->mesa_index,
                   (unsigned long long)mark->built ) > 0;
+    if (mark->head_known)
+        ok &= fprintf( file, "head %08x\ntail %llu %u %08x %016llx\n", mark->head_crc,
+                       (unsigned long long)mark->tail_offset, mark->tail_seq, mark->tail_crc,
+                       (unsigned long long)mark->tail_key ) > 0;
     for (i = 0; i < mark->blacklist_count; i++)
         ok &= fprintf( file, "blacklist %016llx\n", (unsigned long long)mark->blacklist[i] ) > 0;
+    for (i = 0; i < mark->devblock_count; i++)
+        ok &= fprintf( file, "device-block %016llx %u\n", (unsigned long long)mark->devblock_key[i],
+                       mark->devblock_left[i] ) > 0;
     return !fclose( file ) && ok;
 }
 
@@ -674,18 +725,236 @@ static int pb_blacklist_add( struct pb_mark *mark, uint64_t key )
     return 1;
 }
 
+static int pb_device_blocked( const struct pb_mark *mark, uint64_t key )
+{
+    unsigned i;
+
+    for (i = 0; i < mark->devblock_count; i++) if (mark->devblock_key[i] == key) return (int)i;
+    return -1;
+}
+
+static void pb_device_unblock( struct pb_mark *mark, int at )
+{
+    if (at < 0) return;
+    mark->devblock_count--;
+    mark->devblock_key[at] = mark->devblock_key[mark->devblock_count];
+    mark->devblock_left[at] = mark->devblock_left[mark->devblock_count];
+}
+
+/* A crash while the device was made or closed: kept back for
+ * PREBUILD_DEVICE_SKIPS starts (again from the full count when it was). */
+static int pb_device_block( struct pb_mark *mark, uint64_t key )
+{
+    int at;
+
+    if (!key) return 0;
+    if ((at = pb_device_blocked( mark, key )) < 0)
+    {
+        if (mark->devblock_count == PB_DEVBLOCK_MAX) pb_device_unblock( mark, 0 );
+        at = (int)mark->devblock_count++;
+        mark->devblock_key[at] = key;
+    }
+    mark->devblock_left[at] = PREBUILD_DEVICE_SKIPS;
+    return 1;
+}
+
+static int pb_header_sound( const struct nxp_file_header *header )
+{
+    return !memcmp( header->magic, NXP_MAGIC, 8 ) && header->version == NXP_FORMAT_VERSION &&
+           header->header_size == NXP_FILE_HEADER_SIZE &&
+           header->crc32c == nxp_crc32c( 0, header, offsetof(struct nxp_file_header, crc32c) );
+}
+
+/* The mark at length, on the file in memory: tail is where the record that
+ * ends at length starts, 0 = none. */
+static void pb_mark_place( struct pb_mark *mark, const unsigned char *file, uint64_t length, uint64_t tail )
+{
+    struct nxp_file_header header;
+    struct nxp_record_header rec;
+
+    memcpy( &header, file, sizeof(header) );
+    mark->length = length;
+    mark->head_known = 1;
+    mark->head_crc = header.crc32c;
+    mark->tail_offset = tail;
+    mark->tail_seq = mark->tail_crc = 0;
+    mark->tail_key = 0;
+    if (!tail) return;
+    memcpy( &rec, file + tail, sizeof(rec) );
+    mark->tail_seq = rec.seq;
+    mark->tail_crc = rec.crc32c;
+    mark->tail_key = rec.key;
+}
+
+/* Whether path is still the file the mark was made on (a small read: the
+ * header and the record before length). */
+static int pb_mark_matches( const struct pb_mark *mark, const char *path )
+{
+    struct nxp_file_header header;
+    struct nxp_record_header rec;
+    FILE *file;
+    int ok = 0;
+
+    if (!mark->found || !mark->head_known || mark->length < NXP_FILE_HEADER_SIZE) return 0;
+    if (!(file = fopen( path, "rb" ))) return 0;
+    if (fread( &header, 1, sizeof(header), file ) == sizeof(header) && pb_header_sound( &header ) &&
+        header.crc32c == mark->head_crc)
+    {
+        if (!mark->tail_offset) ok = mark->length == NXP_FILE_HEADER_SIZE;
+        else ok = mark->tail_offset >= NXP_FILE_HEADER_SIZE && !fseek( file, (long)mark->tail_offset, SEEK_SET ) &&
+                  fread( &rec, 1, sizeof(rec), file ) == sizeof(rec) && rec.seq == mark->tail_seq &&
+                  rec.crc32c == mark->tail_crc && rec.key == mark->tail_key &&
+                  mark->tail_offset + NXP_RECORD_HEADER_SIZE + rec.size == mark->length;
+    }
+    fclose( file );
+    return ok;
+}
+
+/* The game's clean exit: the mark moves over the records from offset from on
+ * (seq the number of the first), each whole, with its crc and the next number
+ * -- as nxp_scan takes them; from at the header's end checks the header too.
+ * Only what was written after the game started is read. 0 = not read. */
+static int pb_mark_walk( struct pb_mark *mark, const char *path, uint64_t from, uint32_t seq )
+{
+    struct nxp_file_header header;
+    unsigned char *data = NULL;
+    uint64_t at = 0, size;
+    struct stat st;
+    FILE *file;
+    int ok;
+
+    if (stat( path, &st ) || (uint64_t)st.st_size < from || from < NXP_FILE_HEADER_SIZE ||
+        (size_t)st.st_size > PB_FILE_LIMIT || !(file = fopen( path, "rb" )))
+        return 0;
+    size = (uint64_t)st.st_size - from;
+    ok = fread( &header, 1, sizeof(header), file ) == sizeof(header) && pb_header_sound( &header );
+    if (ok && size && (!(data = malloc( size )) || fseek( file, (long)from, SEEK_SET ) ||
+                       fread( data, 1, size, file ) != size))
+        ok = 0;
+    fclose( file );
+    if (!ok)
+    {
+        free( data );
+        return 0;
+    }
+    if (from == NXP_FILE_HEADER_SIZE)
+    {
+        mark->tail_offset = 0;
+        mark->tail_seq = mark->tail_crc = 0;
+        mark->tail_key = 0;
+    }
+    mark->head_known = 1;
+    mark->head_crc = header.crc32c;
+    mark->length = from;
+    while (size - at >= NXP_RECORD_HEADER_SIZE)
+    {
+        struct nxp_record_header rec;
+
+        memcpy( &rec, data + at, sizeof(rec) );
+        if (rec.size > NXP_RECORD_MAX || rec.size > size - at - NXP_RECORD_HEADER_SIZE || rec.seq != seq ||
+            rec.crc32c != nxp_record_crc( &rec, data + at + NXP_RECORD_HEADER_SIZE ))
+            break;
+        mark->tail_offset = from + at;
+        mark->tail_seq = rec.seq;
+        mark->tail_crc = rec.crc32c;
+        mark->tail_key = rec.key;
+        at += NXP_RECORD_HEADER_SIZE + rec.size;
+        mark->length = from + at;
+        seq++;
+    }
+    free( data );
+    return 1;
+}
+
+/* The record files of the game as they were when it was started (the
+ * launcher, pipeline_prebuild_note_start): the clean exit moves a mark only
+ * when the mark covered the whole file then -- records of earlier runs that
+ * no prebuild built are in Mesa's cache only if the game made them again. */
+#define PB_START_FILES 16
+static struct
+{
+    int known, overflow;
+    char game[NXP_GAME_MAX];
+    unsigned count;
+    struct { char tag_file[NXP_TAG_MAX]; uint64_t size; } files[PB_START_FILES];
+} pb_start;
+
+void pipeline_prebuild_note_start( const char *game )
+{
+    const char *records_dir = pb_options.records_dir ? pb_options.records_dir : NXP_PIPELINES_DIR;
+    const size_t suffix = sizeof(NXP_FILE_SUFFIX) - 1;
+    struct dirent *entry;
+    char dir[640];
+    DIR *d;
+
+    memset( &pb_start, 0, sizeof(pb_start) );
+    if (!game || !game[0]) return;
+    snprintf( pb_start.game, sizeof(pb_start.game), "%s", game );
+    pb_start.known = 1;
+    snprintf( dir, sizeof(dir), "%s/%s", records_dir, game );
+    if (!(d = opendir( dir ))) return;   /* nothing recorded yet */
+    while ((entry = readdir( d )))
+    {
+        size_t len = strlen( entry->d_name );
+        char path[1024];
+        struct stat st;
+
+        if (len <= suffix || len - suffix >= NXP_TAG_MAX || strcmp( entry->d_name + len - suffix, NXP_FILE_SUFFIX ))
+            continue;
+        if ((size_t)snprintf( path, sizeof(path), "%s/%s", dir, entry->d_name ) >= sizeof(path) || stat( path, &st ))
+            continue;
+        if (pb_start.count == PB_START_FILES)
+        {
+            pb_start.overflow = 1;
+            continue;
+        }
+        memcpy( pb_start.files[pb_start.count].tag_file, entry->d_name, len - suffix );
+        pb_start.files[pb_start.count].tag_file[len - suffix] = 0;
+        pb_start.files[pb_start.count++].size = (uint64_t)st.st_size;
+    }
+    closedir( d );
+}
+
+/* The size of game's tag_file when it started: 1 = known (0 = there was none). */
+static int pb_start_size( const char *game, const char *tag_file, uint64_t *size )
+{
+    unsigned i;
+
+    *size = 0;
+    if (!pb_start.known || strcmp( pb_start.game, game )) return 0;
+    for (i = 0; i < pb_start.count; i++)
+        if (!strcmp( pb_start.files[i].tag_file, tag_file ))
+        {
+            *size = pb_start.files[i].size;
+            return 1;
+        }
+    return !pb_start.overflow;
+}
+
+/* The prebuild read the file: what the store goes on from is its sound part. */
+static void pb_start_sound( const char *game, const char *tag_file, uint64_t sound )
+{
+    unsigned i;
+
+    if (!pb_start.known || strcmp( pb_start.game, game )) return;
+    for (i = 0; i < pb_start.count; i++)
+        if (!strcmp( pb_start.files[i].tag_file, tag_file )) pb_start.files[i].size = sound;
+}
+
 /* What an earlier prebuild left in the journal: the slots' keys were being
  * built when it stopped -- into the black list; attempts counts prebuilds
  * that never reached their end. Returns the keys taken in. */
-static unsigned pb_journal_fold( void *journal, struct pb_mark *mark, uint64_t *attempts )
+static unsigned pb_journal_fold( void *journal, struct pb_mark *mark, uint64_t *attempts, unsigned *devices )
 {
-    uint64_t words[1 + PB_SLOTS];
+    uint64_t words[PB_DEVICE_WORD + 1];
     unsigned i, added = 0;
 
     *attempts = 0;
+    *devices = 0;
     if (pb_platform->journal_read( journal, 0, words, sizeof(words) )) return 0;
     *attempts = words[0];
     for (i = 1; i <= PB_SLOTS; i++) added += pb_blacklist_add( mark, words[i] );
+    *devices = pb_device_block( mark, words[PB_DEVICE_WORD] );
     return added;
 }
 
@@ -741,6 +1010,7 @@ enum pb_job_state
     JOB_INCOMPLETE,   /* not decoded, or a record it needs is not there */
     JOB_BLACKLIST,
     JOB_DEVICE,       /* its device could not be made here */
+    JOB_DEVICE_LATER, /* its device is kept back for a while (a crash): built once it is tried again */
     JOB_FAST,         /* fast-linked: nothing to compile */
     JOB_IDENT,        /* by module identifier and cold: its twin with code is built */
 };
@@ -782,8 +1052,10 @@ struct pb_worker
     uint64_t lib_key[PB_LIBS_MAX];
     VkPipeline lib[PB_LIBS_MAX];
     unsigned libs;
+    unsigned libs_old;               /* lib[0..libs_old) were made for earlier pipelines: the ones evicted */
     unsigned long long started_us;   /* of the pipeline it makes now, 0 between */
     uint64_t current;                /* its key */
+    unsigned long long hung_said;    /* started_us of the pipeline the watch has said is long */
     unsigned built, warm;
     unsigned long long build_us, disk_wait_us, cpu_us;
     unsigned seen_generation;
@@ -812,6 +1084,7 @@ struct pb_ctx
     struct pb_mark mark;
     void *journal;
     pthread_mutex_t journal_lock;
+    unsigned journal_frozen;     /* slots not written any more (pb_journal_acquit) */
     int cold_mesa;               /* no mark or Mesa's index shrank: a new Mesa */
 
     /* The device being built for. */
@@ -834,6 +1107,14 @@ struct pb_ctx
     unsigned nobjs, objs_capacity;
     struct nxp_arena main_arena;
 
+    /* The device steps' thread (pb_on_helper). */
+    struct pb_worker helper;
+    struct pb_helper_call { void (*fn)( struct pb_ctx *ctx, void *arg ); void *arg; int done; } helper_call;
+    const char *helper_step;
+    int helper_alive;            /* started and not joined: a hang leaves it in the driver */
+    int device_later;            /* a device was kept back (JOB_DEVICE_LATER) */
+    int chosen;                  /* pb_choose_device's answer */
+
     /* The pool. */
     struct pb_worker workers[PREBUILD_THREADS_MAX];
     struct prebuild_layout layout;
@@ -848,6 +1129,7 @@ struct pb_ctx
     unsigned next;
     int stop;                    /* B, a crash or a hang: no new pipeline */
     int crashed;
+    unsigned crashed_worker;     /* the first that crashed, index + 1 */
     unsigned crash_count;        /* prebuild-crash-at */
 
     /* Counts. */
@@ -855,7 +1137,8 @@ struct pb_ctx
     unsigned build_done, cold_total, probed, ident_cold;
     unsigned long long probe_us, build_wall_us, build_started_us, drain_us;
     unsigned queued_max;
-    int screen, hung;
+    int screen;
+    int hung;                    /* a worker is past the watch now */
     unsigned long long started_us;
 };
 
@@ -936,7 +1219,22 @@ static void pb_journal_set( struct pb_ctx *ctx, unsigned slot, uint64_t key )
 {
     if (!ctx->journal) return;
     pthread_mutex_lock( &ctx->journal_lock );
-    pb_platform->journal_write( ctx->journal, 8 + slot * 8, &key, 8 );
+    if (!(ctx->journal_frozen & (1u << slot))) pb_platform->journal_write( ctx->journal, 8 + slot * 8, &key, 8 );
+    pthread_mutex_unlock( &ctx->journal_lock );
+}
+
+/* A worker still on a pipeline when another one crashed or hung, itself not
+ * past the watch: its key is not the driver's trouble and does not go into
+ * the black list. The slot is emptied and kept so, whatever the worker
+ * still writes. */
+static void pb_journal_acquit( struct pb_ctx *ctx, unsigned slot )
+{
+    uint64_t zero = 0;
+
+    if (!ctx->journal) return;
+    pthread_mutex_lock( &ctx->journal_lock );
+    ctx->journal_frozen |= 1u << slot;
+    pb_platform->journal_write( ctx->journal, 8 + slot * 8, &zero, 8 );
     pthread_mutex_unlock( &ctx->journal_lock );
 }
 
@@ -1041,7 +1339,7 @@ static int pb_make_object( struct pb_ctx *ctx, uint32_t type, uint64_t key, int 
     int at;
 
     if (pb_object( ctx, type, key )) return 1;
-    if (depth > 4 || (at = pb_find( ctx, type, key )) < 0) return 0;
+    if (depth > 4 || pb_blacklisted( &ctx->mark, key ) || (at = pb_find( ctx, type, key )) < 0) return 0;
     rec = &ctx->recs[at];
     if (nxp_inspect( type, rec->payload, rec->size, &info, pb_collect_dep, &deps ) == NXP_OK)
         for (i = 0; i < deps.count; i++)
@@ -1049,6 +1347,8 @@ static int pb_make_object( struct pb_ctx *ctx, uint32_t type, uint64_t key, int 
                 pb_make_object( ctx, deps.type[i], deps.key[i], depth + 1 );
     nxp_arena_reset( &ctx->main_arena );
     if (nxp_decode_object( type, rec->payload, rec->size, &ctx->main_arena, &dctx, &create_info ) != NXP_OK) return 0;
+    /* A crash here is this object's, not the device's: its key to the black list. */
+    pb_journal_set( ctx, PB_MAIN_SLOT, key );
     switch (type)
     {
     case NXP_REC_SAMPLER:
@@ -1073,8 +1373,9 @@ static int pb_make_object( struct pb_ctx *ctx, uint32_t type, uint64_t key, int 
         break;
     }
     default:
-        return 0;  /* render passes are not recorded yet */
+        break;  /* render passes are not recorded yet */
     }
+    pb_journal_set( ctx, PB_MAIN_SLOT, 0 );
     if (vr != VK_SUCCESS || !handle) return 0;
     if (ctx->nobjs == ctx->objs_capacity)
     {
@@ -1134,7 +1435,22 @@ static void pb_libs_flush( struct pb_worker *w )
     unsigned i;
 
     for (i = 0; i < w->libs; i++) w->ctx->destroy_pipeline( w->ctx->device, w->lib[i], NULL );
-    w->libs = 0;
+    w->libs = w->libs_old = 0;
+}
+
+/* The libraries kept for earlier pipelines go; those of the one being made
+ * (made for it, or asked for by it) stay, as its link needs all of them
+ * alive. 0 when there was none to evict. */
+static int pb_libs_evict( struct pb_worker *w )
+{
+    unsigned i, old = w->libs_old;
+
+    for (i = 0; i < old; i++) w->ctx->destroy_pipeline( w->ctx->device, w->lib[i], NULL );
+    memmove( w->lib_key, w->lib_key + old, (w->libs - old) * sizeof(*w->lib_key) );
+    memmove( w->lib, w->lib + old, (w->libs - old) * sizeof(*w->lib) );
+    w->libs -= old;
+    w->libs_old = 0;
+    return old != 0;
 }
 
 static VkResult pb_create( struct pb_ctx *ctx, uint32_t type, void *create_info, VkPipeline *pipeline )
@@ -1146,6 +1462,7 @@ static VkResult pb_create( struct pb_ctx *ctx, uint32_t type, void *create_info,
 
 #define PB_INCOMPLETE ((VkResult)0x7fff0001)
 #define PB_BLACKLISTED ((VkResult)0x7fff0002)
+#define PB_LIBS_FULL ((VkResult)0x7fff0003)  /* more libraries than a worker keeps: tried again next time */
 
 static VkResult pb_make_library( struct pb_worker *w, uint64_t key, int probe );
 
@@ -1191,7 +1508,10 @@ static VkResult pb_make_pipeline( struct pb_worker *w, const struct pb_rec *rec,
 
 /* A GPL library an LTO link needs alive in the device (the link takes the
  * libraries' shaders): made again, which is a hit in Mesa's cache once the
- * first pass built it. A worker keeps the last PB_LIBS_MAX it made. */
+ * first pass built it. A worker keeps up to PB_LIBS_MAX; when full, those of
+ * earlier pipelines go, never one the pipeline being made needs (
+ * a flush in the middle of a link left it without its first
+ * libraries, and the link was given up for good). */
 static VkResult pb_make_library( struct pb_worker *w, uint64_t key, int probe )
 {
     struct pb_ctx *ctx = w->ctx;
@@ -1200,10 +1520,26 @@ static VkResult pb_make_library( struct pb_worker *w, uint64_t key, int probe )
     unsigned i;
     int at;
 
-    for (i = 0; i < w->libs; i++) if (w->lib_key[i] == key) return VK_SUCCESS;
+    for (i = 0; i < w->libs; i++)
+        if (w->lib_key[i] == key)
+        {
+            if (i < w->libs_old)
+            {
+                /* this pipeline needs it: among its own, out of the eviction's reach */
+                unsigned last = --w->libs_old;
+                uint64_t k = w->lib_key[i];
+                VkPipeline l = w->lib[i];
+
+                w->lib_key[i] = w->lib_key[last];
+                w->lib[i] = w->lib[last];
+                w->lib_key[last] = k;
+                w->lib[last] = l;
+            }
+            return VK_SUCCESS;
+        }
     if (pb_blacklisted( &ctx->mark, key )) return PB_BLACKLISTED;
     if ((at = pb_find( ctx, NXP_REC_GFX, key )) < 0) return PB_INCOMPLETE;
-    if (w->libs == PB_LIBS_MAX) pb_libs_flush( w );
+    if (w->libs == PB_LIBS_MAX && !pb_libs_evict( w )) return PB_LIBS_FULL;
     pb_journal_set( ctx, w->index, key );
     vr = pb_make_pipeline( w, &ctx->recs[at], &w->lib_arena, probe, &library );
     pb_journal_set( ctx, w->index, w->current );
@@ -1248,6 +1584,7 @@ static void pb_run_job( struct pb_worker *w, struct pb_job *job )
     VkResult vr;
 
     if (!probe) pb_back_pressure( w );
+    w->libs_old = w->libs;   /* what is kept now was made for earlier pipelines */
     w->current = rec->key;
     pb_journal_set( ctx, w->index, rec->key );
     from = pb_platform->now_us();
@@ -1285,6 +1622,7 @@ static void pb_run_job( struct pb_worker *w, struct pb_job *job )
     else if (vr == PB_INCOMPLETE) job->state = JOB_INCOMPLETE;
     else if (vr == PB_BLACKLISTED) job->state = JOB_BLACKLIST;
     else if (vr == VK_ERROR_OUT_OF_HOST_MEMORY || vr == VK_ERROR_OUT_OF_DEVICE_MEMORY) job->state = JOB_RETRY;
+    else if (vr == PB_LIBS_FULL) job->state = JOB_RETRY;
     else job->state = JOB_FAILED;
 }
 
@@ -1399,6 +1737,7 @@ struct pb_watch
     const char *model;
     long mem_before, mem_after, largest_before, largest_after;
     int memory_known;
+    int boost_ended;     /* pb_boost_end has put it back */
 };
 
 static void pb_boost_off( struct pb_ctx *ctx, struct pb_watch *watch, int why )
@@ -1407,6 +1746,15 @@ static void pb_boost_off( struct pb_ctx *ctx, struct pb_watch *watch, int why )
     if (watch->boost != BOOST_ON) return;
     pb_platform->set_boost( 0 );
     watch->boost = why;
+}
+
+/* Normal again, once: at the end, at B, before the close and a restart; the
+ * line still says it was on. */
+static void pb_boost_end( struct pb_watch *watch )
+{
+    if (watch->boost != BOOST_ON || watch->boost_ended) return;
+    pb_platform->set_boost( 0 );
+    watch->boost_ended = 1;
 }
 
 /* V9: the workers start without it; after 2 s of load the
@@ -1519,6 +1867,43 @@ static void pb_cores_line( struct pb_ctx *ctx, struct pb_watch *watch, int final
 
 enum { WAIT_DONE, WAIT_CANCELLED, WAIT_RESTART };
 
+static unsigned pb_watchdog_ms( const struct pb_ctx *ctx )
+{
+    return ctx->opt.watchdog_ms ? ctx->opt.watchdog_ms : PREBUILD_WATCHDOG_MS;
+}
+
+static int pb_past_watch( const struct pb_ctx *ctx, const struct pb_worker *w, unsigned long long now )
+{
+    unsigned long long started = __atomic_load_n( &w->started_us, __ATOMIC_ACQUIRE );
+
+    return started && now > started && now - started >= pb_watchdog_ms( ctx ) * 1000ull;
+}
+
+/* The 20-s watch, every tick: hung while a worker is on one pipeline that
+ * long, and no longer when that pipeline ends -- a slow one that finished
+ * does not make the next B a restart. Each such pipeline is said once. */
+static int pb_watch_tick( struct pb_ctx *ctx, unsigned long long now )
+{
+    int hung = 0;
+    unsigned i;
+
+    for (i = 0; i < ctx->nworkers; i++)
+    {
+        struct pb_worker *w = &ctx->workers[i];
+        unsigned long long started = __atomic_load_n( &w->started_us, __ATOMIC_ACQUIRE );
+
+        if (!pb_past_watch( ctx, w, now )) continue;
+        hung = 1;
+        if (w->hung_said == started) continue;
+        w->hung_said = started;
+        pb_log( "[PREBUILD] pipeline %016llx has taken %u s on core %u: the driver may hang; B starts the game (the "
+                "pipeline goes to the black list)", (unsigned long long)w->current, pb_watchdog_ms( ctx ) / 1000,
+                w->core );
+    }
+    ctx->hung = hung;
+    return hung;
+}
+
 static int pb_ui( struct pb_ctx *ctx, struct pb_watch *watch, unsigned long long now )
 {
     char what[256];
@@ -1560,22 +1945,10 @@ static int pb_wait_phase( struct pb_ctx *ctx, struct pb_watch *watch )
     for (;;)
     {
         unsigned long long now = pb_platform->now_us();
-        unsigned watchdog = ctx->opt.watchdog_ms ? ctx->opt.watchdog_ms : PREBUILD_WATCHDOG_MS, i;
 
         if (__atomic_load_n( &ctx->crashed, __ATOMIC_ACQUIRE )) return WAIT_RESTART;
         if (!__atomic_load_n( &ctx->running, __ATOMIC_ACQUIRE )) return WAIT_DONE;
-        for (i = 0; i < ctx->nworkers && !ctx->hung; i++)
-        {
-            unsigned long long started = __atomic_load_n( &ctx->workers[i].started_us, __ATOMIC_ACQUIRE );
-
-            if (started && now > started && now - started >= watchdog * 1000ull)
-            {
-                ctx->hung = 1;
-                pb_log( "[PREBUILD] pipeline %016llx has taken %u s on core %u: the driver may hang; B starts the "
-                        "game (the pipeline goes to the black list)", (unsigned long long)ctx->workers[i].current,
-                        watchdog / 1000, ctx->workers[i].core );
-            }
-        }
+        pb_watch_tick( ctx, now );
         pb_boost_tick( ctx, watch, now );
         if (now - watch->last_ui_us >= PB_UI_MS * 1000ull)
         {
@@ -1590,6 +1963,33 @@ static int pb_wait_phase( struct pb_ctx *ctx, struct pb_watch *watch )
         {
             watch->last_line_us = now;
             pb_cores_line( ctx, watch, 0 );
+        }
+        pb_platform->sleep_ms( PB_TICK_MS );
+    }
+}
+
+/* After B: the workers finish the pipeline they are on (a second at most).
+ * The watch goes on -- a pipeline past it now is a hang: restart -- and so
+ * does the screen. */
+static int pb_wait_stop( struct pb_ctx *ctx, struct pb_watch *watch )
+{
+    __atomic_store_n( &ctx->stop, 1, __ATOMIC_RELEASE );
+    for (;;)
+    {
+        unsigned long long now = pb_platform->now_us();
+
+        if (__atomic_load_n( &ctx->crashed, __ATOMIC_ACQUIRE )) return WAIT_RESTART;
+        if (!__atomic_load_n( &ctx->running, __ATOMIC_ACQUIRE )) return WAIT_CANCELLED;
+        if (pb_watch_tick( ctx, now )) return WAIT_RESTART;
+        if (ctx->screen && ctx->ui && ctx->ui->progress && now - watch->last_ui_us >= PB_UI_MS * 1000ull)
+        {
+            int probe = ctx->phase == PHASE_PROBE;
+
+            watch->last_ui_us = now;
+            ctx->ui->progress( ctx->ui->user, probe ? __atomic_load_n( &ctx->done, __ATOMIC_RELAXED )
+                                                    : __atomic_load_n( &ctx->build_done, __ATOMIC_RELAXED ),
+                               probe ? ctx->count : ctx->cold_total, 0,
+                               "Starting the game: finishing the shader being made" );
         }
         pb_platform->sleep_ms( PB_TICK_MS );
     }
@@ -1614,14 +2014,7 @@ static int pb_run_phase( struct pb_ctx *ctx, struct pb_watch *watch, int phase, 
     pthread_cond_broadcast( &ctx->start );
     pthread_mutex_unlock( &ctx->lock );
     result = pb_wait_phase( ctx, watch );
-    if (result == WAIT_CANCELLED)
-    {
-        /* The workers finish the pipeline they are on (a second at most). */
-        __atomic_store_n( &ctx->stop, 1, __ATOMIC_RELEASE );
-        while (__atomic_load_n( &ctx->running, __ATOMIC_ACQUIRE ) && !__atomic_load_n( &ctx->crashed, __ATOMIC_ACQUIRE ))
-            pb_platform->sleep_ms( PB_TICK_MS );
-        if (__atomic_load_n( &ctx->crashed, __ATOMIC_ACQUIRE )) result = WAIT_RESTART;
-    }
+    if (result == WAIT_CANCELLED) result = pb_wait_stop( ctx, watch );
     if (phase == PHASE_PROBE) ctx->probe_us += pb_platform->now_us() - from;
     return result;
 }
@@ -1720,11 +2113,13 @@ static int pb_open_device( struct pb_ctx *ctx, const struct pb_rec *device_rec, 
 }
 
 /* The device and the instance go; the instance's end writes Mesa's disk$
- * queue out (disk_cache_destroy: util_queue_finish, then foz_destroy). */
-static void pb_close_device( struct pb_ctx *ctx )
+ * queue out (disk_cache_destroy: util_queue_finish, then foz_destroy). A
+ * crash here is the device's (PB_DEVICE_SLOT). */
+static void pb_close_device( struct pb_ctx *ctx, uint64_t device_key )
 {
     unsigned long long from = pb_platform->now_us();
 
+    pb_journal_set( ctx, PB_DEVICE_SLOT, device_key );
     if (ctx->device)
     {
         pb_destroy_objects( ctx );
@@ -1733,6 +2128,7 @@ static void pb_close_device( struct pb_ctx *ctx )
     if (ctx->instance && ctx->destroy_instance) ctx->destroy_instance( ctx->instance, NULL );
     ctx->device = VK_NULL_HANDLE;
     ctx->instance = VK_NULL_HANDLE;
+    pb_journal_set( ctx, PB_DEVICE_SLOT, 0 );
     ctx->drain_us += pb_platform->now_us() - from;
 }
 
@@ -1748,12 +2144,14 @@ static int pb_last_device( const struct pb_ctx *ctx )
  * store writes each DEVICE record once: the last one is what the game made
  * last. An older one only when that one cannot be made here or
  * is in the black list -- Mesa's keys take the device's features, so the
- * one the game makes now is the one whose entries it will look for. */
+ * one the game makes now is the one whose entries it will look for. One the
+ * driver crashed on is kept back for PREBUILD_DEVICE_SKIPS starts, then
+ * tried again. */
 static int pb_choose_device( struct pb_ctx *ctx, unsigned *recorded )
 {
     const char *why;
     unsigned tried = 0;
-    int d;
+    int d, b;
 
     *recorded = 0;
     for (d = 0; d < (int)ctx->nrecs; d++) *recorded += ctx->recs[d].type == NXP_REC_DEVICE;
@@ -1769,38 +2167,55 @@ static int pb_choose_device( struct pb_ctx *ctx, unsigned *recorded )
                     (unsigned long long)rec->key, tried, *recorded );
             continue;
         }
-        pb_journal_set( ctx, PB_MAIN_SLOT, rec->key );
-        if (pb_open_device( ctx, rec, &why )) return d;
-        pb_journal_set( ctx, PB_MAIN_SLOT, 0 );
+        if ((b = pb_device_blocked( &ctx->mark, rec->key )) >= 0)
+        {
+            if (ctx->mark.devblock_left[b] > 0)
+            {
+                ctx->mark.devblock_left[b]--;
+                ctx->device_later = 1;
+                pb_log( "[PREBUILD] device %016llx (%u of %u back from the last): the graphics driver crashed while "
+                        "an earlier prebuild made or closed it; not made for %u more start(s)",
+                        (unsigned long long)rec->key, tried, *recorded, ctx->mark.devblock_left[b] );
+                continue;
+            }
+            pb_device_unblock( &ctx->mark, b );
+            pb_log( "[PREBUILD] device %016llx (%u of %u back from the last): kept back after a crash, tried again",
+                    (unsigned long long)rec->key, tried, *recorded );
+        }
+        pb_journal_set( ctx, PB_DEVICE_SLOT, rec->key );
+        if (pb_open_device( ctx, rec, &why ))
+        {
+            /* its objects' crashes are theirs (pb_make_object) */
+            pb_journal_set( ctx, PB_DEVICE_SLOT, 0 );
+            return d;
+        }
         pb_log( "[PREBUILD] device %016llx (%u of %u back from the last) could not be made: %s",
                 (unsigned long long)rec->key, tried, *recorded, why );
-        pb_close_device( ctx );
+        pb_close_device( ctx, rec->key );
     }
     return -1;
 }
 
-static int pb_build_device( struct pb_ctx *ctx, struct pb_watch *watch, unsigned *items )
+struct pb_open_args
 {
-    unsigned i, count = 0, pass1 = 0, pass2 = 0, recorded;
-    int result, device;
+    const unsigned *items;
+    unsigned count, recorded;
+};
 
-    for (i = 0; i < ctx->njobs; i++)
-        if (ctx->jobs[i].state == JOB_PENDING) items[count++] = i;
-    if (!count) return WAIT_DONE;
-    if ((device = pb_choose_device( ctx, &recorded )) < 0)
+/* On the helper: the device, then the samplers and layouts the pipelines
+ * name (few, and quick). */
+static void pb_helper_open( struct pb_ctx *ctx, void *arg )
+{
+    struct pb_open_args *a = arg;
+    unsigned i;
+
+    ctx->chosen = -1;
+    ctx->helper_step = "making the device";
+    if ((ctx->chosen = pb_choose_device( ctx, &a->recorded )) < 0) return;
+    ctx->helper_step = "making the samplers and layouts";
+    for (i = 0; i < a->count; i++)
     {
-        for (i = 0; i < count; i++) ctx->jobs[items[i]].state = JOB_DEVICE;
-        pb_log( "[PREBUILD] %s tag %s: %u pipelines skipped: %s", ctx->game, ctx->tag_file, count,
-                recorded ? "no recorded device could be made here" : "no device recorded" );
-        return WAIT_DONE;
-    }
-    pb_log( "[PREBUILD] %s tag %s: device %016llx, %s of %u recorded", ctx->game, ctx->tag_file,
-            (unsigned long long)ctx->recs[device].key,
-            device == pb_last_device( ctx ) ? "the last" : "an older one", recorded );
-    /* Samplers and layouts first, on this thread: few, and quick. */
-    for (i = 0; i < count; i++)
-    {
-        const struct pb_rec *rec = &ctx->recs[ctx->jobs[items[i]].rec];
+        const struct pb_rec *rec = &ctx->recs[ctx->jobs[a->items[i]].rec];
         struct nxp_record_info info;
         struct pb_deps deps = {0};
         unsigned d;
@@ -1811,6 +2226,98 @@ static int pb_build_device( struct pb_ctx *ctx, struct pb_watch *watch, unsigned
                 pb_make_object( ctx, deps.type[d], deps.key[d], 0 );
     }
     pb_journal_set( ctx, PB_MAIN_SLOT, 0 );
+}
+
+static void pb_helper_close( struct pb_ctx *ctx, void *arg )
+{
+    (void)arg;
+    ctx->helper_step = "closing the device";
+    pb_close_device( ctx, ctx->recs[ctx->chosen].key );
+}
+
+static void pb_helper_main( void *arg )
+{
+    struct pb_ctx *ctx = arg;
+
+    pb_self = &ctx->helper;
+    ctx->helper_call.fn( ctx, ctx->helper_call.arg );
+    pb_self = NULL;
+    __atomic_store_n( &ctx->helper_call.done, 1, __ATOMIC_RELEASE );
+}
+
+/* The device's steps -- vkCreateInstance, vkCreateDevice, the samplers and
+ * layouts, vkDestroyDevice and vkDestroyInstance -- on a thread of the
+ * prebuild's own, as the pipelines: a crash in the
+ * driver there ends that thread (pipeline_prebuild_native_crash) and this
+ * one restarts into the game, where on the launcher's own thread it would
+ * stop the launcher for good. Longer than three watches (10 s at least) is a
+ * hang. Started it could not be, the step runs here, as before. */
+static int pb_on_helper( struct pb_ctx *ctx, void (*fn)( struct pb_ctx *ctx, void *arg ), void *arg )
+{
+    struct pb_worker *h = &ctx->helper;
+    unsigned long long from = pb_platform->now_us(), limit = 3ull * pb_watchdog_ms( ctx );
+    void *thread;
+
+    if (limit < PB_HELPER_MIN_MS) limit = PB_HELPER_MIN_MS;
+    h->ctx = ctx;
+    h->index = PB_MAIN_SLOT;
+    h->core = ctx->layout.count ? ctx->layout.core[0] : 0;
+    h->priority = PREBUILD_PRIORITY;
+    ctx->helper_call.fn = fn;
+    ctx->helper_call.arg = arg;
+    ctx->helper_call.done = 0;
+    if (!(thread = pb_platform->thread_start( h->core, h->priority, PREBUILD_STACK, pb_helper_main, ctx )))
+    {
+        fn( ctx, arg );
+        return WAIT_DONE;
+    }
+    ctx->helper_alive = 1;
+    for (;;)
+    {
+        if (__atomic_load_n( &ctx->helper_call.done, __ATOMIC_ACQUIRE ))
+        {
+            if (pb_platform->thread_join( thread, PB_STOP_WAIT_MS )) ctx->helper_alive = 0;
+            return WAIT_DONE;
+        }
+        if (__atomic_load_n( &ctx->crashed, __ATOMIC_ACQUIRE ))
+        {
+            /* it ends in its parking loop */
+            if (pb_platform->thread_join( thread, PB_STOP_WAIT_MS )) ctx->helper_alive = 0;
+            return WAIT_RESTART;
+        }
+        if (pb_platform->now_us() - from >= limit * 1000)
+        {
+            pb_log( "[PREBUILD] %s tag %s: %s has taken %llu s: the driver may hang", ctx->game, ctx->tag_file,
+                    ctx->helper_step, limit / 1000 );
+            return WAIT_RESTART;
+        }
+        pb_platform->sleep_ms( PB_TICK_MS );
+    }
+}
+
+static int pb_build_device( struct pb_ctx *ctx, struct pb_watch *watch, unsigned *items )
+{
+    struct pb_open_args open = { items, 0, 0 };
+    unsigned i, count = 0, pass1 = 0, pass2 = 0;
+    int result, device;
+
+    for (i = 0; i < ctx->njobs; i++)
+        if (ctx->jobs[i].state == JOB_PENDING) items[count++] = i;
+    if (!count) return WAIT_DONE;
+    open.count = count;
+    ctx->chosen = -1;
+    if ((result = pb_on_helper( ctx, pb_helper_open, &open )) != WAIT_DONE) return result;
+    if ((device = ctx->chosen) < 0)
+    {
+        for (i = 0; i < count; i++) ctx->jobs[items[i]].state = ctx->device_later ? JOB_DEVICE_LATER : JOB_DEVICE;
+        pb_log( "[PREBUILD] %s tag %s: %u pipelines skipped: %s", ctx->game, ctx->tag_file, count,
+                ctx->device_later ? "the device is kept back after a crash; they are built when it is tried again" :
+                open.recorded ? "no recorded device could be made here" : "no device recorded" );
+        return WAIT_DONE;
+    }
+    pb_log( "[PREBUILD] %s tag %s: device %016llx, %s of %u recorded", ctx->game, ctx->tag_file,
+            (unsigned long long)ctx->recs[device].key,
+            device == pb_last_device( ctx ) ? "the last" : "an older one", open.recorded );
 
     /* What Mesa has comes back at once. */
     result = pb_run_phase( ctx, watch, PHASE_PROBE, items, count );
@@ -1843,7 +2350,16 @@ static int pb_build_device( struct pb_ctx *ctx, struct pb_watch *watch, unsigned
             ctx->build_started_us = 0;
         }
     }
-    if (result != WAIT_RESTART) pb_close_device( ctx );
+    /* FastLoad back to Normal before the close, which writes Mesa's queue out
+     * and may itself crash. */
+    pb_boost_end( watch );
+    if (result != WAIT_RESTART)
+    {
+        int closed = pb_on_helper( ctx, pb_helper_close, NULL );
+
+        if (closed != WAIT_DONE) result = WAIT_RESTART;
+        else pb_device_unblock( &ctx->mark, pb_device_blocked( &ctx->mark, ctx->recs[device].key ) );
+    }
     return result;
 }
 
@@ -1898,25 +2414,31 @@ static int pb_load( struct pb_ctx *ctx )
 
 static int pb_job_done( const struct pb_job *job )
 {
-    return job->state != JOB_PENDING && job->state != JOB_COLD && job->state != JOB_RETRY;
+    return job->state != JOB_PENDING && job->state != JOB_COLD && job->state != JOB_RETRY &&
+           job->state != JOB_DEVICE_LATER;
 }
 
 /* The mark moves only over a run of records each done: a B leaves the rest
  * past the first one not built to the next prebuild's probe. */
-static uint64_t pb_built_up_to( const struct pb_ctx *ctx, uint64_t from )
+static void pb_built_up_to( struct pb_ctx *ctx, uint64_t from )
 {
-    unsigned i;
+    unsigned i, stop = ctx->nrecs;
 
     for (i = 0; i < ctx->njobs; i++)
     {
         const struct pb_rec *rec = &ctx->recs[ctx->jobs[i].rec];
 
         if (rec->offset < from) continue;
-        if (!pb_job_done( &ctx->jobs[i] )) return rec->offset;
+        if (!pb_job_done( &ctx->jobs[i] ))
+        {
+            stop = ctx->jobs[i].rec;
+            break;
+        }
     }
-    /* All of it: a torn tail past the sound records holds none, and the
-     * store cuts it before it next writes. */
-    return ctx->file_size;
+    /* All of it: up to the sound end, not the file's -- the store cuts a torn
+     * tail and writes new records from there. */
+    pb_mark_place( &ctx->mark, ctx->file, stop < ctx->nrecs ? ctx->recs[stop].offset : ctx->sound,
+                   stop ? ctx->recs[stop - 1].offset : 0 );
 }
 
 static void pb_free( struct pb_ctx *ctx )
@@ -1952,6 +2474,7 @@ int pipeline_prebuild_run( const struct nxp_prebuild_ui *ui, const char *game, c
     ctx->opt = pb_options;
     ctx->ui = ui;
     ctx->game = game;
+    pipeline_prebuild_note_start( game );
     if (!ctx->opt.enabled || !game || !game[0]) return PREBUILD_START;
     records_dir = ctx->opt.records_dir ? ctx->opt.records_dir : NXP_PIPELINES_DIR;
     if (!(ctx->mesa_dir = pb_mesa_dir( &ctx->opt ))) return PREBUILD_START;
@@ -1981,13 +2504,21 @@ int pipeline_prebuild_run( const struct nxp_prebuild_ui *ui, const char *game, c
                                          ctx->tag_file ))
         return PREBUILD_START;
 
-    /* 1. Two stats: built up to the file's end, Mesa's index not smaller. */
+    /* 1. Two stats: built up to the file's end, Mesa's index not smaller --
+     * and the file the one the mark was made on (a read of its header and
+     * the record before the mark). */
     pb_mark_read( ctx->mark_path, &ctx->mark );
     index_size = pb_index_size( ctx->mesa_dir, 0 );
     {
         struct stat st;
 
         if (stat( ctx->records_path, &st )) return PREBUILD_START;
+        if (ctx->mark.found && !pb_mark_matches( &ctx->mark, ctx->records_path ))
+        {
+            pb_log( "[PREBUILD] %s tag %s: the record file is not the one the mark was made on (made anew or "
+                    "replaced): all of it is probed", game, ctx->tag_file );
+            ctx->mark.length = 0;
+        }
         if (ctx->mark.found && ctx->mark.length == (uint64_t)st.st_size && index_size >= ctx->mark.mesa_index)
             return PREBUILD_START;
     }
@@ -2005,6 +2536,7 @@ int pipeline_prebuild_run( const struct nxp_prebuild_ui *ui, const char *game, c
         pb_free( ctx );
         return PREBUILD_START;
     }
+    pb_start_sound( game, ctx->tag_file, ctx->sound );
 
     /* What an earlier prebuild left: its slots into the black list. */
     {
@@ -2016,13 +2548,16 @@ int pipeline_prebuild_run( const struct nxp_prebuild_ui *ui, const char *game, c
     pthread_mutex_init( &ctx->journal_lock, NULL );
     if ((ctx->journal = pb_platform->journal_open( ctx->journal_path, PB_JOURNAL_SIZE, 1 )))
     {
-        folded = pb_journal_fold( ctx->journal, &ctx->mark, &attempts );
+        unsigned devices;
+
+        folded = pb_journal_fold( ctx->journal, &ctx->mark, &attempts, &devices );
         if (folded)
-        {
             pb_log( "[PREBUILD] %s tag %s: %u pipeline(s) an earlier prebuild stopped at go to the black list",
                     game, ctx->tag_file, folded );
-            pb_mark_write( ctx->mark_path, &ctx->mark );
-        }
+        if (devices)
+            pb_log( "[PREBUILD] %s tag %s: the graphics driver crashed while an earlier prebuild made or closed its "
+                    "device: kept back for %u starts", game, ctx->tag_file, PREBUILD_DEVICE_SKIPS );
+        if (folded || devices) pb_mark_write( ctx->mark_path, &ctx->mark );
         if (attempts >= PREBUILD_ATTEMPTS_MAX)
         {
             pb_log( "[PREBUILD] %s tag %s: %llu earlier prebuilds did not finish; none until the game ends cleanly",
@@ -2032,7 +2567,7 @@ int pipeline_prebuild_run( const struct nxp_prebuild_ui *ui, const char *game, c
             return PREBUILD_START;
         }
         {
-            uint64_t words[1 + PB_SLOTS] = { attempts + 1 };
+            uint64_t words[PB_DEVICE_WORD + 1] = { attempts + 1 };
             pb_platform->journal_write( ctx->journal, 0, words, sizeof(words) );
         }
     }
@@ -2073,25 +2608,51 @@ int pipeline_prebuild_run( const struct nxp_prebuild_ui *ui, const char *game, c
         outcome = WAIT_CANCELLED;
     }
     if (outcome == WAIT_DONE && pending) outcome = pb_build_device( ctx, &watch, items );
-    /* Back to Normal at the end, at B and before a restart;
-     * the line still says it was on. */
-    if (watch.boost == BOOST_ON) pb_platform->set_boost( 0 );
+    /* Back to Normal at the end, at B and before a restart. */
+    pb_boost_end( &watch );
 
     if (outcome == WAIT_RESTART)
     {
         /* The driver's locks are in doubt: nothing of Vulkan is touched, the
          * journal keeps the key, the runtime restarts into the game. */
+        unsigned crashed_worker;
+        unsigned long long now;
+
         __atomic_store_n( &ctx->stop, 1, __ATOMIC_RELEASE );
-        pb_ended_all = pb_stop_workers( ctx, PB_STOP_WAIT_MS );
+        pb_ended_all = pb_stop_workers( ctx, PB_STOP_WAIT_MS ) && !ctx->helper_alive;
+        crashed_worker = __atomic_load_n( &ctx->crashed_worker, __ATOMIC_ACQUIRE );
+        now = pb_platform->now_us();
+        /* Only the one that crashed and those past the watch are blamed; the
+         * others were on their pipelines when it happened. */
         for (i = 0; i < ctx->nworkers; i++)
-            if (ctx->workers[i].current)
-                pb_log( "[PREBUILD] %s tag %s: pipeline %016llx on core %u %s; it goes to the black list",
-                        game, ctx->tag_file, (unsigned long long)ctx->workers[i].current, ctx->workers[i].core,
-                        __atomic_load_n( &ctx->crashed, __ATOMIC_ACQUIRE ) ? "stopped" : "hangs" );
-        pb_log( "[PREBUILD] %s tag %s: %s; Autorun starts again straight into the game (%s)", game, ctx->tag_file,
-                __atomic_load_n( &ctx->crashed, __ATOMIC_ACQUIRE ) ? "the graphics driver crashed in a worker"
-                                                                    : "the graphics driver hangs in a worker",
-                pb_ended_all ? "every worker ended" : "a worker is still in the driver: the process is closed" );
+        {
+            struct pb_worker *w = &ctx->workers[i];
+            uint64_t current = __atomic_load_n( &w->current, __ATOMIC_ACQUIRE );
+
+            if (!current) continue;
+            if (crashed_worker == w->index + 1 || pb_past_watch( ctx, w, now ))
+                pb_log( "[PREBUILD] %s tag %s: pipeline %016llx on core %u %s; it goes to the black list", game,
+                        ctx->tag_file, (unsigned long long)current, w->core,
+                        crashed_worker == w->index + 1 ? "stopped" : "hangs" );
+            else
+            {
+                pb_journal_acquit( ctx, w->index );
+                pb_log( "[PREBUILD] %s tag %s: pipeline %016llx on core %u was being made when another stopped; it "
+                        "is not blamed", game, ctx->tag_file, (unsigned long long)current, w->core );
+            }
+        }
+        if (crashed_worker == PB_MAIN_SLOT + 1 || (ctx->helper_alive && !crashed_worker))
+            pb_log( "[PREBUILD] %s tag %s: the graphics driver %s while %s; %s; Autorun starts again straight into "
+                    "the game (%s)", game, ctx->tag_file, crashed_worker ? "crashed" : "hangs", ctx->helper_step,
+                    ctx->helper_step && strstr( ctx->helper_step, "samplers" )
+                        ? "the one being made goes to the black list"
+                        : "the device is kept back for " PB_STR( PREBUILD_DEVICE_SKIPS ) " starts",
+                    pb_ended_all ? "every worker ended" : "a thread is still in the driver: the process is closed" );
+        else
+            pb_log( "[PREBUILD] %s tag %s: %s; Autorun starts again straight into the game (%s)", game, ctx->tag_file,
+                    __atomic_load_n( &ctx->crashed, __ATOMIC_ACQUIRE ) ? "the graphics driver crashed in a worker"
+                                                                        : "the graphics driver hangs in a worker",
+                    pb_ended_all ? "every worker ended" : "a worker is still in the driver: the process is closed" );
         result->built = __atomic_load_n( &ctx->build_done, __ATOMIC_RELAXED );
         result->cancelled_at = (int)result->built;
         return PREBUILD_RESTART;  /* ctx stays: a worker may still use it */
@@ -2113,14 +2674,14 @@ int pipeline_prebuild_run( const struct nxp_prebuild_ui *ui, const char *game, c
         case JOB_FAILED: case JOB_RETRY: result->failed++; break;
         case JOB_INCOMPLETE: result->skipped_incomplete++; break;
         case JOB_BLACKLIST: result->skipped_blacklist++; break;
-        case JOB_DEVICE: result->skipped_device++; break;
+        case JOB_DEVICE: case JOB_DEVICE_LATER: result->skipped_device++; break;
         }
     }
     result->probe_ms = (unsigned)(ctx->probe_us / 1000);
     result->build_ms = (unsigned)(ctx->build_wall_us / 1000);
     result->boost = watch.boost == BOOST_ON || watch.boost == BOOST_UNDONE;
     if (outcome == WAIT_CANCELLED) result->cancelled_at = (int)__atomic_load_n( &ctx->build_done, __ATOMIC_RELAXED );
-    ctx->mark.length = pb_built_up_to( ctx, from );
+    pb_built_up_to( ctx, from );
     ctx->mark.mesa_index = pb_index_size( ctx->mesa_dir, 0 );
     ctx->mark.built = (uint64_t)time( NULL );
     if (!pb_mark_write( ctx->mark_path, &ctx->mark ))
@@ -2168,8 +2729,10 @@ int pipeline_prebuild_native_crash( void )
 {
     struct pb_worker *w = pb_self;
     struct pb_ctx *ctx = pb_active;
+    unsigned none = 0;
 
     if (!w || !ctx || w->ctx != ctx) return 0;
+    __atomic_compare_exchange_n( &ctx->crashed_worker, &none, w->index + 1, 0, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE );
     __atomic_store_n( &ctx->stop, 1, __ATOMIC_RELEASE );
     __atomic_store_n( &ctx->crashed, 1, __ATOMIC_RELEASE );
     return 1;
@@ -2188,15 +2751,19 @@ void pipeline_prebuild_mark_clean_exit( const char *game, const char *tag )
     char tag_file[NXP_TAG_MAX], records[1024], mark_path[1024], journal_path[1024];
     const char *records_dir = pb_options.records_dir ? pb_options.records_dir : NXP_PIPELINES_DIR;
     const char *mesa = pb_mesa_dir( &pb_options );
+    const char *why = NULL;
     struct pb_mark mark;
     struct stat st;
-    uint64_t attempts = 0;
-    unsigned folded = 0;
+    uint64_t attempts = 0, start_size = 0, index;
+    unsigned folded = 0, devices = 0;
+    int known;
     void *journal;
 
     if (!game || !game[0] || !tag || !tag[0] || !mesa) return;
     nxp_tag_file( tag_file, tag );
     snprintf( records, sizeof(records), "%s/%s/%s" NXP_FILE_SUFFIX, records_dir, game, tag_file );
+    known = pb_start_size( game, tag_file, &start_size );
+    pb_start.known = 0;   /* the next start notes its own */
     if (stat( records, &st ) ||
         !pipeline_prebuild_mark_path( mark_path, sizeof(mark_path), mesa, game, tag_file ) ||
         !pipeline_prebuild_journal_path( journal_path, sizeof(journal_path), mesa, game, tag_file ))
@@ -2204,14 +2771,40 @@ void pipeline_prebuild_mark_clean_exit( const char *game, const char *tag )
     pb_mark_read( mark_path, &mark );
     if ((journal = pb_platform->journal_open( journal_path, PB_JOURNAL_SIZE, 0 )))
     {
-        folded = pb_journal_fold( journal, &mark, &attempts );
+        folded = pb_journal_fold( journal, &mark, &attempts, &devices );
+        folded += devices;
         pb_platform->journal_close( journal, 1 );
     }
-    mark.length = (uint64_t)st.st_size;
-    mark.mesa_index = pb_index_size( mesa, 0 );
+    /* Everything the game wrote this run is in Mesa's cache now; what was in
+     * the file before only when the mark covered it all at the start -- a B,
+     * a prebuild that stopped or none at all leaves the rest to the next
+     * prebuild's probe. */
+    index = pb_index_size( mesa, 0 );
+    if (!known) why = "Autorun did not see the record file when the game started";
+    else if (start_size > NXP_FILE_HEADER_SIZE)
+    {
+        if (!mark.found) why = "nothing of it was marked built when the game started";
+        else if (mark.length < start_size) why = "the prebuild had not built all of it when the game started";
+        else if (!pb_mark_matches( &mark, records )) why = "the record file is not the one the mark was made on";
+        else if (index < mark.mesa_index) why = "Mesa's cache was made anew";
+    }
+    if (!why && !(start_size > NXP_FILE_HEADER_SIZE ? pb_mark_walk( &mark, records, mark.length,
+                                                                    mark.tail_offset ? mark.tail_seq + 1 : 0 )
+                                                      : pb_mark_walk( &mark, records, NXP_FILE_HEADER_SIZE, 0 )))
+        why = "the record file could not be read";
+    if (why)
+    {
+        if (folded) pb_mark_write( mark_path, &mark );
+        pb_log( "[PREBUILD] %s tag %s: the game ended cleanly, the mark stays at %llu of %llu bytes: %s%s", game,
+                tag_file, (unsigned long long)(mark.found ? mark.length : 0), (unsigned long long)st.st_size, why,
+                folded ? "; what a prebuild stopped at went to the black list" : "" );
+        return;
+    }
+    mark.found = 1;
+    mark.mesa_index = index;
     mark.built = (uint64_t)time( NULL );
     if (pb_mark_write( mark_path, &mark ))
         pb_log( "[PREBUILD] %s tag %s: the game ended cleanly and Mesa wrote its queue out, so its %llu KB of records "
-                "are built%s", game, tag_file, (unsigned long long)st.st_size >> 10,
+                "are built%s", game, tag_file, (unsigned long long)mark.length >> 10,
                 folded ? "; what a prebuild stopped at went to the black list" : "" );
 }

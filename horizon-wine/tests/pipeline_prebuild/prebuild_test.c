@@ -134,7 +134,7 @@ struct writer
 {
     FILE *file;
     uint32_t seq;
-    struct { uint64_t handle, key; uint32_t type; } handles[64];
+    struct { uint64_t handle, key; uint32_t type; } handles[256];
     unsigned nhandles;
     uint64_t modules[2048];
     unsigned nmodules;
@@ -176,7 +176,7 @@ static void w_inline_module( void *user, uint64_t key, const uint32_t *code, siz
 
 static void w_name( struct writer *w, uint32_t type, uint64_t handle, uint64_t key )
 {
-    CHECK( w->nhandles < 64 );
+    CHECK( w->nhandles < 256 );
     w->handles[w->nhandles].handle = handle;
     w->handles[w->nhandles].type = type;
     w->handles[w->nhandles++].key = key;
@@ -410,10 +410,12 @@ struct file_spec
     int ident;               /* compute variant 1 again, by module identifier */
     int old_device_first;    /* a device as an older run made it before the one of now */
     int only_bogus;          /* the one device cannot be made here */
+    unsigned base;           /* compute variants from base + 1: other pipelines, the same length */
+    unsigned torn;           /* bytes of a torn record after the last one */
 };
 
 /* compute_keys: the layer's keys of the compute pipelines (variant_key). */
-static uint64_t compute_keys[1100], gpl_lto[16], gpl_libs[16][4];
+static uint64_t compute_keys[1100], gpl_lto[64], gpl_libs[64][4];
 static uint64_t variant_key( uint32_t variant );
 
 static char *records_path( char *out, size_t size )
@@ -442,11 +444,12 @@ static void write_file( const struct file_spec *spec )
     if (spec->old_device_first) w_device( &w, 2 );
     w_device( &w, spec->only_bogus ? 1 : 0 );
     w_layouts( &w );
+    CHECK( spec->gpl <= 64 );
     for (i = 0; i < spec->gpl; i++) gpl_lto[i] = w_gpl( &w, 100 + i, gpl_libs[i], NULL );
     for (i = 0; i < spec->compute; i++)
     {
-        w_compute( &w, 1 + i, spec->flags2 && !i, H_LAYOUT );
-        compute_keys[i] = variant_key( 1 + i );
+        w_compute( &w, spec->base + 1 + i, spec->flags2 && !i, H_LAYOUT );
+        compute_keys[i] = variant_key( spec->base + 1 + i );
     }
     if (spec->ident) w_compute_ex( &w, 1, 0, H_LAYOUT, 1 );
     if (spec->fast)
@@ -465,13 +468,14 @@ static void write_file( const struct file_spec *spec )
         w_device( &w, 1 );
         for (i = 0; i < spec->bogus_device; i++) w_compute( &w, 950 + i, 0, H_LAYOUT );
     }
+    for (i = 0; i < spec->torn; i++) CHECK( fputc( 0x5a, w.file ) != EOF );
     CHECK( !fclose( w.file ) );
 }
 
 /* ---- Mesa's cache, played over lavapipe ------------------------------------- */
 
 static pthread_mutex_t cache_lock = PTHREAD_MUTEX_INITIALIZER;
-static struct { uint64_t key; unsigned compiled, made, stored; } cache[4096];
+static struct { uint64_t key; unsigned compiled, made, stored, busy; } cache[4096];
 static unsigned ncache, compile_seq;
 static int cache_loaded;
 static struct { uint64_t pipeline, key; } live[4096];
@@ -484,6 +488,7 @@ static PFN_vkCreateDevice real_create_device;
 
 /* What the scenario does to the Nth compile (1-based); 0 = nothing. */
 static unsigned crash_compile, hang_compile, oom_compile, fail_compile, hang_ms = 10000;
+static int hang_started;
 static unsigned long long first_compile_us;
 
 static PFN_vkGetInstanceProcAddr real_gipa;
@@ -492,6 +497,10 @@ static PFN_vkCreateGraphicsPipelines real_create_graphics;
 static PFN_vkCreateComputePipelines real_create_compute;
 static PFN_vkDestroyPipeline real_destroy_pipeline;
 static PFN_vkCreateInstance real_create_instance;
+static PFN_vkDestroyInstance real_destroy_instance;
+static PFN_vkCreatePipelineLayout real_create_playout;
+/* The driver crashes in vkCreateDevice, vkCreatePipelineLayout, vkDestroyInstance. */
+static int crash_in_device, crash_in_layout, crash_in_destroy, boosted_at_destroy = -1;
 
 static void cache_path( char *out, size_t size, const char *name )
 {
@@ -632,8 +641,18 @@ static VkResult cache_call( uint64_t key, uint64_t flags, int lto, VkResult (*ma
         pthread_mutex_unlock( &cache_lock );
         return VK_PIPELINE_COMPILE_REQUIRED;
     }
+    /* Another worker compiles the same key (the two sets' shared libraries):
+     * Mesa's cache has it when that one is done. */
+    while (!hit && cache[at].busy)
+    {
+        pthread_mutex_unlock( &cache_lock );
+        usleep( 1000 );
+        pthread_mutex_lock( &cache_lock );
+        hit = cache[at].stored || cache[at].compiled;
+    }
     if (!hit)
     {
+        cache[at].busy = 1;
         seq = ++compile_seq;
         if (!first_compile_us) first_compile_us = real_us();
     }
@@ -644,6 +663,7 @@ static VkResult cache_call( uint64_t key, uint64_t flags, int lto, VkResult (*ma
         if (seq == crash_compile) crash_now();
         if (seq == hang_compile)
         {
+            __atomic_store_n( &hang_started, 1, __ATOMIC_RELEASE );
             unsigned long long until = real_us() + hang_ms * 1000ull;
             while (real_us() < until) usleep( 10000 );
         }
@@ -652,11 +672,20 @@ static VkResult cache_call( uint64_t key, uint64_t flags, int lto, VkResult (*ma
         if (compile_delay_ms) usleep( compile_delay_ms * 1000 );
         if (compile_jitter_us) usleep( (seq * 2654435761u >> 8) % compile_jitter_us );   /* a cost of its own */
     }
-    if (injected) return (VkResult)injected;
-    if ((vr = make( arg )) != VK_SUCCESS) return vr;
+    if (injected || (vr = make( arg )) != VK_SUCCESS)
+    {
+        if (seq)
+        {
+            pthread_mutex_lock( &cache_lock );
+            cache[at].busy = 0;
+            pthread_mutex_unlock( &cache_lock );
+        }
+        return injected ? (VkResult)injected : vr;
+    }
     pthread_mutex_lock( &cache_lock );
     if (seq)
     {
+        cache[at].busy = 0;
         cache[at].compiled++;
         cache_store( key );
         CHECK( norder < 4096 );
@@ -788,10 +817,22 @@ static void VKAPI_CALL my_destroy_pipeline( VkDevice device, VkPipeline pipeline
     real_destroy_pipeline( device, pipeline, a );
 }
 
+static VkResult VKAPI_CALL my_create_playout( VkDevice device, const VkPipelineLayoutCreateInfo *info,
+                                              const VkAllocationCallbacks *a, VkPipelineLayout *layout )
+{
+    if (crash_in_layout) crash_now();
+    return real_create_playout( device, info, a, layout );
+}
+
 static PFN_vkVoidFunction VKAPI_CALL my_gdpa( VkDevice device, const char *name )
 {
     PFN_vkVoidFunction fn = real_gdpa( device, name );
 
+    if (!strcmp( name, "vkCreatePipelineLayout" ))
+    {
+        real_create_playout = (PFN_vkCreatePipelineLayout)fn;
+        return (PFN_vkVoidFunction)my_create_playout;
+    }
     if (!strcmp( name, "vkCreateComputePipelines" ))
     {
         real_create_compute = (PFN_vkCreateComputePipelines)fn;
@@ -817,10 +858,22 @@ static VkResult VKAPI_CALL my_create_instance( const VkInstanceCreateInfo *info,
     return real_create_instance( info, a, instance );
 }
 
+static unsigned boosted;
+
+static void VKAPI_CALL my_destroy_instance( VkInstance instance, const VkAllocationCallbacks *a )
+{
+    boosted_at_destroy = (int)boosted;
+    if (crash_in_destroy) crash_now();
+    real_destroy_instance( instance, a );
+}
+
 static VkResult VKAPI_CALL my_create_device( VkPhysicalDevice gpu, const VkDeviceCreateInfo *info,
                                              const VkAllocationCallbacks *a, VkDevice *device )
 {
-    VkResult vr = real_create_device( gpu, info, a, device );
+    VkResult vr;
+
+    if (crash_in_device) crash_now();
+    vr = real_create_device( gpu, info, a, device );
     if (vr == VK_SUCCESS) device_extensions = info->enabledExtensionCount;
     return vr;
 }
@@ -837,6 +890,11 @@ static void *my_gipa( void *instance, const char *name )
     {
         real_create_instance = (PFN_vkCreateInstance)real_gipa( instance, name );
         return (void *)my_create_instance;
+    }
+    if (!strcmp( name, "vkDestroyInstance" ))
+    {
+        real_destroy_instance = (PFN_vkDestroyInstance)real_gipa( instance, name );
+        return (void *)my_destroy_instance;
     }
     if (!strcmp( name, "vkGetDeviceProcAddr" ))
     {
@@ -856,7 +914,7 @@ static unsigned compiled( uint64_t key )
 
 static struct { unsigned core; int priority; size_t stack; } started[8];
 static unsigned nstarted;
-static unsigned cpu_mhz = 1020, boost_mhz = 1785, boosted;
+static unsigned cpu_mhz = 1020, boost_mhz = 1785;
 static int refuse_boost, focus = 1, focus_lost_when_boosted;
 static char boost_calls[64];
 static long free_before = 3000, free_after = 3000, memory_calls;
@@ -925,7 +983,7 @@ static struct prebuild_platform platform;
 /* ---- The screen -------------------------------------------------------------- */
 
 static unsigned ui_calls, ui_last_done, ui_last_total, ui_cancel_at = ~0u;
-static int ui_cancel_hang;
+static int ui_cancel_hang, ui_cancel_on_hang;
 static char ui_what[256];
 
 static int fake_progress( void *user, unsigned done, unsigned total, unsigned eta_s, const char *what )
@@ -936,6 +994,7 @@ static int fake_progress( void *user, unsigned done, unsigned total, unsigned et
     ui_last_total = total;
     snprintf( ui_what, sizeof(ui_what), "%s", what );
     if (ui_cancel_hang && strstr( what, "too long" )) return 1;
+    if (ui_cancel_on_hang && __atomic_load_n( &hang_started, __ATOMIC_ACQUIRE )) return 1;
     return strstr( what, "uilding" ) && done >= ui_cancel_at;
 }
 
@@ -1003,6 +1062,26 @@ static void mark_text( char *out, size_t size )
     fclose( file );
 }
 
+static unsigned long long mark_length( void )
+{
+    char mark[2048];
+    const char *at;
+    unsigned long long length = 0;
+
+    mark_text( mark, sizeof(mark) );
+    CHECK( (at = strstr( mark, "length " )) && sscanf( at, "length %llu", &length ) == 1 );
+    return length;
+}
+
+static unsigned long long records_size( void )
+{
+    char path[1024];
+    struct stat st;
+
+    CHECK( !stat( records_path( path, sizeof(path) ), &st ) );
+    return (unsigned long long)st.st_size;
+}
+
 static int journal_exists( void )
 {
     char path[1024], tag_file[NXP_TAG_MAX];
@@ -1059,12 +1138,13 @@ static void scenario_cold( void )
     }
     CHECK( lto_seq != ~0u && lto_seq > last_first );   /* the second pass after the first */
     CHECK_EQ( norder, 17 );
-    /* the layout: 3 at 59 on 0-2 and core 3 at 63, 8 MB each */
-    CHECK_EQ( nstarted, 4 );
-    for (i = 0; i < 4; i++)
+    /* the layout: 3 at 59 on 0-2 and core 3 at 63, 8 MB each; then the
+     * device's steps, made and closed on a thread on core 0 at 59 */
+    CHECK_EQ( nstarted, 6 );
+    for (i = 0; i < 6; i++)
     {
-        CHECK_EQ( started[i].core, i );
-        CHECK_EQ( started[i].priority, i < 3 ? 59 : 63 );
+        CHECK_EQ( started[i].core, i < 4 ? i : 0 );
+        CHECK_EQ( started[i].priority, i == 3 ? 63 : 59 );
         CHECK_EQ( started[i].stack, 8u << 20 );
     }
     /* the screen: 17 cold, more than 8 */
@@ -1158,6 +1238,24 @@ static void scenario_many( void )
     CHECK_EQ( lto, 2 );
     CHECK( first_lto > last_first );
     CHECK( log_find( " cpu_ms=" ) );
+}
+
+/* More GPL libraries than a worker keeps (64): the links past that still find
+ * all theirs alive -- also the shared ones an earlier link made. */
+static void scenario_libs( void )
+{
+    struct file_spec spec = { .gpl = 34 };
+    struct nxp_prebuild_result r;
+    unsigned i, lto = 0;
+
+    options.threads = 1;
+    write_file( &spec );
+    CHECK_EQ( run( &r ), PREBUILD_START );
+    CHECK_EQ( r.skipped_incomplete, 0 );
+    CHECK_EQ( r.failed, 0 );
+    CHECK_EQ( r.built, 34 * 5 );
+    for (i = 0; i < norder; i++) lto += order[i].lto;
+    CHECK_EQ( lto, 34 );
 }
 
 /* The mark gone, Mesa's cache there: all warm, nothing built, no screen. */
@@ -1429,6 +1527,172 @@ static void scenario_hang( int second )
     CHECK_EQ( r.built + r.warm, 11 );
 }
 
+/* One pipeline past the watch that then ends: the screen and B are as
+ * before it, B starts the game without a restart. */
+static void scenario_slow( void )
+{
+    struct file_spec spec = { .compute = 40 };
+    struct nxp_prebuild_result r;
+
+    options.threads = 1;
+    options.watchdog_ms = 300;
+    compile_delay_ms = 20;
+    hang_compile = 3;
+    hang_ms = 800;
+    ui_cancel_at = 10;
+    write_file( &spec );
+    CHECK_EQ( run( &r ), PREBUILD_START );
+    CHECK( log_find( "has taken 0 s on core 0" ) );
+    CHECK( r.cancelled_at >= 10 && r.cancelled_at < 40 );
+    CHECK( !log_find( "hangs" ) );
+    CHECK( !journal_exists() );
+}
+
+/* B, and the pipeline being made then hangs: the watch goes on after B and
+ * restarts into the game; the screen says what it waits for. */
+static void scenario_cancel_hang( int second )
+{
+    struct file_spec spec = { .compute = 12 };
+    struct nxp_prebuild_result r;
+    unsigned long long from;
+
+    if (!second)
+    {
+        options.threads = 1;
+        options.watchdog_ms = 400;
+        hang_compile = 3;
+        hang_ms = 20000;
+        ui_cancel_on_hang = 1;
+        write_file( &spec );
+        from = real_us();
+        CHECK_EQ( run( &r ), PREBUILD_RESTART );
+        CHECK( real_us() - from < 12000000 );   /* the watch and 3 s for the workers, not the hang */
+        CHECK( !pipeline_prebuild_threads_ended() );
+        CHECK( journal_exists() );
+        CHECK( log_find( "the graphics driver hangs in a worker" ) );
+        CHECK( strstr( ui_what, "finishing the shader" ) );
+        return;
+    }
+    write_file( &spec );
+    CHECK_EQ( run( &r ), PREBUILD_START );
+    CHECK_EQ( r.skipped_blacklist, 1 );
+}
+
+/* A crash in one worker while another is on a long pipeline (under the
+ * watch) that outlasts the wait: only the crashed one's key is blamed. */
+static void scenario_crash_innocent( int second )
+{
+    struct file_spec spec = { .compute = 12 };   /* no library: one key, one pipeline */
+    struct nxp_prebuild_result r;
+
+    if (!second)
+    {
+        options.threads = 2;
+        hang_compile = 4;
+        hang_ms = 5000;
+        crash_compile = 5;
+        write_file( &spec );
+        CHECK_EQ( run( &r ), PREBUILD_RESTART );
+        CHECK( !pipeline_prebuild_threads_ended() );
+        CHECK( log_find( "it is not blamed" ) );
+        return;
+    }
+    write_file( &spec );
+    CHECK_EQ( run( &r ), PREBUILD_START );
+    CHECK( log_find( "1 pipeline(s) an earlier prebuild stopped at go to the black list" ) );
+    CHECK_EQ( r.skipped_blacklist, 1 );
+    CHECK_EQ( r.built + r.warm, 11 );
+}
+
+/* The driver crashes in vkCreateDevice: the launcher's thread goes on and
+ * restarts into the game; the device is kept back for 3 starts, then tried
+ * again -- and its pipelines built then. */
+static void scenario_device_crash( int second )
+{
+    struct nxp_prebuild_result r;
+    char mark[2048];
+    unsigned i;
+
+    if (!second)
+    {
+        crash_in_device = 1;
+        write_file( &plain );
+        CHECK_EQ( run( &r ), PREBUILD_RESTART );
+        CHECK( pipeline_prebuild_threads_ended() );
+        CHECK( journal_exists() );
+        CHECK( log_find( "the graphics driver crashed while making the device; the device is kept back for 3 starts" ) );
+        return;
+    }
+    write_file( &plain );
+    for (i = 0; i < 3; i++)
+    {
+        log_clear();
+        CHECK_EQ( run( &r ), PREBUILD_START );
+        CHECK_EQ( r.skipped_device, 17 );
+        CHECK_EQ( r.built, 0 );
+        CHECK( log_find( "not made for " ) );
+        CHECK( mark_length() < records_size() );
+    }
+    CHECK( log_find( "not made for 0 more start(s)" ) );
+    log_clear();
+    CHECK_EQ( run( &r ), PREBUILD_START );
+    CHECK( log_find( "kept back after a crash, tried again" ) );
+    CHECK_EQ( r.built, 17 );
+    mark_text( mark, sizeof(mark) );
+    CHECK( !strstr( mark, "device-block" ) );
+}
+
+/* The driver crashes making a pipeline layout: the layout goes to the black
+ * list, not the device; what needs the layout is skipped. */
+static void scenario_object_crash( int second )
+{
+    struct nxp_prebuild_result r;
+
+    if (!second)
+    {
+        crash_in_layout = 1;
+        write_file( &plain );
+        CHECK_EQ( run( &r ), PREBUILD_RESTART );
+        CHECK( pipeline_prebuild_threads_ended() );
+        CHECK( log_find( "the graphics driver crashed while making the samplers and layouts; the one being made goes "
+                         "to the black list" ) );
+        return;
+    }
+    write_file( &plain );
+    CHECK_EQ( run( &r ), PREBUILD_START );
+    CHECK( log_find( "1 pipeline(s) an earlier prebuild stopped at go to the black list" ) );
+    CHECK( !log_find( "kept back" ) );
+    CHECK_EQ( r.skipped_device, 0 );
+    CHECK_EQ( r.skipped_incomplete, 12 + 3 );   /* the compute ones, two libraries and the link on that layout */
+    CHECK_EQ( r.built, 2 );
+}
+
+/* The driver crashes in vkDestroyInstance (Mesa's queue written out):
+ * FastLoad was already back to Normal; restart into the game. */
+static void scenario_close_crash( int second )
+{
+    struct file_spec spec = { .compute = 120 };
+    struct nxp_prebuild_result r;
+
+    if (!second)
+    {
+        time_scale = 25;
+        compile_delay_ms = 10;
+        options.threads = 2;
+        crash_in_destroy = 1;
+        write_file( &spec );
+        CHECK_EQ( run( &r ), PREBUILD_RESTART );
+        printf( "boost calls: %s, boosted at the close %d\n", boost_calls, boosted_at_destroy );
+        CHECK( !strcmp( boost_calls, "1,0" ) );
+        CHECK_EQ( boosted_at_destroy, 0 );
+        CHECK( log_find( "the graphics driver crashed while closing the device" ) );
+        return;
+    }
+    write_file( &spec );
+    CHECK_EQ( run( &r ), PREBUILD_START );
+    CHECK( log_find( "not made for 2 more start(s)" ) );
+}
+
 /* Three prebuilds that never ended: none until the game ends cleanly. */
 static void scenario_attempts( void )
 {
@@ -1448,14 +1712,144 @@ static void scenario_attempts( void )
     CHECK_EQ( run( &r ), PREBUILD_START );
     CHECK_EQ( instances_made, 0 );
     CHECK( log_find( "3 earlier prebuilds did not finish; none until the game ends cleanly" ) );
-    /* the game ends cleanly: the file is marked built, the journal goes */
+    /* the game ends cleanly: the journal goes, and prebuilds again; the file
+     * is not marked built -- no prebuild built it, and the game made only
+     * what it made */
     pipeline_prebuild_mark_clean_exit( game, tag );
     CHECK( !journal_exists() );
-    CHECK( log_find( "the game ended cleanly and Mesa wrote its queue out" ) );
+    CHECK( log_find( "the mark stays at 0 of " ) );
+    CHECK( log_find( "nothing of it was marked built when the game started" ) );
     log_clear();
+    CHECK_EQ( run( &r ), PREBUILD_START );
+    CHECK_EQ( r.built, 17 );
+}
+
+/* The game's clean exit moves a mark that covered the whole file at the
+ * start over what the game wrote since; with no start seen it stays. */
+static void scenario_clean( void )
+{
+    struct file_spec more = plain;
+    struct nxp_prebuild_result r;
+
+    write_file( &plain );
+    CHECK_EQ( run( &r ), PREBUILD_START );
+    CHECK_EQ( r.built, 17 );
+    more.compute = 15;   /* the game made 3 more */
+    write_file( &more );
+    log_clear();
+    pipeline_prebuild_mark_clean_exit( game, tag );
+    CHECK( log_find( "the game ended cleanly and Mesa wrote its queue out" ) );
+    CHECK_EQ( mark_length(), records_size() );
+    log_clear();
+    instances_made = 0;
     CHECK_EQ( run( &r ), PREBUILD_START );
     CHECK_EQ( instances_made, 0 );
     CHECK( !log_find( "[PREBUILD]" ) );
+    more.compute = 18;
+    write_file( &more );
+    pipeline_prebuild_mark_clean_exit( game, tag );
+    CHECK_EQ( mark_length(), records_size() );
+    /* started without the launcher (a restart into the game): it stays */
+    more.compute = 20;
+    write_file( &more );
+    log_clear();
+    pipeline_prebuild_mark_clean_exit( game, tag );
+    CHECK( log_find( "Autorun did not see the record file when the game started" ) );
+    CHECK( mark_length() < records_size() );
+    CHECK_EQ( run( &r ), PREBUILD_START );
+    CHECK_EQ( r.built + r.warm, 2 );
+}
+
+/* Nothing recorded when the game started: all it records is built. */
+static void scenario_clean_first( void )
+{
+    struct nxp_prebuild_result r;
+
+    CHECK_EQ( run( &r ), PREBUILD_START );
+    CHECK_EQ( r.records, 0 );
+    write_file( &plain );
+    pipeline_prebuild_mark_clean_exit( game, tag );
+    CHECK( log_find( "the game ended cleanly and Mesa wrote its queue out" ) );
+    log_clear();
+    instances_made = 0;
+    CHECK_EQ( run( &r ), PREBUILD_START );
+    CHECK_EQ( instances_made, 0 );
+}
+
+/* B, then the game ends cleanly: the rest is still built by the next prebuild. */
+static void scenario_clean_b( void )
+{
+    struct file_spec spec = { .compute = 40 };
+    struct nxp_prebuild_result r;
+    unsigned first;
+
+    options.threads = 1;
+    compile_delay_ms = 20;
+    ui_cancel_at = 6;
+    write_file( &spec );
+    CHECK_EQ( run( &r ), PREBUILD_START );
+    CHECK( r.cancelled_at >= 6 && r.cancelled_at < 40 );
+    first = r.built;
+    ui_cancel_at = ~0u;
+    compile_delay_ms = 0;
+    log_clear();
+    pipeline_prebuild_mark_clean_exit( game, tag );
+    CHECK( log_find( "the prebuild had not built all of it when the game started" ) );
+    CHECK_EQ( run( &r ), PREBUILD_START );
+    CHECK_EQ( r.built + first, 40 );
+}
+
+/* The store made the file anew -- the same length, other pipelines: the mark
+ * knows it is not its file, at the clean exit and at the next prebuild. */
+static void scenario_restarted( void )
+{
+    struct file_spec other = plain;
+    struct nxp_prebuild_result r;
+    unsigned long long size;
+
+    write_file( &plain );
+    CHECK_EQ( run( &r ), PREBUILD_START );
+    CHECK_EQ( r.built, 17 );
+    size = records_size();
+    other.base = 500;
+    write_file( &other );
+    /* the modules compress to other sizes: a torn tail makes it the same length */
+    CHECK( records_size() <= size );
+    other.torn = (unsigned)(size - records_size());
+    write_file( &other );
+    CHECK_EQ( records_size(), size );
+    log_clear();
+    pipeline_prebuild_mark_clean_exit( game, tag );
+    CHECK( log_find( "the record file is not the one the mark was made on" ) );
+    log_clear();
+    CHECK_EQ( run( &r ), PREBUILD_START );
+    CHECK( log_find( "is not the one the mark was made on (made anew or replaced): all of it is probed" ) );
+    CHECK_EQ( r.built, 12 );
+    CHECK_EQ( r.warm, 5 );
+}
+
+/* A torn record at the end: the mark stops at the sound end, where the store
+ * writes the next records -- they are built, the first ones not probed. */
+static void scenario_torn( void )
+{
+    struct file_spec spec = plain, more = plain;
+    struct nxp_prebuild_result r;
+    unsigned i;
+
+    spec.torn = 10;
+    write_file( &spec );
+    CHECK_EQ( run( &r ), PREBUILD_START );
+    CHECK_EQ( r.built, 17 );
+    CHECK_EQ( mark_length() + 10, records_size() );
+    more.compute = 15;
+    write_file( &more );
+    pthread_mutex_lock( &cache_lock );
+    for (i = 0; i < ncache; i++) cache[i].made = 0;
+    pthread_mutex_unlock( &cache_lock );
+    CHECK_EQ( run( &r ), PREBUILD_START );
+    CHECK_EQ( r.records, 20 );
+    CHECK_EQ( r.built, 3 );
+    for (i = 0; i < 12; i++) CHECK_EQ( cache[cache_find( compute_keys[i] )].made, 0 );
 }
 
 /* Nothing recorded, the switch off, no Mesa folder: nothing at all. */
@@ -1645,6 +2039,7 @@ int main( int argc, char **argv )
     else if (!strcmp( name, "warm" )) scenario_warm();
     else if (!strcmp( name, "passes" )) scenario_passes();
     else if (!strcmp( name, "many" )) scenario_many();
+    else if (!strcmp( name, "libs" )) scenario_libs();
     else if (!strcmp( name, "tail" )) scenario_tail();
     else if (!strcmp( name, "flags2" )) scenario_flags2();
     else if (!strcmp( name, "skips" )) scenario_skips();
@@ -1655,7 +2050,18 @@ int main( int argc, char **argv )
     else if (!strcmp( name, "crash" )) scenario_crash( second, 0 );
     else if (!strcmp( name, "crash-at" )) scenario_crash( second, 1 );
     else if (!strcmp( name, "hang" )) scenario_hang( second );
+    else if (!strcmp( name, "slow" )) scenario_slow();
+    else if (!strcmp( name, "device-crash" )) scenario_device_crash( second );
+    else if (!strcmp( name, "object-crash" )) scenario_object_crash( second );
+    else if (!strcmp( name, "close-crash" )) scenario_close_crash( second );
+    else if (!strcmp( name, "cancel-hang" )) scenario_cancel_hang( second );
+    else if (!strcmp( name, "crash-innocent" )) scenario_crash_innocent( second );
     else if (!strcmp( name, "attempts" )) scenario_attempts();
+    else if (!strcmp( name, "clean" )) scenario_clean();
+    else if (!strcmp( name, "clean-first" )) scenario_clean_first();
+    else if (!strcmp( name, "clean-b" )) scenario_clean_b();
+    else if (!strcmp( name, "restarted" )) scenario_restarted();
+    else if (!strcmp( name, "torn" )) scenario_torn();
     else if (!strcmp( name, "nothing" )) scenario_nothing();
     else if (!strcmp( name, "backpressure" )) scenario_backpressure();
     else if (!strncmp( name, "boost-", 6 )) scenario_boost( name + 6 );
