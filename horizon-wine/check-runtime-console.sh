@@ -214,6 +214,8 @@ job 'WINE_NX_FEX_DIR="$root/horizon-wine/toolchains/fex-2611-fork" TMPDIR="$buil
 job 'TMPDIR="$build" python3 "$root/horizon-wine/tests/check_fex_build_options.py"'
 job 'TMPDIR="$build" python3 "$root/horizon-wine/tests/check_memory_report.py"'
 job 'TMPDIR="$build" python3 "$root/horizon-wine/tests/check_dxvk_state_cache.py"'
+# The shader caches outside switch/wine, moved there, an older Mesa's removed; Mesa's line
+job 'TMPDIR="$build" python3 "$root/horizon-wine/tests/check_shader_cache.py"'
 job 'python3 "$root/horizon-wine/tests/check_open_fs_result.py"'
 job 'python3 "$root/horizon-wine/tests/check_file_fd_cache.py"'
 job 'TMPDIR="$build" python3 "$root/horizon-wine/tests/check_find_file_in_dir.py"'

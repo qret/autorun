@@ -36,6 +36,7 @@ TEST = r'''
 
 typedef unsigned short WCHAR;
 #include "sdl_hints.h"
+#include "shader_cache.h"
 %(left4dead)s
 %(environment)s
 %(put)s
@@ -43,8 +44,8 @@ typedef unsigned short WCHAR;
 /* The room runtime_create_process_params counts for the block. */
 static size_t room( const char *hud, const char *graphics, size_t fex, size_t extra, int left4dead )
 {
-    return sizeof(runtime_environment) + 2 * strlen( graphics ) + strlen( hud ) - 1 + fex + extra +
-           (left4dead ? sizeof(LEFT4DEAD_ENVIRONMENT) - 1 : 0);
+    return sizeof(runtime_environment) + 2 * strlen( graphics ) + strlen( hud ) - 1 +
+           shader_cache_environment_chars() + fex + extra + (left4dead ? sizeof(LEFT4DEAD_ENVIRONMENT) - 1 : 0);
 }
 
 static int has( const WCHAR *block, const char *wanted )
@@ -69,10 +70,13 @@ int main( void )
     const char *graphics = "C:\\windows\\dxvk-x64;";
     char line[160], small[30];
     WCHAR *end;
-    int wine_d3d;
+    int wine_d3d, both;
 
-    for (wine_d3d = 0; wine_d3d < 2; wine_d3d++)
+    /* With the shader caches on the card and in switch/wine (shader_cache.h). */
+    for (both = 0; both < 4; both++)
     {
+        wine_d3d = both & 1;
+        shader_cache_on_card = !(both & 2);
         memset( block, 0xff, sizeof(block) );
         end = runtime_put_environment( block, wine_d3d, !wine_d3d, "fps", graphics, fex, sizeof(fex) - 1,
                                        extra, sizeof(extra) - 1, 1 );
@@ -122,7 +126,8 @@ def runtime_checks(text):
     log = params.find('runtime_sdl_environment_line( params->Environment, hints, sizeof(hints) )')
     return ('#include "sdl_hints.h"' in text and
             '    RUNTIME_SDL_ENVIRONMENT\n' in environment and
-            'chars += sizeof(runtime_environment) + 2 * strlen( graphics_path ) + strlen( dxvk_hud ) - 1;' in params and
+            'chars += sizeof(runtime_environment) + 2 * strlen( graphics_path ) + strlen( dxvk_hud ) - 1;\n'
+            '    chars += shader_cache_environment_chars();' in params and
             put != -1 and log > put and
             params.find('params->EnvironmentSize = (cursor - (WCHAR *)params->Environment) * sizeof(WCHAR);') > put and
             '[SDL] the program\'s environment has %s' in params and
@@ -133,6 +138,7 @@ def run(name, header_text, runtime_text):
     tree = work / name
     tree.mkdir()
     (tree / 'sdl_hints.h').write_text(header_text)
+    shutil.copy(source / 'shader_cache.h', tree / 'shader_cache.h')
     define = re.search(r'#define LEFT4DEAD_ENVIRONMENT .*\n', left4dead).group(0)
     (tree / 'test.c').write_text(TEST % {
         'left4dead': define,
