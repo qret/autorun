@@ -277,13 +277,32 @@ static void horizon_registry_load_hive( struct horizon_reg_key *base, const char
 }
 
 /* Notifications retain event objects, not handles which can be closed/reused.
- * The caller holds horizon_server_objects_mutex; pending waits are woken. */
+ * The caller holds horizon_server_objects_mutex. The event's state is read and
+ * changed by fast waits too (horizon_sync_fast.h) under their own lock, so it
+ * changes under that lock here as well, and its waiters are woken as a
+ * SetEvent wakes them: only they, not every fast waiter kicked to the server. */
 static void horizon_registry_signal( void *event )
 {
     struct horizon_server_object *object = event;
-    object->signaled = 1;
-    horizon_server_signal_changed_locked();
+
+    horizon_fast_lock_take();
+    if (!object->signaled)
+    {
+        object->signaled = 1;
+        horizon_sync_notify_object_locked( object, 1 );
+    }
+    horizon_fast_lock_drop();
     if (!--object->refs) horizon_server_free_object( object );
+}
+
+/* A pending notification keeps its event and starts it reset; the reset is
+ * under the fast waits' lock for the reason above. */
+static void horizon_registry_arm( struct horizon_server_object *object )
+{
+    object->refs++;
+    horizon_fast_lock_take();
+    object->signaled = 0;
+    horizon_fast_lock_drop();
 }
 
 /* The runtime's HID gamepad writes its Plug and Play keys once the hives are
@@ -1045,11 +1064,7 @@ static int horizon_server_handle_registry( struct horizon_server_connection *con
         else
         {
             status = horizon_reg_notify( key, req->hkey, entry->object, req->subtree, req->filter );
-            if (status == HORIZON_REG_PENDING)
-            {
-                entry->object->refs++;
-                entry->object->signaled = 0;
-            }
+            if (status == HORIZON_REG_PENDING) horizon_registry_arm( entry->object );
         }
         break;
     }

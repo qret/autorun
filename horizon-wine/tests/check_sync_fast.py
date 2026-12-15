@@ -18,7 +18,11 @@ fast-waits in runtime.c).
    a select on the shared condition variable sends a change to the server's
    lock; a suspension, a ready socket operation and the quit send a fast
    waiter there; a stopped thread is kicked, not served; a closed handle keeps
-   its object for the waiter and gives it back after.
+   its object for the waiter and gives it back after. A registry
+   notification's event (horizon_registry_server.h: horizon_registry_arm,
+   horizon_registry_signal) is reset and set under the fast lock too -- TSan
+   sees a fast change just before it ordered -- and its fast waiter is woken
+   as by a set, nobody kicked.
 2. Races, many threads under both sanitizers: a semaphore's counts kept, one
    waiter per set of an auto-reset event, a mutex excluding, wait-all against
    wait-any, fast and server waiters on one semaphore, short timeouts against
@@ -46,6 +50,7 @@ hw = root / 'horizon-wine'
 unix = root / 'dlls/ntdll/unix'
 horizon = (unix / 'horizon.c').read_text()
 header = (unix / 'horizon_sync_fast.h').read_text()
+registry = (unix / 'horizon_registry_server.h').read_text()
 profile = (hw / 'source/thread_profile.c').read_text()
 runtime = (hw / 'source/runtime.c').read_text(encoding='utf-8')
 private_h = (unix / 'horizon_private.h').read_text()
@@ -93,6 +98,10 @@ def between(source, start, end):
 
 
 def mutate(source, name, old, new):
+    if isinstance(old, tuple):
+        for one, other in zip(old, new):
+            source = mutate(source, name, one, other)
+        return source
     assert source.count(old) == 1, f'{name}: {source.count(old)} matches'
     return source.replace(old, new)
 
@@ -570,6 +579,64 @@ static void sleeping(void) {
     assert(horizon_fast_find(2) == objects + 2);
 }
 
+/* A registry notification's event (horizon_registry_server.h), armed and
+ * signaled under the server's lock. A fast change on a thread of its own just
+ * before, ordered with the registry's by nothing but the fast lock: TSan
+ * calls it a race unless the registry's change takes that lock too. The
+ * thread stays until then: TSan may miss a race with a thread gone. */
+struct beside { unsigned tid; int op, ready, go, done, leave; pthread_t thread; };
+static void *beside_run(void *arg) {
+    struct beside *b = arg;
+    first_call(b->tid);
+    __atomic_store_n(&b->ready, 1, __ATOMIC_RELEASE);
+    while (!__atomic_load_n(&b->go, __ATOMIC_ACQUIRE)) usleep(50);
+    assert(!event_op(b->tid, 1, b->op, NULL));
+    __atomic_store_n(&b->done, 1, __ATOMIC_RELAXED);   /* relaxed: orders nothing */
+    while (!__atomic_load_n(&b->leave, __ATOMIC_RELAXED)) sched_yield();
+    return NULL;
+}
+static void registry_after_fast(int op, int arm) {
+    struct beside b = { .tid = 16, .op = op };
+    unsigned long long ops = STAT(ops);
+    assert(!pthread_create(&b.thread, NULL, beside_run, &b));
+    while (!__atomic_load_n(&b.ready, __ATOMIC_ACQUIRE)) usleep(50);
+    __atomic_store_n(&b.go, 1, __ATOMIC_RELEASE);
+    while (!__atomic_load_n(&b.done, __ATOMIC_RELAXED)) sched_yield();
+    pthread_mutex_lock(&horizon_server_objects_mutex);
+    if (arm) horizon_registry_arm(objects + 1);
+    else horizon_registry_signal(objects + 1);
+    pthread_mutex_unlock(&horizon_server_objects_mutex);
+    __atomic_store_n(&b.leave, 1, __ATOMIC_RELAXED);
+    assert(!pthread_join(b.thread, NULL));
+    assert(STAT(ops) > ops);   /* the change was the fast path's */
+}
+static void registry_events(void) {
+    struct job job;
+    unsigned kept = freed;
+    /* Armed: kept for the notification and reset, as fast waits see it. */
+    assert(!set_event(4, 1));
+    pthread_mutex_lock(&horizon_server_objects_mutex);
+    horizon_registry_arm(objects + 1);
+    pthread_mutex_unlock(&horizon_server_objects_mutex);
+    assert(objects[1].refs == 2 && wait_one(4, 1, 0) == HORIZON_STATUS_TIMEOUT);
+    /* Signaled: its fast waiter woken as by a set, nobody kicked. */
+    unsigned long long kicked = STAT(kicked), woken = STAT(woken);
+    start(&job, 12, 1, 0, 0, 0);
+    await_fast(1);
+    pthread_mutex_lock(&horizon_server_objects_mutex);
+    horizon_registry_signal(objects + 1);
+    pthread_mutex_unlock(&horizon_server_objects_mutex);
+    await_done(&job);
+    assert(!job.status && !objects[1].signaled && objects[1].refs == 1 && freed == kept);
+    assert(STAT(kicked) == kicked && STAT(woken) == woken + 1);
+    /* Just after fast changes: armed after a set, signaled after a reset. */
+    registry_after_fast(HORIZON_SET_EVENT, 1);
+    assert(!objects[1].signaled && objects[1].refs == 2);
+    registry_after_fast(HORIZON_RESET_EVENT, 0);
+    assert(objects[1].signaled && objects[1].refs == 1 && freed == kept);
+    assert(!wait_one(4, 1, 0) && wait_one(4, 1, 0) == HORIZON_STATUS_TIMEOUT);
+}
+
 /* 2. Races. */
 #define ROUNDS 1500
 static int stop_kicking;
@@ -749,6 +816,9 @@ int main(void) {
          "manual pulse, semaphores, mutex hand-over and abandonment, wait-all, 20 at once; server waiters, shared "
          "sleepers, suspension, stopped threads, ready operations and the quit sent to the server's lock; a closed "
          "handle kept and given back");
+    registry_events();
+    puts("registry notifications: their event reset and set under the fast lock, its fast waiter woken as by a set, "
+         "nobody kicked");
     races(0);
     races(1);
     puts("fast waits raced: semaphore counts, fast with server waiters, deadlines, mutex exclusion, wait-all "
@@ -758,7 +828,7 @@ int main(void) {
 '''
 
 
-def program(source, header_text=header):
+def program(source, header_text=header, registry_text=registry):
     space = {'ROOT': root, 'SOURCE': source, '__name__': 'fixture'}
     exec(compile(prefix, 'check_horizon_fast_sync.py', 'exec'), space)
     fixture = mutate(space['fixture'], 'long sleeps', '    struct timespec ts = { ns / 1000000000, ns % 1000000000 };',
@@ -770,12 +840,13 @@ def program(source, header_text=header):
                      'static void horizon_server_free_object(struct horizon_server_object *o) { (void)o; assert(0); }',
                      'static unsigned freed;\nstatic void horizon_server_free_object(struct horizon_server_object *o) '
                      '{ assert(!o->refs && !o->fast_links); freed++; }')
-    return {'test.c': space['constants'] + '\n' + space['types'] + fixture + space['functions'] + tests,
+    notifications = function(registry_text, 'horizon_registry_signal') + function(registry_text, 'horizon_registry_arm')
+    return {'test.c': space['constants'] + '\n' + space['types'] + fixture + space['functions'] + notifications + tests,
             'horizon_sync_fast.h': header_text}
 
 
-def waits_run(name, source=horizon, header_text=header):
-    files = program(source, header_text)
+def waits_run(name, source=horizon, header_text=header, registry_text=registry):
+    files = program(source, header_text, registry_text)
     for sanitizer, label in ((asan, 'asan'), (tsan, 'tsan')):
         result = compile_run(f'{name}-{label}', files, sanitizer, timeout=240)
         if result.returncode:
@@ -836,10 +907,25 @@ horizon_mutants = {
         '           thread->thread.suspend;',
         '    return __atomic_load_n( &thread->ending, __ATOMIC_ACQUIRE ) || thread->thread.terminated;'),
 }
+registry_mutants = {
+    'registry signal outside the fast lock': (
+        ('    horizon_fast_lock_take();\n    if (!object->signaled)\n', '    }\n    horizon_fast_lock_drop();\n'),
+        ('    if (!object->signaled)\n', '    }\n')),
+    'registry reset outside the fast lock': (
+        '    horizon_fast_lock_take();\n    object->signaled = 0;\n    horizon_fast_lock_drop();\n',
+        '    object->signaled = 0;\n'),
+    'registry signal kicks every fast waiter': ('        horizon_sync_notify_object_locked( object, 1 );\n',
+                                                '        horizon_server_signal_changed_locked();\n'),
+    'registry signal wakes nobody': ('        horizon_sync_notify_object_locked( object, 1 );\n', ''),
+    'registry event not reset': ('    object->signaled = 0;\n', ''),
+}
 jobs = [(f'header, {name}', pool.submit(waits_run, re.sub(r'\W+', '-', name), horizon, mutate(header, name, old, new)))
         for name, (old, new) in header_mutants.items()]
 jobs += [(f'horizon.c, {name}', pool.submit(waits_run, re.sub(r'\W+', '-', name), mutate(horizon, name, old, new)))
          for name, (old, new) in horizon_mutants.items()]
+jobs += [(f'horizon_registry_server.h, {name}',
+          pool.submit(waits_run, re.sub(r'\W+', '-', name), horizon, header, mutate(registry, name, old, new)))
+         for name, (old, new) in registry_mutants.items()]
 
 # 3. [SYNC] fast.
 report_fixture = r'''
@@ -907,7 +993,7 @@ for name, (old, new) in {
 
 
 # 4. The wiring.
-def wiring(horizon, runtime, private_h, profile, console):
+def wiring(horizon, runtime, private_h, profile, console, registry):
     # Off until the game starts; the header's hooks are horizon.c's.
     assert '\nint horizon_sync_fast_enabled;\n' in horizon
     assert horizon.index('#include "horizon_sync_fast.h"') < horizon.index('static int horizon_server_handle_select(')
@@ -924,6 +1010,12 @@ def wiring(horizon, runtime, private_h, profile, console):
         body = function(horizon, name)
         assert body.count('horizon_fast_lock_take();') >= 1 and \
             body.count('horizon_fast_lock_take();') <= body.count('horizon_fast_lock_drop();'), name
+    # A registry notification's event changes only through the two run above.
+    assert 'if (status == HORIZON_REG_PENDING) horizon_registry_arm( entry->object );' in \
+        function(registry, 'horizon_server_handle_registry')
+    assert registry.count('signaled =') == 2 and \
+        function(registry, 'horizon_registry_signal').count('signaled =') == 1 and \
+        function(registry, 'horizon_registry_arm').count('signaled =') == 1
     assert 'horizon_fast_forget_locked( entry->handle, entry->object );' in \
         function(horizon, 'horizon_server_unlink_handle_locked')
     assert 'pthread_mutex_trylock( &horizon_fast_lock )' in function(horizon, 'horizon_server_log_waiters')
@@ -946,7 +1038,8 @@ def wiring(horizon, runtime, private_h, profile, console):
     assert 'alone \'TMPDIR="$build" python3 "$root/horizon-wine/tests/check_sync_fast.py"\'' in console
 
 
-sources = dict(horizon=horizon, runtime=runtime, private_h=private_h, profile=profile, console=console)
+sources = dict(horizon=horizon, runtime=runtime, private_h=private_h, profile=profile, console=console,
+               registry=registry)
 wiring(**sources)
 print('wiring: off until the game, hooks on Horizon\'s address waits, the fast lock wherever the state changes, '
       'on by default, read, handed over after the sync mode and logged, the line with [SYNC] lock, in '
@@ -968,6 +1061,9 @@ for name, (which, old, new) in {
     'not in the log': ('runtime', '    log_line( "[SYNC] fast waits (fast-waits): %s",\n', '    log_line( "[SYNC] %s",\n'),
     'line not printed': ('profile', '    fast_report( interval );\n', ''),
     'counts not started': ('profile', '        fast_report( 0 );\n', ''),
+    'registry notification armed by hand': (
+        'registry', 'if (status == HORIZON_REG_PENDING) horizon_registry_arm( entry->object );',
+        'if (status == HORIZON_REG_PENDING) { entry->object->refs++; entry->object->signaled = 0; }'),
     'test not run': ('console', 'alone \'TMPDIR="$build" python3 "$root/horizon-wine/tests/check_sync_fast.py"\'', ''),
 }.items():
     changed = dict(sources)

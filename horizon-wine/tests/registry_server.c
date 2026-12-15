@@ -71,7 +71,14 @@ static unsigned int horizon_server_object_attributes_size(const unsigned char *d
     *offset=(sizeof(*a)+a->sd_len+a->name_len+3)&~3u;
     return *offset > size ? HORIZON_REG_INVALID_PARAMETER : 0;
 }
-static void horizon_server_signal_changed_locked(void) { }  /* horizon.c wakes pending waits */
+/* horizon.c's fast waits (horizon_sync_fast.h): an event's state changes under
+ * their lock, and its waiters are woken with it held (check_sync_fast.py runs
+ * the real ones). */
+static int fast_depth, fast_notified;
+static void horizon_fast_lock_take(void) { fast_depth++; }
+static void horizon_fast_lock_drop(void) { assert(fast_depth > 0); fast_depth--; }
+static void horizon_sync_notify_object_locked(struct horizon_server_object *o, int satisfy)
+{ assert(fast_depth && o->signaled && satisfy); fast_notified++; }
 /* The hives go to a scratch directory, where rename fails over an existing
  * file as Horizon's RenameFile does. */
 static char registry_dir[256];
@@ -1165,7 +1172,7 @@ int main(void)
     assert(status()==HORIZON_REG_PENDING && event->object->refs==2 && !event->object->signaled);
     set.hkey=user; set.namelen=wide(name,"Test"); memcpy((char *)name+set.namelen,"\1\0\0\0",4);
     horizon_server_handle_registry(&connection,(void *)&set,(void *)name,set.namelen+4);
-    assert(!status() && event->object->refs==1 && event->object->signaled);
+    assert(!status() && event->object->refs==1 && event->object->signaled && fast_notified==1 && !fast_depth);
     set.hkey=key; set.namelen=wide(name,"Saved"); memcpy((char *)name+set.namelen,"\1\0\0\0",4);
     horizon_server_handle_registry(&connection,(void *)&set,(void *)name,set.namelen+4);
     assert(!status());
