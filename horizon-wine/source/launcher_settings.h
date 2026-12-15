@@ -362,32 +362,13 @@ static inline int launcher_dxvk_own_build( const char *version )
     return !strcmp( version + length - suffix, LAUNCHER_DXVK_OWN_SUFFIX );
 }
 
-/* One of our builds with patches of others on top, the release's number,
- * '-', the variant's name in small letters and the suffix:
- * 3.1.1-carafe-autorun (carafe_dxvk.h). The length of "-<variant>", 0 for
- * a plain build of ours or a release. Never picked in place of another
- * (dxvk_newest_own_build): only a profile, a setting or the player's choice
- * names it. */
-static inline size_t launcher_dxvk_own_variant( const char *version )
-{
-    size_t length, i;
-
-    if (!launcher_dxvk_own_build( version )) return 0;
-    length = strlen( version ) - (sizeof(LAUNCHER_DXVK_OWN_SUFFIX) - 1);
-    for (i = length; i && islower( (unsigned char)version[i - 1] ); i--) ;
-    if (i == length || i < 2 || version[i - 1] != '-' || !isdigit( (unsigned char)version[i - 2] )) return 0;
-    return length - (i - 1);
-}
-
-/* The release one of our builds was made from: 1.14.1-autorun is 1.14.1, and
- * so is 1.14.1-carafe-autorun. */
+/* The release one of our builds was made from: 1.14.1-autorun is 1.14.1. */
 static inline int launcher_dxvk_own_release( const char *version, char *release, size_t size )
 {
     size_t length;
 
     if (!launcher_dxvk_own_build( version ) ||
-        (length = strlen( version ) - (sizeof(LAUNCHER_DXVK_OWN_SUFFIX) - 1) -
-                  launcher_dxvk_own_variant( version )) >= size) return 0;
+        (length = strlen( version ) - (sizeof(LAUNCHER_DXVK_OWN_SUFFIX) - 1)) >= size) return 0;
     memcpy( release, version, length );
     release[length] = 0;
     return 1;

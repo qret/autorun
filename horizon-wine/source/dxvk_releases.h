@@ -70,8 +70,7 @@ int dxvk_installed_versions( enum dxvk_source source, const char *runtime_dir, u
 int dxvk_find_installed( const char *runtime_dir, unsigned short machine, enum dxvk_source preferred,
                          int vkd3d_compatible, enum dxvk_source *source, struct dxvk_version *selected );
 /* The newest of Autorun's own builds (LAUNCHER_DXVK_OWN_SUFFIX) of a build on
- * the card, which no release server lists, a variant with patches of others
- * left out (launcher_dxvk_own_variant). 1 when there is one. */
+ * the card, which no release server lists. 1 when there is one. */
 int dxvk_newest_own_build( enum dxvk_source source, const char *runtime_dir, unsigned short machine,
                            char version[32] );
 /* A game's settings name one of our builds the card does not have: the

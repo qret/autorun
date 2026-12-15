@@ -1,26 +1,25 @@
 #!/bin/sh
 # DXVK built from source with Autorun's patches, beside the releases the
-# launcher downloads (source/dxvk_releases.c). Each build is the authors'
-# tagged commit with the patch folders of its line in builds below applied
-# in that order, each folder's patches in name order, built the way their
-# release is (package-release.sh: meson release build, stripped, mingw-w64
-# GCC) in the Steam Runtime sniper SDK pinned by digest, the image our DXVK
-# Sarek builds use (tools/build-dxvk-sarek.sh) and the one the authors' own
-# CI builds in. The patches go on as a commit tagged v<label>, so the
-# version the DLLs log (git describe) is that and never the release's.
-# The package ships them as versions of their own, <release>-autorun or
-# <release>-<variant>-autorun, in drive_c/dxvk{,64}/versions
-# (tools/package-autorun.py): the launcher lists them beside the downloaded
-# releases, which they never replace, and a game's profile can pick one
-# (games/profiles.h).
+# launcher downloads (source/dxvk_releases.c). Each version is the authors'
+# tagged commit with the patches in horizon-wine/patches/dxvk-<version>/
+# applied in name order, built the way their release is
+# (package-release.sh: meson release build, stripped, mingw-w64 GCC) in the
+# Steam Runtime sniper SDK pinned by digest, the image our DXVK Sarek builds
+# use (tools/build-dxvk-sarek.sh) and the one the authors' own CI builds in.
+# The patches go on as a commit tagged v<version>-autorun, so the version the
+# DLLs log (git describe) is that and never the release's.
+# The package ships them as versions of their own, <version>-autorun, in
+# drive_c/dxvk{,64}/versions (tools/package-autorun.py): the launcher lists
+# them beside the downloaded releases, which they never replace, and a game's
+# profile can pick one (games/profiles.h).
 #   sh horizon-wine/tools/build-dxvk.sh [OUT]
 # OUT (default horizon-wine/toolchains/build-dxvk) gets
-# <label>/{x32,x64}/*.dll, the license and build-info.txt; a build whose
-# build-info.txt names the same commit, image, patches and this script
+# <version>-autorun/{x32,x64}/*.dll, the license and build-info.txt; a version
+# whose build-info.txt names the same commit, image, patches and this script
 # (its SHA-256: a change to how it builds is a new build) is not built
 # again. Needs Docker and git; the checkouts are in WINE_NX_DXVK_SOURCES
-# (default horizon-wine/toolchains), one for each release, each one this
-# script's own: it resets it to the tag before every build.
+# (default horizon-wine/toolchains), each one this script's own: it resets it
+# to the tag before every build.
 set -eu
 horizon_wine="$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)"
 out="${1:-$horizon_wine/toolchains/build-dxvk}"
@@ -29,19 +28,8 @@ repository=https://github.com/doitsujin/dxvk.git
 # registry.gitlab.steamos.cloud/proton/sniper/sdk:latest as of 2026-08-18
 # (SteamRT 3.0.20250519, mingw-w64 GCC 14.2.0, meson 1.0.1, glslang).
 image=registry.gitlab.steamos.cloud/proton/sniper/sdk@sha256:dc2f8bea9277e7f81993e5cef545259536e158b045f4f9b9ad6befeb373f7874
-# Each build: its label, the commit the release's tag names, then the patch
-# folders under horizon-wine/patches in the order they go on. The release is
-# the label up to its first '-'.
-# 3.1.1-carafe-autorun: Carafe's patches of the
-# same release (github.com/carafe-nx/carafe at 7678805, runtime/patches/dxvk;
-# each one "Zlib, as the file it changes", not the GPL-3 of their scripts,
-# which are not taken) -- Direct3D 9's front end and a game's effects on
-# threads of their own, pipelines built in the background, a thread DXVK
-# cannot create tried again, ProcessVertices without an output format
-# refused -- with our 0023 for i686 GCC, then ours of 3.1.1-autorun on top.
-# A game's profile or carafe-dxvk=1 takes it (source/carafe_dxvk.h).
-builds='3.1.1-autorun b1a1c99ab52b687cf950d62c88bc2fa316b41663 dxvk-3.1.1
-3.1.1-carafe-autorun b1a1c99ab52b687cf950d62c88bc2fa316b41663 dxvk-3.1.1-carafe dxvk-3.1.1'
+# Version, then the commit its tag names.
+versions='3.1.1 b1a1c99ab52b687cf950d62c88bc2fa316b41663'
 # The patch commit's author and dates are fixed: the same patches make the
 # same commit.
 stamp='2026-12-09T00:00:00Z'
@@ -52,17 +40,28 @@ done
 mkdir -p "$out" "$sources"
 script="$(sha256sum < "$horizon_wine/tools/build-dxvk.sh" | cut -d' ' -f1)"
 out="$(CDPATH= cd -- "$out" && pwd)"
-echo "$builds" | while read -r label commit folders; do
-    version="${label%%-*}"
+# package-autorun.py ships every build here: one no longer listed (the old
+# 3.1.1-carafe-autorun) goes aside to $out.retired, kept
+# for going back, so it never reaches the package.
+for old in "$out"/*-autorun; do
+    [ -d "$old" ] || continue
+    name="${old##*/}"
+    echo "$versions" | while read -r version commit; do echo "$version-autorun"; done | grep -qx "$name" && continue
+    aside="$out.retired/$name"
+    [ ! -e "$aside" ] || aside="$aside.$(date +%Y%m%d%H%M%S)"
+    mkdir -p "$out.retired"
+    mv "$old" "$aside"
+    echo "DXVK $name is no longer built: moved to $aside"
+done
+echo "$versions" | while read -r version commit; do
+    label="$version-autorun"
+    patches="$horizon_wine/patches/dxvk-$version"
     info="$out/$label/build-info.txt"
-    # One line for each patch, its folder, name and SHA-256, in the order applied.
-    patch_lines="$(for folder in $folders; do
-        [ -d "$horizon_wine/patches/$folder" ] || { echo "patches/$folder is missing." >&2; exit 1; }
-        (cd "$horizon_wine/patches/$folder" && for p in *.patch; do
-            if [ -f "$p" ]; then echo "patch $folder/$p $(sha256sum < "$p" | cut -d' ' -f1)"; fi
-        done)
+    # One line for each patch, its name and SHA-256, in the order applied.
+    patch_lines="$(cd "$patches" && for p in *.patch; do
+        if [ -f "$p" ]; then echo "patch $p $(sha256sum < "$p" | cut -d' ' -f1)"; fi
     done)"
-    [ -n "$patch_lines" ] || { echo "$label has no patches." >&2; exit 1; }
+    [ -n "$patch_lines" ] || { echo "$patches has no patches." >&2; exit 1; }
     if [ -f "$info" ] && grep -qx "commit $commit" "$info" && grep -qx "image $image" "$info" &&
        grep -qx "script $script" "$info" &&
        [ "$(grep '^patch ' "$info")" = "$patch_lines" ]; then
@@ -80,14 +79,12 @@ echo "$builds" | while read -r label commit folders; do
     git -C "$src" clean --quiet -fdx
     git -C "$src" submodule update --init --quiet
     [ -z "$(git -C "$src" status --porcelain)" ] || { echo "$src has changes the tag does not." >&2; exit 1; }
-    for folder in $folders; do
-        for p in "$horizon_wine/patches/$folder"/*.patch; do
-            git -C "$src" apply --index --whitespace=nowarn "$p"
-        done
+    for p in "$patches"/*.patch; do
+        git -C "$src" apply --index --whitespace=nowarn "$p"
     done
     GIT_AUTHOR_NAME=Autorun GIT_AUTHOR_EMAIL=autorun@invalid GIT_AUTHOR_DATE="$stamp" \
     GIT_COMMITTER_NAME=Autorun GIT_COMMITTER_EMAIL=autorun@invalid GIT_COMMITTER_DATE="$stamp" \
-        git -C "$src" commit --quiet --no-verify -m "Autorun patches for v$version: $label"
+        git -C "$src" commit --quiet --no-verify -m "Autorun patches for v$version"
     # Annotated, as git describe without --tags reads only those.
     GIT_COMMITTER_NAME=Autorun GIT_COMMITTER_EMAIL=autorun@invalid GIT_COMMITTER_DATE="$stamp" \
         git -C "$src" tag --force --annotate --message "v$label" "v$label" >/dev/null
