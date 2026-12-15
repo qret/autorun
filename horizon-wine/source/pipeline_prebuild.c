@@ -2445,6 +2445,8 @@ static int pb_on_helper( struct pb_ctx *ctx, void (*fn)( struct pb_ctx *ctx, voi
 {
     struct pb_worker *h = &ctx->helper;
     unsigned long long from = pb_platform->now_us(), limit = 3ull * pb_watchdog_ms( ctx );
+    unsigned long long last_ui = 0;
+    unsigned written;
     void *thread;
 
     if (limit < PB_HELPER_MIN_MS) limit = PB_HELPER_MIN_MS;
@@ -2461,8 +2463,29 @@ static int pb_on_helper( struct pb_ctx *ctx, void (*fn)( struct pb_ctx *ctx, voi
         return WAIT_DONE;
     }
     ctx->helper_alive = 1;
+    written = &wine_nx_mesa_cache_done ? __atomic_load_n( &wine_nx_mesa_cache_done, __ATOMIC_RELAXED ) : 0;
     for (;;)
     {
+        unsigned long long now = pb_platform->now_us();
+        unsigned done = &wine_nx_mesa_cache_done ? __atomic_load_n( &wine_nx_mesa_cache_done, __ATOMIC_RELAXED )
+                                                 : written;
+
+        /* The close writes Mesa's queue out: on a slow card that is long, not
+         * a hang -- the limit counts from the last shader written. Before this change
+         * a long write took the device for a hung driver's and kept it back
+         * for 3 starts, the screen still while it went on. */
+        if (done != written)
+        {
+            written = done;
+            from = now;
+        }
+        if (ctx->screen && ctx->ui && ctx->ui->progress && now - last_ui >= PB_UI_MS * 1000ull)
+        {
+            last_ui = now;
+            ctx->ui->progress( ctx->ui->user, __atomic_load_n( &ctx->build_done, __ATOMIC_RELAXED ), ctx->cold_total,
+                               0, fn == pb_helper_close ? "Starting the game: writing the shaders to the card"
+                                                        : "Starting the game: opening the graphics device" );
+        }
         if (__atomic_load_n( &ctx->helper_call.done, __ATOMIC_ACQUIRE ))
         {
             if (pb_platform->thread_join( thread, PB_STOP_WAIT_MS )) ctx->helper_alive = 0;
@@ -2474,10 +2497,10 @@ static int pb_on_helper( struct pb_ctx *ctx, void (*fn)( struct pb_ctx *ctx, voi
             if (pb_platform->thread_join( thread, PB_STOP_WAIT_MS )) ctx->helper_alive = 0;
             return WAIT_RESTART;
         }
-        if (pb_platform->now_us() - from >= limit * 1000)
+        if (now - from >= limit * 1000)
         {
-            pb_log( "[PREBUILD] %s tag %s: %s has taken %llu s: the driver may hang", ctx->game, ctx->tag_file,
-                    ctx->helper_step, limit / 1000 );
+            pb_log( "[PREBUILD] %s tag %s: %s has taken %llu s with no shader written: the driver may hang",
+                    ctx->game, ctx->tag_file, ctx->helper_step, limit / 1000 );
             return WAIT_RESTART;
         }
         pb_platform->sleep_ms( PB_TICK_MS );

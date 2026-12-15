@@ -533,6 +533,9 @@ static PFN_vkDestroyInstance real_destroy_instance;
 static PFN_vkCreatePipelineLayout real_create_playout;
 /* The driver crashes in vkCreateDevice, vkCreatePipelineLayout, vkDestroyInstance. */
 static int crash_in_device, crash_in_layout, crash_in_destroy, boosted_at_destroy = -1;
+/* close-slow: vkDestroyInstance writes Mesa's queue out for that long, a
+ * shader every 50 ms (real time). */
+static unsigned slow_destroy_ms;
 
 static void cache_path( char *out, size_t size, const char *name )
 {
@@ -912,6 +915,16 @@ static void VKAPI_CALL my_destroy_instance( VkInstance instance, const VkAllocat
 {
     boosted_at_destroy = (int)boosted;
     if (crash_in_destroy) crash_now();
+    if (slow_destroy_ms)
+    {
+        unsigned long long until = real_us() + slow_destroy_ms * 1000ull;
+
+        while (real_us() < until)
+        {
+            usleep( 50000 );
+            __atomic_add_fetch( &wine_nx_mesa_cache_done, 1, __ATOMIC_RELAXED );
+        }
+    }
     real_destroy_instance( instance, a );
 }
 
@@ -1054,7 +1067,7 @@ static void fake_journal_close( void *journal, int remove_it )
 
 /* ---- The screen -------------------------------------------------------------- */
 
-static unsigned ui_calls, ui_last_done, ui_last_total, ui_cancel_at = ~0u;
+static unsigned ui_calls, ui_last_done, ui_last_total, ui_cancel_at = ~0u, ui_writing_seen;
 static int ui_cancel_hang, ui_cancel_on_hang;
 static char ui_what[256];
 
@@ -1065,6 +1078,7 @@ static int fake_progress( void *user, unsigned done, unsigned total, unsigned et
     ui_last_done = done;
     ui_last_total = total;
     snprintf( ui_what, sizeof(ui_what), "%s", what );
+    if (strstr( what, "writing the shaders to the card" )) ui_writing_seen++;
     if (ui_cancel_hang && strstr( what, "too long" )) return 1;
     if (ui_cancel_on_hang && __atomic_load_n( &hang_started, __ATOMIC_ACQUIRE )) return 1;
     return strstr( what, "uilding" ) && done >= ui_cancel_at;
@@ -1804,6 +1818,28 @@ static void scenario_close_crash( int second )
     CHECK( log_find( "not made for 2 more start(s)" ) );
 }
 
+/* The close writes Mesa's queue out for 30 s (time 25 times faster) with
+ * the helper's limit at 10 s: a shader written now and then is no hang -- no
+ * restart, the device not kept back, the screen says what goes on
+ * (a review). */
+static void scenario_close_slow( void )
+{
+    struct file_spec spec = { .compute = 120 };
+    struct nxp_prebuild_result r;
+
+    time_scale = 25;
+    compile_delay_ms = 10;
+    options.threads = 2;
+    options.watchdog_ms = 1000;
+    slow_destroy_ms = 1200;
+    write_file( &spec );
+    CHECK_EQ( run( &r ), PREBUILD_START );
+    CHECK_EQ( r.built, 120 );
+    CHECK( !log_find( "the driver may hang" ) );
+    CHECK( !log_find( "kept back" ) );
+    CHECK( ui_writing_seen >= 3 );
+}
+
 /* The journal's format (pipeline_prebuild.c, PB_JOURNAL_*): its name,
  * attempts, the workers' and the main thread's slots, the device. */
 #define JOURNAL_MAGIC "NXPBJRN2"
@@ -2340,6 +2376,7 @@ int main( int argc, char **argv )
     else if (!strcmp( name, "device-crash" )) scenario_device_crash( second );
     else if (!strcmp( name, "object-crash" )) scenario_object_crash( second );
     else if (!strcmp( name, "close-crash" )) scenario_close_crash( second );
+    else if (!strcmp( name, "close-slow" )) scenario_close_slow();
     else if (!strcmp( name, "cancel-hang" )) scenario_cancel_hang( second );
     else if (!strcmp( name, "crash-innocent" )) scenario_crash_innocent( second );
     else if (!strcmp( name, "crash-wait" )) scenario_crash_wait();
