@@ -699,6 +699,29 @@ static void horizon_report_refused_launch( const RTL_USER_PROCESS_PARAMETERS *pa
                                    status );
     wine_nx_runtime_trace( line );
 }
+
+#include "horizon_launch_chain.h"
+
+/* Asks the runtime whether the program asked for starts next, in this one's
+ * place, once this one ends without drawing (horizon_launch_chain.h). */
+static int horizon_launch_chain_ask( const RTL_USER_PROCESS_PARAMETERS *params, const UNICODE_STRING *path,
+                                     const char *unix_name )
+{
+    extern int wine_nx_note_child_program( const char *unix_name, const char *args, int args_kept )
+        __attribute__((weak));
+    const UNICODE_STRING *image = params->ImagePathName.Length ? &params->ImagePathName : path;
+    const unsigned short *cmdline = (const unsigned short *)params->CommandLine.Buffer;
+    unsigned int cmdline_len = cmdline ? params->CommandLine.Length / sizeof(WCHAR) : 0;
+    char args[768];
+    int kept;
+
+    if (!&wine_nx_note_child_program || !unix_name || !image->Buffer) return 0;
+    if (horizon_launch_chain_skip( (const unsigned short *)image->Buffer, image->Length / sizeof(WCHAR),
+                                   cmdline, cmdline_len ))
+        return 0;
+    kept = horizon_launch_chain_args( cmdline, cmdline_len, args, sizeof(args) );
+    return wine_nx_note_child_program( unix_name, args, kept );
+}
 #endif
 
 /**********************************************************************
@@ -795,6 +818,23 @@ NTSTATUS WINAPI NtCreateUserProcess( HANDLE *process_handle_ptr, HANDLE *thread_
         }
         goto done;
     }
+#ifdef __SWITCH__
+    /* Taken as the program to run next: the caller gets two objects already
+     * signalled, for a program that as far as waiting goes is over. They are
+     * events, not a process and a thread, and say so when asked for more. */
+    if (!NtCreateEvent( &process_handle, EVENT_ALL_ACCESS, NULL, NotificationEvent, TRUE ))
+    {
+        if (!NtCreateEvent( &thread_handle, EVENT_ALL_ACCESS, NULL, NotificationEvent, TRUE ) &&
+            horizon_launch_chain_ask( params, &path, unix_name ))
+        {
+            process_id = thread_id = 0;
+            goto output;
+        }
+        if (thread_handle) NtClose( thread_handle );
+        NtClose( process_handle );
+        process_handle = thread_handle = 0;
+    }
+#endif
     if (!machine)
     {
         machine = pe_info.machine;
@@ -936,6 +976,9 @@ NTSTATUS WINAPI NtCreateUserProcess( HANDLE *process_handle_ptr, HANDLE *thread_
 
     /* update output attributes */
 
+#ifdef __SWITCH__
+output:
+#endif
     for (i = 0; i < attr_count; i++)
     {
         switch (ps_attr->Attributes[i].Attribute)
