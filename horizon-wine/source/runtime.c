@@ -3081,8 +3081,15 @@ static void slash_to_backslash( char *path )
  * child. What a game's launcher wants, though, is to be replaced: it asks for
  * the game and ends (Kane & Lynch's KANEANDLYNCH.EXE starts launcher.exe and
  * exits 0). The request is remembered here, and a program that ends by itself
- * without having drawn a frame of its own (OpenGL or Vulkan; a dialog of the
- * desktop is not one) is followed by the one it asked for, with the asker's
+ * with exit code 0 without having drawn a frame of its own (OpenGL or Vulkan; a
+ * dialog of the desktop is not one) is followed by the one it asked for. Any
+ * other code is the program saying it failed -- often because the handles it
+ * got are events, not a process (GetExitCodeProcess fails on them) -- and
+ * starting its helper then would replace the way back to the menu. Only the
+ * first request is taken; a later one is refused, so a launcher that starts
+ * its game again and again stops at the failure instead of going round, and
+ * the game the program asked for first is not pushed out by its helper.
+ * The one asked for runs with the asker's
  * settings and the arguments it was given: run-next.txt, and launch-chain.txt
  * for who asked, which the runtime started again picks up. While nothing is
  * drawn the request is answered as taken (dlls/ntdll/unix/process.c: two
@@ -3128,6 +3135,7 @@ int wine_nx_note_child_program( const char *unix_name, const char *args, int arg
     else if (!strcasecmp( unix_name, chain_running )) why = "it is this program";
     else if (chain_depth >= CHAIN_DEPTH_MAX) why = "this program is already the last step of a chain";
     else if (runtime_chain_own_frames()) why = "this program already draws";
+    else if (chain_child[0]) why = "this program asked for another one before, which is kept";
     if ((taken = !why))
     {
         snprintf( chain_child, sizeof(chain_child), "%s", unix_name );
@@ -3187,11 +3195,13 @@ static void runtime_chain_start( const char *target )
     }
 }
 
-/* The program that runs: an Unreal game's bootstrapper is the game beside it. */
+/* The program that runs: an Unreal game's bootstrapper is the game beside it.
+ * A request is the running program's, so a program started has made none. */
 static void runtime_chain_running( const char *target )
 {
     pthread_mutex_lock( &chain_mutex );
     snprintf( chain_running, sizeof(chain_running), "%s", target );
+    chain_child[0] = chain_child_args[0] = 0;
     pthread_mutex_unlock( &chain_mutex );
 }
 
@@ -7589,8 +7599,9 @@ static void run_game_setup_first( char *target, size_t size )
     snprintf( target, size, "%s", setup );
 }
 
-/* A program that asked for another and ended by itself, drawing nothing of
- * its own, is followed by that one (wine_nx_note_child_program above). Only
+/* A program that asked for another and ended by itself with exit code 0,
+ * drawing nothing of its own, is followed by that one
+ * (wine_nx_note_child_program above). Only
  * when the runtime can start again now, and no other program waits in
  * run-next.txt (the components setup's or a game's setup's). */
 static void runtime_chain_next( int still_lent )
@@ -7604,7 +7615,7 @@ static void runtime_chain_next( int still_lent )
     if (chain_owner[0] && code != ~0u) remove( CHAIN_FILE );
     if (!chain_child[0]) why = "";
     else if (code == ~0u) why = "the program did not end by itself";
-    else if ((code & 0xc0000000) == 0xc0000000) why = "the program ended with an error";
+    else if (code) why = "the program did not end with exit code 0";
     else if (frames) why = "the program drew";
     else if (still_lent || !envHasNextLoad() || !own_nro[0]) why = "Autorun cannot start again by itself now";
     else if (!access( WINE_NX_RUNTIME_ROOT "/run-next.txt", F_OK )) why = "another program waits in run-next.txt";

@@ -703,7 +703,8 @@ static void horizon_report_refused_launch( const RTL_USER_PROCESS_PARAMETERS *pa
 #include "horizon_launch_chain.h"
 
 /* Asks the runtime whether the program asked for starts next, in this one's
- * place, once this one ends without drawing (horizon_launch_chain.h). */
+ * place, once this one ends with exit code 0 without drawing; only its first
+ * request is taken (horizon_launch_chain.h, runtime.c). */
 static int horizon_launch_chain_ask( const RTL_USER_PROCESS_PARAMETERS *params, const UNICODE_STRING *path,
                                      const char *unix_name )
 {

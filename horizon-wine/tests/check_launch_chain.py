@@ -12,10 +12,11 @@ arguments after the program's own name come over as UTF-8 or not at all.
 
 The runtime's part runs on the host too, with run-next.txt and
 launch-chain.txt in a scratch folder: a request is taken while the program
-has drawn nothing of its own, is not itself and is not the third step; at the
-end the one asked for is written to run-next.txt with who asked and its
-arguments, only when the program ended by itself without an error and without
-drawing, Autorun can start again and no other program waits; the runtime
+has drawn nothing of its own, is not itself, is not the third step and has
+asked for nothing before (the first request is kept, a later one refused, a
+program started has none); at the end the one asked for is written to
+run-next.txt with who asked and its arguments, only when the program ended by
+itself with exit code 0 (1 or -1 is a failure too) and without drawing, Autorun can start again and no other program waits; the runtime
 started again takes the asker's settings and the arguments, and a file left
 for another program is not used. process.c answers a taken request with two
 events and the output attributes, and asks only after the image was found.
@@ -165,6 +166,9 @@ int main(void)
     start( kane );
     assert( wine_nx_note_child_program( launcher, "-x \"a b\"", 1 ) );
     assert( strstr( last_log(), "[CHAIN] KANE.EXE asks to start " ) && strstr( last_log(), ": taken;" ) );
+    /* A second request is refused, the first kept. */
+    assert( !wine_nx_note_child_program( game, "", 1 ) && strstr( last_log(), "refused, this program asked for another" ) );
+    assert( !strcmp( chain_child, launcher ) && !strcmp( chain_child_args, "-x \"a b\"" ) );
     wine_nx_program_exit_code = 0;
     runtime_chain_next( 0 );
     assert( strstr( last_log(), "starting " ) && strstr( last_log(), "step 1 (launch-chain)" ) );
@@ -191,7 +195,7 @@ int main(void)
     assert( chain_depth == 1 && !strcmp( runtime_chain_owner_or( launcher ), kane ) );
     /* It asks for the game back: step 2, still the game's settings. */
     assert( wine_nx_note_child_program( game, "", 1 ) );
-    wine_nx_program_exit_code = 1;
+    wine_nx_program_exit_code = 0;
     runtime_chain_next( 0 );
     {
         char want[1024];
@@ -226,6 +230,11 @@ int main(void)
     assert( !wine_nx_note_child_program( launcher, "", 1 ) );
     runtime_launch_chain = 1;
     assert( !chain_child[0] );
+    /* A program started has asked for nothing yet. */
+    assert( wine_nx_note_child_program( launcher, "", 1 ) );
+    start( kane );
+    assert( !chain_child[0] && wine_nx_note_child_program( game, "", 1 ) && !strcmp( chain_child, game ) );
+    chain_child[0] = 0;
     wine_nx_program_exit_code = 0;
     runtime_chain_next( 0 );
     assert( access( next, F_OK ) && access( CHAIN_FILE, F_OK ) );
@@ -235,7 +244,9 @@ int main(void)
         static const struct { unsigned int code, frames; int lent, load, waiting; const char *child, *why; } ends[] =
         {
             { ~0u, 0, 0, 1, 0, NULL, "did not end by itself" },
-            { 0xc0000005, 0, 0, 1, 0, NULL, "ended with an error" },
+            { 0xc0000005, 0, 0, 1, 0, NULL, "did not end with exit code 0" },
+            { 1, 0, 0, 1, 0, NULL, "did not end with exit code 0" },
+            { 0x7fffffff, 0, 0, 1, 0, NULL, "did not end with exit code 0" },
             { 0, 5, 0, 1, 0, NULL, "the program drew" },
             { 0, 0, 1, 1, 0, NULL, "cannot start again" },
             { 0, 0, 0, 0, 0, NULL, "cannot start again" },
@@ -366,7 +377,10 @@ runtime_mutants = {
     'no last step': ('    else if (chain_depth >= CHAIN_DEPTH_MAX) why = "this program is already the last step of a chain";\n', ''),
     'itself asked for': ('    else if (!strcasecmp( unix_name, chain_running )) why = "it is this program";\n', ''),
     'switch ignored': ('    if (!runtime_launch_chain) why = "launch-chain is off";\n    else ', '    '),
-    'a crash followed': ('    else if ((code & 0xc0000000) == 0xc0000000) why = "the program ended with an error";\n', ''),
+    'a crash followed': ('    else if (code) why = "the program did not end with exit code 0";\n', ''),
+    'a failure followed': ('    else if (code) why =', '    else if ((code & 0xc0000000) == 0xc0000000) why ='),
+    'the last request kept': ('    else if (chain_child[0]) why = "this program asked for another one before, which is kept";\n', ''),
+    'a request outlives its program': ('    chain_child[0] = chain_child_args[0] = 0;\n    pthread_mutex_unlock', '    pthread_mutex_unlock'),
     'a drawing end followed': ('    else if (frames) why = "the program drew";\n', ''),
     'a waiting program pushed out': ('    else if (!access( WINE_NX_RUNTIME_ROOT "/run-next.txt", F_OK )) why = "another program waits in run-next.txt";\n', ''),
     'a file for another taken': ('    if (strcmp( child, target ) || strlen', '    if (strlen'),
