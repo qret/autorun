@@ -623,6 +623,7 @@ add_executable(wine-nx-runtime
     source/dxvk_releases.c
     source/runtime_platform.c
     source/sd_cache.c
+    source/home_flush.c
     source/wow64_box64_bridge.c
     source/ntdll_pe_compat.c
     source/ws2_32_unix_stub.c
