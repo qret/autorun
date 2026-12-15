@@ -8,7 +8,11 @@
    under ASan and UBSan: round trip of every record type with the chains of
    DXVK 3.1.1 (GPL libraries, LTO, descriptor buffers, identifiers) and
    VKD3D-Proton 3.2 (mutable descriptors, subgroup sizes); padding left dirty
-   gives the same key; unknown structures, handles and identifiers stop
+   gives the same key; garbage pointers where Vulkan says a member is
+   ignored (dynamic viewports, rasterizer discard, GPL parts a library does
+   not define, dynamic sample mask, blend attachments, colour write enables,
+   sample locations, vertex input, formats without fragment output) are never
+   read and give the clean create-info's key; unknown structures, handles and identifiers stop
    encoding with their reason; every payload cut, flipped and filled with
    noise is refused without a crash; the file scan stops at the first torn,
    bad-crc or out-of-sequence record.
@@ -128,6 +132,50 @@ int main(void) {
         'an identifier stage decoded without its code':
             ('        if (d->ctx && (d->ctx->flags & NXP_DECODE_IDENTIFIERS) && !d->inspect)',
              '        if (!d->inspect)'),
+        # What Vulkan lets be garbage: reading it crashes,
+        # keeping it changes the key.
+        'dynamic viewports read':
+            ('u->viewports = u->vp && !(dyn & DYN_VIEWPORT);', 'u->viewports = u->vp;'),
+        'dynamic viewport count kept':
+            ('u->viewport_count = u->vp && !(dyn & DYN_VIEWPORT_COUNT);', 'u->viewport_count = u->vp;'),
+        'dynamic scissors read':
+            ('u->scissors = u->vp && !(dyn & DYN_SCISSOR);', 'u->scissors = u->vp;'),
+        'states read under rasterizer discard':
+            ('discard = u->rs && info->pRasterizationState->rasterizerDiscardEnable && !(dyn & DYN_DISCARD);',
+             'discard = 0;'),
+        'fragment parts of a complete pipeline kept under discard':
+            ('if ((dyn & DYN_DISCARD) || !info->pRasterizationState || !info->pRasterizationState->rasterizerDiscardEnable)',
+             'if (1)'),
+        'library parts taken as a complete pipeline':
+            ('if (gpl) u->parts = gpl->flags;', 'if (gpl) u->parts = 0xf;'),
+        'library parts not taken at all':
+            ('if (gpl) u->parts = gpl->flags;', 'if (0) u->parts = gpl->flags;'),
+        'dynamic vertex input read':
+            ('info->pVertexInputState && !(dyn & DYN_VERTEX_INPUT);', 'info->pVertexInputState;'),
+        'tessellation state read without tessellation stages':
+            ('(stages & (VK_SHADER_STAGE_TESSELLATION_CONTROL_BIT | VK_SHADER_STAGE_TESSELLATION_EVALUATION_BIT));',
+             '1;'),
+        'blend state read without colour attachments':
+            ('rendering && rendering->colorAttachmentCount;', '(rendering || 1);'),
+        'dynamic sample mask read':
+            ('u->sample_mask = u->ms && !(dyn & DYN_SAMPLE_MASK);', 'u->sample_mask = u->ms;'),
+        'dynamic blend attachments read':
+            ('u->cb_attachments = u->cb && (~dyn & (DYN_BLEND_ENABLE | DYN_BLEND_EQUATION | DYN_WRITE_MASK));',
+             'u->cb_attachments = u->cb;'),
+        'dynamic colour write enables read':
+            ('u->color_write = !(dyn & DYN_COLOR_WRITE);', 'u->color_write = 1;'),
+        'dynamic sample locations read':
+            ('u->sample_locations = !(dyn & DYN_SAMPLE_LOCATIONS);', 'u->sample_locations = 1;'),
+        'sample locations read when off':
+            ('(!m->sampleLocationsEnable && !e->gfx->sample_locations_enable_dynamic)))', '0))'),
+        'attachment formats read without fragment output':
+            ('u->formats = !!(u->parts & GPL_OUTPUT);', 'u->formats = 1;'),
+        'stages read for a library without shader parts':
+            ('u->stages = !library || (gpl && (gpl->flags & (GPL_PRE_RASTER | GPL_FRAGMENT)));', 'u->stages = 1;'),
+        'layout read for a library without shader parts':
+            ('u->layout = u->stages;', 'u->layout = 1;'),
+        'render pass refused where it is ignored':
+            ('if (use.render_pass && info->renderPass)', 'if (info->renderPass)'),
     }
     for name, (old, new) in mutants.items():
         assert codec.count(old) == 1, f'mutant did not apply: {name}'

@@ -332,12 +332,25 @@ static void put_array( struct nxp_buf *buf, const void *array, uint32_t count, s
 
 /* ---- Encoding state -------------------------------------------------------- */
 
+/* What of a graphics create-info is used (gfx_use below). */
+struct gfx_use
+{
+    uint32_t parts;   /* VK_GRAPHICS_PIPELINE_LIBRARY_*_BIT_EXT the create-info defines */
+    unsigned int stages : 1, layout : 1, render_pass : 1;
+    unsigned int vi : 1, ia : 1, ts : 1, vp : 1, rs : 1, ms : 1, ds : 1, cb : 1;
+    unsigned int viewports : 1, viewport_count : 1, scissors : 1, scissor_count : 1;
+    unsigned int sample_mask : 1, cb_attachments : 1, color_write : 1;
+    unsigned int sample_locations : 1, sample_locations_enable_dynamic : 1;
+    unsigned int formats : 1, view_mask : 1;
+};
+
 struct enc
 {
     struct nxp_buf *buf;
     const struct nxp_encode_ctx *ctx;
     struct nxp_encode_result *result;
     int status;
+    const struct gfx_use *gfx;   /* set while a graphics pipeline is encoded */
 };
 
 static void enc_fail( struct enc *e, int status )
@@ -446,6 +459,18 @@ static void enc_chain( struct enc *e, const void *chain, uint32_t in, uint32_t p
         {
             const VkPipelineRenderingCreateInfo *r = (const void *)s;
             put_u32( e->buf, s->sType );
+            if (e->gfx && !e->gfx->formats)
+            {
+                /* formats are fragment output state, else ignored (Mesa
+                 * vk_render_pass_state_init); the view mask goes with
+                 * pre-rasterization and fragment shader state too */
+                put_u32( e->buf, e->gfx->view_mask ? r->viewMask : 0 );
+                put_u32( e->buf, 0 );
+                put_u8( e->buf, 0 );
+                put_u32( e->buf, VK_FORMAT_UNDEFINED );
+                put_u32( e->buf, VK_FORMAT_UNDEFINED );
+                continue;
+            }
             put_u32( e->buf, r->viewMask );
             put_u32( e->buf, r->colorAttachmentCount );
             put_u8( e->buf, r->pColorAttachmentFormats && r->colorAttachmentCount );
@@ -481,9 +506,11 @@ static void enc_chain( struct enc *e, const void *chain, uint32_t in, uint32_t p
         case VK_STRUCTURE_TYPE_PIPELINE_COLOR_WRITE_CREATE_INFO_EXT:
         {
             const VkPipelineColorWriteCreateInfoEXT *c = (const void *)s;
+            /* VK_DYNAMIC_STATE_COLOR_WRITE_ENABLE_EXT: all of it is ignored */
+            int used = !e->gfx || e->gfx->color_write;
             put_u32( e->buf, s->sType );
-            put_u32( e->buf, c->attachmentCount );
-            put( e->buf, c->pColorWriteEnables, c->attachmentCount * sizeof(VkBool32) );
+            put_u32( e->buf, used ? c->attachmentCount : 0 );
+            if (used) put( e->buf, c->pColorWriteEnables, c->attachmentCount * sizeof(VkBool32) );
             continue;
         }
         }
@@ -493,6 +520,19 @@ static void enc_chain( struct enc *e, const void *chain, uint32_t in, uint32_t p
         {
             const VkPipelineSampleLocationsStateCreateInfoEXT *m = (const void *)s;
             const VkSampleLocationsInfoEXT *info = &m->sampleLocationsInfo;
+            /* the locations are read only when enabled and not dynamic (Mesa
+             * needs_sample_locations_state) */
+            if (e->gfx && (!e->gfx->sample_locations ||
+                           (!m->sampleLocationsEnable && !e->gfx->sample_locations_enable_dynamic)))
+            {
+                static const VkExtent2D none;
+                put_u32( e->buf, s->sType );
+                put_u32( e->buf, m->sampleLocationsEnable );
+                put_u32( e->buf, 0 );
+                put_fields( e->buf, &none, NXP_FIELDS( VkExtent2D ) );
+                put_u32( e->buf, 0 );
+                continue;
+            }
             if (info->pNext)
             {
                 enc_incomplete( e, ((const VkBaseInStructure *)info->pNext)->sType, s->sType );
@@ -1311,11 +1351,127 @@ static const void *with_flags2( const VkPipelineCreateFlags2CreateInfo *flags2, 
     return flags2;
 }
 
+/* Dynamic states that make a create-info's pointer or count ignored. */
+#define DYN_VIEWPORT             0x0001
+#define DYN_VIEWPORT_COUNT       0x0002
+#define DYN_SCISSOR              0x0004
+#define DYN_SCISSOR_COUNT        0x0008
+#define DYN_DISCARD              0x0010
+#define DYN_VERTEX_INPUT         0x0020
+#define DYN_SAMPLE_MASK          0x0040
+#define DYN_BLEND_ENABLE         0x0080
+#define DYN_BLEND_EQUATION       0x0100
+#define DYN_WRITE_MASK           0x0200
+#define DYN_COLOR_WRITE          0x0400
+#define DYN_SAMPLE_LOCATIONS     0x0800
+#define DYN_SAMPLE_LOCATIONS_ON  0x1000
+
+static uint32_t dynamic_bits( const VkPipelineDynamicStateCreateInfo *dyn )
+{
+    uint32_t i, bits = 0;
+
+    for (i = 0; dyn && i < dyn->dynamicStateCount; i++)
+    {
+        switch (dyn->pDynamicStates[i])
+        {
+        case VK_DYNAMIC_STATE_VIEWPORT: bits |= DYN_VIEWPORT; break;
+        case VK_DYNAMIC_STATE_VIEWPORT_WITH_COUNT: bits |= DYN_VIEWPORT | DYN_VIEWPORT_COUNT; break;
+        case VK_DYNAMIC_STATE_SCISSOR: bits |= DYN_SCISSOR; break;
+        case VK_DYNAMIC_STATE_SCISSOR_WITH_COUNT: bits |= DYN_SCISSOR | DYN_SCISSOR_COUNT; break;
+        case VK_DYNAMIC_STATE_RASTERIZER_DISCARD_ENABLE: bits |= DYN_DISCARD; break;
+        case VK_DYNAMIC_STATE_VERTEX_INPUT_EXT: bits |= DYN_VERTEX_INPUT; break;
+        case VK_DYNAMIC_STATE_SAMPLE_MASK_EXT: bits |= DYN_SAMPLE_MASK; break;
+        case VK_DYNAMIC_STATE_COLOR_BLEND_ENABLE_EXT: bits |= DYN_BLEND_ENABLE; break;
+        case VK_DYNAMIC_STATE_COLOR_BLEND_EQUATION_EXT: bits |= DYN_BLEND_EQUATION; break;
+        case VK_DYNAMIC_STATE_COLOR_WRITE_MASK_EXT: bits |= DYN_WRITE_MASK; break;
+        case VK_DYNAMIC_STATE_COLOR_WRITE_ENABLE_EXT: bits |= DYN_COLOR_WRITE; break;
+        case VK_DYNAMIC_STATE_SAMPLE_LOCATIONS_EXT: bits |= DYN_SAMPLE_LOCATIONS; break;
+        case VK_DYNAMIC_STATE_SAMPLE_LOCATIONS_ENABLE_EXT: bits |= DYN_SAMPLE_LOCATIONS_ON; break;
+        default: break;
+        }
+    }
+    return bits;
+}
+
+#define GPL_VERTEX_INPUT VK_GRAPHICS_PIPELINE_LIBRARY_VERTEX_INPUT_INTERFACE_BIT_EXT
+#define GPL_PRE_RASTER   VK_GRAPHICS_PIPELINE_LIBRARY_PRE_RASTERIZATION_SHADERS_BIT_EXT
+#define GPL_FRAGMENT     VK_GRAPHICS_PIPELINE_LIBRARY_FRAGMENT_SHADER_BIT_EXT
+#define GPL_OUTPUT       VK_GRAPHICS_PIPELINE_LIBRARY_FRAGMENT_OUTPUT_INTERFACE_BIT_EXT
+
+/* Vulkan lets a graphics create-info hold garbage where a member is ignored:
+ * the state of a part a library does not define, what rasterizer discard
+ * turns off, what dynamic state replaces. A driver never
+ * reads it; neither does the encoder, or a game's garbage would crash the
+ * recorder and change the key. The rules are Mesa's, which NVK runs
+ * (vk_graphics_pipeline_state_fill and the vk_*_state_init it calls), and
+ * Fossilize's (parse_global_state_info, copy_graphics_pipeline). What is not
+ * used is written as absent and decodes as NULL. */
+static void gfx_use( const VkGraphicsPipelineCreateInfo *info, uint64_t flags, struct gfx_use *u )
+{
+    const VkGraphicsPipelineLibraryCreateInfoEXT *gpl =
+        find_struct( info->pNext, VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_LIBRARY_CREATE_INFO_EXT );
+    const VkPipelineLibraryCreateInfoKHR *libraries =
+        find_struct( info->pNext, VK_STRUCTURE_TYPE_PIPELINE_LIBRARY_CREATE_INFO_KHR );
+    const VkPipelineRenderingCreateInfo *rendering =
+        find_struct( info->pNext, VK_STRUCTURE_TYPE_PIPELINE_RENDERING_CREATE_INFO );
+    int library = !!(flags & VK_PIPELINE_CREATE_2_LIBRARY_BIT_KHR), discard;
+    uint32_t dyn = dynamic_bits( info->pDynamicState ), stages = 0, i;
+
+    memset( u, 0, sizeof(*u) );
+    /* a library's stages are those of its shader parts; a library that names
+     * none has none */
+    u->stages = !library || (gpl && (gpl->flags & (GPL_PRE_RASTER | GPL_FRAGMENT)));
+    u->layout = u->stages;
+    for (i = 0; u->stages && i < info->stageCount && i < NXP_STAGES_MAX; i++) stages |= info->pStages[i].stage;
+
+    if (gpl) u->parts = gpl->flags;
+    else if (library || (libraries && libraries->libraryCount)) u->parts = 0;
+    else
+    {
+        /* complete: vertex input with a vertex shader, the fragment parts
+         * unless rasterizer discard is on for good */
+        u->parts = GPL_PRE_RASTER;
+        if (stages & VK_SHADER_STAGE_VERTEX_BIT) u->parts |= GPL_VERTEX_INPUT;
+        if ((dyn & DYN_DISCARD) || !info->pRasterizationState || !info->pRasterizationState->rasterizerDiscardEnable)
+            u->parts |= GPL_FRAGMENT | GPL_OUTPUT;
+    }
+    u->render_pass = !library || (u->parts & (GPL_PRE_RASTER | GPL_FRAGMENT | GPL_OUTPUT));
+
+    u->rs = (u->parts & GPL_PRE_RASTER) && info->pRasterizationState;
+    discard = u->rs && info->pRasterizationState->rasterizerDiscardEnable && !(dyn & DYN_DISCARD);
+    if (stages & (VK_SHADER_STAGE_MESH_BIT_EXT | VK_SHADER_STAGE_TASK_BIT_EXT)) u->parts &= ~GPL_VERTEX_INPUT;
+
+    u->vi = (u->parts & GPL_VERTEX_INPUT) && info->pVertexInputState && !(dyn & DYN_VERTEX_INPUT);
+    u->ia = (u->parts & GPL_VERTEX_INPUT) && info->pInputAssemblyState;
+    u->ts = (u->parts & GPL_PRE_RASTER) && info->pTessellationState &&
+            (stages & (VK_SHADER_STAGE_TESSELLATION_CONTROL_BIT | VK_SHADER_STAGE_TESSELLATION_EVALUATION_BIT));
+    u->vp = (u->parts & GPL_PRE_RASTER) && info->pViewportState && !discard;
+    u->ms = (u->parts & (GPL_FRAGMENT | GPL_OUTPUT)) && info->pMultisampleState && !discard;
+    u->ds = (u->parts & GPL_FRAGMENT) && info->pDepthStencilState && !discard;
+    /* blend state with no colour attachment is ignored; only dynamic
+     * rendering is recorded, so the attachments are VkPipelineRenderingCreateInfo's */
+    u->cb = (u->parts & GPL_OUTPUT) && info->pColorBlendState && !discard &&
+            rendering && rendering->colorAttachmentCount;
+
+    u->viewports = u->vp && !(dyn & DYN_VIEWPORT);
+    u->viewport_count = u->vp && !(dyn & DYN_VIEWPORT_COUNT);
+    u->scissors = u->vp && !(dyn & DYN_SCISSOR);
+    u->scissor_count = u->vp && !(dyn & DYN_SCISSOR_COUNT);
+    u->sample_mask = u->ms && !(dyn & DYN_SAMPLE_MASK);
+    u->cb_attachments = u->cb && (~dyn & (DYN_BLEND_ENABLE | DYN_BLEND_EQUATION | DYN_WRITE_MASK));
+    u->color_write = !(dyn & DYN_COLOR_WRITE);
+    u->sample_locations = !(dyn & DYN_SAMPLE_LOCATIONS);
+    u->sample_locations_enable_dynamic = !!(dyn & DYN_SAMPLE_LOCATIONS_ON);
+    u->formats = !!(u->parts & GPL_OUTPUT);
+    u->view_mask = !!(u->parts & (GPL_PRE_RASTER | GPL_FRAGMENT | GPL_OUTPUT));
+}
+
 static void enc_gfx( struct enc *e, const VkGraphicsPipelineCreateInfo *info, uint32_t *kind )
 {
     const VkPipelineCreateFlags2CreateInfo *flags2;
     uint64_t flags = pipeline_flags( info, info->flags, &flags2 );
-    uint32_t i;
+    uint32_t i, stage_count;
+    struct gfx_use use;
 
     *kind = pipeline_kind( flags, info->pNext );
     if (*kind == NXP_PIPE_LINKED_FAST && !(e->ctx && (e->ctx->flags & NXP_ENCODE_ALL)))
@@ -1323,24 +1479,25 @@ static void enc_gfx( struct enc *e, const VkGraphicsPipelineCreateInfo *info, ui
         enc_fail( e, NXP_SKIP );
         return;
     }
-    if (info->renderPass)
+    gfx_use( info, flags, &use );
+    if (use.render_pass && info->renderPass)
     {
         /* DXVK and VKD3D-Proton render dynamically; render passes come later */
         if (!e->status && e->result) e->result->missing_type = NXP_REC_RPASS;
         enc_fail( e, NXP_UNSUPPORTED );
         return;
     }
+    e->gfx = &use;
     enc_flags( e, info->flags, flags2 );
-    if (info->stageCount > NXP_STAGES_MAX) enc_fail( e, NXP_TOO_BIG );
-    put_u32( e->buf, info->stageCount );
-    for (i = 0; i < info->stageCount && !e->status; i++) enc_stage( e, &info->pStages[i] );
+    stage_count = use.stages ? info->stageCount : 0;
+    if (stage_count > NXP_STAGES_MAX) enc_fail( e, NXP_TOO_BIG );
+    put_u32( e->buf, stage_count );
+    for (i = 0; i < stage_count && !e->status; i++) enc_stage( e, &info->pStages[i] );
 
-    put_u8( e->buf, (!!info->pVertexInputState << S_VI) | (!!info->pInputAssemblyState << S_IA) |
-                    (!!info->pTessellationState << S_TS) | (!!info->pViewportState << S_VP) );
-    put_u8( e->buf, (!!info->pRasterizationState << (S_RS - 4)) | (!!info->pMultisampleState << (S_MS - 4)) |
-                    (!!info->pDepthStencilState << (S_DS - 4)) | (!!info->pColorBlendState << (S_CB - 4)) |
-                    (!!info->pDynamicState << (S_DYN - 4)) );
-    if (info->pVertexInputState)
+    put_u8( e->buf, (use.vi << S_VI) | (use.ia << S_IA) | (use.ts << S_TS) | (use.vp << S_VP) );
+    put_u8( e->buf, (use.rs << (S_RS - 4)) | (use.ms << (S_MS - 4)) | (use.ds << (S_DS - 4)) |
+                    (use.cb << (S_CB - 4)) | (!!info->pDynamicState << (S_DYN - 4)) );
+    if (use.vi)
     {
         const VkPipelineVertexInputStateCreateInfo *vi = info->pVertexInputState;
         put_u32( e->buf, vi->flags );
@@ -1350,61 +1507,70 @@ static void enc_gfx( struct enc *e, const VkGraphicsPipelineCreateInfo *info, ui
         PUT_ARRAY( e->buf, vi->pVertexAttributeDescriptions, vi->vertexAttributeDescriptionCount, VkVertexInputAttributeDescription );
         enc_chain( e, vi->pNext, NXP_IN_VI, vi->sType );
     }
-    if (info->pInputAssemblyState)
+    if (use.ia)
     {
         put_fields( e->buf, info->pInputAssemblyState, NXP_FIELDS( VkPipelineInputAssemblyStateCreateInfo ) );
         enc_chain( e, info->pInputAssemblyState->pNext, NXP_IN_IA, info->pInputAssemblyState->sType );
     }
-    if (info->pTessellationState)
+    if (use.ts)
     {
         put_fields( e->buf, info->pTessellationState, NXP_FIELDS( VkPipelineTessellationStateCreateInfo ) );
         enc_chain( e, info->pTessellationState->pNext, NXP_IN_TS, info->pTessellationState->sType );
     }
-    if (info->pViewportState)
+    if (use.vp)
     {
+        /* dynamic viewports and scissors: the arrays are ignored, with
+         * _WITH_COUNT their counts too */
         const VkPipelineViewportStateCreateInfo *vp = info->pViewportState;
+        int viewports = use.viewports && vp->pViewports, scissors = use.scissors && vp->pScissors;
         put_u32( e->buf, vp->flags );
-        put_u32( e->buf, vp->viewportCount );
-        put_u8( e->buf, !!vp->pViewports );
-        if (vp->pViewports) PUT_ARRAY( e->buf, vp->pViewports, vp->viewportCount, VkViewport );
-        put_u32( e->buf, vp->scissorCount );
-        put_u8( e->buf, !!vp->pScissors );
-        if (vp->pScissors) PUT_ARRAY( e->buf, vp->pScissors, vp->scissorCount, VkRect2D );
+        put_u32( e->buf, use.viewport_count ? vp->viewportCount : 0 );
+        put_u8( e->buf, viewports );
+        if (viewports) PUT_ARRAY( e->buf, vp->pViewports, vp->viewportCount, VkViewport );
+        put_u32( e->buf, use.scissor_count ? vp->scissorCount : 0 );
+        put_u8( e->buf, scissors );
+        if (scissors) PUT_ARRAY( e->buf, vp->pScissors, vp->scissorCount, VkRect2D );
         enc_chain( e, vp->pNext, NXP_IN_VP, vp->sType );
     }
-    if (info->pRasterizationState)
+    if (use.rs)
     {
         put_fields( e->buf, info->pRasterizationState, NXP_FIELDS( VkPipelineRasterizationStateCreateInfo ) );
         enc_chain( e, info->pRasterizationState->pNext, NXP_IN_RS, info->pRasterizationState->sType );
     }
-    if (info->pMultisampleState)
+    if (use.ms)
     {
         const VkPipelineMultisampleStateCreateInfo *ms = info->pMultisampleState;
         uint32_t words = (ms->rasterizationSamples + 31) / 32;
+        int mask = use.sample_mask && ms->pSampleMask;
+        /* VK_SAMPLE_COUNT_64_BIT at most: two words; more is no sample count */
+        if (mask && words > 2) enc_fail( e, NXP_UNSUPPORTED );
         put_u32( e->buf, ms->flags );
         put_u32( e->buf, ms->rasterizationSamples );
         put_u32( e->buf, ms->sampleShadingEnable );
         put( e->buf, &ms->minSampleShading, sizeof(float) );
-        put_u32( e->buf, ms->pSampleMask ? words : 0 );
-        if (ms->pSampleMask) put( e->buf, ms->pSampleMask, words * sizeof(VkSampleMask) );
+        put_u32( e->buf, mask ? words : 0 );
+        if (mask && !e->status) put( e->buf, ms->pSampleMask, words * sizeof(VkSampleMask) );
         put_u32( e->buf, ms->alphaToCoverageEnable );
         put_u32( e->buf, ms->alphaToOneEnable );
         enc_chain( e, ms->pNext, NXP_IN_MS, ms->sType );
     }
-    if (info->pDepthStencilState)
+    if (use.ds)
     {
         put_fields( e->buf, info->pDepthStencilState, NXP_FIELDS( VkPipelineDepthStencilStateCreateInfo ) );
         enc_chain( e, info->pDepthStencilState->pNext, NXP_IN_DS, info->pDepthStencilState->sType );
     }
-    if (info->pColorBlendState)
+    if (use.cb)
     {
+        /* blend enables, equations and write masks all dynamic: attachmentCount
+         * and pAttachments are ignored (EXT_extended_dynamic_state3) */
         const VkPipelineColorBlendStateCreateInfo *cb = info->pColorBlendState;
+        int attachments = use.cb_attachments && cb->pAttachments;
         put_u32( e->buf, cb->flags );
         put_u32( e->buf, cb->logicOpEnable );
         put_u32( e->buf, cb->logicOp );
-        put_u32( e->buf, cb->attachmentCount );
-        put_u8( e->buf, !!cb->pAttachments );
-        if (cb->pAttachments) PUT_ARRAY( e->buf, cb->pAttachments, cb->attachmentCount, VkPipelineColorBlendAttachmentState );
+        put_u32( e->buf, use.cb_attachments ? cb->attachmentCount : 0 );
+        put_u8( e->buf, attachments );
+        if (attachments) PUT_ARRAY( e->buf, cb->pAttachments, cb->attachmentCount, VkPipelineColorBlendAttachmentState );
         put( e->buf, cb->blendConstants, sizeof(cb->blendConstants) );
         enc_chain( e, cb->pNext, NXP_IN_CB, cb->sType );
     }
@@ -1416,9 +1582,11 @@ static void enc_gfx( struct enc *e, const VkGraphicsPipelineCreateInfo *info, ui
         put( e->buf, dyn->pDynamicStates, dyn->dynamicStateCount * sizeof(VkDynamicState) );
         enc_chain( e, dyn->pNext, NXP_IN_DYN, dyn->sType );
     }
-    put_u64( e->buf, enc_handle( e, NXP_REC_PLAYOUT, H2K( info->layout ) ) );
-    put_u32( e->buf, info->subpass );
+    /* the layout belongs to the shader parts, the subpass to all but vertex input */
+    put_u64( e->buf, use.layout ? enc_handle( e, NXP_REC_PLAYOUT, H2K( info->layout ) ) : 0 );
+    put_u32( e->buf, use.render_pass ? info->subpass : 0 );
     enc_chain( e, info->pNext, NXP_IN_GFX, info->sType );
+    e->gfx = NULL;
 }
 
 static void *dec_gfx( struct dec *d )

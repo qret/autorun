@@ -813,6 +813,356 @@ static void dxvk_pipelines( uint64_t layout )
     }
 }
 
+/* ---- What Vulkan lets be garbage ---------------------- */
+
+/* A pointer no one may read: under ASan, or plainly, reading it crashes. */
+#define GARBAGE( type ) ((type)(uintptr_t)0x1)
+
+/* The garbage create-info encodes, round-trips (its decoded form holds NULL
+ * where the garbage was) and has the clean one's key. */
+static void same_as_clean( const char *what, const VkGraphicsPipelineCreateInfo *garbage,
+                           const VkGraphicsPipelineCreateInfo *clean )
+{
+    uint64_t a = key_of( NXP_REC_GFX, garbage, &enc_ctx ), b = key_of( NXP_REC_GFX, clean, &enc_ctx );
+    if (a != b)
+    {
+        fprintf( stderr, "garbage changes the key: %s\n", what );
+        exit( 1 );
+    }
+    CHECK( object( NXP_REC_GFX, garbage, NXP_OK, NULL ) == a );
+}
+
+static void ignored_garbage( uint64_t layout )
+{
+    VkShaderModuleCreateInfo vs_code = { VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO, NULL, 0, sizeof(spirv_vs), spirv_vs };
+    VkShaderModuleCreateInfo fs_code = { VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO, NULL, 0, sizeof(spirv_fs), spirv_fs };
+    VkPipelineShaderStageCreateInfo stages[2] = { stage( VK_SHADER_STAGE_VERTEX_BIT, &vs_code ),
+                                                  stage( VK_SHADER_STAGE_FRAGMENT_BIT, &fs_code ) };
+    VkFormat formats[1] = { VK_FORMAT_B8G8R8A8_UNORM };
+    VkPipelineRenderingCreateInfo rendering = { VK_STRUCTURE_TYPE_PIPELINE_RENDERING_CREATE_INFO, NULL, 0, 1, formats,
+                                                VK_FORMAT_D32_SFLOAT, VK_FORMAT_UNDEFINED };
+    VkPipelineVertexInputStateCreateInfo vi = { VK_STRUCTURE_TYPE_PIPELINE_VERTEX_INPUT_STATE_CREATE_INFO, NULL, 0, 0, NULL, 0, NULL };
+    VkPipelineInputAssemblyStateCreateInfo ia = { VK_STRUCTURE_TYPE_PIPELINE_INPUT_ASSEMBLY_STATE_CREATE_INFO, NULL, 0,
+                                                  VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST, VK_FALSE };
+    VkPipelineTessellationStateCreateInfo ts = { VK_STRUCTURE_TYPE_PIPELINE_TESSELLATION_STATE_CREATE_INFO, NULL, 0, 3 };
+    VkViewport viewport = { 0, 0, 1280, 720, 0, 1 };
+    VkRect2D scissor = { { 0, 0 }, { 1280, 720 } };
+    VkPipelineViewportStateCreateInfo vp = { VK_STRUCTURE_TYPE_PIPELINE_VIEWPORT_STATE_CREATE_INFO, NULL, 0, 1, &viewport, 1, &scissor };
+    VkPipelineViewportStateCreateInfo vp_clean;
+    VkPipelineRasterizationStateCreateInfo rs = { VK_STRUCTURE_TYPE_PIPELINE_RASTERIZATION_STATE_CREATE_INFO, NULL, 0, VK_FALSE, VK_FALSE,
+                                                  VK_POLYGON_MODE_FILL, VK_CULL_MODE_NONE, VK_FRONT_FACE_COUNTER_CLOCKWISE, VK_FALSE,
+                                                  0.0f, 0.0f, 0.0f, 1.0f };
+    VkSampleMask mask = 0x1;
+    VkSampleLocationEXT locations[4] = { { 0.5f, 0.5f } };
+    VkPipelineSampleLocationsStateCreateInfoEXT sample_locations;
+    VkPipelineMultisampleStateCreateInfo ms = { VK_STRUCTURE_TYPE_PIPELINE_MULTISAMPLE_STATE_CREATE_INFO, NULL, 0, VK_SAMPLE_COUNT_1_BIT,
+                                                VK_FALSE, 0.0f, &mask, VK_FALSE, VK_FALSE };
+    VkPipelineMultisampleStateCreateInfo ms_clean;
+    VkPipelineDepthStencilStateCreateInfo ds;
+    VkPipelineColorBlendAttachmentState att = { VK_FALSE, 0, 0, 0, 0, 0, 0, 0xf };
+    VkBool32 enables[1] = { VK_TRUE };
+    VkPipelineColorWriteCreateInfoEXT color_write = { VK_STRUCTURE_TYPE_PIPELINE_COLOR_WRITE_CREATE_INFO_EXT, NULL, 1, enables };
+    VkPipelineColorBlendStateCreateInfo cb = { VK_STRUCTURE_TYPE_PIPELINE_COLOR_BLEND_STATE_CREATE_INFO, &color_write, 0, VK_FALSE,
+                                               VK_LOGIC_OP_COPY, 1, &att, { 0 } };
+    VkPipelineColorBlendStateCreateInfo cb_clean;
+    VkPipelineColorWriteCreateInfoEXT cw_clean;
+    VkDynamicState dyn_states[4];
+    VkPipelineDynamicStateCreateInfo dyn = { VK_STRUCTURE_TYPE_PIPELINE_DYNAMIC_STATE_CREATE_INFO, NULL, 0, 0, dyn_states };
+    VkGraphicsPipelineLibraryCreateInfoEXT parts = { VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_LIBRARY_CREATE_INFO_EXT, &rendering, 0 };
+    VkGraphicsPipelineCreateInfo full, garbage, clean;
+    uint64_t key;
+
+    memset( &ds, 0, sizeof(ds) );
+    ds.sType = VK_STRUCTURE_TYPE_PIPELINE_DEPTH_STENCIL_STATE_CREATE_INFO;
+    ds.depthTestEnable = VK_TRUE;
+    memset( &sample_locations, 0, sizeof(sample_locations) );
+    sample_locations.sType = VK_STRUCTURE_TYPE_PIPELINE_SAMPLE_LOCATIONS_STATE_CREATE_INFO_EXT;
+    sample_locations.sampleLocationsInfo.sType = VK_STRUCTURE_TYPE_SAMPLE_LOCATIONS_INFO_EXT;
+    memset( &full, 0, sizeof(full) );
+    full.sType = VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_CREATE_INFO;
+    full.pNext = &rendering;
+    full.stageCount = 2;
+    full.pStages = stages;
+    full.pVertexInputState = &vi;
+    full.pInputAssemblyState = &ia;
+    full.pViewportState = &vp;
+    full.pRasterizationState = &rs;
+    full.pMultisampleState = &ms;
+    full.pDepthStencilState = &ds;
+    full.pColorBlendState = &cb;
+    full.pDynamicState = &dyn;
+    full.layout = H( VkPipelineLayout, layout );
+    full.basePipelineIndex = -1;
+    key = object( NXP_REC_GFX, &full, NXP_OK, NULL );
+    /* what is used changes the key */
+    viewport.width = 1920;
+    CHECK( key_of( NXP_REC_GFX, &full, &enc_ctx ) != key );
+    viewport.width = 1280;
+
+    /* dynamic viewports and scissors: the arrays, with _WITH_COUNT the counts */
+    dyn_states[0] = VK_DYNAMIC_STATE_VIEWPORT;
+    dyn_states[1] = VK_DYNAMIC_STATE_SCISSOR;
+    dyn.dynamicStateCount = 2;
+    garbage = clean = full;
+    vp_clean = vp;
+    vp.pViewports = GARBAGE( const VkViewport * );
+    vp.pScissors = GARBAGE( const VkRect2D * );
+    vp_clean.pViewports = NULL;
+    vp_clean.pScissors = NULL;
+    clean.pViewportState = &vp_clean;
+    same_as_clean( "dynamic viewport, scissor", &garbage, &clean );
+    dyn_states[0] = VK_DYNAMIC_STATE_VIEWPORT_WITH_COUNT;
+    dyn_states[1] = VK_DYNAMIC_STATE_SCISSOR_WITH_COUNT;
+    vp.viewportCount = vp.scissorCount = 0xa5a5a5a5;
+    vp_clean.viewportCount = vp_clean.scissorCount = 0;
+    same_as_clean( "dynamic viewport, scissor with count", &garbage, &clean );
+    vp.viewportCount = vp.scissorCount = 1;
+    vp.pViewports = &viewport;
+    vp.pScissors = &scissor;
+    dyn.dynamicStateCount = 0;
+
+    /* rasterizer discard: viewport, multisample, depth-stencil, blend, formats */
+    rs.rasterizerDiscardEnable = VK_TRUE;
+    garbage = clean = full;
+    garbage.pViewportState = GARBAGE( const VkPipelineViewportStateCreateInfo * );
+    garbage.pMultisampleState = GARBAGE( const VkPipelineMultisampleStateCreateInfo * );
+    garbage.pDepthStencilState = GARBAGE( const VkPipelineDepthStencilStateCreateInfo * );
+    garbage.pColorBlendState = GARBAGE( const VkPipelineColorBlendStateCreateInfo * );
+    clean.pViewportState = NULL;
+    clean.pMultisampleState = NULL;
+    clean.pDepthStencilState = NULL;
+    clean.pColorBlendState = NULL;
+    rendering.pColorAttachmentFormats = GARBAGE( const VkFormat * );
+    same_as_clean( "rasterizer discard", &garbage, &clean );
+    rendering.pColorAttachmentFormats = formats;
+    /* discard made dynamic: all of it used again */
+    dyn_states[0] = VK_DYNAMIC_STATE_RASTERIZER_DISCARD_ENABLE;
+    dyn.dynamicStateCount = 1;
+    CHECK( key_of( NXP_REC_GFX, &full, &enc_ctx ) != key_of( NXP_REC_GFX, &clean, &enc_ctx ) );
+    dyn.dynamicStateCount = 0;
+    rs.rasterizerDiscardEnable = VK_FALSE;
+
+    /* dynamic vertex input */
+    dyn_states[0] = VK_DYNAMIC_STATE_VERTEX_INPUT_EXT;
+    dyn.dynamicStateCount = 1;
+    garbage = clean = full;
+    garbage.pVertexInputState = GARBAGE( const VkPipelineVertexInputStateCreateInfo * );
+    clean.pVertexInputState = NULL;
+    same_as_clean( "dynamic vertex input", &garbage, &clean );
+
+    /* dynamic sample mask; sample locations off or dynamic */
+    dyn_states[0] = VK_DYNAMIC_STATE_SAMPLE_MASK_EXT;
+    dyn_states[1] = VK_DYNAMIC_STATE_SAMPLE_LOCATIONS_EXT;
+    dyn.dynamicStateCount = 2;
+    ms_clean = ms;
+    ms.pNext = &sample_locations;
+    ms.pSampleMask = GARBAGE( const VkSampleMask * );
+    sample_locations.sampleLocationsEnable = VK_TRUE;
+    sample_locations.sampleLocationsInfo.pNext = GARBAGE( const void * );
+    sample_locations.sampleLocationsInfo.sampleLocationsPerPixel = VK_SAMPLE_COUNT_1_BIT;
+    sample_locations.sampleLocationsInfo.sampleLocationGridSize.width = 7;
+    sample_locations.sampleLocationsInfo.sampleLocationsCount = 0xa5a5;
+    sample_locations.sampleLocationsInfo.pSampleLocations = GARBAGE( const VkSampleLocationEXT * );
+    garbage = clean = full;
+    {
+        VkPipelineSampleLocationsStateCreateInfoEXT sl_clean = sample_locations;
+        memset( &sl_clean.sampleLocationsInfo, 0, sizeof(sl_clean.sampleLocationsInfo) );
+        sl_clean.sampleLocationsInfo.sType = VK_STRUCTURE_TYPE_SAMPLE_LOCATIONS_INFO_EXT;
+        ms_clean.pNext = &sl_clean;
+        ms_clean.pSampleMask = NULL;
+        clean.pMultisampleState = &ms_clean;
+        same_as_clean( "dynamic sample mask, sample locations", &garbage, &clean );
+        /* locations not dynamic but off */
+        dyn.dynamicStateCount = 1;
+        sample_locations.sampleLocationsEnable = sl_clean.sampleLocationsEnable = VK_FALSE;
+        same_as_clean( "sample locations off", &garbage, &clean );
+        /* on: they are read */
+        key = key_of( NXP_REC_GFX, &garbage, &enc_ctx );
+        sample_locations.sampleLocationsEnable = VK_TRUE;
+        sample_locations.sampleLocationsInfo.pNext = NULL;
+        sample_locations.sampleLocationsInfo.sampleLocationsCount = 4;
+        sample_locations.sampleLocationsInfo.pSampleLocations = locations;
+        CHECK( key_of( NXP_REC_GFX, &garbage, &enc_ctx ) != key );
+    }
+    ms.pNext = NULL;
+    ms.pSampleMask = &mask;
+
+    /* blend enables, equations and write masks dynamic; colour write enables dynamic */
+    dyn_states[0] = VK_DYNAMIC_STATE_COLOR_BLEND_ENABLE_EXT;
+    dyn_states[1] = VK_DYNAMIC_STATE_COLOR_BLEND_EQUATION_EXT;
+    dyn_states[2] = VK_DYNAMIC_STATE_COLOR_WRITE_MASK_EXT;
+    dyn_states[3] = VK_DYNAMIC_STATE_COLOR_WRITE_ENABLE_EXT;
+    dyn.dynamicStateCount = 4;
+    cb_clean = cb;
+    cw_clean = color_write;
+    cb.attachmentCount = 0xa5a5a5a5;
+    cb.pAttachments = GARBAGE( const VkPipelineColorBlendAttachmentState * );
+    color_write.attachmentCount = 0xa5a5a5a5;
+    color_write.pColorWriteEnables = GARBAGE( const VkBool32 * );
+    cb_clean.attachmentCount = 0;
+    cb_clean.pAttachments = NULL;
+    cb_clean.pNext = &cw_clean;
+    cw_clean.attachmentCount = 0;
+    cw_clean.pColorWriteEnables = NULL;
+    garbage = clean = full;
+    clean.pColorBlendState = &cb_clean;
+    same_as_clean( "dynamic blend attachments, colour write enables", &garbage, &clean );
+    cb.attachmentCount = color_write.attachmentCount = 1;
+    cb.pAttachments = &att;
+    color_write.pColorWriteEnables = enables;
+    dyn.dynamicStateCount = 0;
+
+    /* tessellation state without tessellation shaders; blend state without
+     * colour attachments */
+    garbage = clean = full;
+    garbage.pTessellationState = GARBAGE( const VkPipelineTessellationStateCreateInfo * );
+    same_as_clean( "tessellation without its stages", &garbage, &clean );
+    garbage.pTessellationState = &ts;
+    same_as_clean( "valid tessellation without its stages", &garbage, &clean );
+    rendering.colorAttachmentCount = 0;
+    garbage.pColorBlendState = GARBAGE( const VkPipelineColorBlendStateCreateInfo * );
+    clean.pColorBlendState = NULL;
+    same_as_clean( "blend state without colour attachments", &garbage, &clean );
+    rendering.colorAttachmentCount = 1;
+
+    /* GPL libraries: the state of the parts each does not define */
+    {
+        static const struct { VkGraphicsPipelineLibraryFlagsEXT parts; const char *what; } libs[] = {
+            { VK_GRAPHICS_PIPELINE_LIBRARY_VERTEX_INPUT_INTERFACE_BIT_EXT, "vertex input library" },
+            { VK_GRAPHICS_PIPELINE_LIBRARY_PRE_RASTERIZATION_SHADERS_BIT_EXT, "pre-rasterization library" },
+            { VK_GRAPHICS_PIPELINE_LIBRARY_FRAGMENT_SHADER_BIT_EXT, "fragment shader library" },
+            { VK_GRAPHICS_PIPELINE_LIBRARY_FRAGMENT_OUTPUT_INTERFACE_BIT_EXT, "fragment output library" },
+            { 0, "library naming no part" },
+        };
+        unsigned i;
+
+        for (i = 0; i < sizeof(libs) / sizeof(libs[0]); i++)
+        {
+            VkGraphicsPipelineLibraryFlagsEXT p = libs[i].parts;
+            int shaders = !!(p & (VK_GRAPHICS_PIPELINE_LIBRARY_PRE_RASTERIZATION_SHADERS_BIT_EXT |
+                                  VK_GRAPHICS_PIPELINE_LIBRARY_FRAGMENT_SHADER_BIT_EXT));
+            VkPipelineRenderingCreateInfo rendering_clean = rendering;
+            VkPipelineShaderStageCreateInfo *own = &stages[p == VK_GRAPHICS_PIPELINE_LIBRARY_FRAGMENT_SHADER_BIT_EXT];
+
+            parts.flags = p;
+            parts.pNext = &rendering;
+            memset( &garbage, 0, sizeof(garbage) );
+            garbage.sType = VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_CREATE_INFO;
+            garbage.pNext = &parts;
+            garbage.flags = VK_PIPELINE_CREATE_LIBRARY_BIT_KHR;
+            garbage.basePipelineIndex = -1;
+            garbage.stageCount = 7;
+            garbage.pStages = GARBAGE( const VkPipelineShaderStageCreateInfo * );
+            garbage.pVertexInputState = GARBAGE( const VkPipelineVertexInputStateCreateInfo * );
+            garbage.pInputAssemblyState = GARBAGE( const VkPipelineInputAssemblyStateCreateInfo * );
+            garbage.pTessellationState = GARBAGE( const VkPipelineTessellationStateCreateInfo * );
+            garbage.pViewportState = GARBAGE( const VkPipelineViewportStateCreateInfo * );
+            garbage.pRasterizationState = GARBAGE( const VkPipelineRasterizationStateCreateInfo * );
+            garbage.pMultisampleState = GARBAGE( const VkPipelineMultisampleStateCreateInfo * );
+            garbage.pDepthStencilState = GARBAGE( const VkPipelineDepthStencilStateCreateInfo * );
+            garbage.pColorBlendState = GARBAGE( const VkPipelineColorBlendStateCreateInfo * );
+            garbage.layout = H( VkPipelineLayout, 0x4242 );   /* no layout made: unknown */
+            garbage.renderPass = H( VkRenderPass, 0x77 );
+            garbage.subpass = 9;
+            /* the parts it defines, valid */
+            if (p & VK_GRAPHICS_PIPELINE_LIBRARY_VERTEX_INPUT_INTERFACE_BIT_EXT)
+            {
+                garbage.pVertexInputState = &vi;
+                garbage.pInputAssemblyState = &ia;
+            }
+            if (shaders)
+            {
+                garbage.stageCount = 1;
+                garbage.pStages = own;
+                garbage.layout = H( VkPipelineLayout, layout );
+            }
+            if (p & VK_GRAPHICS_PIPELINE_LIBRARY_PRE_RASTERIZATION_SHADERS_BIT_EXT)
+            {
+                garbage.pViewportState = &vp;
+                garbage.pRasterizationState = &rs;
+            }
+            if (p & VK_GRAPHICS_PIPELINE_LIBRARY_FRAGMENT_SHADER_BIT_EXT)
+            {
+                garbage.pMultisampleState = &ms;
+                garbage.pDepthStencilState = &ds;
+            }
+            if (p & VK_GRAPHICS_PIPELINE_LIBRARY_FRAGMENT_OUTPUT_INTERFACE_BIT_EXT)
+            {
+                garbage.pMultisampleState = &ms;
+                garbage.pColorBlendState = &cb;
+            }
+            if (p & (VK_GRAPHICS_PIPELINE_LIBRARY_PRE_RASTERIZATION_SHADERS_BIT_EXT |
+                     VK_GRAPHICS_PIPELINE_LIBRARY_FRAGMENT_SHADER_BIT_EXT |
+                     VK_GRAPHICS_PIPELINE_LIBRARY_FRAGMENT_OUTPUT_INTERFACE_BIT_EXT))
+            {
+                garbage.renderPass = 0;
+                garbage.subpass = 0;
+            }
+            if (!(p & VK_GRAPHICS_PIPELINE_LIBRARY_FRAGMENT_OUTPUT_INTERFACE_BIT_EXT))
+            {
+                /* formats are the output's: garbage elsewhere */
+                rendering.colorAttachmentCount = 0xa5;
+                rendering.pColorAttachmentFormats = GARBAGE( const VkFormat * );
+                rendering.depthAttachmentFormat = rendering.stencilAttachmentFormat = 0xa5a5;
+                rendering_clean.colorAttachmentCount = 0;
+                rendering_clean.pColorAttachmentFormats = NULL;
+                rendering_clean.depthAttachmentFormat = rendering_clean.stencilAttachmentFormat = VK_FORMAT_UNDEFINED;
+            }
+            clean = garbage;
+            if (!shaders)
+            {
+                clean.stageCount = 0;
+                clean.pStages = NULL;
+                clean.layout = 0;
+            }
+            if (!(p & VK_GRAPHICS_PIPELINE_LIBRARY_VERTEX_INPUT_INTERFACE_BIT_EXT))
+                clean.pVertexInputState = NULL, clean.pInputAssemblyState = NULL;
+            if (!(p & VK_GRAPHICS_PIPELINE_LIBRARY_PRE_RASTERIZATION_SHADERS_BIT_EXT))
+                clean.pViewportState = NULL, clean.pRasterizationState = NULL;
+            clean.pTessellationState = NULL;
+            if (!(p & (VK_GRAPHICS_PIPELINE_LIBRARY_FRAGMENT_SHADER_BIT_EXT | VK_GRAPHICS_PIPELINE_LIBRARY_FRAGMENT_OUTPUT_INTERFACE_BIT_EXT)))
+                clean.pMultisampleState = NULL;
+            if (!(p & VK_GRAPHICS_PIPELINE_LIBRARY_FRAGMENT_SHADER_BIT_EXT)) clean.pDepthStencilState = NULL;
+            if (!(p & VK_GRAPHICS_PIPELINE_LIBRARY_FRAGMENT_OUTPUT_INTERFACE_BIT_EXT)) clean.pColorBlendState = NULL;
+            clean.renderPass = 0;
+            clean.subpass = 0;
+            {
+                VkGraphicsPipelineLibraryCreateInfoEXT parts_clean = parts;
+                parts_clean.pNext = &rendering_clean;
+                clean.pNext = &parts_clean;
+                same_as_clean( libs[i].what, &garbage, &clean );
+            }
+            /* and the state of the parts it defines comes back */
+            {
+                struct nxp_buf b = {0};
+                struct nxp_arena arena;
+                const VkGraphicsPipelineCreateInfo *g;
+                void *out;
+                nxp_arena_init( &arena, 0 );
+                CHECK_EQ( nxp_encode_object( NXP_REC_GFX, &garbage, &enc_ctx, &b, NULL ), NXP_OK );
+                CHECK_EQ( nxp_decode_object( NXP_REC_GFX, b.data, b.size, &arena, &dec_ctx, &out ), NXP_OK );
+                g = out;
+                CHECK( !!g->stageCount == shaders && !!g->layout == shaders );
+                CHECK( !!g->pVertexInputState == !!(p & VK_GRAPHICS_PIPELINE_LIBRARY_VERTEX_INPUT_INTERFACE_BIT_EXT) );
+                CHECK( !!g->pInputAssemblyState == !!(p & VK_GRAPHICS_PIPELINE_LIBRARY_VERTEX_INPUT_INTERFACE_BIT_EXT) );
+                CHECK( !!g->pViewportState == !!(p & VK_GRAPHICS_PIPELINE_LIBRARY_PRE_RASTERIZATION_SHADERS_BIT_EXT) );
+                CHECK( !!g->pRasterizationState == !!(p & VK_GRAPHICS_PIPELINE_LIBRARY_PRE_RASTERIZATION_SHADERS_BIT_EXT) );
+                CHECK( !!g->pDepthStencilState == !!(p & VK_GRAPHICS_PIPELINE_LIBRARY_FRAGMENT_SHADER_BIT_EXT) );
+                CHECK( !!g->pColorBlendState == !!(p & VK_GRAPHICS_PIPELINE_LIBRARY_FRAGMENT_OUTPUT_INTERFACE_BIT_EXT) );
+                CHECK( !!g->pMultisampleState == !!(p & (VK_GRAPHICS_PIPELINE_LIBRARY_FRAGMENT_SHADER_BIT_EXT |
+                                                         VK_GRAPHICS_PIPELINE_LIBRARY_FRAGMENT_OUTPUT_INTERFACE_BIT_EXT)) );
+                CHECK( !g->pTessellationState );
+                nxp_arena_free( &arena );
+                nxp_buf_free( &b );
+            }
+            rendering.colorAttachmentCount = 1;
+            rendering.pColorAttachmentFormats = formats;
+            rendering.depthAttachmentFormat = VK_FORMAT_D32_SFLOAT;
+            rendering.stencilAttachmentFormat = VK_FORMAT_UNDEFINED;
+        }
+    }
+}
+
 /* ---- VKD3D-Proton 3.2: mutable descriptors, subgroup sizes ------------- */
 
 static void vkd3d( void )
@@ -973,6 +1323,7 @@ int main( void )
     set = dxvk_set_layout( sampler );
     layout = pipeline_layout( set, set, VK_PIPELINE_LAYOUT_CREATE_INDEPENDENT_SETS_BIT_EXT );
     dxvk_pipelines( layout );
+    ignored_garbage( layout );
     vkd3d();
     test_scan();
     printf( "pipeline codec: %u records, %u modules: ok\n", known_count, module_count );
