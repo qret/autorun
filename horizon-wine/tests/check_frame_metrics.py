@@ -61,6 +61,18 @@ int main(void)
     runtime_format_vk(buffer, sizeof(buffer), &now, &last);
     assert(!strcmp(buffer, " vk_pipelines=1 vk_pipeline_ms=50 vk_modules=0 vk_module_ms=0 nak_shaders=0 nak_ms=0"));
 
+    /* The recorder of pipelines on the game's threads: rec_us after the
+     * compiles it adds to, and nothing when it spent nothing. */
+    now.pipelines = 14;
+    now.pipeline_ns += 42000000ull;
+    now.record_ns = 1234567;
+    runtime_format_vk(buffer, sizeof(buffer), &now, &last);
+    assert(!strcmp(buffer, " vk_pipelines=1 vk_pipeline_ms=42 vk_modules=0 vk_module_ms=0 nak_shaders=0 nak_ms=0"
+                           " rec_us=1234"));
+    now.pipelines = 15;
+    runtime_format_vk(buffer, sizeof(buffer), &now, &last);
+    assert(!strstr(buffer, "rec_us"));
+
     /* A counter that wrapped still gives the interval's count. */
     last.presents = 0xfffffff0u;
     now.presents = 0x10;

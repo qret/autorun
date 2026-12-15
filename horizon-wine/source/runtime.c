@@ -80,6 +80,8 @@ void wine_nx_runtime_trace( const char *msg );
 #include "stall_rules.h"
 #include "watch_rules.h"
 #include "dxvk_releases.h"
+#include "pipeline_tag.h"
+#include "../../dlls/win32u/nx_pipeline.h"
 #include "horizon_dlls.h"
 #include "horizon_dll_features.h"
 #include "autorun_version.h"
@@ -1256,6 +1258,10 @@ static unsigned int runtime_window_shift, runtime_window_bits;
  * no-fork-dlls.txt is moved into it), and for one game unless fork-dlls=0 in
  * its settings or no-fork-dlls.txt in its folder. */
 static int runtime_fork_dlls = 1;
+/* pipeline-record in settings.json, or no-pipeline-record.txt from before:
+ * win32u records the Vulkan pipelines a game makes, for the launcher to make
+ * them again before the game starts. */
+static int runtime_pipeline_record = 1;
 static int runtime_fork_game;
 /* The fork's own ntdll.dll (fork-dlls/system32/ntdll.dll, with the heap
  * traps of dlls/ntdll/heap.c, HEAPTRAP) for one 64-bit game: fork-ntdll.txt in
@@ -2248,7 +2254,7 @@ unsigned int wine_nx_frames_now(void)
 struct runtime_vk_counts
 {
     unsigned int presents, pipelines, modules, shaders;
-    unsigned long long present_ns, acquire_ns, pipeline_ns, module_ns, shader_ns;
+    unsigned long long present_ns, acquire_ns, pipeline_ns, module_ns, shader_ns, record_ns;
 };
 
 static int runtime_format_vk( char *buffer, size_t size, const struct runtime_vk_counts *now,
@@ -2270,6 +2276,10 @@ static int runtime_format_vk( char *buffer, size_t size, const struct runtime_vk
                          (now->pipeline_ns - last->pipeline_ns) / 1000000, modules,
                          (now->module_ns - last->module_ns) / 1000000, shaders,
                          (now->shader_ns - last->shader_ns) / 1000000 );
+    /* The recorder of pipelines on the game's threads (nx_pipeline_record.c):
+     * what pipeline-record costs the game, against vk_pipeline_ms. */
+    if (now->record_ns != last->record_ns && len >= 0 && (size_t)len < size)
+        len += snprintf( buffer + len, size - len, " rec_us=%llu", (now->record_ns - last->record_ns) / 1000 );
     *last = *now;
     return len;
 }
@@ -2352,6 +2362,7 @@ static void runtime_report_interpreter(void)
         extern unsigned int wine_nx_vk_shader_modules __attribute__((weak));
         extern unsigned long long wine_nx_vk_pipeline_ns __attribute__((weak));
         extern unsigned long long wine_nx_vk_shader_module_ns __attribute__((weak));
+        extern unsigned long long wine_nx_vk_record_ns __attribute__((weak));
         extern unsigned int wine_nx_nak_shaders __attribute__((weak));
         extern unsigned long long wine_nx_nak_shader_ns __attribute__((weak));
         static struct runtime_vk_counts last_vk;
@@ -2571,6 +2582,7 @@ static void runtime_report_interpreter(void)
             vk_now.modules = __atomic_load_n( &wine_nx_vk_shader_modules, __ATOMIC_RELAXED );
             vk_now.module_ns = __atomic_load_n( &wine_nx_vk_shader_module_ns, __ATOMIC_RELAXED );
         }
+        if (&wine_nx_vk_record_ns) vk_now.record_ns = __atomic_load_n( &wine_nx_vk_record_ns, __ATOMIC_RELAXED );
         if (&wine_nx_nak_shaders)
         {
             vk_now.shaders = __atomic_load_n( &wine_nx_nak_shaders, __ATOMIC_RELAXED );
@@ -4034,6 +4046,34 @@ static void runtime_d3d12_mark_prepare( const char *target, const char *settings
     d3d12_mark_path( settings_path, runtime_d3d12_mark, sizeof(runtime_d3d12_mark) );
 }
 
+/* Read by win32u's recorder of pipelines (dlls/win32u/nx_pipeline_record.c)
+ * when the game makes its first Vulkan instance or device: the game's folder
+ * (nxp_game_dir of the program whose settings apply) and the graphics release
+ * the runtime put in place (pipeline_tag.h), the same the launcher's prebuild
+ * works out. Empty: nothing recorded -- Wine's Direct3D, no DXVK on the card,
+ * or pipeline-record off. */
+char wine_nx_pipeline_tag[NXP_TAG_MAX], wine_nx_pipeline_game[NXP_GAME_MAX];
+
+static void runtime_pipeline_tag( const char *target, int graphics, int vkd3d, const char *dxvk_version,
+                                  const char *vkd3d_version )
+{
+    char tag[NXP_TAG_MAX], game[NXP_GAME_MAX];
+
+    wine_nx_pipeline_tag[0] = wine_nx_pipeline_game[0] = 0;
+    if (!runtime_pipeline_record || !graphics) return;
+    if (!pipeline_tag_make( tag, sizeof(tag), vkd3d, runtime_dxvk_source_name( runtime_dxvk_source ),
+                            dxvk_version, vkd3d_version ))
+    {
+        log_line( "[PIPEREC] the graphics release's name is too long for a tag: nothing recorded" );
+        return;
+    }
+    nxp_game_dir( game, runtime_chain_owner_or( target ) );
+    memcpy( wine_nx_pipeline_game, game, sizeof(game) );
+    memcpy( wine_nx_pipeline_tag, tag, sizeof(tag) );
+    log_line( "[PIPEREC] tag %s, game %s: the Vulkan pipelines the game makes are recorded to %s/%s "
+              "(pipeline-record)", tag, game, NXP_PIPELINES_DIR, game );
+}
+
 /* A game an earlier run marked for Direct3D 12 (d3d12_mark.h) and set to
  * Direct3D DXVK, the default, takes DXVK + VKD3D: the VKD3D its settings
  * name, or the newest on the card (vkd3d_resolve_version), which the
@@ -4158,6 +4198,7 @@ static RTL_USER_PROCESS_PARAMETERS *runtime_create_process_params( const char *t
     else if (runtime_d3d != LAUNCHER_D3D_WINE)
         log_line( "[DXVK] selected payload is not installed (%s %s); using Wine Direct3D",
                   runtime_dxvk_source_name( runtime_dxvk_source ), runtime_dxvk_version[0] ? runtime_dxvk_version : "newest" );
+    runtime_pipeline_tag( target, graphics_path[0] != 0, vkd3d_path[0] != 0, dxvk.version, vkd3d.version );
     snprintf( dll_path, sizeof(dll_path), "%s;%sC:\\windows\\system32;C:\\windows;C:\\",
               current_dir, graphics_path );
     /* The current directory ends in a backslash, as RtlSetCurrentDirectory_U
@@ -7655,6 +7696,14 @@ static int return_to_launcher( void )
     wine_nx_xinput_vibration_stop();
     wine_nx_compositor_stop();
     wine_nx_profile_stop();
+    {
+        /* dlls/win32u/nx_pipeline_record.c: the pipelines recorded and not
+         * written yet go to the card, its writer thread is joined (it holds
+         * heap pages while it runs), and the run's [PIPEREC] line said. */
+        extern void wine_nx_pipeline_record_finish( void ) __attribute__((weak));
+
+        if (&wine_nx_pipeline_record_finish) wine_nx_pipeline_record_finish();
+    }
 #ifdef WINE_NX_USB_STORAGE
     {
         extern void wine_nx_usb_stop(void);
@@ -8640,6 +8689,9 @@ int main( int argc, char **argv )
               wine_nx_xinput_vibration ? "goes to the controller's HD Rumble" : "is not sent, as before" );
     runtime_fork_dlls = config_bool( "fork-dlls", 1, "no-fork-dlls.txt", 1 );
     log_line( "[INIT] the fork's own Windows modules and FEX (fork-dlls): %s", runtime_fork_dlls ? "on" : "off" );
+    runtime_pipeline_record = config_bool( NXP_SWITCH_RECORD, 1, NXP_SWITCH_RECORD_OFF, 1 );
+    log_line( "[INIT] Vulkan pipelines a game makes recorded for the launcher to build before it (%s): %s",
+              NXP_SWITCH_RECORD, runtime_pipeline_record ? "on" : "off" );
     if (runtime_config_moved && wine_nx_config_save( &runtime_config, CONFIG_FILE ))
         log_line( "[CONFIG] settings written to %s", CONFIG_FILE );
 #ifdef WINE_NX_MESA_SWITCH
