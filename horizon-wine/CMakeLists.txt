@@ -367,6 +367,12 @@ add_library(wine-win32u-real OBJECT
     ../dlls/win32u/systray.c
     ../dlls/win32u/vertical.c
     ../dlls/win32u/vulkan.c
+    # The Vulkan pipelines a game makes, recorded for the launcher to build
+    # before it: the codec (zstd: SWITCH_ZSTD, linked into the
+    # same executable), the .nxpipe store and the recorder vulkan.c calls.
+    ../dlls/win32u/nx_pipeline_codec.c
+    ../dlls/win32u/nx_pipeline_store.c
+    ../dlls/win32u/nx_pipeline_record.c
     ../dlls/win32u/window.c
     ../dlls/win32u/winstation.c
     ../dlls/win32u/winnx_drv.c
@@ -1024,6 +1030,11 @@ if(WINE_NX_MESA_SWITCH_DIR)
     # workers end (source/mesa_cache_queue.c).
     target_sources(wine-nx-runtime PRIVATE source/mesa_cache_queue.c)
     target_link_options(wine-nx-runtime PRIVATE -Wl,--wrap=disk_cache_put -Wl,--wrap=foz_write_entry)
+    # The shader prebuild before a game: the recorded pipelines
+    # made again on NVK from the launcher, with win32u's codec.
+    target_sources(wine-nx-runtime PRIVATE source/pipeline_prebuild.c)
+    set_source_files_properties(source/pipeline_prebuild.c PROPERTIES
+        INCLUDE_DIRECTORIES "${WINE_NX_MESA_SWITCH_DIR}/../include")
 
     # Vulkan for Windows programs: win32u's Vulkan over NVK, the display driver's
     # VK_NN_vi_surface (dlls/win32u/winnx_vulkan.c), and winevulkan's unix side

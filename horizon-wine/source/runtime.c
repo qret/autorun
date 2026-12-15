@@ -71,6 +71,7 @@ void wine_nx_runtime_trace( const char *msg );
 #include "sdl_hints.h"
 #include "early_log.h"
 #include "config_json.h"
+#include "pipeline_prebuild.h"
 #include "pointer_cursor.h"
 #include "compositor.h"
 #include "osk.h"
@@ -80,6 +81,8 @@ void wine_nx_runtime_trace( const char *msg );
 #include "stall_rules.h"
 #include "watch_rules.h"
 #include "dxvk_releases.h"
+#include "pipeline_tag.h"
+#include "../../dlls/win32u/nx_pipeline.h"
 #include "horizon_dlls.h"
 #include "horizon_dll_features.h"
 #include "autorun_version.h"
@@ -1262,6 +1265,10 @@ static unsigned int runtime_window_shift, runtime_window_bits;
  * no-fork-dlls.txt is moved into it), and for one game unless fork-dlls=0 in
  * its settings or no-fork-dlls.txt in its folder. */
 static int runtime_fork_dlls = 1;
+/* pipeline-record in settings.json, or no-pipeline-record.txt from before:
+ * win32u records the Vulkan pipelines a game makes, for the launcher to make
+ * them again before the game starts. */
+static int runtime_pipeline_record = 1;
 static int runtime_fork_game;
 /* The fork's own ntdll.dll (fork-dlls/system32/ntdll.dll, with the heap
  * traps of dlls/ntdll/heap.c, HEAPTRAP) for one 64-bit game: fork-ntdll.txt in
@@ -2256,7 +2263,7 @@ unsigned int wine_nx_frames_now(void)
 struct runtime_vk_counts
 {
     unsigned int presents, pipelines, modules, shaders;
-    unsigned long long present_ns, acquire_ns, pipeline_ns, module_ns, shader_ns;
+    unsigned long long present_ns, acquire_ns, pipeline_ns, module_ns, shader_ns, record_ns;
 };
 
 static int runtime_format_vk( char *buffer, size_t size, const struct runtime_vk_counts *now,
@@ -2278,6 +2285,10 @@ static int runtime_format_vk( char *buffer, size_t size, const struct runtime_vk
                          (now->pipeline_ns - last->pipeline_ns) / 1000000, modules,
                          (now->module_ns - last->module_ns) / 1000000, shaders,
                          (now->shader_ns - last->shader_ns) / 1000000 );
+    /* The recorder of pipelines on the game's threads (nx_pipeline_record.c):
+     * what pipeline-record costs the game, against vk_pipeline_ms. */
+    if (now->record_ns != last->record_ns && len >= 0 && (size_t)len < size)
+        len += snprintf( buffer + len, size - len, " rec_us=%llu", (now->record_ns - last->record_ns) / 1000 );
     *last = *now;
     return len;
 }
@@ -2360,6 +2371,7 @@ static void runtime_report_interpreter(void)
         extern unsigned int wine_nx_vk_shader_modules __attribute__((weak));
         extern unsigned long long wine_nx_vk_pipeline_ns __attribute__((weak));
         extern unsigned long long wine_nx_vk_shader_module_ns __attribute__((weak));
+        extern unsigned long long wine_nx_vk_record_ns __attribute__((weak));
         extern unsigned int wine_nx_nak_shaders __attribute__((weak));
         extern unsigned long long wine_nx_nak_shader_ns __attribute__((weak));
         extern int wine_nx_mesa_cache_progress( char *buffer, size_t size ) __attribute__((weak));
@@ -2580,6 +2592,7 @@ static void runtime_report_interpreter(void)
             vk_now.modules = __atomic_load_n( &wine_nx_vk_shader_modules, __ATOMIC_RELAXED );
             vk_now.module_ns = __atomic_load_n( &wine_nx_vk_shader_module_ns, __ATOMIC_RELAXED );
         }
+        if (&wine_nx_vk_record_ns) vk_now.record_ns = __atomic_load_n( &wine_nx_vk_record_ns, __ATOMIC_RELAXED );
         if (&wine_nx_nak_shaders)
         {
             vk_now.shaders = __atomic_load_n( &wine_nx_nak_shaders, __ATOMIC_RELAXED );
@@ -2996,6 +3009,18 @@ static int config_bool( const char *key, int fallback, const char *was, int flip
     }
     wine_nx_config_set_bool( &runtime_config, key, fallback );
     return fallback;
+}
+
+/* A number from settings.json, written as 4 or "4"; fallback when not there. */
+static int config_int( const char *key, int fallback )
+{
+    int i = wine_nx_config_find( &runtime_config, key );
+    const char *value;
+
+    if (i < 0) return fallback;
+    value = runtime_config.entries[i].value;
+    if (value[0] == '"') value++;
+    return (int)strtol( value, NULL, 10 );
 }
 
 
@@ -4113,6 +4138,61 @@ static void runtime_d3d12_mark_prepare( const char *target, const char *settings
     d3d12_mark_path( settings_path, runtime_d3d12_mark, sizeof(runtime_d3d12_mark) );
 }
 
+/* Read by win32u's recorder of pipelines (dlls/win32u/nx_pipeline_record.c)
+ * when the game makes its first Vulkan instance or device: the game's folder
+ * (nxp_game_dir of the program whose settings apply) and the graphics release
+ * the runtime put in place (pipeline_tag.h), the same the launcher's prebuild
+ * works out. Empty: nothing recorded -- Wine's Direct3D, no DXVK on the card,
+ * or pipeline-record off. */
+char wine_nx_pipeline_tag[NXP_TAG_MAX], wine_nx_pipeline_game[NXP_GAME_MAX];
+
+/* The release a game's last start took, for the launcher's prebuild: what the
+ * settings alone do not tell -- a profile's or Carafe's DXVK, a stand-in for
+ * one not on the card. <Mesa's folder>/prebuilt/<game>.tag, written when it
+ * changes. */
+static int runtime_prebuild_tag_path( char *out, size_t size, const char *game )
+{
+    const char *mesa = getenv( "MESA_SHADER_CACHE_DIR" );
+    int n;
+
+    if (!mesa || !mesa[0]) return 0;
+    n = snprintf( out, size, "%s/prebuilt/%s.tag", mesa, game );
+    return n > 0 && (size_t)n < size;
+}
+
+static void runtime_prebuild_note_tag( const char *game, const char *tag )
+{
+    char path[640], dir[640], *slash, last[NXP_TAG_MAX];
+
+    if (!runtime_prebuild_tag_path( path, sizeof(path), game )) return;
+    if (read_first_line( path, last, sizeof(last) ) && !strcmp( last, tag )) return;
+    snprintf( dir, sizeof(dir), "%s", path );
+    if ((slash = strrchr( dir, '/' ))) *slash = 0;
+    mkdir( dir, 0777 );
+    write_line( path, tag );
+}
+
+static void runtime_pipeline_tag( const char *target, int graphics, int vkd3d, const char *dxvk_version,
+                                  const char *vkd3d_version )
+{
+    char tag[NXP_TAG_MAX], game[NXP_GAME_MAX];
+
+    wine_nx_pipeline_tag[0] = wine_nx_pipeline_game[0] = 0;
+    if (!runtime_pipeline_record || !graphics) return;
+    if (!pipeline_tag_make( tag, sizeof(tag), vkd3d, runtime_dxvk_source_name( runtime_dxvk_source ),
+                            dxvk_version, vkd3d_version ))
+    {
+        log_line( "[PIPEREC] the graphics release's name is too long for a tag: nothing recorded" );
+        return;
+    }
+    nxp_game_dir( game, runtime_chain_owner_or( target ) );
+    memcpy( wine_nx_pipeline_game, game, sizeof(game) );
+    memcpy( wine_nx_pipeline_tag, tag, sizeof(tag) );
+    runtime_prebuild_note_tag( game, tag );
+    log_line( "[PIPEREC] tag %s, game %s: the Vulkan pipelines the game makes are recorded to %s/%s "
+              "(pipeline-record)", tag, game, NXP_PIPELINES_DIR, game );
+}
+
 /* A game an earlier run marked for Direct3D 12 (d3d12_mark.h) and set to
  * Direct3D DXVK, the default, takes DXVK + VKD3D: the VKD3D its settings
  * name, or the newest on the card (vkd3d_resolve_version), which the
@@ -4237,6 +4317,7 @@ static RTL_USER_PROCESS_PARAMETERS *runtime_create_process_params( const char *t
     else if (runtime_d3d != LAUNCHER_D3D_WINE)
         log_line( "[DXVK] selected payload is not installed (%s %s); using Wine Direct3D",
                   runtime_dxvk_source_name( runtime_dxvk_source ), runtime_dxvk_version[0] ? runtime_dxvk_version : "newest" );
+    runtime_pipeline_tag( target, graphics_path[0] != 0, vkd3d_path[0] != 0, dxvk.version, vkd3d.version );
     snprintf( dll_path, sizeof(dll_path), "%s;%sC:\\windows\\system32;C:\\windows;C:\\",
               current_dir, graphics_path );
     /* The current directory ends in a backslash, as RtlSetCurrentDirectory_U
@@ -7002,6 +7083,21 @@ static char own_nro[512];
 #define LAUNCH_NOTE WINE_NX_RUNTIME_ROOT "/launch-note.txt"
 static char launch_note[400];
 
+/* The shader prebuild (pipeline_prebuild.c), linked
+ * with Mesa (CMakeLists.txt): weak, so a runtime without it builds and runs as
+ * before. */
+extern int pipeline_prebuild_run( const struct nxp_prebuild_ui *ui, const char *game, const char *tag,
+                                  struct nxp_prebuild_result *result ) __attribute__((weak));
+extern void pipeline_prebuild_configure( const struct pipeline_prebuild_options *options ) __attribute__((weak));
+extern unsigned pipeline_prebuild_layout( const struct pipeline_prebuild_options *options,
+                                          struct prebuild_layout *layout ) __attribute__((weak));
+extern int pipeline_prebuild_threads_ended( void ) __attribute__((weak));
+extern void pipeline_prebuild_mark_clean_exit( const char *game, const char *tag ) __attribute__((weak));
+/* pipeline-prebuild and what the prebuild asked for: 1 restart straight into
+ * the game, 2 the same but a worker is still in the driver, so the process is
+ * closed instead of handed back to the loader. */
+static int runtime_prebuild_on, runtime_prebuild_restart;
+
 static int launcher_schedule_restart(void)
 {
     return envHasNextLoad() && R_SUCCEEDED( envSetNextLoad( RUNTIME_DIR "/wine-nx-runtime.nro",
@@ -7181,6 +7277,9 @@ void wine_nx_leave_process( const char *why )
  */
 static volatile int runtime_crash_pending;
 static char runtime_crash_note[400];
+/* A crash or a park of a shader prebuild worker (pipeline_prebuild.c). */
+extern int pipeline_prebuild_native_crash( void ) __attribute__((weak));
+extern void pipeline_prebuild_crash_park( void ) __attribute__((weak));
 static struct stall_crash runtime_crash;
 
 void wine_nx_native_crash( unsigned int status, unsigned long long pc, unsigned long long address, const void *teb )
@@ -7240,6 +7339,14 @@ void wine_nx_native_crash( unsigned int status, unsigned long long pc, unsigned 
     }
     if (teb && wine_nx_guest_x86_here( teb, x86, sizeof(x86) ))
         log_line( "[CRASH] thread %04x's %s", tid, x86 );
+    /* A worker of the shader prebuild, in the launcher: it ends in its parking
+     * loop (wine_nx_crash_park) and the launcher restarts into the game. */
+    if (&pipeline_prebuild_native_crash && pipeline_prebuild_native_crash())
+    {
+        log_line( "[CRASH] it was a worker of the shader prebuild: that pipeline goes to the black list and Autorun "
+                  "starts again straight into the game" );
+        return;
+    }
     if (!main_module || wine_nx_quit_requested)
     {
         log_line( "[CRASH] no program is running; the thread stays stopped" );
@@ -7262,6 +7369,8 @@ void wine_nx_native_crash( unsigned int status, unsigned long long pc, unsigned 
  * thread of the runtime's own, which the quit does not wait for. */
 void wine_nx_crash_park( const void *teb )
 {
+    /* A prebuild worker ends here; nothing else of the runtime's is one. */
+    if (!teb && &pipeline_prebuild_crash_park) pipeline_prebuild_crash_park();
     if (!teb || !wine_nx_quit_requested) return;
     if (log_main_thread_set && pthread_equal( pthread_self(), log_main_thread )) return;
     wine_nx_quit_point();
@@ -7631,6 +7740,201 @@ static char runtime_game_setup_done[192];
  * ~0 while it has not ended by itself. */
 unsigned int wine_nx_program_exit_code = ~0u;
 
+/* The release the game will start with, worked out before the start as
+ * runtime_create_process_params will (and the recorder names its file after,
+ * pipeline_tag.h): the program's settings, its own Direct3D choice, the D3D12
+ * mark, and the DXVK and VKD3D those resolve to on the card. A profile's or
+ * Carafe's DXVK and a stand-in are not foreseen here; the file of the last
+ * start (runtime_prebuild_note_tag) covers them. Empty: Wine's Direct3D, or
+ * no DXVK on the card -- nothing is recorded then. */
+static void runtime_prebuild_predict_tag( const char *target, char *tag, size_t size )
+{
+    struct launcher_settings settings;
+    struct launcher_kv kv;
+    struct dxvk_version dxvk = {0}, vkd3d = {0};
+    char settings_path[520], mark_path[1024], reason[8], value[8];
+    enum dxvk_source source = DXVK_SOURCE_OFFICIAL;
+    char dxvk_version[sizeof(runtime_dxvk_version)] = "", vkd3d_version[sizeof(runtime_vkd3d_version)] = "";
+    int d3d = LAUNCHER_D3D_DXVK, api, mark_on = 1;
+    const char *slash = strrchr( target, '/' );
+    USHORT machine;
+
+    tag[0] = 0;
+    if (runtime_target_machine( target, &machine )) return;
+    settings_path[0] = 0;
+    if (target[1] != ':' &&
+        launcher_program_settings_path( RUNTIME_DIR, target, settings_path, sizeof(settings_path) ) &&
+        launcher_kv_load( &kv, settings_path ))
+    {
+        launcher_settings_read( &kv, &settings );
+        d3d = settings.d3d;
+        source = settings.dxvk_source;
+        memcpy( dxvk_version, settings.dxvk_version, sizeof(dxvk_version) );
+        memcpy( vkd3d_version, settings.vkd3d_version, sizeof(vkd3d_version) );
+        if (launcher_kv_get( &kv, D3D12_MARK_SETTING, value, sizeof(value) ) && !d3d12_mark_setting( value ))
+            mark_on = 0;
+    }
+    else settings_path[0] = 0;
+    api = game_settings_d3d_api( WINE_ROOT, target, machine );
+    if (api < 0) return;
+    if (api) d3d = api == 11 ? LAUNCHER_D3D_DXVK : LAUNCHER_D3D_DXVK_VKD3D;
+    else if (settings_path[0])
+    {
+        /* runtime_d3d12_mark_take */
+        char off[1024];
+        int length = slash ? snprintf( off, sizeof(off), "%.*s" D3D12_MARK_OFF_FILE, (int)(slash + 1 - target), target )
+                           : -1;
+
+        if (length > 0 && (size_t)length < sizeof(off) && !access( off, F_OK )) mark_on = 0;
+        d3d12_mark_path( settings_path, mark_path, sizeof(mark_path) );
+        if (d3d12_mark_step( mark_path[0] && d3d12_mark_read( mark_path, reason, sizeof(reason) ), mark_on,
+                             d3d == LAUNCHER_D3D_DXVK ) == D3D12_MARK_GO)
+        {
+            d3d = LAUNCHER_D3D_DXVK_VKD3D;
+            if (source == DXVK_SOURCE_SAREK ||
+                (dxvk_version[0] && !launcher_dxvk_vkd3d_compatible( source, dxvk_version )))
+            {
+                source = DXVK_SOURCE_OFFICIAL;
+                dxvk_version[0] = 0;
+            }
+        }
+    }
+    if (d3d == LAUNCHER_D3D_WINE) return;
+    dxvk_resolve_version( source, RUNTIME_DIR, machine, dxvk_version, &dxvk );
+    if (!dxvk.installed) return;
+    if (d3d == LAUNCHER_D3D_DXVK_VKD3D) vkd3d_resolve_version( RUNTIME_DIR, machine, vkd3d_version, &vkd3d );
+    if (!pipeline_tag_make( tag, size, d3d == LAUNCHER_D3D_DXVK_VKD3D && vkd3d.installed,
+                            runtime_dxvk_source_name( source ), dxvk.version, vkd3d.version ))
+        tag[0] = 0;
+}
+
+/* Which record file to build: the predicted release's when the game has one,
+ * else the last start's, else none (pipeline_prebuild_run takes the newest). */
+static const char *runtime_prebuild_tag( const char *target, const char *game, char *tag, size_t size )
+{
+    char file[NXP_TAG_MAX], path[1024], last[NXP_TAG_MAX];
+
+    runtime_prebuild_predict_tag( target, tag, size );
+    if (tag[0])
+    {
+        nxp_tag_file( file, tag );
+        snprintf( path, sizeof(path), "%s/%s/%s" NXP_FILE_SUFFIX, NXP_PIPELINES_DIR, game, file );
+        if (!access( path, F_OK )) return "the game's settings";
+    }
+    if (runtime_prebuild_tag_path( path, sizeof(path), game ) && read_first_line( path, last, sizeof(last) ) && last[0])
+    {
+        if (tag[0] && strcmp( tag, last ))
+            log_line( "[PREBUILD] %s: nothing recorded yet with %s, which the settings choose; built: %s, of the "
+                      "last start", game, tag, last );
+        snprintf( tag, size, "%s", last );
+        return "the last start";
+    }
+    tag[0] = 0;
+    return "the newest record file";
+}
+
+/* The shader prebuild for the program the launcher picked, on its screen
+ * (launcher.c): the game's records by nxp_game_dir of the path the launcher
+ * gives -- the first program of the chain, whose settings apply and whose
+ * name the recorder takes (runtime_chain_owner_or); the record file of the
+ * release it will start with (runtime_prebuild_tag). [MEMUSE] and the lent
+ * regions after it, when there was anything to look at. */
+static void runtime_prebuild( const char *target,
+                              int (*progress)( void *user, unsigned done, unsigned total, unsigned eta_s,
+                                               const char *what ), void *user )
+{
+    struct nxp_prebuild_ui ui = { user, progress };
+    struct nxp_prebuild_result result;
+    char game[NXP_GAME_MAX], tag[NXP_TAG_MAX], dir[640];
+    const char *from;
+    int ret;
+
+    if (!&pipeline_prebuild_run || !target || !target[0]) return;
+    nxp_game_dir( game, target );
+    snprintf( dir, sizeof(dir), "%s/%s", NXP_PIPELINES_DIR, game );
+    if (access( dir, F_OK )) return;   /* nothing recorded for it */
+    from = runtime_prebuild_tag( target, game, tag, sizeof(tag) );
+    if (tag[0]) log_line( "[PREBUILD] %s: tag %s, by %s", game, tag, from );
+    runtime_report_memory( NULL, NULL );
+    log_lent_memory( "the launcher, before the shader prebuild" );
+    ret = pipeline_prebuild_run( &ui, game, tag[0] ? tag : NULL, &result );
+    if (result.records)
+    {
+        runtime_report_memory( NULL, NULL );
+        log_lent_memory( "the shader prebuild" );
+    }
+    if (ret == PREBUILD_RESTART)
+        runtime_prebuild_restart = &pipeline_prebuild_threads_ended && pipeline_prebuild_threads_ended() ? 1 : 2;
+}
+
+/* A prebuild worker crashed or hangs in the driver, whose locks are then in
+ * doubt: the game waits in run-next.txt and Autorun starts again, which takes
+ * it from there without the launcher and so without a prebuild
+ * too). The prebuild left its Vulkan device as it was; Mesa's workers end and
+ * the driver is taken apart as when a program ends (return_to_launcher), each
+ * on a thread of its own with a time limit. A worker still in the driver, a
+ * step that did not finish or a page still lent, and the loader must not have
+ * the process: it is closed, and the next start of Autorun starts the game. */
+static int runtime_prebuild_restart_game( const char *target )
+{
+    static char translated[FS_MAX_PATH], line[600];
+    const char *name = strrchr( target, '/' );
+    int mine = 0;
+
+    name = name ? name + 1 : target;
+    /* Past the SD cache: the process may be closed next. */
+    if (!card_write_direct( WINE_NX_RUNTIME_ROOT "/run-next.txt", target, translated, line, sizeof(line) ))
+        log_line( "[PREBUILD] could not write run-next.txt; the launcher opens again" );
+    if (runtime_prebuild_restart == 2)
+    {
+        log_flushed( "[PREBUILD] a worker is still in the graphics driver: Autorun closes; started again, it "
+                     "starts %s", name );
+        runtime_close_now();
+    }
+    log_flushed( "[PREBUILD] Autorun starts again straight into %s", name );
+    if (!run_closing_step( stop_mesa_workers, 5, "ending the graphics library's worker threads" ) ||
+        !run_closing_step( release_lent_memory, 15, "giving the graphics driver's pages back" ))
+    {
+        log_flushed( "[PREBUILD] the graphics driver did not let go: Autorun closes; started again, it starts %s",
+                     name );
+        runtime_close_now();
+    }
+    clear_heap_attributes();
+    memory_left_behind_ex( 1, &mine );
+    if (mine || !envHasNextLoad() || !own_nro[0] || R_FAILED( envSetNextLoad( own_nro, own_nro ) ))
+    {
+        log_flushed( "[PREBUILD] %s: Autorun closes; started again, it starts %s",
+                     mine ? "pages are still lent out" : "Autorun cannot start again by itself now", name );
+        runtime_close_now();
+    }
+    leave_cleanly();
+    return 0;
+}
+
+/* The program ended by itself, and Mesa's disk$ queue was written out before
+ * its workers ended (mesa_cache_queue.c; without that count nothing is
+ * known and nothing is marked): every pipeline of the record file is in
+ * Mesa's cache, so the next start needs no probe (level 2).
+ * The game and the release are those the recorder wrote under (nx_pipeline.h). */
+static void runtime_prebuild_clean_exit( void )
+{
+    extern unsigned int wine_nx_mesa_cache_queued( void ) __attribute__((weak));
+    extern char wine_nx_pipeline_tag[NXP_TAG_MAX] __attribute__((weak));
+    extern char wine_nx_pipeline_game[NXP_GAME_MAX] __attribute__((weak));
+    const char *tag = wine_nx_pipeline_tag, *game = wine_nx_pipeline_game;
+
+    if (!&pipeline_prebuild_mark_clean_exit || !tag || !game || !tag[0] || !game[0] ||
+        __atomic_load_n( &runtime_crash_pending, __ATOMIC_ACQUIRE ))
+        return;
+    if (!&wine_nx_mesa_cache_queued || wine_nx_mesa_cache_queued())
+    {
+        log_line( "[PREBUILD] %s: the prebuild mark stays -- Mesa's shader queue %s", game,
+                  &wine_nx_mesa_cache_queued ? "was not written out" : "is not counted in this build" );
+        return;
+    }
+    pipeline_prebuild_mark_clean_exit( game, tag );
+}
+
 /* The components setup takes the program's place when it has not run on this
  * card; the program goes to run-next.txt, which the runtime started again
  * afterwards picks up. Only when this runtime can start itself again, so the
@@ -7791,6 +8095,14 @@ static int return_to_launcher( void )
     wine_nx_xinput_vibration_stop();
     wine_nx_compositor_stop();
     wine_nx_profile_stop();
+    {
+        /* dlls/win32u/nx_pipeline_record.c: the pipelines recorded and not
+         * written yet go to the card, its writer thread is joined (it holds
+         * heap pages while it runs), and the run's [PIPEREC] line said. */
+        extern void wine_nx_pipeline_record_finish( void ) __attribute__((weak));
+
+        if (&wine_nx_pipeline_record_finish) wine_nx_pipeline_record_finish();
+    }
 #ifdef WINE_NX_USB_STORAGE
     {
         extern void wine_nx_usb_stop(void);
@@ -7802,6 +8114,7 @@ static int return_to_launcher( void )
      * their shader cache's queue is written out first. */
     write_out_mesa_cache();
     run_closing_step( stop_mesa_workers, 5, "ending the graphics library's worker threads" );
+    runtime_prebuild_clean_exit();
     for (i = 0; i < 200 && wine_nx_threads_other(); i++) svcSleepThread( 10000000LL );
     /* A thread that has unregistered is not finished: it still runs its own
      * teardown, which touches memory that is about to be taken away. Its stack
@@ -8783,8 +9096,31 @@ int main( int argc, char **argv )
                   wine_nx_mesa_cache_write_out ? "written to the card before Mesa's workers end at the exit"
                                                : "left to Mesa's workers being ended at the exit, as before" );
     }
+    {
+        /* The shader prebuild (pipeline_prebuild.h): on in test builds, each
+         * part with its switch; prebuild-threads only for A/B runs. */
+        struct pipeline_prebuild_options prebuild = {0};
+        struct prebuild_layout layout = {0};
+
+        prebuild.enabled = config_bool( NXP_SWITCH_PREBUILD, 1, NXP_SWITCH_PREBUILD_OFF, 1 );
+        prebuild.boost = wine_nx_config_bool( &runtime_config, NXP_SWITCH_BOOST, 1 );
+        prebuild.core3 = wine_nx_config_bool( &runtime_config, PREBUILD_SWITCH_CORE3, 1 );
+        prebuild.threads = config_int( PREBUILD_SWITCH_THREADS, 0 );
+        prebuild.crash_at = (unsigned)config_int( PREBUILD_SWITCH_CRASH_AT, 0 );
+        runtime_prebuild_on = prebuild.enabled && &pipeline_prebuild_run;
+        if (&pipeline_prebuild_configure) pipeline_prebuild_configure( &prebuild );
+        if (&pipeline_prebuild_layout) pipeline_prebuild_layout( &prebuild, &layout );
+        log_line( "[INIT] shader prebuild before a game (pipeline-prebuild): %s; %u workers%s, FastLoad boost "
+                  "(prebuild-cpu-boost) %s%s", !&pipeline_prebuild_run ? "not in this build" :
+                  prebuild.enabled ? "on" : "off", layout.count,
+                  layout.count > PREBUILD_THREADS_DEFAULT ? " (core 3 at 63, prebuild-core3)" : "",
+                  prebuild.boost ? "on" : "off", prebuild.crash_at ? ", prebuild-crash-at set" : "" );
+    }
     runtime_fork_dlls = config_bool( "fork-dlls", 1, "no-fork-dlls.txt", 1 );
     log_line( "[INIT] the fork's own Windows modules and FEX (fork-dlls): %s", runtime_fork_dlls ? "on" : "off" );
+    runtime_pipeline_record = config_bool( NXP_SWITCH_RECORD, 1, NXP_SWITCH_RECORD_OFF, 1 );
+    log_line( "[INIT] Vulkan pipelines a game makes recorded for the launcher to build before it (%s): %s",
+              NXP_SWITCH_RECORD, runtime_pipeline_record ? "on" : "off" );
     if (runtime_config_moved && wine_nx_config_save( &runtime_config, CONFIG_FILE ))
         log_line( "[CONFIG] settings written to %s", CONFIG_FILE );
 #ifdef WINE_NX_MESA_SWITCH
@@ -8907,6 +9243,7 @@ int main( int argc, char **argv )
             .forwarders_rebuilt = launcher_forwarders_rebuilt,
             .launch_error = launch_error,
             .schedule_restart = envHasNextLoad() ? launcher_schedule_restart : NULL,
+            .prebuild = runtime_prebuild_on ? runtime_prebuild : NULL,
 #ifdef WINE_NX_MESA_SWITCH
             .vulkan = 1,
 #endif
@@ -8956,6 +9293,7 @@ int main( int argc, char **argv )
         wine_nx_config_set_bool( &runtime_config, "keyboard-on-text-focus", options.swkbd_auto );
         wine_nx_swkbd_auto_enabled = options.swkbd_auto;
         wine_nx_config_save( &runtime_config, CONFIG_FILE );
+        if (chosen && runtime_prebuild_restart) return runtime_prebuild_restart_game( target );
         if (!chosen)
         {
             log_line( "[LAUNCHER] closed without starting a program" );

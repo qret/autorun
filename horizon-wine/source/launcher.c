@@ -4720,6 +4720,35 @@ static void background_tick( void *data )
     launcher_dlls_tick( l->dlls );
 }
 
+/* The shader prebuild's screen: the progress card, opened at its first call
+ * (a prebuild with nothing to build shows none), B = start the game now. */
+struct prebuild_screen
+{
+    struct ui *ui;
+    int shown;
+};
+
+static int prebuild_progress( void *user, unsigned done, unsigned total, unsigned eta_s, const char *what )
+{
+    struct prebuild_screen *screen = user;
+
+    (void)eta_s;  /* in what */
+    if (!screen->shown)
+    {
+        ui_progress_begin( screen->ui );
+        screen->shown = 1;
+    }
+    return ui_progress_update_cancellable( screen->ui, "Preparing shaders", what, done, total );
+}
+
+static void prebuild_before_start( struct launcher *l, const char *target )
+{
+    struct prebuild_screen screen = { &l->ui, 0 };
+
+    l->options->prebuild( target, prebuild_progress, &screen );
+    if (screen.shown) ui_progress_end( &l->ui );
+}
+
 int wine_nx_launcher_run( struct wine_nx_launcher_options *options, char *target, size_t target_size )
 {
     struct launcher *l = &launcher;
@@ -4844,6 +4873,9 @@ int wine_nx_launcher_run( struct wine_nx_launcher_options *options, char *target
     launcher_log( "[LAUNCHER] %s; %d icons shown, %d programs without one", ret ? "starting a program" : "closed",
                   added, missing );
     stop_icons( l );
+    /* The game is picked and the screen still ours: what its earlier runs
+     * compiled is built again where Mesa's cache lost it. */
+    if (ret && l->options->prebuild && l->ui.running) prebuild_before_start( l, target );
     for (i = 0; i < SYMBOL_COUNT; i++)
         if (l->symbols[i]) SDL_DestroyTexture( l->symbols[i] );
     if (l->logo) SDL_DestroyTexture( l->logo );

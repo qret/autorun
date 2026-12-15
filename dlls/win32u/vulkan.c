@@ -57,6 +57,10 @@ static pthread_mutex_t present_lock = PTHREAD_MUTEX_INITIALIZER;
 #ifdef __SWITCH__
 #include "../../horizon-wine/source/osk.h"
 #include "../../horizon-wine/source/pointer_cursor.h"
+/* The recorder of pipelines (nx_pipeline_record.c); it takes
+ * handles as 64-bit numbers. */
+#include "nx_pipeline_store.h"
+#define NX_REC_HANDLE( handle ) ((uint64_t)(uintptr_t)(handle))
 extern int wine_nx_cursor_state( int *x, int *y, int *width, int *height );
 /* winnx_drv.c: where the window's picture is on the screen, for the touch. */
 extern void wine_nx_screen_map_set( HWND hwnd, const void *owner, unsigned int width, unsigned int height,
@@ -1101,6 +1105,16 @@ static VkResult win32u_vkCreateInstance( const VkInstanceCreateInfo *client_crea
         vulkan_instance_insert_object( &instance->obj, &physical_device->obj );
     }
     vulkan_instance_insert_object( &instance->obj, &instance->obj.obj );
+#ifdef __SWITCH__
+    /* The recorder's TAG and INSTANCE records (nx_pipeline_record.c). */
+    if (nxp_rec_active())
+    {
+        const VkApplicationInfo *app = create_info->pApplicationInfo;
+
+        nxp_rec_instance( create_info, app ? app->pApplicationName : NULL, app ? app->applicationVersion : 0,
+                          app ? app->pEngineName : NULL, app ? app->engineVersion : 0 );
+    }
+#endif
 
 failed:
     if (res)
@@ -1257,9 +1271,17 @@ static VkResult VKAPI_CALL nx_create_graphics_pipelines( VkDevice device, VkPipe
 {
     unsigned long long start = horizon_interrupt_time();
     VkResult res = nx_host_create_graphics_pipelines( device, cache, count, infos, allocator, pipelines );
+    uint32_t i;
 
     nx_vk_add_time( &wine_nx_vk_pipeline_ns, start );
     __atomic_add_fetch( &wine_nx_vk_pipelines, count, __ATOMIC_RELAXED );
+    /* Those the driver made: with VK_PIPELINE_COMPILE_REQUIRED, DXVK's probe
+     * of the cache, the others of the array are made and the failed one is
+     * null; any other error records none. */
+    if ((res == VK_SUCCESS || res == VK_PIPELINE_COMPILE_REQUIRED) && nxp_rec_active())
+        for (i = 0; i < count; i++)
+            if (pipelines[i])
+                nxp_rec_pipeline( NX_REC_HANDLE( device ), NXP_REC_GFX, NX_REC_HANDLE( pipelines[i] ), &infos[i] );
     return res;
 }
 
@@ -1269,9 +1291,15 @@ static VkResult VKAPI_CALL nx_create_compute_pipelines( VkDevice device, VkPipel
 {
     unsigned long long start = horizon_interrupt_time();
     VkResult res = nx_host_create_compute_pipelines( device, cache, count, infos, allocator, pipelines );
+    uint32_t i;
 
     nx_vk_add_time( &wine_nx_vk_pipeline_ns, start );
     __atomic_add_fetch( &wine_nx_vk_pipelines, count, __ATOMIC_RELAXED );
+    if ((res == VK_SUCCESS || res == VK_PIPELINE_COMPILE_REQUIRED) && nxp_rec_active())
+        for (i = 0; i < count; i++)
+            if (pipelines[i])
+                nxp_rec_pipeline( NX_REC_HANDLE( device ), NXP_REC_COMPUTE, NX_REC_HANDLE( pipelines[i] ),
+                                  &infos[i] );
     return res;
 }
 
@@ -1283,7 +1311,113 @@ static VkResult VKAPI_CALL nx_create_shader_module( VkDevice device, const VkSha
 
     nx_vk_add_time( &wine_nx_vk_shader_module_ns, start );
     __atomic_add_fetch( &wine_nx_vk_shader_modules, 1, __ATOMIC_RELAXED );
+    if (res == VK_SUCCESS && nxp_rec_active())
+        nxp_rec_module( NX_REC_HANDLE( device ), NX_REC_HANDLE( *module ), info->pCode, info->codeSize );
     return res;
+}
+
+/* The recorder's own wrappers, on a device made while it records: the
+ * objects pipelines name -- samplers, descriptor set and pipeline layouts --
+ * recorded as they are made, and every handle taken out of its table before
+ * the driver frees it, as the next object may get the same one. */
+static PFN_vkDestroyShaderModule nx_host_destroy_shader_module;
+static PFN_vkDestroyPipeline nx_host_destroy_pipeline;
+static PFN_vkCreateSampler nx_host_create_sampler;
+static PFN_vkDestroySampler nx_host_destroy_sampler;
+static PFN_vkCreateDescriptorSetLayout nx_host_create_set_layout;
+static PFN_vkDestroyDescriptorSetLayout nx_host_destroy_set_layout;
+static PFN_vkCreatePipelineLayout nx_host_create_pipeline_layout;
+static PFN_vkDestroyPipelineLayout nx_host_destroy_pipeline_layout;
+static PFN_vkGetShaderModuleIdentifierEXT nx_host_get_module_identifier;
+static PFN_vkGetShaderModuleCreateInfoIdentifierEXT nx_host_get_create_info_identifier;
+static PFN_vkDestroyDevice nx_host_destroy_device;
+
+static void VKAPI_CALL nx_destroy_shader_module( VkDevice device, VkShaderModule module,
+                                                 const VkAllocationCallbacks *allocator )
+{
+    nxp_rec_destroy( NXP_REC_MODULE, NX_REC_HANDLE( module ) );
+    nx_host_destroy_shader_module( device, module, allocator );
+}
+
+static void VKAPI_CALL nx_destroy_pipeline( VkDevice device, VkPipeline pipeline, const VkAllocationCallbacks *allocator )
+{
+    nxp_rec_destroy( NXP_REC_GFX, NX_REC_HANDLE( pipeline ) );
+    nx_host_destroy_pipeline( device, pipeline, allocator );
+}
+
+static VkResult VKAPI_CALL nx_create_sampler( VkDevice device, const VkSamplerCreateInfo *info,
+                                              const VkAllocationCallbacks *allocator, VkSampler *sampler )
+{
+    VkResult res = nx_host_create_sampler( device, info, allocator, sampler );
+
+    if (res == VK_SUCCESS && nxp_rec_active())
+        nxp_rec_object( NX_REC_HANDLE( device ), NXP_REC_SAMPLER, NX_REC_HANDLE( *sampler ), info );
+    return res;
+}
+
+static void VKAPI_CALL nx_destroy_sampler( VkDevice device, VkSampler sampler, const VkAllocationCallbacks *allocator )
+{
+    nxp_rec_destroy( NXP_REC_SAMPLER, NX_REC_HANDLE( sampler ) );
+    nx_host_destroy_sampler( device, sampler, allocator );
+}
+
+static VkResult VKAPI_CALL nx_create_set_layout( VkDevice device, const VkDescriptorSetLayoutCreateInfo *info,
+                                                 const VkAllocationCallbacks *allocator, VkDescriptorSetLayout *layout )
+{
+    VkResult res = nx_host_create_set_layout( device, info, allocator, layout );
+
+    if (res == VK_SUCCESS && nxp_rec_active())
+        nxp_rec_object( NX_REC_HANDLE( device ), NXP_REC_DSL, NX_REC_HANDLE( *layout ), info );
+    return res;
+}
+
+static void VKAPI_CALL nx_destroy_set_layout( VkDevice device, VkDescriptorSetLayout layout,
+                                              const VkAllocationCallbacks *allocator )
+{
+    nxp_rec_destroy( NXP_REC_DSL, NX_REC_HANDLE( layout ) );
+    nx_host_destroy_set_layout( device, layout, allocator );
+}
+
+static VkResult VKAPI_CALL nx_create_pipeline_layout( VkDevice device, const VkPipelineLayoutCreateInfo *info,
+                                                      const VkAllocationCallbacks *allocator, VkPipelineLayout *layout )
+{
+    VkResult res = nx_host_create_pipeline_layout( device, info, allocator, layout );
+
+    if (res == VK_SUCCESS && nxp_rec_active())
+        nxp_rec_object( NX_REC_HANDLE( device ), NXP_REC_PLAYOUT, NX_REC_HANDLE( *layout ), info );
+    return res;
+}
+
+static void VKAPI_CALL nx_destroy_pipeline_layout( VkDevice device, VkPipelineLayout layout,
+                                                   const VkAllocationCallbacks *allocator )
+{
+    nxp_rec_destroy( NXP_REC_PLAYOUT, NX_REC_HANDLE( layout ) );
+    nx_host_destroy_pipeline_layout( device, layout, allocator );
+}
+
+/* DXVK makes a library again by identifier, VKD3D-Proton keeps only
+ * identifiers: what code an identifier stands for, from the call that has
+ * both. NVK's identifier is not assumed to be any hash of ours. */
+static void VKAPI_CALL nx_get_module_identifier( VkDevice device, VkShaderModule module,
+                                                 VkShaderModuleIdentifierEXT *identifier )
+{
+    nx_host_get_module_identifier( device, module, identifier );
+    if (identifier->identifierSize && nxp_rec_active())
+        nxp_rec_identifier( NX_REC_HANDLE( module ), NULL, 0, identifier->identifier, identifier->identifierSize );
+}
+
+static void VKAPI_CALL nx_get_create_info_identifier( VkDevice device, const VkShaderModuleCreateInfo *info,
+                                                      VkShaderModuleIdentifierEXT *identifier )
+{
+    nx_host_get_create_info_identifier( device, info, identifier );
+    if (identifier->identifierSize && nxp_rec_active())
+        nxp_rec_identifier( 0, info->pCode, info->codeSize, identifier->identifier, identifier->identifierSize );
+}
+
+static void VKAPI_CALL nx_destroy_device( VkDevice device, const VkAllocationCallbacks *allocator )
+{
+    nxp_rec_device_destroyed( NX_REC_HANDLE( device ) );
+    nx_host_destroy_device( device, allocator );
 }
 
 /* A device whose driver function is not the one kept is left as it is. */
@@ -1298,6 +1432,23 @@ static void nx_vk_time_compiles( struct vulkan_device *device )
     NX_TIME_FUNC( vkCreateGraphicsPipelines, nx_host_create_graphics_pipelines, nx_create_graphics_pipelines )
     NX_TIME_FUNC( vkCreateComputePipelines, nx_host_create_compute_pipelines, nx_create_compute_pipelines )
     NX_TIME_FUNC( vkCreateShaderModule, nx_host_create_shader_module, nx_create_shader_module )
+    /* The recorder's, only while it records (pipeline-record): with it off
+     * the device is as before. */
+    if (nxp_rec_active())
+    {
+        NX_TIME_FUNC( vkDestroyShaderModule, nx_host_destroy_shader_module, nx_destroy_shader_module )
+        NX_TIME_FUNC( vkDestroyPipeline, nx_host_destroy_pipeline, nx_destroy_pipeline )
+        NX_TIME_FUNC( vkCreateSampler, nx_host_create_sampler, nx_create_sampler )
+        NX_TIME_FUNC( vkDestroySampler, nx_host_destroy_sampler, nx_destroy_sampler )
+        NX_TIME_FUNC( vkCreateDescriptorSetLayout, nx_host_create_set_layout, nx_create_set_layout )
+        NX_TIME_FUNC( vkDestroyDescriptorSetLayout, nx_host_destroy_set_layout, nx_destroy_set_layout )
+        NX_TIME_FUNC( vkCreatePipelineLayout, nx_host_create_pipeline_layout, nx_create_pipeline_layout )
+        NX_TIME_FUNC( vkDestroyPipelineLayout, nx_host_destroy_pipeline_layout, nx_destroy_pipeline_layout )
+        NX_TIME_FUNC( vkGetShaderModuleIdentifierEXT, nx_host_get_module_identifier, nx_get_module_identifier )
+        NX_TIME_FUNC( vkGetShaderModuleCreateInfoIdentifierEXT, nx_host_get_create_info_identifier,
+                      nx_get_create_info_identifier )
+        NX_TIME_FUNC( vkDestroyDevice, nx_host_destroy_device, nx_destroy_device )
+    }
 #undef NX_TIME_FUNC
 }
 #endif
@@ -1373,6 +1524,9 @@ static VkResult win32u_vkCreateDevice( VkPhysicalDevice client_physical_device, 
 #undef USE_VK_FUNC
 #ifdef __SWITCH__
     nx_vk_time_compiles( device );
+    /* The extensions and features NVK keys its cache on: the prebuild makes
+     * the same device. */
+    if (nxp_rec_active()) nxp_rec_device( NX_REC_HANDLE( host_device ), create_info );
 #endif
 
     for (i = 0; i < create_info->queueCreateInfoCount; i++) init_device_queues( device, create_info->pQueueCreateInfos + i, client_device );

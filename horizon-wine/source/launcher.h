@@ -37,6 +37,12 @@ struct wine_nx_launcher_options
     int own_forwarder;
     int reboot_requested;
     int (*schedule_restart)(void);
+    /* The shader prebuild (runtime.c, pipeline_prebuild.c) for the program
+     * picked, while the screen is still the launcher's: progress draws done of
+     * total with what to say, and returns nonzero at B. NULL when off. */
+    void (*prebuild)( const char *target,
+                      int (*progress)( void *user, unsigned done, unsigned total, unsigned eta_s, const char *what ),
+                      void *user );
     /* Install the 39-bit forwarder; returns 0 or the failing Result and step. */
     unsigned int (*install_forwarder)( const char **step );
     /* The same for the 32-bit one, which runs games linked for a fixed low
