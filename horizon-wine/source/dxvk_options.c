@@ -442,9 +442,15 @@ unsigned int dxvk_options_version( enum dxvk_source source, const char *text )
     char *end, release[32];
 
     if (source < 0 || source >= DXVK_SOURCE_COUNT || !p || !*p) return 0;
-    /* Our build of a release, a variant's too, takes the release's options. */
     if (launcher_dxvk_own_build( text ))
-        return launcher_dxvk_own_release( text, release, sizeof(release) ) ? dxvk_options_version( source, release ) : 0;
+    {
+        /* Our build of a release takes the release's options. */
+        size_t length = strlen( text ) - (sizeof(LAUNCHER_DXVK_OWN_SUFFIX) - 1);
+
+        memcpy( release, text, length );
+        release[length] = 0;
+        return dxvk_options_version( source, release );
+    }
     if (*p == 'v') p++;
     for (int i = 0; i < 3; i++)
     {

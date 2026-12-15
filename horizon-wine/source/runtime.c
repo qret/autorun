@@ -57,7 +57,6 @@ void wine_nx_runtime_trace( const char *msg );
 #include "first_run.h"
 #include "low_memory.h"
 #include "d3d12_mark.h"
-#include "carafe_dxvk.h"
 #include "launcher_pe.h"
 #include "horizon_registry_fill.h"
 #include "horizon_exit_notes.h"
@@ -1414,12 +1413,6 @@ static int runtime_low_memory_small_said;
  * runtime_bink_prepare). On by default. */
 static int runtime_bink_player = 1;
 static const char *runtime_bink_player_from = "default";
-/* carafe-dxvk in the game's settings (carafe_dxvk.h, runtime_carafe_dxvk):
- * 1 takes our DXVK with Carafe's patches for any game, 0 leaves out a
- * profile's, as no-carafe-dxvk.txt in its folder does; unset, the profile
- * decides. Where the choice came from, for the log. */
-static int runtime_carafe_dxvk_setting = CARAFE_DXVK_SETTING_PROFILE;
-static const char *runtime_carafe_dxvk_from = "default";
 /* NVK's command buffers and upload streams CPU-cached (nvk-cached-commands in
  * the program's settings, on unless turned off): mesa-switch reads
  * NVK_SWITCH_CPU_WRITE_MEM_UNCACHED each time a Vulkan device is made
@@ -3646,8 +3639,7 @@ static int runtime_profile_dxvk( const struct game_profile *profile, USHORT mach
     char lines[256];
     size_t i;
 
-    /* Our build with Carafe's patches has a switch of its own (runtime_carafe_dxvk). */
-    if (!profile || !profile->dxvk_version || carafe_dxvk_build( profile->dxvk_version )) return 1;
+    if (!profile || !profile->dxvk_version) return 1;
     /* Direct3D DXVK + VKD3D: the game draws through Direct3D 12 (VKD3D),
      * and DXVK gives it no more than dxgi, so a profile's DXVK and its
      * d3d11 lines change nothing there but the DXVK the launcher paired
@@ -3691,65 +3683,6 @@ static int runtime_profile_dxvk( const struct game_profile *profile, USHORT mach
     for (i = 0; lines[i]; i++) if (lines[i] == '\n') lines[i] = ';';
     log_line( "[PROFILE] %s: dxvk.conf gets %s", profile->name, lines );
     return 1;
-}
-
-/* Our DXVK with Carafe's patches (carafe_dxvk.h): a profile's, or for any
- * game carafe-dxvk=1's, over the game's choice when it is on the card for
- * the program's machine, said in the log with the switch that turns it off;
- * carafe-dxvk=0 or no-carafe-dxvk.txt in the game's folder leaves it out,
- * said too, as are the other reasons it is not taken. After the profile's
- * DXVK, whose dxvk.conf lines its build reads too, and before the memory
- * mark's: a 64-bit game that ran out of memory takes 3.1.1-autorun with
- * smaller textures over this one, said in its [LOWMEM] line, as memory comes
- * before speed; a 32-bit one keeps this (runtime_low_memory_dxvk). */
-static void runtime_carafe_dxvk( const char *target, const struct game_profile *profile, USHORT machine )
-{
-    const char *slash = strrchr( target, '/' );
-    int profile_asks = profile && profile->dxvk_version && carafe_dxvk_build( profile->dxvk_version );
-    int length, off_file, step;
-    char path[1024], who[160];
-
-    length = slash ? snprintf( path, sizeof(path), "%.*s" CARAFE_DXVK_OFF_FILE, (int)(slash + 1 - target), target ) : -1;
-    off_file = length > 0 && (size_t)length < sizeof(path) && !access( path, F_OK );
-    if (off_file) runtime_carafe_dxvk_from = CARAFE_DXVK_OFF_FILE " beside the game";
-    if (profile_asks) snprintf( who, sizeof(who), "[PROFILE] %s:", profile->name );
-    else snprintf( who, sizeof(who), "[DXVK] carafe-dxvk=1 in the game's settings:" );
-    step = carafe_dxvk_step( profile_asks, runtime_carafe_dxvk_setting, off_file, runtime_game_fix,
-                             runtime_d3d == LAUNCHER_D3D_DXVK_VKD3D,
-                             dxvk_release_installed( DXVK_SOURCE_OFFICIAL, RUNTIME_DIR, machine, CARAFE_DXVK_VERSION ) );
-    switch (step)
-    {
-    case CARAFE_DXVK_NONE:
-        return;
-    case CARAFE_DXVK_OFF:
-        log_line( "%s DXVK " CARAFE_DXVK_VERSION " (Carafe's patches) off by %s; the game's DXVK and settings stay "
-                  "as they are", who, runtime_carafe_dxvk_from );
-        return;
-    case CARAFE_DXVK_GAME_FIX:
-        log_line( "%s game-fix=0 in the game's settings; DXVK " CARAFE_DXVK_VERSION " left out, the game's DXVK and "
-                  "settings stay as they are", who );
-        return;
-    case CARAFE_DXVK_VKD3D:
-        log_line( "%s Direct3D DXVK + VKD3D chosen -- the game draws through Direct3D 12 and DXVK gives it only "
-                  "dxgi: DXVK " CARAFE_DXVK_VERSION " left out, the DXVK paired with VKD3D stays", who );
-        return;
-    case CARAFE_DXVK_NOT_ON_CARD:
-        log_line( "%s DXVK " CARAFE_DXVK_VERSION " is not on the card for this program; the game's DXVK and "
-                  "settings stay as they are", who );
-        return;
-    }
-    if (runtime_dxvk_source != DXVK_SOURCE_OFFICIAL || strcmp( runtime_dxvk_version, CARAFE_DXVK_VERSION ))
-        log_line( "%s DXVK " CARAFE_DXVK_VERSION " over the game's choice, %s %s (%s); carafe-dxvk=0 in the game's "
-                  "settings or " CARAFE_DXVK_OFF_FILE " beside it turns it off", who,
-                  runtime_dxvk_source_name( runtime_dxvk_source ),
-                  runtime_dxvk_version[0] ? runtime_dxvk_version : "newest",
-                  step == CARAFE_DXVK_ASKED ? "the player's choice"
-                  : profile->dxvk_why ? profile->dxvk_why : profile->why );
-    else
-        log_line( "%s DXVK " CARAFE_DXVK_VERSION ", as the game's settings choose; carafe-dxvk=0 in them or "
-                  CARAFE_DXVK_OFF_FILE " beside the game turns it off", who );
-    runtime_dxvk_source = DXVK_SOURCE_OFFICIAL;
-    snprintf( runtime_dxvk_version, sizeof(runtime_dxvk_version), "%s", CARAFE_DXVK_VERSION );
 }
 
 /* The mark an earlier run left when its memory ran out (low_memory.h): this
@@ -8882,8 +8815,6 @@ int main( int argc, char **argv )
         runtime_d3d12_mark[0] = 0;
         runtime_d3d12_mark_from = "default";
         runtime_d3d12_game_api = 0;
-        runtime_carafe_dxvk_setting = CARAFE_DXVK_SETTING_PROFILE;
-        runtime_carafe_dxvk_from = "default";
         runtime_dxvk_conf_written = 0;
         runtime_profile_dxvk_taken = 0;
         runtime_low_memory = 1;
@@ -9061,17 +8992,6 @@ int main( int argc, char **argv )
                     runtime_bink_player_from = "bink-player in the game's settings";
                 }
             }
-            {
-                char carafe[8];
-
-                if (launcher_kv_get( &kv, CARAFE_DXVK_SETTING, carafe, sizeof(carafe) ))
-                {
-                    runtime_carafe_dxvk_setting = carafe_dxvk_setting( carafe );
-                    runtime_carafe_dxvk_from = runtime_carafe_dxvk_setting == CARAFE_DXVK_SETTING_OFF
-                                               ? "carafe-dxvk=0 in the game's settings"
-                                               : "carafe-dxvk in the game's settings";
-                }
-            }
             if (settings.verbose >= 0) wine_nx_runtime_verbose = settings.verbose;
             if (settings.profile >= 0) runtime_profile = settings.profile;
             if (settings.framebuffer >= 0) wine_nx_compositor_mode = !settings.framebuffer;
@@ -9103,7 +9023,6 @@ int main( int argc, char **argv )
                         log_line( "[DXVK] the game profile's settings exceed the configuration limit" );
                         return return_to_launcher();
                     }
-                    runtime_carafe_dxvk( target, game_profile_find( target ), machine );
                     if (!runtime_low_memory_dxvk( machine, graphics.text, sizeof(graphics.text) ))
                     {
                         log_line( "[DXVK] the low-memory settings exceed the configuration limit" );
@@ -9111,10 +9030,6 @@ int main( int argc, char **argv )
                     }
                     runtime_dxvk_stand_in( machine );
                     dxvk_resolve_version( runtime_dxvk_source, RUNTIME_DIR, machine, runtime_dxvk_version, &selected );
-                    /* Whoever chose it: a profile, carafe-dxvk=1 or the player. */
-                    if (selected.installed && runtime_dxvk_source == DXVK_SOURCE_OFFICIAL &&
-                        carafe_dxvk_build( selected.version ))
-                        log_line( "[DXVK] %s: " CARAFE_DXVK_SAYS, selected.version );
                     if (selected.installed &&
                         !runtime_dxvk_chunk_default( selected.version, graphics.text, sizeof(graphics.text) ))
                     {

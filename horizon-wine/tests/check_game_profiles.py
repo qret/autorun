@@ -36,7 +36,6 @@ def run(name, text):
     (tree / 'scratch').mkdir()
     (tree / 'source/games/profiles.h').write_text(text)
     (tree / 'source/fex_options.h').write_text((source / 'fex_options.h').read_text())
-    (tree / 'source/carafe_dxvk.h').write_text((source / 'carafe_dxvk.h').read_text())
     (tree / 'tests/game_profiles.c').write_text(test)
     build = subprocess.run([cc, *flags, str(tree / 'tests/game_profiles.c'), '-o', str(tree / 'profiles')],
                            capture_output=True, text=True)
@@ -151,18 +150,13 @@ sys.stdout.write(result.stdout)
 assert result.returncode == 0, result.stdout + result.stderr
 runtime_checks(runtime, launcher, settings)
 
-DXVK_LINE = '      "3.1.1-autorun", "d3d11.downscaleTextures = 512\\nd3d11.downscaleLevels = 2\\ndxvk.maxChunkSize = 32\\n", NULL },\n'
+DXVK_LINE = '      "3.1.1-autorun", "d3d11.downscaleTextures = 512\\nd3d11.downscaleLevels = 2\\ndxvk.maxChunkSize = 32\\n" },\n'
 REPLACED_DXVK = DXVK_LINE + '    /* Resident Evil 2 (2019)'
 RE2_DXVK = DXVK_LINE + '    /* Any Unity game'
 mutants = {
     'Witcher on FEX': ('"Data", 1, NULL, NULL,', '"Data", 0, NULL, NULL,'),
     'DmC without TSO': ('"DevilGame", 0,\n      "FEX_TSOENABLED", "1",', '"DevilGame", 0,\n      "FEX_TSOENABLED", "0",'),
     'DmC told by Engine': ('"Binaries/Win32", "DevilGame", 0,', '"Binaries/Win32", "Engine", 0,'),
-    'DmC on the game\'s DXVK': ('x86 store order", CARAFE_DXVK_VERSION, NULL,', 'x86 store order", NULL, NULL,'),
-    'DmC on our DXVK without Carafe\'s patches': ('x86 store order", CARAFE_DXVK_VERSION, NULL,',
-                                                  'x86 store order", "3.1.1-autorun", NULL,'),
-    'DmC\'s DXVK without its reason': ('"its Direct3D 9 calls took a core', '"its calls took a core'),
-    'Styx on Carafe\'s DXVK too': ('x86 store order", NULL, NULL, NULL },', 'x86 store order", CARAFE_DXVK_VERSION, NULL, NULL },'),
     'Styx without TSO': ('"Engine", 0,\n      "FEX_TSOENABLED", "1",', '"Engine", 0,\n      "FEX_TSOENABLED", "0",'),
     'any folder taken': ('        if (strcasecmp( path + root, suffix )) continue;\n',
                          '        if (strcasecmp( path + root + 1 + strlen( profile->folders ), suffix + 1 + strlen( profile->folders ) )) continue;\n'),
@@ -246,7 +240,6 @@ source_mutants = {
         '                        log_line( "[DXVK] the game profile\'s settings exceed the configuration limit" );\n'
         '                        return return_to_launcher();\n'
         '                    }\n'
-        '                    runtime_carafe_dxvk( target, game_profile_find( target ), machine );\n'
         '                    if (!runtime_low_memory_dxvk( machine, graphics.text, sizeof(graphics.text) ))\n'
         '                    {\n'
         '                        log_line( "[DXVK] the low-memory settings exceed the configuration limit" );\n'
@@ -254,7 +247,6 @@ source_mutants = {
         '                    }\n'
         '                    runtime_dxvk_stand_in( machine );\n'
         '                    dxvk_resolve_version( runtime_dxvk_source, RUNTIME_DIR, machine, runtime_dxvk_version, &selected );\n',
-        '                    runtime_carafe_dxvk( target, game_profile_find( target ), machine );\n'
         '                    if (!runtime_low_memory_dxvk( machine, graphics.text, sizeof(graphics.text) ))\n'
         '                    {\n'
         '                        log_line( "[DXVK] the low-memory settings exceed the configuration limit" );\n'
