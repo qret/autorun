@@ -53,7 +53,7 @@ ENV = dict(os.environ, VK_ICD_FILENAMES=str(icd), ASAN_OPTIONS='detect_leaks=0',
 # Each scenario, and the second run of those a restart separates.
 SCENARIOS = ['layout', 'cold', 'passes', 'many', 'libs', 'warm', 'tail', 'flags2', 'skips', 'devices', 'identifier', 'oom', 'cancel', ['crash'], ['crash-at'],
              ['hang'], 'slow', ['cancel-hang'], ['crash-innocent'], 'crash-wait', ['device-crash'], ['object-crash'], ['close-crash'], 'attempts', 'clean', 'clean-first', 'clean-unseen', 'clean-b', 'restarted', 'torn', 'nothing', 'foreign', 'backpressure', 'boost-on', 'boost-high', 'boost-lower',
-             'boost-refused', 'boost-off', 'boost-home', 'boost-cancel', 'memory', 'quiet', 'samplers']
+             'boost-refused', 'boost-off', 'boost-home', 'boost-cancel', 'memory', 'quiet', 'samplers', 'stalled']
 
 
 def compile_object(directory, src, name, flags, werror=True):
@@ -197,6 +197,8 @@ MUTANTS = {
                                                '    pipeline_prebuild_note_start( game );\n', ''),
     'what a record refers to cut at 16': ('    if (deps->failed) return;\n',
                                                    '    if (deps->failed || deps->count == 16) return;\n'),
+    'a stuck queue waited for': ('        else if (now - moved >= PREBUILD_QUEUE_STALL_MS * 1000ull)\n',
+                                          '        else if (0)\n'),
 }
 
 

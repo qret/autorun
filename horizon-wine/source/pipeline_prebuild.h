@@ -43,6 +43,9 @@
  * workers wait until it is half as long. */
 #define PREBUILD_QUEUE_JOBS       256
 #define PREBUILD_QUEUE_BYTES      (16u << 20)
+/* Mesa's writers wrote nothing for that long while the queue was past the
+ * limit: the card or they are stuck; the prebuild stops. */
+#define PREBUILD_QUEUE_STALL_MS   3000
 /* FastLoad's clock (switchbrew); the boost is asked for only below it. */
 #define PREBUILD_BOOST_MHZ        1785
 #define PREBUILD_BOOST_AFTER_MS   2000

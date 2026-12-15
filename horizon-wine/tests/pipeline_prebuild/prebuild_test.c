@@ -2106,6 +2106,44 @@ static void scenario_backpressure( void )
     CHECK( (at = log_find( " disk_wait_ms=" )) && sscanf( at, " disk_wait_ms=%u", &wait_ms ) == 1 && wait_ms >= 250 );
 }
 
+/* Mesa's queue past the limit and its writers stuck: the
+ * workers do not wait for good -- after PREBUILD_QUEUE_STALL_MS with nothing
+ * written the prebuild stops, one line says why, nothing is built and the
+ * mark stays. Time runs 10 times faster here; the queue drains after 1.5 s
+ * of real time, which only a prebuild that waits for good sees. */
+static void *drain_much_later( void *arg )
+{
+    (void)arg;
+    usleep( 1500000 );
+    __atomic_store_n( &fake_queued, 0, __ATOMIC_RELEASE );
+    return NULL;
+}
+
+static void scenario_stalled( void )
+{
+    struct nxp_prebuild_result r;
+    unsigned long long from;
+    pthread_t thread;
+    const char *at;
+
+    time_scale = 10;
+    write_file( &plain );
+    fake_queued = 1000;
+    from = real_us();
+    pthread_create( &thread, NULL, drain_much_later, NULL );
+    CHECK_EQ( run( &r ), PREBUILD_START );
+    printf( "stalled: %llu ms\n", (real_us() - from) / 1000 );
+    CHECK( real_us() - from < 1400000 );
+    pthread_join( thread, NULL );
+    CHECK_EQ( r.built, 0 );
+    CHECK( (at = log_find( "wrote nothing for 3000 ms with 1000 shader(s)" )) && !strstr( at + 1, "wrote nothing" ) );
+    write_file( &plain );
+    fake_queued = 0;
+    log_clear();
+    CHECK_EQ( run( &r ), PREBUILD_START );
+    CHECK_EQ( r.built, 17 );
+}
+
 /* FastLoad: asked for after 2 s of build, only below
  * 1785 MHz; taken back when the clock fell or HOME took the screen; Normal
  * again at the end and at B. Time runs 25 times faster here. */
@@ -2289,6 +2327,7 @@ int main( int argc, char **argv )
     else if (!strcmp( name, "memory" )) scenario_memory();
     else if (!strcmp( name, "quiet" )) scenario_quiet();
     else if (!strcmp( name, "samplers" )) scenario_samplers();
+    else if (!strcmp( name, "stalled" )) scenario_stalled();
     else
     {
         fprintf( stderr, "unknown scenario %s\n", name );

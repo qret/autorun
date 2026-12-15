@@ -1218,6 +1218,7 @@ struct pb_ctx
     int stop;                    /* B, a crash or a hang: no new pipeline */
     int crashed;
     int restart;                 /* the run restarts into the game: Vulkan is not touched */
+    int queue_stalled;           /* Mesa's queue wrote nothing for PREBUILD_QUEUE_STALL_MS */
     unsigned crashed_worker;     /* the first that crashed, index + 1 */
     unsigned crash_count;        /* prebuild-crash-at */
 
@@ -1678,8 +1679,8 @@ static VkResult pb_make_library( struct pb_worker *w, uint64_t key, int probe )
 static void pb_back_pressure( struct pb_worker *w )
 {
     struct pb_ctx *ctx = w->ctx;
-    unsigned queued, max;
-    unsigned long long bytes, from;
+    unsigned queued, max, written;
+    unsigned long long bytes, from, moved;
 
     if (!wine_nx_mesa_cache_queued) return;
     queued = wine_nx_mesa_cache_queued();
@@ -1688,12 +1689,36 @@ static void pb_back_pressure( struct pb_worker *w )
            !__atomic_compare_exchange_n( &ctx->queued_max, &max, queued, 0, __ATOMIC_RELAXED, __ATOMIC_RELAXED ))
         ;
     if (queued <= PREBUILD_QUEUE_JOBS && bytes <= PREBUILD_QUEUE_BYTES) return;
-    from = pb_platform->now_us();
+    from = moved = pb_platform->now_us();
+    written = &wine_nx_mesa_cache_done ? __atomic_load_n( &wine_nx_mesa_cache_done, __ATOMIC_RELAXED ) : 0;
     while (!__atomic_load_n( &ctx->stop, __ATOMIC_ACQUIRE ))
     {
+        unsigned long long now;
+        unsigned done;
+
         queued = wine_nx_mesa_cache_queued();
         bytes = wine_nx_mesa_cache_queued_bytes ? wine_nx_mesa_cache_queued_bytes() : 0;
         if (queued <= PREBUILD_QUEUE_JOBS / 2 && bytes <= PREBUILD_QUEUE_BYTES / 2) break;
+        /* Mesa's writers wrote nothing for that long: the card or they are
+         * stuck, and the watch does not see a wait before a pipeline. The
+         * prebuild stops, rather than the launcher waiting for good or the
+         * queue growing in memory. */
+        now = pb_platform->now_us();
+        done = &wine_nx_mesa_cache_done ? __atomic_load_n( &wine_nx_mesa_cache_done, __ATOMIC_RELAXED ) : written;
+        if (done != written)
+        {
+            written = done;
+            moved = now;
+        }
+        else if (now - moved >= PREBUILD_QUEUE_STALL_MS * 1000ull)
+        {
+            if (!__atomic_exchange_n( &ctx->queue_stalled, 1, __ATOMIC_ACQ_REL ))
+                pb_log( "[PREBUILD] %s tag %s: Mesa's shader queue wrote nothing for %u ms with %u shader(s) in it: "
+                        "the prebuild stops, the game starts", ctx->game, ctx->tag_file, PREBUILD_QUEUE_STALL_MS,
+                        queued );
+            __atomic_store_n( &ctx->stop, 1, __ATOMIC_RELEASE );
+            break;
+        }
         pb_platform->sleep_ms( 5 );
     }
     w->disk_wait_us += pb_platform->now_us() - from;
