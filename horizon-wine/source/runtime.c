@@ -3941,8 +3941,10 @@ static void runtime_low_memory_prepare( const char *target, const char *settings
  * is false, each moved there from where the other setting kept it, and
  * Mesa's caches of another Mesa removed. MESA_SHADER_CACHE_MAX_SIZE is no
  * cap here: Mesa's one-file cache (MESA_DISK_CACHE_SINGLE_FILE, set by
- * mesa-switch's EGL) evicts nothing; it stays for the
- * multi-file kind a player may choose. */
+ * mesa-switch's EGL, and mesa-switch's kind on Switch when none of the three
+ * kinds is set: disk_cache.c, disk_cache_switch_single_file_default) evicts
+ * nothing; it stays for the multi-file kind a player may
+ * choose. */
 static void runtime_shader_cache_setup( int on_card )
 {
     struct shader_cache_moved moved;
@@ -6929,6 +6931,7 @@ static void close_graphics_driver( void )
 extern int wine_nx_mesa_cache_write_out __attribute__((weak));
 extern unsigned int wine_nx_mesa_cache_puts __attribute__((weak));
 extern unsigned int wine_nx_mesa_cache_failed __attribute__((weak));
+extern int wine_nx_mesa_cache_stalled __attribute__((weak));
 extern unsigned int wine_nx_mesa_cache_drain( unsigned int limit_ms, unsigned int *waited_ms ) __attribute__((weak));
 #define RUNTIME_MESA_CACHE_DRAIN_MS 15000
 
@@ -6977,8 +6980,10 @@ static void write_out_mesa_cache( void )
         log_flushed( "[MESA] shader cache: the last of the %u shader(s) given to it written in %u ms before Mesa's "
                      "workers end (shader-cache-written-at-exit)", given, waited );
     else
-        log_flushed( "[MESA] shader cache: %u of the %u shader(s) given to it still queued after %u ms; Mesa's "
-                     "workers end without them (shader-cache-written-at-exit)", left, given, waited );
+        log_flushed( "[MESA] shader cache: %u of the %u shader(s) given to it still queued after %u ms%s; Mesa's "
+                     "workers end without them (shader-cache-written-at-exit)", left, given, waited,
+                     &wine_nx_mesa_cache_stalled && wine_nx_mesa_cache_stalled ?
+                     ", none written in the last 3 s -- Mesa's workers are not writing" : "" );
 }
 
 /* mesa-switch (u_queue.c): Mesa's worker threads, which take 8 MB stacks of
