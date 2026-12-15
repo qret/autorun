@@ -143,7 +143,7 @@ enum nxp_status
     NXP_MISSING_DEP,      /* decoding: a key the caller has no handle or code for */
 };
 
-/* Why encoding stopped, for the log: "[PIPEREC] … incomplete X (sType …)". */
+/* Why encoding stopped, for the log: "[PIPEREC] ... incomplete X (sType ...)". */
 struct nxp_encode_result
 {
     uint32_t unknown_stype;   /* NXP_INCOMPLETE: the sType, else 0 */
@@ -366,7 +366,10 @@ struct nxp_encode_ctx
 int nxp_encode_tag( const struct nxp_tag *tag, struct nxp_buf *out );
 int nxp_encode_instance( const void *instance_create_info, struct nxp_buf *out, struct nxp_encode_result *result );
 /* The host chain as win32u_vkCreateDevice gives it to the driver, after
- * convert_device_create_info: the extensions and features NVK keys on. */
+ * convert_device_create_info: the extensions and features NVK keys on.
+ * Never NXP_INCOMPLETE: structures with pointers (device groups, callbacks)
+ * are left out and named in the record; result->unknown_stype gets the
+ * first of them, for the log. */
 int nxp_encode_device( const void *device_create_info, struct nxp_buf *out, struct nxp_encode_result *result );
 /* SPIR-V -> zstd at level (1..19; 0 = stored). The key is nxp_module_key( code ). */
 int nxp_encode_module( const uint32_t *code, size_t size, int level, struct nxp_buf *out );
