@@ -476,6 +476,7 @@ static void test_settings( const char *dir )
     settings.nvk_cached_commands = 1;
     strcpy( settings.title, "Need for Speed" );
     settings.hidden = 1;
+    settings.log = -1;
     settings.verbose = -1;
     settings.profile = 1;
     settings.framebuffer = 0;
@@ -486,6 +487,18 @@ static void test_settings( const char *dir )
     assert( !strcmp( kv.text, "# written by hand\ntitle=Need for Speed\nhidden=1\nprofile=1\nwindows=compositor\ndxvk-version=2.7.1\n" ) );
     launcher_settings_read( &kv, &back );
     assert( !strcmp( back.title, settings.title ) && back.hidden == 1 && back.verbose == -1 && back.profile == 1 );
+    assert( back.log == -1 );
+    /* The log on the card: global unless the game says, and what it says kept. */
+    settings.log = 1;
+    assert( launcher_settings_write( &kv, &settings ) && strstr( kv.text, "log=1\n" ) );
+    launcher_settings_read( &kv, &back );
+    assert( back.log == 1 );
+    settings.log = 0;
+    assert( launcher_settings_write( &kv, &settings ) && strstr( kv.text, "log=0\n" ) );
+    launcher_settings_read( &kv, &back );
+    assert( back.log == 0 );
+    settings.log = -1;
+    assert( launcher_settings_write( &kv, &settings ) && !strstr( kv.text, "\nlog=" ) );
     assert( back.framebuffer == 0 && back.d3d == LAUNCHER_D3D_DXVK && !strcmp( back.dxvk_version, "2.7.1" ) );
 
     /* Back to the global settings: only the comment stays; without it the file goes. */
@@ -498,7 +511,7 @@ static void test_settings( const char *dir )
     settings.compress_memory = 1;
     settings.address_space = -1;
     settings.d3d = LAUNCHER_D3D_DXVK;
-    settings.verbose = settings.profile = settings.framebuffer = -1;
+    settings.log = settings.verbose = settings.profile = settings.framebuffer = -1;
     settings.vsync = settings.lsfg_performance = settings.lsfg_flow = 1;
     settings.nvk_cached_commands = 1;
     assert( launcher_settings_write( &kv, &settings ) && !strcmp( kv.text, "# written by hand\n" ) );
