@@ -114,6 +114,8 @@ job 'TMPDIR="$build" python3 "$root/horizon-wine/tests/check_dialog_answer.py"'
 job 'TMPDIR="$build" python3 "$root/horizon-wine/tests/check_forwarder_update.py"'
 job 'TMPDIR="$build" python3 "$root/horizon-wine/tests/check_stall_watch.py"'
 job 'TMPDIR="$build" python3 "$root/horizon-wine/tests/check_watch_file.py"'
+# The log on the card: off unless set, nothing written while off, the crash note kept.
+job 'TMPDIR="$build" python3 "$root/horizon-wine/tests/check_log_switch.py"'
 job 'TMPDIR="$build" python3 "$root/horizon-wine/tests/check_crash_close.py"'
 job 'TMPDIR="$build" python3 "$root/horizon-wine/tests/check_guest_x86.py"'
 job 'TMPDIR="$build" python3 "$root/horizon-wine/tests/check_nx_edid.py"'

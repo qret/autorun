@@ -231,6 +231,24 @@ extern int wine_nx_usb_list( struct wine_nx_launcher_usb_volume *volumes, int ma
 #endif
 
 static FILE *log_file;
+/* The log on the card: settings.json log, a game's own log= first, off unless
+ * set. Off, the lines still go through log_line -- the watches read them, and
+ * the early log a game's file would begin with keeps them -- into a stream
+ * that keeps nothing, and nothing of the log reaches the card. A crash leaves
+ * the launcher its note either way (LAUNCH_NOTE). */
+static int runtime_log_on;
+static FILE *log_nowhere_file;
+
+static int log_nowhere_write( void *cookie, const char *buffer, int size )
+{
+    return size;
+}
+
+static FILE *log_nowhere( void )
+{
+    if (!log_nowhere_file) log_nowhere_file = funopen( NULL, NULL, log_nowhere_write, NULL, NULL );
+    return log_nowhere_file;
+}
 /* A second copy, kept from the moment a program starts. The next run of the
  * launcher opens autorun_runtime.log afresh and what the program did is gone
  * with it, so a program's own log is a file of its own, which only the next
@@ -789,13 +807,30 @@ static void log_line( const char *fmt, ... )
 extern int wine_nx_runtime_verbose;
 static void runtime_watch_open( const char *log_path );
 
+/* The log to the card or nowhere, as the launcher or the game's settings left
+ * it. The file it leaves is flushed and kept open: another thread may still
+ * flush it, and closing it under that thread would free what it uses. */
+static void runtime_log_to_card( int on )
+{
+    FILE *next;
+
+    if (!log_file || on == (log_file != log_nowhere_file)) return;
+    if (on) mkdir( RUNTIME_LOGS, 0777 );
+    if (!(next = on ? fopen( RUNTIME_LOGS "/autorun_runtime.log", "w" ) : log_nowhere())) return;
+    pthread_mutex_lock( &log_mutex );
+    fflush( log_file );
+    log_file = next;
+    pthread_mutex_unlock( &log_mutex );
+}
+
 static void open_game_log( const char *target )
 {
     char path[512], name[128];
     const char *base = strrchr( target, '/' );
     size_t i, len;
 
-    if (!log_file) return;
+    runtime_log_to_card( runtime_log_on );
+    if (!log_file || !runtime_log_on) return;
     base = base ? base + 1 : target;
     if (!base[0]) return;
     for (i = 0; base[i] && i < sizeof(name) - 1; i++)
@@ -9043,11 +9078,15 @@ int main( int argc, char **argv )
     mkdir( WINE_USER_DIR "/Pictures", 0777 );
     mkdir( WINE_USER_DIR "/Saved Games", 0777 );
     mkdir( WINE_USER_DIR "/Videos", 0777 );
-    mkdir( RUNTIME_LOGS, 0777 );
-    log_file = fopen( RUNTIME_LOGS "/autorun_runtime.log", "w" );
+    /* Whether the log goes to the card at all, before its first line. */
+    mkdir( CONFIG_DIR, 0777 );
+    wine_nx_config_load( &runtime_config, CONFIG_FILE );
+    runtime_log_on = wine_nx_config_bool( &runtime_config, "log", 0 );
+    if (runtime_log_on) mkdir( RUNTIME_LOGS, 0777 );
+    log_file = runtime_log_on ? fopen( RUNTIME_LOGS "/autorun_runtime.log", "w" ) : log_nowhere();
     if (log_file)
     {
-        setvbuf( log_file, log_file_buffer, _IOFBF, sizeof(log_file_buffer) );
+        if (runtime_log_on) setvbuf( log_file, log_file_buffer, _IOFBF, sizeof(log_file_buffer) );
         log_flusher_running = !pthread_create( &log_flusher_thread, NULL, log_flusher, NULL );
         /* Above the program's threads (59) and below the audio feeder (56), so
          * it is read even when they are all busy waiting. */
@@ -9114,6 +9153,7 @@ int main( int argc, char **argv )
     mkdir( CONFIG_DIR, 0777 );
     wine_nx_config_load( &runtime_config, CONFIG_FILE );
     autorun = config_bool( "run-the-chosen-program", 0, "run-entry.txt", 0 );
+    runtime_log_on = config_bool( "log", 0, "log.txt", 0 );
     wine_nx_runtime_verbose = config_bool( "verbose-log", 0, "verbose.txt", 0 );
     /* Pinned GPU buffers are CPU-cacheable unless asked for the old mapping,
      * which is there to compare the two. */
@@ -9420,6 +9460,7 @@ int main( int argc, char **argv )
 #ifdef WINE_NX_MESA_SWITCH
             .vulkan = 1,
 #endif
+            .log = runtime_log_on,
             .verbose = wine_nx_runtime_verbose,
             .profile = runtime_profile,
             .framebuffer = !wine_nx_compositor_mode,
@@ -9451,11 +9492,14 @@ int main( int argc, char **argv )
         pthread_mutex_lock( &log_mutex );
         if (log_file) fflush( log_file );
         pthread_mutex_unlock( &log_mutex );
+        runtime_log_on = options.log;
+        runtime_log_to_card( runtime_log_on );
         wine_nx_runtime_verbose = options.verbose;
         runtime_profile = options.profile;
         wine_nx_compositor_mode = !options.framebuffer;
         /* The launcher changes settings; keeping them is the runtime's, which
          * owns the file and knows every other setting in it. */
+        wine_nx_config_set_bool( &runtime_config, "log", options.log );
         wine_nx_config_set_bool( &runtime_config, "verbose-log", options.verbose );
         wine_nx_config_set_bool( &runtime_config, "profiler", options.profile );
         wine_nx_config_set_bool( &runtime_config, "windows-through-opengl", !options.framebuffer );
@@ -9733,6 +9777,7 @@ int main( int argc, char **argv )
                     runtime_bink_player_from = "bink-player in the game's settings";
                 }
             }
+            if (settings.log >= 0) runtime_log_on = settings.log;
             if (settings.verbose >= 0) wine_nx_runtime_verbose = settings.verbose;
             if (settings.profile >= 0) runtime_profile = settings.profile;
             if (settings.framebuffer >= 0) wine_nx_compositor_mode = !settings.framebuffer;
@@ -9818,7 +9863,8 @@ int main( int argc, char **argv )
                           settings.vsync ? "on" : "off" );
             }
 #endif
-            log_line( "[SETTINGS] %s: verbose %s, profiler %s, windows %s, Direct3D %s", settings_path,
+            log_line( "[SETTINGS] %s: log %s, verbose %s, profiler %s, windows %s, Direct3D %s", settings_path,
+                      settings.log < 0 ? "global" : settings.log ? "on" : "off",
                       settings.verbose < 0 ? "global" : settings.verbose ? "on" : "off",
                       settings.profile < 0 ? "global" : settings.profile ? "on" : "off",
                       settings.framebuffer < 0 ? "global" : settings.framebuffer ? "framebuffer" : "compositor",

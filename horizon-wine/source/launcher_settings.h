@@ -191,6 +191,7 @@ struct launcher_settings
 {
     char title[128];  /* empty: the title from the program's resources */
     int hidden;       /* left out of the library */
+    int log;          /* the run's log on the card */
     int verbose;      /* verbose traces */
     int profile;      /* the sampling profiler */
     enum launcher_sync sync;
@@ -506,6 +507,7 @@ static inline void launcher_settings_read( const struct launcher_kv *kv, struct 
 
     if (!launcher_kv_get( kv, "title", settings->title, sizeof(settings->title) )) settings->title[0] = 0;
     settings->hidden = launcher_setting_state( kv, "hidden" ) == 1;
+    settings->log = launcher_setting_state( kv, "log" );
     settings->verbose = launcher_setting_state( kv, "verbose" );
     settings->profile = launcher_setting_state( kv, "profile" );
     /* Standard was the default, written as no sync= at all: a game set to it
@@ -627,6 +629,7 @@ static inline int launcher_settings_write( struct launcher_kv *kv, const struct 
         settings->upscaling_sharpness < 0 || settings->upscaling_sharpness >= LAUNCHER_SHARPNESS_COUNT) return 0;
     return launcher_kv_set( kv, "title", settings->title[0] ? settings->title : NULL ) &&
            launcher_kv_set( kv, "hidden", settings->hidden ? "1" : NULL ) &&
+           launcher_kv_set( kv, "log", states[settings->log + 1] ) &&
            launcher_kv_set( kv, "verbose", states[settings->verbose + 1] ) &&
            launcher_kv_set( kv, "profile", states[settings->profile + 1] ) &&
            launcher_kv_set( kv, "sync", settings->sync == LAUNCHER_SYNC_HORIZON ? "horizon" :

@@ -69,6 +69,7 @@ struct wine_nx_launcher_options
     const char *launch_error;
     /* The global settings on entry, as the user left them on return. The
      * runtime keeps them; the launcher only says what they became. */
+    int log;
     int verbose;
     int profile;
     int framebuffer;

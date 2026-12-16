@@ -442,7 +442,7 @@ static void load_program_settings( struct launcher *l, struct program *p )
 
     p->own_files = 0;
     memset( &p->settings, 0, sizeof(p->settings) );
-    p->settings.verbose = p->settings.profile = p->settings.framebuffer = -1;
+    p->settings.log = p->settings.verbose = p->settings.profile = p->settings.framebuffer = -1;
     p->settings.address_space = -1;  /* Auto: the header decides */
     p->settings.fex = p->settings.four_cores = 1;
     p->settings.thread_spread = 1;  /* threads spread over the cores unless thread-spread=0 */
@@ -481,7 +481,7 @@ static void load_program_settings( struct launcher *l, struct program *p )
 static int describe_program( struct launcher *l, struct program *p, const char *path )
 {
     memset( p, 0, sizeof(*p) );
-    p->settings.verbose = p->settings.profile = p->settings.framebuffer = -1;
+    p->settings.log = p->settings.verbose = p->settings.profile = p->settings.framebuffer = -1;
     if ((size_t)snprintf( p->path, sizeof(p->path), "%s", path ) >= sizeof(p->path)) return 0;
     if (!launcher_dos_path( path, p->dos, sizeof(p->dos) )) return 0;
     if (l->options->machine_of( path, &p->machine )) return 0;
@@ -494,7 +494,7 @@ static void describe_catalog_program( struct launcher *l, struct program *p,
                                       const struct launcher_catalog_entry *entry )
 {
     memset( p, 0, sizeof(*p) );
-    p->settings.verbose = p->settings.profile = p->settings.framebuffer = -1;
+    p->settings.log = p->settings.verbose = p->settings.profile = p->settings.framebuffer = -1;
     snprintf( p->path, sizeof(p->path), "%s", entry->path );
     launcher_dos_path( p->path, p->dos, sizeof(p->dos) );
     p->catalog_id = entry->id;
@@ -1770,7 +1770,7 @@ static void draw_home( struct launcher *l )
 
 enum program_row
 {
-    ROW_START, ROW_FAVORITE, ROW_ARTWORK, ROW_FORWARDER, ROW_LOCATE, ROW_TITLE, ROW_ARGS, ROW_VERBOSE, ROW_PROFILE,
+    ROW_START, ROW_FAVORITE, ROW_ARTWORK, ROW_FORWARDER, ROW_LOCATE, ROW_TITLE, ROW_ARGS, ROW_LOG, ROW_VERBOSE, ROW_PROFILE,
     ROW_WINDOWS, ROW_D3D9, ROW_VKD3D_VERSION, ROW_DXVK_VERSION, ROW_DXVK_OPTIONS, ROW_DXVK_HUD, ROW_FRAME_LIMIT, ROW_VSYNC,
     ROW_NVK_CACHED, ROW_LSFG, ROW_LSFG_DLL, ROW_LSFG_PERFORMANCE, ROW_LSFG_FLOW,
     ROW_UPSCALING, ROW_UPSCALING_SHARPNESS,
@@ -2793,6 +2793,13 @@ static int program_menu_run( struct launcher *l, struct program *p, char *target
                   p->settings.sync == LAUNCHER_SYNC_STANDARD ? "Standard" :
                   p->settings.sync_auto_horizon ? "Auto (Horizon)" : "Auto (Standard)" );
 
+        ADD_ROW( ROW_LOG, SECTION_DIAGNOSTICS, "Log",
+                 "Writes this game's log to switch/wine/logs on the card, to send with a report. "
+                 "Global follows the setting in Settings (X on the library)." );
+        row->adjustable = 1;
+        snprintf( row->value, sizeof(row->value), "%s",
+                  state_text( p->settings.log, l->options->log, "On", "Off", buffer, sizeof(buffer) ) );
+
         ADD_ROW( ROW_VERBOSE, SECTION_DIAGNOSTICS, "Verbose traces",
                  "Writes Wine's traces to autorun_runtime.log, which slows the program down. "
                  "Global follows the setting in Settings (X on the library)." );
@@ -3125,11 +3132,13 @@ static int program_menu_run( struct launcher *l, struct program *p, char *target
             ui_toast( ui, line[0] ? "Arguments saved" : "Arguments removed", 1500 );
             break;
 
+        case ROW_LOG:
         case ROW_VERBOSE:
         case ROW_PROFILE:
         case ROW_WINDOWS:
         {
-            int *state = id == ROW_VERBOSE ? &p->settings.verbose :
+            int *state = id == ROW_LOG ? &p->settings.log :
+                         id == ROW_VERBOSE ? &p->settings.verbose :
                          id == ROW_PROFILE ? &p->settings.profile : &p->settings.framebuffer;
 
             *state = action == UI_ACTION_RESET ? -1 : next_state( *state, action == UI_ACTION_LEFT ? -1 : 1 );
@@ -3477,7 +3486,7 @@ static int program_menu( struct launcher *l, struct program *p, char *target, si
 
 enum settings_row
 {
-    SET_HIDDEN, SET_HIDE_MISSING, SET_DXVK_ON_ADD, SET_VERBOSE, SET_PROFILE, SET_WINDOWS,
+    SET_HIDDEN, SET_HIDE_MISSING, SET_DXVK_ON_ADD, SET_LOG, SET_VERBOSE, SET_PROFILE, SET_WINDOWS,
     SET_INPUT, SET_INPUT_END = SET_INPUT + INPUT_ROW_COUNT - 1, SET_STEAMGRIDDB, SET_DOWNLOAD_COVERS,
     SET_DLLS, SET_MONO, SET_UPDATE, SET_SETUP, SET_REOPEN, SET_MAKE_MAIN, SET_MAKE_32BIT,
 #ifdef WINE_NX_SWAP_POC
@@ -3680,6 +3689,7 @@ static void settings_menu( struct launcher *l )
             [SET_HIDDEN] = SET_SECTION_LIBRARY,
             [SET_HIDE_MISSING] = SET_SECTION_LIBRARY,
             [SET_DXVK_ON_ADD] = SET_SECTION_LIBRARY,
+            [SET_LOG] = SET_SECTION_DEFAULTS,
             [SET_VERBOSE] = SET_SECTION_DEFAULTS, [SET_PROFILE] = SET_SECTION_DEFAULTS,
             [SET_WINDOWS] = SET_SECTION_DEFAULTS,
             [SET_STEAMGRIDDB] = SET_SECTION_ARTWORK,
@@ -3719,6 +3729,13 @@ static void settings_menu( struct launcher *l )
         rows[SET_DXVK_ON_ADD].kind = UI_ROW_SWITCH;
         rows[SET_DXVK_ON_ADD].on = !!l->options->dxvk_on_add;
         rows[SET_DXVK_ON_ADD].help = "New games use DXVK. When off, newly added games use Wine.";
+        snprintf( rows[SET_LOG].label, sizeof(rows[0].label), "Log" );
+        snprintf( rows[SET_LOG].value, sizeof(rows[0].value), "%s", on_off[!!l->options->log] );
+        rows[SET_LOG].kind = UI_ROW_SWITCH;
+        rows[SET_LOG].on = !!l->options->log;
+        rows[SET_LOG].help = "Each run's log goes to switch/wine/logs on the card, to send with a report, "
+                             "for every program without its own setting. Off, nothing of it is written; "
+                             "a crash still leaves a short note.";
         snprintf( rows[SET_VERBOSE].label, sizeof(rows[0].label), "Verbose traces" );
         snprintf( rows[SET_VERBOSE].value, sizeof(rows[0].value), "%s", on_off[!!l->options->verbose] );
         rows[SET_VERBOSE].kind = UI_ROW_SWITCH;
@@ -3840,6 +3857,7 @@ static void settings_menu( struct launcher *l )
         case SET_HIDE_MISSING: l->hide_missing = !l->hide_missing; break;
         /* The runtime keeps these: it owns the settings file and writes every
          * one of them at once when the launcher closes. */
+        case SET_LOG: l->options->log = !l->options->log; break;
         case SET_VERBOSE: l->options->verbose = !l->options->verbose; break;
         case SET_PROFILE: l->options->profile = !l->options->profile; break;
         case SET_WINDOWS: l->options->framebuffer = !l->options->framebuffer; break;
