@@ -239,9 +239,9 @@ static FILE *log_file;
 static int runtime_log_on;
 static FILE *log_nowhere_file;
 
-static int log_nowhere_write( void *cookie, const char *buffer, int size )
+static int log_nowhere_write( void *cookie, const char *buffer, _READ_WRITE_BUFSIZE_TYPE size )
 {
-    return size;
+    return (int)size;
 }
 
 static FILE *log_nowhere( void )

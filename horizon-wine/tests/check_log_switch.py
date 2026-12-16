@@ -32,7 +32,7 @@ def problems(t):
         found.append('the setting is not read, off by default, before the log opens')
     if 'runtime_log_on = config_bool( "log", 0, "log.txt", 0 );' not in main:
         found.append('settings.json does not get log, off')
-    if 'return size;' not in function(runtime, 'static int log_nowhere_write('):
+    if 'return (int)size;' not in function(runtime, 'static int log_nowhere_write('):
         found.append('the stream that keeps nothing refuses lines')
     game = function(runtime, 'static void open_game_log( const char *target )')
     if 'runtime_log_to_card( runtime_log_on );\n    if (!log_file || !runtime_log_on) return;' not in game:
@@ -69,7 +69,7 @@ mutants = {
     'on by default': ('runtime.c', 'wine_nx_config_bool( &runtime_config, "log", 0 );', 'wine_nx_config_bool( &runtime_config, "log", 1 );'),
     'settings.json on by default': ('runtime.c', 'config_bool( "log", 0, "log.txt", 0 );', 'config_bool( "log", 1, "log.txt", 0 );'),
     'always to the card': ('runtime.c', ': log_nowhere();\n    if (log_file)', ': fopen( RUNTIME_LOGS "/autorun_runtime.log", "w" );\n    if (log_file)'),
-    'lines refused': ('runtime.c', '    return size;\n', '    return 0;\n'),
+    'lines refused': ('runtime.c', '    return (int)size;\n', '    return 0;\n'),
     "game's log while off": ('runtime.c', '    if (!log_file || !runtime_log_on) return;\n', '    if (!log_file) return;\n'),
     'old file closed': ('runtime.c', '    log_file = next;\n', '    fclose( log_file );\n    log_file = next;\n'),
     "launcher's choice ignored": ('runtime.c', '        runtime_log_on = options.log;\n', ''),
