@@ -3668,11 +3668,13 @@ static void credits_screen( struct launcher *l )
 }
 
 /* The sections of Settings, in the order they stand in the list. */
-enum settings_section { SET_SECTION_LIBRARY, SET_SECTION_DEFAULTS, SET_SECTION_CONTROLS, SET_SECTION_ARTWORK, SET_SECTION_SYSTEM };
+enum settings_section { SET_SECTION_LIBRARY, SET_SECTION_DEFAULTS, SET_SECTION_CONTROLS, SET_SECTION_ARTWORK,
+                        SET_SECTION_DIAGNOSTICS, SET_SECTION_SYSTEM };
 
 static void settings_menu( struct launcher *l )
 {
-    static const char *const sections[] = { "Library", "Game defaults", "Controls", "Artwork", "System" };
+    static const char *const sections[] = { "Library", "Game defaults", "Controls", "Artwork", "Diagnostics",
+                                            "System" };
     static const char *on_off[2] = { "Off", "On" };
     static int section;
     struct ui_row rows[SETTINGS_ROWS];
@@ -3689,8 +3691,8 @@ static void settings_menu( struct launcher *l )
             [SET_HIDDEN] = SET_SECTION_LIBRARY,
             [SET_HIDE_MISSING] = SET_SECTION_LIBRARY,
             [SET_DXVK_ON_ADD] = SET_SECTION_LIBRARY,
-            [SET_LOG] = SET_SECTION_DEFAULTS,
-            [SET_VERBOSE] = SET_SECTION_DEFAULTS, [SET_PROFILE] = SET_SECTION_DEFAULTS,
+            [SET_LOG] = SET_SECTION_DIAGNOSTICS,
+            [SET_VERBOSE] = SET_SECTION_DIAGNOSTICS, [SET_PROFILE] = SET_SECTION_DIAGNOSTICS,
             [SET_WINDOWS] = SET_SECTION_DEFAULTS,
             [SET_STEAMGRIDDB] = SET_SECTION_ARTWORK,
             [SET_DOWNLOAD_COVERS] = SET_SECTION_ARTWORK,

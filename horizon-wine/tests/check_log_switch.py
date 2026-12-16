@@ -53,6 +53,9 @@ def problems(t):
             'int *state = id == ROW_LOG ? &p->settings.log :' not in launcher or
             '    int log;\n' not in header):
         found.append('no Log row in the launcher')
+    if '[SET_LOG] = SET_SECTION_DIAGNOSTICS,' not in launcher or \
+            '[SET_VERBOSE] = SET_SECTION_DIAGNOSTICS, [SET_PROFILE] = SET_SECTION_DIAGNOSTICS,' not in launcher:
+        found.append('Log, Verbose traces and Profiler not under Diagnostics in the settings')
     if 'crash_note_write( LAUNCH_NOTE, runtime_crash_note )' not in runtime or \
             'runtime_log_on' in function(runtime, 'static int crash_note_write('):
         found.append('the crash note depends on the log')
@@ -72,6 +75,7 @@ mutants = {
     "launcher's choice ignored": ('runtime.c', '        runtime_log_on = options.log;\n', ''),
     "game's setting ignored": ('runtime.c', '            if (settings.log >= 0) runtime_log_on = settings.log;\n', ''),
     'not saved for the game': ('launcher_settings.h', '           launcher_kv_set( kv, "log", states[settings->log + 1] ) &&\n', ''),
+    'Log outside Diagnostics': ('launcher.c', '[SET_LOG] = SET_SECTION_DIAGNOSTICS,', '[SET_LOG] = SET_SECTION_DEFAULTS,'),
     'no row': ('launcher.c', '        case SET_LOG: l->options->log = !l->options->log; break;\n', ''),
 }
 for name, (file, old, new) in mutants.items():
