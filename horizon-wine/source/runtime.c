@@ -9163,7 +9163,7 @@ int main( int argc, char **argv )
                   wine_nx_affinity_all_cores_free ? "stays the core placement's"
                                                   : "is pinned there at core 0, as before" );
     }
-    if (&wine_nx_fast_qpc) wine_nx_fast_qpc = wine_nx_config_bool( &runtime_config, "fast-qpc", 1 );
+    if (&wine_nx_fast_qpc) wine_nx_fast_qpc = wine_nx_config_bool( &runtime_config, "fast-qpc", 0 );
     /* native_heap.c: newlib's free room for an aligned block the aligned
      * storage has none for, before the reserve. */
     wine_nx_native_aligned_small = wine_nx_config_bool( &runtime_config, "heap-aligned-in-small", 1 );

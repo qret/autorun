@@ -104,10 +104,10 @@ def wiring(srcs, rt, sp):
         # kernelbase has its own QueryPerformanceCounter, the frequency stays ntdll's 10 MHz
         '\n@ stdcall QueryPerformanceCounter(ptr)\n' in sp,
         '\n@ stdcall QueryPerformanceFrequency(ptr) ntdll.RtlQueryPerformanceFrequency\n' in sp,
-        # settings.json fast-qpc, on unless set false; the translator before the page is filled; the line after
-        main_rt.count('wine_nx_fast_qpc = wine_nx_config_bool( &runtime_config, "fast-qpc", 1 );') == 1,
+        # settings.json fast-qpc, off unless set true; the translator before the page is filled; the line after
+        main_rt.count('wine_nx_fast_qpc = wine_nx_config_bool( &runtime_config, "fast-qpc", 0 );') == 1,
         main_rt.count('wine_nx_fast_qpc_x86 = target_machine != IMAGE_FILE_MACHINE_I386 || runtime_fex;') == 1,
-        main_rt.index('"fast-qpc", 1 );') < main_rt.index('wine_nx_fast_qpc_x86 = target_machine') <
+        main_rt.index('"fast-qpc", 0 );') < main_rt.index('wine_nx_fast_qpc_x86 = target_machine') <
         main_rt.index('wine_nx_start_user_shared_data_clock();') <
         main_rt.index('"[INIT] QueryPerformanceCounter %s (fast-qpc)"'),
         # the counter's 100 ns are the unix side's own
@@ -323,7 +323,7 @@ for name, (stage, where, old, new) in arm_mutants.items():
 wired_mutants = {
     'forwarded to ntdll again': ('spec', '\n@ stdcall QueryPerformanceCounter(ptr)\n',
                                  '\n@ stdcall QueryPerformanceCounter(ptr) ntdll.RtlQueryPerformanceCounter\n'),
-    'off by default': ('runtime', '"fast-qpc", 1 );', '"fast-qpc", 0 );'),
+    'on by default': ('runtime', '"fast-qpc", 0 );', '"fast-qpc", 1 );'),
     'translator set after the page': ('runtime',
         '    if (&wine_nx_fast_qpc_x86) wine_nx_fast_qpc_x86 = target_machine != IMAGE_FILE_MACHINE_I386 || runtime_fex;\n'
         '    wine_nx_start_user_shared_data_clock();\n',
